@@ -436,6 +436,9 @@ pub struct ImportUi {
     shown: Option<(PathBuf, Stamp, usize, DrawingChoices, Result<(Part, Vec<String>), String>)>,
     /// What the last paint or layer change did, or why not.
     pub note: String,
+    /// Measuring the drawing before it is imported (DR7–DR11), and the last readout.
+    pub meas: crate::measureui::Measurer,
+    pub meas_note: String,
 }
 
 impl Default for ImportUi {
@@ -470,6 +473,8 @@ impl Default for ImportUi {
             undo: vec![],
             shown: None,
             note: String::new(),
+            meas: Default::default(),
+            meas_note: String::new(),
         }
     }
 }
@@ -923,6 +928,10 @@ impl App {
                 if ended.is_none() {
                     self.importui.panel.row = None;
                 }
+            } else if esc && self.importui.meas.on {
+                // Esc stops measuring first (DR11), then closes the window.
+                self.importui.meas.stop();
+                self.importui.meas_note.clear();
             } else if esc {
                 act = Act::Close;
             }
@@ -1229,9 +1238,19 @@ impl App {
                 }
             });
         });
+        // Measure the drawing against its print before it comes in (DR7–DR11).
+        if let Some(st) = self.importui.meas.toolbar(ui) {
+            self.importui.meas_note = st;
+            // One pointer tool at a time: measuring ends contour painting.
+            if self.importui.meas.on {
+                self.importui.panel.row = None;
+            }
+        }
         let panel = self.importui.panel.open;
         let side = if panel { (ui.available_height() - 130.0).max(160.0) } else { w.min(ui.available_height() - 150.0).max(160.0) };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, side), if panel { Sense::click_and_drag() } else { Sense::hover() });
+        // Measuring takes the press, so the window doesn't take it as a drag.
+        let sense = if panel || self.importui.meas.on { Sense::click_and_drag() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, side), sense);
         ui.painter().rect_filled(rect, 6.0, th().card);
         ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, th().border), StrokeKind::Inside);
         // The drawing as it will come in, with what was set for it (IM11).
@@ -1290,9 +1309,15 @@ impl App {
         if let Some(d) = drawing {
             let ix = self.importui.part_ix.min(d.parts.len().saturating_sub(1));
             if let Some(pp) = d.parts.get(ix) {
+                if let Some(st) = self.importui.meas.showing((focus.as_ref().map(|e| e.path.clone()), ix)) {
+                    self.importui.meas_note = st;
+                }
                 let made = cur.filter(|c| c.ix == ix).map_or_else(|| pp.part.clone(), |c| c.made);
                 self.paint_preview(ui, &resp, pp, &made, ix, unit, rect);
                 info.extend(preview_lines(pp, &made, d.format, unit, panel));
+                if self.importui.meas.on && !self.importui.meas_note.is_empty() {
+                    info.insert(info.len().min(1), (self.importui.meas_note.clone(), th().accent_fg));
+                }
                 // What the last paint or layer change did, or why not (IM11).
                 if panel && !self.importui.note.is_empty() {
                     info.insert(info.len().min(2), (self.importui.note.clone(), th().accent_fg));
@@ -1529,15 +1554,27 @@ impl App {
                 // Painting with the panel (IM11): the same clicks, boxes and
                 // sweeps as on the part's drawing screen (CS6).
                 if self.importui.panel.painting() {
+                    // Painting ends measuring.
+                    if self.importui.meas.on {
+                        self.importui.meas.stop();
+                        self.importui.meas_note.clear();
+                    }
                     let half = (crate::partview::APERTURE_PX / s) as f64;
                     self.importui.with_paint(&self.cfg, &self.spec, &mt.qualities, |t, panel| cutpanel::canvas(t, panel, ui, resp, &p, ix, &to_s, &to_w, half, &mt.qualities));
+                } else if self.importui.meas.on {
+                    // Measuring (DR7–DR11), the same tool as on the part screen.
+                    let list = crate::measureui::shown(part, self.importui.panel.open);
+                    if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
+                        self.importui.meas_note = st;
+                    }
+                    self.importui.meas.paint(&p, &to_s, unit);
                 }
             }
             Err(_) => {
                 let (w, h) = ((pp.max[0] - pp.min[0]).max(1e-6), (pp.max[1] - pp.min[1]).max(1e-6));
                 let (o, s) = fit(rect.shrink(16.0), w, h);
                 let map = |q: &crate::nest::P| Pos2::new(o.x + (q[0] - pp.min[0]) as f32 * s, o.y - (q[1] - pp.min[1]) as f32 * s);
-                for (role, pts) in &pp.pieces {
+                for (role, pts, closed) in &pp.pieces {
                     let c = match role {
                         crate::dxf::LayerRole::Mark => th().accent_fg,
                         _ => th().text_strong,
@@ -1550,7 +1587,29 @@ impl App {
                             line.push(s);
                         }
                     }
-                    p.add(egui::Shape::line(line, Stroke::new(1.0, c)));
+                    if *closed {
+                        p.add(egui::Shape::closed_line(line, Stroke::new(1.0, c)));
+                    } else {
+                        p.add(egui::Shape::line(line, Stroke::new(1.0, c)));
+                    }
+                }
+                // A drawing that makes no part is measured as drawn (DR11),
+                // from its lower-left corner.
+                if self.importui.meas.on {
+                    let list: Vec<crate::dxf::Contour> = pp
+                        .pieces
+                        .iter()
+                        .map(|(_, pts, closed)| {
+                            let q: Vec<P> = pts.iter().map(|q| [q[0] - pp.min[0], q[1] - pp.min[1]]).collect();
+                            crate::dxf::Contour::new(q, *closed, crate::dxf::ContourState::Cut)
+                        })
+                        .collect();
+                    let to_s = |q: P| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s);
+                    let to_w = |q: Pos2| [((q.x - o.x) / s) as f64, ((o.y - q.y) / s) as f64];
+                    if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
+                        self.importui.meas_note = st;
+                    }
+                    self.importui.meas.paint(&p, &to_s, unit);
                 }
             }
         }

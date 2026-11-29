@@ -14119,3 +14119,36 @@ fn an_agent_snips_overhanging_lines_and_cuts_a_bridge_across_a_hole() {
     assert_eq!(kinds(&mut s), (3, 0, 100.0));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// DR9–DR11: an agent measures a part like the part screen's Measure tools:
+/// the slot's ends read back as R12 arcs, its centres snap, and distances and
+/// angles come out in part mm.
+#[test]
+fn part_measure_reads_radii_and_snaps_like_the_part_screen() {
+    let d = dir("part_measure");
+    let jp = d.join("m.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "slotted-plate", "w": 200, "h": 100, "qty": 1}));
+    // Every line, arc and circle: the slot's two ends are arcs of R12.
+    let all = call(&mut s, "part-measure", None, json!({"part": 1}));
+    let f = all["data"]["features"].as_array().unwrap();
+    let arcs: Vec<&Value> = f.iter().filter(|x| x["kind"] == "arc").collect();
+    assert_eq!(arcs.len(), 2, "{all}");
+    assert!(arcs.iter().all(|a| a["radius_mm"] == 12.0 && a["diameter_mm"] == 24.0 && a["sweep_deg"] == 180.0 && a["contour"] == 1), "{all}");
+    assert_eq!(f.iter().filter(|x| x["kind"] == "line").count(), 6, "{all}");
+    // One point: the arc there.
+    let one = call(&mut s, "part-measure", None, json!({"part": 1, "points": "160,50.3"}));
+    assert_eq!(one["data"]["feature"]["radius_mm"], 12.0, "{one}");
+    assert!(one["message"].as_str().unwrap().contains("radius 12.000"), "{one}");
+    // Centre to centre of the slot's ends, each point snapped from near the centre.
+    let two = call(&mut s, "part-measure", None, json!({"part": 1, "points": "148.4,50.2;51.7,49.8", "snap": "center"}));
+    assert_eq!(two["data"]["distance_mm"], 96.0, "{two}");
+    assert_eq!(two["data"]["points"][0]["snapped_to"], "center", "{two}");
+    // End points of the outline, and the angle at a corner.
+    let three = call(&mut s, "part-measure", None, json!({"part": 1, "points": "199.5,0.4;0.3,0.2;0.2,99.6", "snap": "end"}));
+    assert_eq!(three["data"]["angle_deg"], 90.0, "{three}");
+    assert!(err(&mut s, "part-measure", json!({"part": 1, "snap": "tangent"})).contains("isn't one of"));
+    assert!(err(&mut s, "part-measure", json!({"part": 1, "points": "0,0;1,1;2,2;3,3"})).contains("up to three"));
+}

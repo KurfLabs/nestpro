@@ -215,6 +215,12 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take a part out of the job (its placed copies go too).", args: &[PART] },
     Op { name: "part-info", group: "Parts", kind: Kind::Read, help: "A part's geometry and technology: size, area, cut length, every contour (numbered: holes first, the outline, then open lines; open or closed; its state: cut, mark, no-cut, bend-line or leave-out, set with contour-tech; cut contours with their cut quality by the machine's name, e.g. Slow (1), or Quality n when the machine names none, and where it comes from: by hand (contour-tech quality=), part size range, part, machine size band or default; each cut or marked contour's place in the cut order, cut_order from 1, and cut_order_by_hand when set with part-cut-order), the whole cut order (contours in the order cut, and those set by hand), every element (numbered, for lead-at / joint-at), texts, and Verify Part / Verify Machining results.", args: &[PART] },
+    Op { name: "part-measure", group: "Parts", kind: Kind::Read, help: "Measure a part's drawing as the part screen's Measure tools do, in part mm (the frame part-info and the part screen use). No points: every line (length, angle), arc (radius, diameter, centre, sweep, length) and circle (diameter, radius, centre) of every contour, numbered as in part-info; arcs are read back from the drawing's flattened points. One point: the line, arc or circle there. Two points: distance, dX, dY and angle from the first to the second. Three: the angle at the second. Each point first snaps as `snap` says, within `reach`.", args: &[
+        PART,
+        a("points", Ty::Points, "None to three points \"x,y;x,y;x,y\" in part mm"),
+        c("snap", &["picked", "end", "mid", "center", "quadrant", "near", "mixed"], "What each point snaps to (default picked: the point as given): end and mid of lines and arcs, center of arcs and circles (also from a point on one), quadrant points at 0/90/180/270°, near = nearest point on the drawing, mixed = the nearest end, mid, center or quadrant"),
+        a("reach", Ty::Num, "How far, in mm, a point may be from what it snaps to (default 1)"),
+    ] },
     Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut, open lines can't be cut yet, and a mark always uses the machine's marking quality.", args: &[
         PART, r("contours", Ty::Str, "Contour numbers from part-info, e.g. \"5\", \"1,3\" or \"2-4\""),
         c("state", CONTOUR_STATES, "What the contours become (state, quality or both)"),
@@ -787,6 +793,77 @@ fn item_idx(job: &JobFile, s: usize, args: &Args) -> Result<usize, String> {
 
 fn r1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
+}
+
+fn r3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0 + 0.0
+}
+
+/// One line, arc or circle as `part-measure` reports it (DR11).
+fn feature_json(f: &measure::Feature) -> Value {
+    let p = |q: P| json!([r3(q[0]), r3(q[1])]);
+    let mut v = json!({"contour": f.contour + 1, "kind": f.kind(), "length_mm": r3(f.length())});
+    if let Some((a, b)) = f.ends() {
+        v["from"] = p(a);
+        v["to"] = p(b);
+    }
+    if let Some(ang) = measure::line_angle(f) {
+        v["angle_deg"] = json!(r3(ang));
+    }
+    if let Some((c, r)) = f.circle() {
+        v["center"] = p(c);
+        v["radius_mm"] = json!(r3(r));
+        v["diameter_mm"] = json!(r3(2.0 * r));
+    }
+    if let (Some(sw), "arc") = (f.sweep_deg(), f.kind()) {
+        v["sweep_deg"] = json!(r3(sw));
+    }
+    v
+}
+
+/// The part screen's Measure tools for an agent (DR7–DR11).
+fn part_measure(part: &nest::Part, pts: &[P], snap: measure::Snap, reach: f64) -> (Value, String) {
+    let feats = measure::features(&contours::list(part));
+    let snapped: Vec<(P, measure::Snap)> = pts.iter().map(|&q| measure::snap(&feats, q, reach, snap)).collect();
+    let mut data = json!({"points": snapped.iter().map(|(q, k)| json!({"at": [r3(q[0]), r3(q[1])], "snapped_to": k.key()})).collect::<Vec<_>>()});
+    let q: Vec<P> = snapped.iter().map(|x| x.0).collect();
+    let msg = match q.len() {
+        0 => {
+            data["features"] = json!(feats.iter().map(feature_json).collect::<Vec<_>>());
+            let n = |k: &str| feats.iter().filter(|f| f.kind() == k).count();
+            format!("{} line(s), {} arc(s), {} circle(s).", n("line"), n("arc"), n("circle"))
+        }
+        // The line, arc or circle at the point given, as the Radius tool reads
+        // it (DR11), not at where the point snapped to.
+        1 => match measure::feature_at(&feats, pts[0], reach.max(1e-6)) {
+            Some(k) => {
+                let f = &feats[k];
+                data["feature"] = feature_json(f);
+                match f.circle() {
+                    Some((_, r)) => format!("contour {}: {} radius {:.3} mm (diameter {:.3}).", f.contour + 1, f.kind(), r, 2.0 * r),
+                    None => format!("contour {}: line {:.3} mm long.", f.contour + 1, f.length()),
+                }
+            }
+            None => {
+                data["feature"] = Value::Null;
+                format!("no line, arc or circle within {reach} mm of {:.3}, {:.3}; give a larger reach, or no points to list them all.", pts[0][0], pts[0][1])
+            }
+        },
+        2 => {
+            let (d, dx, dy, ang) = measure::distance(q[0], q[1]);
+            data["distance_mm"] = json!(r3(d));
+            data["dx_mm"] = json!(r3(dx));
+            data["dy_mm"] = json!(r3(dy));
+            data["angle_deg"] = json!(r3(ang));
+            format!("distance {d:.3} mm, dX {dx:.3}, dY {dy:.3}, angle {ang:.3}°.")
+        }
+        _ => {
+            let a = measure::angle3(q[0], q[1], q[2]);
+            data["angle_deg"] = json!(r3(a));
+            format!("angle at the second point {a:.3}°.")
+        }
+    };
+    (data, msg)
 }
 
 /// One side's leads (LE12): as the part's settings say, none, or its own
@@ -2327,6 +2404,23 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "part-info" => {
             let i = one_part(job, &a)?;
             Ok(Outcome::read(format!("Part {} '{}'.", i + 1, job.parts[i].name), part_info(job, i)))
+        }
+        "part-measure" => {
+            let i = one_part(job, &a)?;
+            let snap = match a.str("snap") {
+                Some(s) => measure::Snap::from_key(&s).ok_or_else(|| format!("snap: '{s}' isn't one of picked, end, mid, center, quadrant, near, mixed"))?,
+                None => measure::Snap::Picked,
+            };
+            let reach = a.num("reach")?.unwrap_or(1.0);
+            if !(reach >= 0.0) {
+                return Err("reach: give a distance of 0 mm or more".into());
+            }
+            let pts = a.points("points")?.unwrap_or_default();
+            if pts.len() > 3 {
+                return Err(format!("points: give up to three points, not {} (two for a distance, three for an angle)", pts.len()));
+            }
+            let (data, msg) = part_measure(&job.parts[i], &pts, snap, reach);
+            Ok(Outcome::read(format!("Part {} '{}': {msg}", i + 1, job.parts[i].name), data))
         }
         "contour-tech" => {
             let i = one_part(job, &a)?;
@@ -4053,7 +4147,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Fix lines/Add bridge", "break-elements"),
     ("Grain/Turn\nright", "turn-part"),
     ("Grain/Lock", "edit-part"),
-    ("Draw/Points", "todo: [DRW-1] drafting (greyed out in the app too)"),
+    ("Draw/Points", "part-measure"),
     ("Draw/Shapes", "todo: [DRW-1] drafting (greyed out in the app too)"),
     ("Draw/Delete\ngeometry", "todo: [DRW-1] drafting (greyed out in the app too)"),
     ("Edit geometry/Smooth", "smooth"),
@@ -4064,6 +4158,8 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Edit geometry/Figures", "todo: [DRW-1] drafting (greyed out in the app too)"),
     ("Check/Check\ngeometry", "part-info"),
     ("Measure/Orthogonal", "view:"),
+    ("Measure/Points", "part-measure"),
+    ("measureui.rs/Orthogonal", "view: squares free measuring clicks; part-measure takes exact points"),
     ("Macros/Macros", "todo: [NST-7] macros (greyed out in the app too)"),
     ("Help/Coming\nsoon", "view: list of unbuilt commands"),
     ("Machining/Machine\npart", "part-cut-order"),
