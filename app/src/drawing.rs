@@ -64,6 +64,128 @@ impl Snap {
     }
 }
 
+/// The Modify → Break elements tool in use on the part (BE1–BE8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Modify {
+    Break,
+    Cut1,
+    CutSeveral,
+    Join,
+    Bridge,
+}
+
+impl Modify {
+    /// The tool's name, as on its button: what it does, in plain words
+    /// (the original's names are in `old_name`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Modify::Break => "Split at point",
+            Modify::Cut1 => "Trim overhang",
+            Modify::CutSeveral => "Trim several",
+            Modify::Join => "Make corner",
+            Modify::Bridge => "Add bridge",
+        }
+    }
+
+    /// The original program's name for the tool, given in its tooltip for
+    /// those who know it by that name.
+    pub fn old_name(self) -> &'static str {
+        match self {
+            Modify::Break => "Break",
+            Modify::Cut1 => "Cut 1",
+            Modify::CutSeveral => "Cut several",
+            Modify::Join => "Join",
+            Modify::Bridge => "Bridges",
+        }
+    }
+
+    /// The tooltip on the tool's button: what it is for, then the clicks.
+    pub fn help(self) -> String {
+        let how = match self {
+            Modify::Break => "Split a line, arc or circle in two where you click. Nothing is cut away: use it to trim or bridge from that spot afterwards.\n1. Click the line where it should split.",
+            Modify::Cut1 => "Cut back a line that runs past another.\n1. Click the line it should stop at.\n2. Click the bit sticking out past it.\nRed dashes show what will be cut before you click.",
+            Modify::CutSeveral => "Cut back several lines to the same line.\n1. Click the line they should stop at.\n2. Click each bit sticking out past it, one after another.\nEsc picks a new line to stop at; Esc again puts the tool down.",
+            Modify::Join => "Two lines that cross become a clean corner.\n1. Click the first line, on the bit past the crossing.\n2. Click the second line, on the bit past the crossing.\nBoth bits are cut away.",
+            Modify::Bridge => "Leave a strip of material across a hole or slot, so it is cut as two holes.\n1. Click the edge where the bridge starts.\n2. Click the edge across from it.\nThe width is set below. From a hole to the outline it opens the hole to the outside instead.",
+        };
+        format!("{how}\nOld name: {}.", self.old_name())
+    }
+
+    /// What to click next, after `picks` clicks (the note in the Part view
+    /// and the status bar).
+    pub fn prompt(self, picks: usize) -> &'static str {
+        match (self, picks) {
+            (Modify::Break, _) => "Click the line where it should split (the white ring shows the spot).",
+            (Modify::Cut1 | Modify::CutSeveral, 0) => "Click the line the overhang should stop at.",
+            (Modify::Cut1, _) => "Click the bit sticking out past it. Red dashes show what will be cut.",
+            (Modify::CutSeveral, _) => "Click each bit sticking out past it. Red dashes show what will be cut.",
+            (Modify::Join, 0) => "Click the first line, on the bit past the crossing (that bit is cut away).",
+            (Modify::Join, _) => "Click the second line, on the bit past the crossing. Red dashes show what will be cut.",
+            (Modify::Bridge, 0) => "Click the edge where the bridge starts (it runs square off that edge).",
+            (Modify::Bridge, _) => "Click the edge across from it. Green sides become cuts; the label says if the strip stays.",
+        }
+    }
+
+    /// The edit the clicks so far make with one more click at `next` (the
+    /// last click, or the point under the pointer for the preview); `None`
+    /// while the tool needs more clicks.
+    pub fn edit(self, picks: &[P], next: P, width: f64) -> Option<crate::engine::breakelems::Edit> {
+        use crate::engine::breakelems::Edit;
+        if picks.len() + 1 < self.picks() {
+            return None;
+        }
+        Some(match self {
+            Modify::Break => Edit::Break(next),
+            Modify::Cut1 | Modify::CutSeveral => Edit::Cut { base: picks[0], pieces: vec![next] },
+            Modify::Join => Edit::Join(picks[0], next),
+            Modify::Bridge => Edit::Bridge { first: picks[0], second: next, width },
+        })
+    }
+
+    /// The edit the clicks make with one more at `next`, and whether it was
+    /// taken the other way round: Cut's base and piece may be clicked in
+    /// either order — when the edit as clicked would be refused or would
+    /// open a hole, and the second click's line works as the base without
+    /// that, that is the edit (BE4).
+    /// Only the first pair of clicks may swap: Cut several's kept base
+    /// (`kept`) stays the base.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_either_way(self, part: &crate::nest::Part, picks: &[P], next: P, width: f64, tol: f64, kept: bool) -> Option<(crate::engine::breakelems::Edit, bool)> {
+        use crate::engine::breakelems::{preview, Edit};
+        let edit = self.edit(picks, next, width)?;
+        if let (Modify::Cut1 | Modify::CutSeveral, [first], false) = (self, picks, kept) {
+            let other = Edit::Cut { base: next, pieces: vec![*first] };
+            let opens = |v: &crate::engine::breakelems::Preview| v.holes.1 < v.holes.0;
+            let worse = preview(part, &edit, tol).map_or(true, |v| opens(&v));
+            if worse && preview(part, &other, tol).is_ok_and(|v| !opens(&v)) {
+                return Some((other, true));
+            }
+        }
+        Some((edit, false))
+    }
+
+    /// Clicks it takes before the tool acts.
+    pub fn picks(self) -> usize {
+        match self {
+            Modify::Break => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// What a Break elements click did, for the note under the tool's prompt.
+#[derive(Clone, Debug)]
+pub struct ModifyNote {
+    pub text: String,
+    /// Done (true) or refused.
+    pub ok: bool,
+    /// A refused click: where, so the view can ring it.
+    pub spot: Option<P>,
+}
+
+/// The bridge width the Bridges tool starts with, mm (our choice; BE7).
+pub const BRIDGE_WIDTH: f64 = 3.0;
+
 /// State of the drawing view.
 #[derive(Clone, Debug)]
 pub struct DrawView {
@@ -107,6 +229,25 @@ pub struct DrawView {
     pub cursor: Option<P>,
     /// The Smooth window, open with the values being set (SM21).
     pub smooth: Option<crate::engine::smooth::Smooth>,
+    /// The Break elements tool in use, and the points clicked for it so far
+    /// (each on the element it picked, so zooming between clicks keeps it).
+    pub modify: Option<Modify>,
+    pub modify_picks: Vec<P>,
+    /// What the last click did (done or refused), shown under the tool's
+    /// prompt in the Part view until the next click.
+    pub modify_note: Option<ModifyNote>,
+    /// Where Break put element ends while the tool is in hand (white ticks).
+    pub modify_marks: Vec<P>,
+    /// The part those clicks, the note and the marks are on (its number,
+    /// and how many parts there were, so a part removed starts clean too).
+    pub modify_part: Option<(usize, usize)>,
+    /// Cut several's base is kept from an earlier cut (it no longer swaps).
+    pub modify_base_kept: bool,
+    /// Screenshots: the pointer is taken to be here (part mm) for the
+    /// Break elements preview.
+    pub shot_hover: Option<P>,
+    /// The Bridges tool's width, mm: kept for the next bridge (BE7).
+    pub bridge_width: f64,
 }
 
 impl Default for DrawView {
@@ -137,6 +278,14 @@ impl Default for DrawView {
             sim_follow: false,
             cursor: None,
             smooth: None,
+            modify: None,
+            modify_picks: vec![],
+            modify_note: None,
+            modify_marks: vec![],
+            modify_part: None,
+            modify_base_kept: false,
+            shot_hover: None,
+            bridge_width: BRIDGE_WIDTH,
         }
     }
 }
@@ -146,7 +295,7 @@ impl Default for DrawView {
 pub const MISSING: &[(&str, &str, &[&str])] = &[
     ("Home", "Draw", &["Delete Geometry", "2D points", "Line segments", "Lines", "Continuous line/arc", "Arc segments", "Full circles", "Squares", "Rectangles", "Modified rectangles", "Polygons", "Obround slots", "Radial slots", "Ovals", "Ellipses", "Pulleys"]),
     ("Home", "Access to points", &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point", "Quadrant point", "Mixed point"]),
-    ("Home", "Modify", &["Break elements", "Fillets", "Chamfer", "Offset", "Lengthen elements", "Join elements", "Fitting: By points, Make tangent, Reduce overlappings", "Shorten-lengthen", "Join and fillet"]),
+    ("Home", "Modify", &["Fillets", "Chamfer", "Offset", "Lengthen elements", "Join elements", "Fitting: By points, Make tangent, Reduce overlappings", "Shorten-lengthen", "Join and fillet"]),
     ("Home", "One-touch Figures", &["One-touch figures 1–12"]),
     ("Home", "Transform", &["Copy", "Move", "Stretch", "Rotate", "Scale", "Place Near", "Mirror", "Break Parts", "Union", "Subtraction", "Intersection", "Change Cutting Direction", "Contour Ordering", "Transform One-Touch Figures"]),
     ("Home", "Review", &["Detect part", "View Verify Geometry Points"]),
@@ -173,7 +322,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
 
 /// What the rebuild already has in the Drawing module.
 pub const BUILT: &[(&str, &str)] = &[
-    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
+    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Break elements (the Fix lines group: Split at point, Trim overhang, Trim several, Make corner, Add bridge), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
     ("Technology", "Lead-ins (4 types, keypad position, on element), micro-joints (gap, leads, corner; edit leads), loops, cut quality, marking / special / note texts (curved), apply to selected or all parts"),
     ("Machining", "Automatic, Delete instructions, Contours (Manual Contours by click, box or sweep, Automatic, Parts, All Marks, All Cut, All Contours of one Quality), cut order numbers and rapids, CN and system (kerf) compensation, Current status, Verify the Machining"),
     ("View", "Axis, Color Display, Machining Window, Restore Panels, Full Screen, Show Parts, Zoom All / Window / Previous / In / Out"),
@@ -594,6 +743,7 @@ impl App {
             soon_menu(&r, "Draw", &["2D points", "Line segments", "Lines", "Continuous line/arc", "Arc segments", "Full circles", "Squares", "Rectangles", "Modified rectangles", "Polygons", "Obround slots", "Radial slots", "Ovals", "Ellipses", "Pulleys"]);
             ribbon_button(ui, Icon::Remove, "Delete\ngeometry", false, false).on_hover_text(soon("Delete Geometry"));
         });
+        self.modify_group(ui);
         self.edit_geometry_group(ui);
         // Kept apart by kind: a check (a command), what is shown (on/off), and
         // the measuring tools (one at a time).
@@ -647,6 +797,144 @@ impl App {
             // "Coming soon" sits with the other unavailable commands, not in
             // the everyday ribbon (Settings → General shows them).
             self.missing_group(ui);
+        }
+    }
+
+    /// Modify → Break elements (BE1–BE8): the tools that cut the part's own
+    /// lines back, split them, join them at a corner or cut a bridge. One
+    /// tool at a time; clicking the lit one, or Esc, puts it down.
+    fn modify_group(&mut self, ui: &mut egui::Ui) {
+        let mut chose = None;
+        let cur = self.dv.modify;
+        let unit = self.unit();
+        ribbon_group(ui, "Fix lines", |ui| {
+            // The labels are written out (the agent-parity check reads them);
+            // a test keeps them the same as Modify::label.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(1.0);
+                if ribbon_small(ui, Icon::Trim, "Trim overhang", cur == Some(Modify::Cut1), true).on_hover_text(Modify::Cut1.help()).clicked() {
+                    chose = Some(Modify::Cut1);
+                }
+                if ribbon_small(ui, Icon::TrimMany, "Trim several", cur == Some(Modify::CutSeveral), true).on_hover_text(Modify::CutSeveral.help()).clicked() {
+                    chose = Some(Modify::CutSeveral);
+                }
+                if ribbon_small(ui, Icon::BreakAt, "Split at point", cur == Some(Modify::Break), true).on_hover_text(Modify::Break.help()).clicked() {
+                    chose = Some(Modify::Break);
+                }
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(1.0);
+                if ribbon_small(ui, Icon::Corner, "Make corner", cur == Some(Modify::Join), true).on_hover_text(Modify::Join.help()).clicked() {
+                    chose = Some(Modify::Join);
+                }
+                if ribbon_small(ui, Icon::Bridge, "Add bridge", cur == Some(Modify::Bridge), true).on_hover_text(Modify::Bridge.help()).clicked() {
+                    chose = Some(Modify::Bridge);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Width").size(12.0).color(th().text_dim));
+                    crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Add bridge keeps it for the next one)");
+                });
+            });
+        });
+        if let Some(m) = chose {
+            self.set_modify(if cur == Some(m) { None } else { Some(m) });
+        }
+    }
+
+    /// Pick up a Break elements tool (or put it down with `None`): the other
+    /// pointer tools (measuring, zoom window, placing a text, painting
+    /// contours, picking the cut order) stop, and the Part view says what to
+    /// click (BE1).
+    pub fn set_modify(&mut self, m: Option<Modify>) {
+        self.dv.modify = m;
+        self.dv.modify_picks.clear();
+        self.dv.modify_base_kept = false;
+        self.dv.modify_note = None;
+        self.dv.modify_marks.clear();
+        if let Some(m) = m {
+            self.dv.measure_on = false;
+            self.dv.zoom_window = false;
+            self.placing_text = false;
+            self.cut_panel.row = None;
+            if self.order_pick.on.is_some() {
+                self.order_pick_end();
+            }
+            self.status = format!("{}: {} Esc stops.", m.label(), m.prompt(0));
+        } else {
+            self.status.clear();
+        }
+    }
+
+    /// Esc or right-click with a Break elements tool in hand (BE1): the
+    /// clicks so far go and the tool stays; with none, the tool is put down.
+    pub fn modify_back(&mut self) {
+        let Some(m) = self.dv.modify else { return };
+        if self.dv.modify_picks.is_empty() {
+            self.set_modify(None);
+        } else {
+            self.dv.modify_picks.clear();
+            self.dv.modify_base_kept = false;
+            self.dv.modify_note = None;
+            self.status = format!("{}: {}", m.label(), m.prompt(0));
+        }
+    }
+
+    /// A click on the part with a Break elements tool in hand: it is noted
+    /// (as the point on the element it picked), and once the tool has its
+    /// clicks the part is changed (one undo step). A refused last click is
+    /// taken back, so the clicks before it stay (BE1).
+    pub fn modify_click(&mut self, at: P, tol: f64) {
+        let (Some(m), Some(i)) = (self.dv.modify, self.shown_part()) else { return };
+        use crate::engine::breakelems as be;
+        self.dv.modify_part = Some((i, self.parts.len()));
+        let picks = self.dv.modify_picks.clone();
+        let Some(hit) = be::element_at(&self.parts[i], at, tol, &picks) else {
+            self.dv.modify_note = Some(ModifyNote { text: "No line there: click right on a line of the part.".into(), ok: false, spot: Some(at) });
+            self.status = format!("No line there. {}", m.prompt(picks.len()));
+            return;
+        };
+        let Some((edit, swapped)) = m.edit_either_way(&self.parts[i], &picks, hit.at, self.dv.bridge_width, tol, self.dv.modify_base_kept) else {
+            self.dv.modify_picks.push(hit.at);
+            self.dv.modify_base_kept = false;
+            self.dv.modify_note = None;
+            self.status = format!("{}: {}", m.label(), m.prompt(self.dv.modify_picks.len()));
+            return;
+        };
+        // Where Break puts its element end (beside a point of an arc).
+        let marks = be::preview(&self.parts[i], &edit, tol).map(|v| v.marks).unwrap_or_default();
+        let mut parts = self.parts.clone();
+        let mut sheets = self.result.sheets.clone();
+        let mut manual = self.manual_cuts.clone();
+        match be::apply_in_view(&mut parts, &mut sheets, &mut manual, i, &edit, tol) {
+            Ok(e) => {
+                self.checkpoint();
+                self.parts = parts;
+                self.result.sheets = sheets;
+                self.manual_cuts = manual;
+                if e.nested {
+                    self.stale = true;
+                }
+                self.refresh();
+                // Cut several keeps its base for the next piece (the second
+                // click's line when the two were taken the other way round);
+                // the others start over.
+                if m == Modify::CutSeveral {
+                    self.dv.modify_picks = vec![if swapped { hit.at } else { picks[0] }];
+                    self.dv.modify_base_kept = true;
+                } else {
+                    self.dv.modify_picks.clear();
+                }
+                self.dv.modify_marks.extend(marks);
+                let first = if swapped { "Took the second line as the one to stop at. " } else { "" };
+                self.dv.modify_note = Some(ModifyNote { text: format!("{first}{} Ctrl+Z undoes it.", e.short), ok: true, spot: None });
+                self.status = e.message;
+            }
+            Err(e) => {
+                self.dv.modify_note = Some(ModifyNote { text: format!("Nothing changed: {e}"), ok: false, spot: Some(hit.at) });
+                self.status = format!("{e} {}", m.prompt(self.dv.modify_picks.len()));
+            }
         }
     }
 
@@ -1306,5 +1594,99 @@ mod drawing_tests {
         assert_eq!(snap_point(&el, [198.0, 2.0], 5.0, Snap::End), [200.0, 0.0]);
         let (d, _, _, a) = measure([0.0, 0.0], [0.0, 10.0]);
         assert!((d - 10.0).abs() < 1e-9 && (a - 90.0).abs() < 1e-9);
+    }
+
+    /// A 100 × 50 plate with a 40 × 20 hole and a line standing on the
+    /// hole's top edge, 15 mm long, open in the window's Part view.
+    fn app_with_stub() -> crate::App {
+        use crate::dxf::{Contour, ContourState, CustomGeo};
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let contours = vec![Contour::new(rect(20.0, 10.0, 60.0, 30.0), true, ContourState::Cut), Contour::new(rect(0.0, 0.0, 100.0, 50.0), true, ContourState::Cut), Contour::new(vec![[30.0, 30.0], [30.0, 45.0]], false, ContourState::NoCut)];
+        let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![] };
+        g.apply_states();
+        let mut a = crate::App::new(None);
+        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(std::sync::Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.result = Default::default();
+        a.manual_cuts.clear();
+        a.open_set = vec![0];
+        a.open_idx = 0;
+        a.refresh();
+        a.undo.clear();
+        a
+    }
+
+    #[test]
+    fn a_refused_click_keeps_the_base_and_esc_steps_back() {
+        // BE1: the base stays picked after a refused piece; Esc takes the
+        // clicks back, then puts the tool down.
+        let mut a = app_with_stub();
+        a.set_modify(Some(Modify::Cut1));
+        a.modify_click([50.0, 30.3], 1.0);
+        assert_eq!(a.dv.modify_picks, vec![[50.0, 30.0]], "kept on the line it picked");
+        a.modify_click([0.3, 25.0], 1.0);
+        assert!(a.dv.modify_note.as_ref().is_some_and(|n| !n.ok), "the outline edge doesn't cross the base");
+        assert_eq!(a.dv.modify_picks.len(), 1, "the base is still picked");
+        a.modify_click([30.0, 40.0], 1.0);
+        assert!(a.dv.modify_note.as_ref().is_some_and(|n| n.ok && n.text.contains("Ctrl+Z")));
+        assert_eq!(crate::engine::contours::list(&a.parts[0]).len(), 2, "the stub is gone");
+        a.set_modify(Some(Modify::Cut1));
+        a.modify_click([50.0, 30.0], 1.0);
+        a.modify_back();
+        assert_eq!(a.dv.modify, Some(Modify::Cut1));
+        assert!(a.dv.modify_picks.is_empty());
+        a.modify_back();
+        assert_eq!(a.dv.modify, None);
+    }
+
+    /// The Fix lines buttons say the same names as the note on the drawing.
+    #[test]
+    fn the_fix_lines_buttons_use_the_tools_names() {
+        let src = include_str!("drawing.rs");
+        for m in [Modify::Break, Modify::Cut1, Modify::CutSeveral, Modify::Join, Modify::Bridge] {
+            assert!(src.contains(&format!("\"{}\", cur == Some(Modify::{m:?})", m.label())), "{m:?}'s button isn't labelled {:?}", m.label());
+            assert!(m.help().contains(m.old_name()));
+        }
+    }
+
+    #[test]
+    fn cut_takes_its_two_clicks_in_either_order() {
+        // BE4: the stub clicked first, then the hole's edge it stands on.
+        let mut a = app_with_stub();
+        a.set_modify(Some(Modify::CutSeveral));
+        a.modify_click([30.0, 40.0], 1.0);
+        a.modify_click([50.0, 30.0], 1.0);
+        let n = a.dv.modify_note.clone().unwrap();
+        assert!(n.ok && n.text.starts_with("Took the second line as the one to stop at"), "{}", n.text);
+        assert_eq!(crate::engine::contours::list(&a.parts[0]).len(), 2, "the stub is gone");
+        assert_eq!(a.dv.modify_picks, vec![[50.0, 30.0]], "the hole's edge is Cut several's base now");
+    }
+
+    #[test]
+    fn cut_several_keeps_its_kept_base_the_base() {
+        // BE4: only the first pair of clicks may be taken the other way round.
+        let a = app_with_stub();
+        let (_, swapped) = Modify::CutSeveral.edit_either_way(&a.parts[0], &[[30.0, 40.0]], [50.0, 30.0], 3.0, 1.0, false).unwrap();
+        assert!(swapped);
+        let (_, swapped) = Modify::CutSeveral.edit_either_way(&a.parts[0], &[[30.0, 40.0]], [50.0, 30.0], 3.0, 1.0, true).unwrap();
+        assert!(!swapped);
+    }
+
+    #[test]
+    fn undo_with_cut_several_keeps_the_base_and_says_so() {
+        // BE1: after Ctrl+Z the note says the drawing is back; Cut several's
+        // base stays picked while it is still on a line.
+        let mut a = app_with_stub();
+        a.set_modify(Some(Modify::CutSeveral));
+        a.modify_click([50.0, 30.0], 1.0);
+        a.modify_click([30.0, 40.0], 1.0);
+        assert!(a.dv.modify_note.as_ref().is_some_and(|n| n.ok && n.text.starts_with("Cut away 1 piece")), "{:?}", a.dv.modify_note);
+        a.undo();
+        assert_eq!(crate::engine::contours::list(&a.parts[0]).len(), 3, "the stub is back");
+        assert_eq!(a.dv.modify_picks, vec![[50.0, 30.0]]);
+        assert!(a.dv.modify_note.as_ref().is_some_and(|n| n.text.starts_with("Undone")));
+        // The view names lines by what they are, not by number.
+        a.modify_click([0.3, 25.0], 1.0);
+        let n = a.dv.modify_note.clone().unwrap();
+        assert!(!n.ok && n.text.contains("The outline doesn't cross") && !n.text.contains("contour"), "{}", n.text);
     }
 }
