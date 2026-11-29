@@ -75,8 +75,21 @@ pub enum Modify {
 }
 
 impl Modify {
-    /// The tool's name, as on its button.
+    /// The tool's name, as on its button: what it does, in plain words
+    /// (the original's names are in `old_name`).
     pub fn label(self) -> &'static str {
+        match self {
+            Modify::Break => "Split at point",
+            Modify::Cut1 => "Trim overhang",
+            Modify::CutSeveral => "Trim several",
+            Modify::Join => "Make corner",
+            Modify::Bridge => "Add bridge",
+        }
+    }
+
+    /// The original program's name for the tool, given in its tooltip for
+    /// those who know it by that name.
+    pub fn old_name(self) -> &'static str {
         match self {
             Modify::Break => "Break",
             Modify::Cut1 => "Cut 1",
@@ -86,18 +99,30 @@ impl Modify {
         }
     }
 
+    /// The tooltip on the tool's button: what it is for, then the clicks.
+    pub fn help(self) -> String {
+        let how = match self {
+            Modify::Break => "Split a line, arc or circle in two where you click. Nothing is cut away: use it to trim or bridge from that spot afterwards.\n1. Click the line where it should split.",
+            Modify::Cut1 => "Cut back a line that runs past another.\n1. Click the line it should stop at.\n2. Click the bit sticking out past it.\nRed dashes show what will be cut before you click.",
+            Modify::CutSeveral => "Cut back several lines to the same line.\n1. Click the line they should stop at.\n2. Click each bit sticking out past it, one after another.\nEsc picks a new line to stop at; Esc again puts the tool down.",
+            Modify::Join => "Two lines that cross become a clean corner.\n1. Click the first line, on the bit past the crossing.\n2. Click the second line, on the bit past the crossing.\nBoth bits are cut away.",
+            Modify::Bridge => "Leave a strip of material across a hole or slot, so it is cut as two holes.\n1. Click the edge where the bridge starts.\n2. Click the edge across from it.\nThe width is set below. From a hole to the outline it opens the hole to the outside instead.",
+        };
+        format!("{how}\nOld name: {}.", self.old_name())
+    }
+
     /// What to click next, after `picks` clicks (the note in the Part view
     /// and the status bar).
     pub fn prompt(self, picks: usize) -> &'static str {
         match (self, picks) {
-            (Modify::Break, _) => "Click the line where it is to be broken (the white ring shows where).",
-            (Modify::Cut1 | Modify::CutSeveral, 0) => "Click the base line: the one the overhang should stop at.",
-            (Modify::Cut1, _) => "Click the piece to cut away. Red dashes show what goes.",
-            (Modify::CutSeveral, _) => "Click each piece to cut away, back to the same base. Red dashes show what goes.",
-            (Modify::Join, 0) => "Click the piece of the first line to take away (the bit past where the two cross).",
-            (Modify::Join, _) => "Click the piece of the second line to take away. Red dashes show what goes.",
-            (Modify::Bridge, 0) => "Click the first line where the bridge is to be (it runs square off that line).",
-            (Modify::Bridge, _) => "Click the line the bridge runs to. Green sides become cuts; the label says if the strip stays.",
+            (Modify::Break, _) => "Click the line where it should split (the white ring shows the spot).",
+            (Modify::Cut1 | Modify::CutSeveral, 0) => "Click the line the overhang should stop at.",
+            (Modify::Cut1, _) => "Click the bit sticking out past it. Red dashes show what will be cut.",
+            (Modify::CutSeveral, _) => "Click each bit sticking out past it. Red dashes show what will be cut.",
+            (Modify::Join, 0) => "Click the first line, on the bit past the crossing (that bit is cut away).",
+            (Modify::Join, _) => "Click the second line, on the bit past the crossing. Red dashes show what will be cut.",
+            (Modify::Bridge, 0) => "Click the edge where the bridge starts (it runs square off that edge).",
+            (Modify::Bridge, _) => "Click the edge across from it. Green sides become cuts; the label says if the strip stays.",
         }
     }
 
@@ -297,7 +322,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
 
 /// What the rebuild already has in the Drawing module.
 pub const BUILT: &[(&str, &str)] = &[
-    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Break elements (Break, Cut 1, Cut several, Join, Bridges), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
+    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Break elements (the Fix lines group: Split at point, Trim overhang, Trim several, Make corner, Add bridge), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
     ("Technology", "Lead-ins (4 types, keypad position, on element), micro-joints (gap, leads, corner; edit leads), loops, cut quality, marking / special / note texts (curved), apply to selected or all parts"),
     ("Machining", "Automatic, Delete instructions, Contours (Manual Contours by click, box or sweep, Automatic, Parts, All Marks, All Cut, All Contours of one Quality), cut order numbers and rapids, CN and system (kerf) compensation, Current status, Verify the Machining"),
     ("View", "Axis, Color Display, Machining Window, Restore Panels, Full Screen, Show Parts, Zoom All / Window / Previous / In / Out"),
@@ -782,32 +807,34 @@ impl App {
         let mut chose = None;
         let cur = self.dv.modify;
         let unit = self.unit();
-        ribbon_group(ui, "Modify", |ui| {
+        ribbon_group(ui, "Fix lines", |ui| {
+            // The labels are written out (the agent-parity check reads them);
+            // a test keeps them the same as Modify::label.
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(1.0);
-                if ribbon_small(ui, Icon::BreakAt, "Break", cur == Some(Modify::Break), true).on_hover_text("Break an element in two at the point you click. An open line becomes two lines; a closed contour stays closed and is cut the same.").clicked() {
-                    chose = Some(Modify::Break);
-                }
-                if ribbon_small(ui, Icon::Trim, "Cut 1", cur == Some(Modify::Cut1), true).on_hover_text("Snip a line that runs past another: click the base line (the one it should stop at), then the piece to cut away. Red dashes show what goes before you click.").clicked() {
+                if ribbon_small(ui, Icon::Trim, "Trim overhang", cur == Some(Modify::Cut1), true).on_hover_text(Modify::Cut1.help()).clicked() {
                     chose = Some(Modify::Cut1);
                 }
-                if ribbon_small(ui, Icon::TrimMany, "Cut several", cur == Some(Modify::CutSeveral), true).on_hover_text("Like Cut 1 for many lines: click the base line once, then each piece to cut away. Esc picks another base; Esc again puts the tool down.").clicked() {
+                if ribbon_small(ui, Icon::TrimMany, "Trim several", cur == Some(Modify::CutSeveral), true).on_hover_text(Modify::CutSeveral.help()).clicked() {
                     chose = Some(Modify::CutSeveral);
+                }
+                if ribbon_small(ui, Icon::BreakAt, "Split at point", cur == Some(Modify::Break), true).on_hover_text(Modify::Break.help()).clicked() {
+                    chose = Some(Modify::Break);
                 }
             });
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(1.0);
-                if ribbon_small(ui, Icon::Corner, "Join", cur == Some(Modify::Join), true).on_hover_text("Join two crossing lines at a corner: click the piece of each line to take away (the part past the crossing). Red dashes show what goes before you click.").clicked() {
+                if ribbon_small(ui, Icon::Corner, "Make corner", cur == Some(Modify::Join), true).on_hover_text(Modify::Join.help()).clicked() {
                     chose = Some(Modify::Join);
                 }
-                if ribbon_small(ui, Icon::Bridge, "Bridges", cur == Some(Modify::Bridge), true).on_hover_text("Cut a bridge of the width beside it between two lines: click where it starts on the first, then the second. Across a hole it leaves a strip of material (two holes). Before the second click the bridge shows shaded, with its green sides to be cut.").clicked() {
+                if ribbon_small(ui, Icon::Bridge, "Add bridge", cur == Some(Modify::Bridge), true).on_hover_text(Modify::Bridge.help()).clicked() {
                     chose = Some(Modify::Bridge);
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Width").size(12.0).color(th().text_dim));
-                    crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Bridges keeps it for the next one)");
+                    crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Add bridge keeps it for the next one)");
                 });
             });
         });
@@ -900,7 +927,7 @@ impl App {
                     self.dv.modify_picks.clear();
                 }
                 self.dv.modify_marks.extend(marks);
-                let first = if swapped { "Took the second line as the base. " } else { "" };
+                let first = if swapped { "Took the second line as the one to stop at. " } else { "" };
                 self.dv.modify_note = Some(ModifyNote { text: format!("{first}{} Ctrl+Z undoes it.", e.short), ok: true, spot: None });
                 self.status = e.message;
             }
@@ -1611,6 +1638,16 @@ mod drawing_tests {
         assert_eq!(a.dv.modify, None);
     }
 
+    /// The Fix lines buttons say the same names as the note on the drawing.
+    #[test]
+    fn the_fix_lines_buttons_use_the_tools_names() {
+        let src = include_str!("drawing.rs");
+        for m in [Modify::Break, Modify::Cut1, Modify::CutSeveral, Modify::Join, Modify::Bridge] {
+            assert!(src.contains(&format!("\"{}\", cur == Some(Modify::{m:?})", m.label())), "{m:?}'s button isn't labelled {:?}", m.label());
+            assert!(m.help().contains(m.old_name()));
+        }
+    }
+
     #[test]
     fn cut_takes_its_two_clicks_in_either_order() {
         // BE4: the stub clicked first, then the hole's edge it stands on.
@@ -1619,7 +1656,7 @@ mod drawing_tests {
         a.modify_click([30.0, 40.0], 1.0);
         a.modify_click([50.0, 30.0], 1.0);
         let n = a.dv.modify_note.clone().unwrap();
-        assert!(n.ok && n.text.starts_with("Took the second line as the base"), "{}", n.text);
+        assert!(n.ok && n.text.starts_with("Took the second line as the one to stop at"), "{}", n.text);
         assert_eq!(crate::engine::contours::list(&a.parts[0]).len(), 2, "the stub is gone");
         assert_eq!(a.dv.modify_picks, vec![[50.0, 30.0]], "the hole's edge is Cut several's base now");
     }

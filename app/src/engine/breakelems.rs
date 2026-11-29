@@ -1,6 +1,6 @@
 //! Modify → Break elements on a part's own drawing (MECHANICS BE1–BE13):
 //! break an element at a point, cut away the piece of an element past where
-//! it crosses a base element (Cut 1, Cut several — the overhang a drawing
+//! it crosses a base element (Trim overhang, Trim several — the overhang a drawing
 //! leaves where a line runs past the one it should stop on), join two
 //! crossing elements into a corner, and cut a bridge of a given width across
 //! two elements. The Part view's Modify group and agents' `break-elements`
@@ -952,7 +952,7 @@ fn plan_break(d: &Drawing, p: P, tol: f64) -> Result<(Change, String), String> {
     }
 }
 
-/// Cut 1 and Cut several (BE4): for each pick in `pieces`, take away the
+/// Trim overhang and Trim several (BE4): for each pick in `pieces`, take away the
 /// piece of the element picked there that runs past (or between) where it
 /// crosses the base element picked at `base` — an overhanging line is
 /// snipped back to the line it should stop on. Contours left with loose ends
@@ -967,25 +967,26 @@ fn plan_cut(d: &Drawing, base: P, pieces: &[P], tol: f64) -> Result<(Change, Str
     }
     let (b, _) = d.pick(base, tol, "the base element")?;
     let base_run = d.straight_run(b);
-    let mut ch = Change { rejoin: true, open_hint: " Pick the outline as the base, then the piece that sticks out.", ..Change::default() };
+    let open_hint = if d.view { " Click the outline first, then the bit that sticks out." } else { " Pick the outline as the base, then the piece that sticks out." };
+    let mut ch = Change { rejoin: true, open_hint, ..Change::default() };
     let mut len = 0.0;
     for &q in pieces {
         let (e, s) = d.pick_other(q, tol, "the piece to cut", &base_run)?;
         if base_run.contains(&e) {
-            return Err(format!("The piece picked{} is on the base line itself: pick a piece of another line that crosses it.", d.place(q)));
+            return Err(if d.view { "That is the line to stop at itself: click the bit of another line that sticks out past it.".to_string() } else { format!("The piece picked{} is on the base line itself: pick a piece of another line that crosses it.", d.place(q)) });
         }
         let mut xs: Vec<f64> = base_run.iter().flat_map(|bb| d.crossings(&e, bb)).map(|x| x.0).collect();
         xs.sort_by(f64::total_cmp);
         xs.dedup_by(|a, b| (*a - *b).abs() < JOIN);
         if xs.is_empty() {
-            return Err(format!("{}{} doesn't cross or touch the base element, so there's nothing to cut it back to.", cap(&d.name(e.contour)), d.place(q)));
+            return Err(format!("{}{} doesn't cross or touch the {}, so there's nothing to cut it back to.", cap(&d.name(e.contour)), d.place(q), if d.view { "line to stop at" } else { "base element" }));
         }
         let cuts = d.portion(&e, s, &xs).map_err(|m| if d.view { m } else { format!("At {}: {m}", at(q)) })?;
         len += cuts.iter().map(|c| c.1 - c.0).sum::<f64>();
         ch.cut.entry(e.contour).or_default().extend(cuts);
     }
     let what = if pieces.len() == 1 { "1 piece".to_string() } else { format!("{} pieces", pieces.len()) };
-    Ok((ch, format!("cut away {what} ({} mm) past the base {}.", num(len), if d.view { "line" } else { "element" })))
+    Ok((ch, format!("cut away {what} ({} mm) past the {}.", num(len), if d.view { "line to stop at" } else { "base element" })))
 }
 
 /// Join (BE6): two crossing elements become a corner. The piece of each
@@ -1004,7 +1005,8 @@ fn plan_join(d: &Drawing, first: P, second: P, tol: f64) -> Result<(Change, Stri
     if xs.is_empty() {
         return Err("The two elements don't cross or touch, so they can't be joined at a corner. Lengthening lines to meet isn't built yet.".into());
     }
-    let mut ch = Change { rejoin: true, open_hint: " Use Cut 1 instead: click the outline, then the piece that sticks out.", ..Change::default() };
+    let open_hint = if d.view { " Use Trim overhang instead: click the outline, then the bit that sticks out." } else { " Use cut instead: the outline as the base, then the piece that sticks out." };
+    let mut ch = Change { rejoin: true, open_hint, ..Change::default() };
     let pa = d.portion(&a, sa, &xs.iter().map(|x| x.0).collect::<Vec<_>>()).map_err(|m| format!("First element: {m}"))?;
     let pb = d.portion(&b, sb, &xs.iter().map(|x| x.1).collect::<Vec<_>>()).map_err(|m| format!("Second element: {m}"))?;
     ch.cut.entry(a.contour).or_default().extend(pa);

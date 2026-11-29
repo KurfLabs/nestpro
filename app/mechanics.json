@@ -8135,7 +8135,13 @@
   "source": "BE1"
  },
  {
-  "name": "Cut 1 / Cut several",
+  "name": "tool names",
+  "group": "break elements",
+  "value": "Trim overhang, Trim several, Split at point, Make corner, Add bridge (the Fix lines group); the tooltip gives the original's name",
+  "source": "BE1"
+ },
+ {
+  "name": "Trim overhang / Trim several",
   "group": "break elements",
   "value": "the piece round the click, between the nearest crossings with the base (or the element's end)",
   "source": "BE4"
