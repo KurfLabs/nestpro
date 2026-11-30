@@ -203,6 +203,12 @@ impl PostConfig {
         Self::name_with(job, sheet, &self.extension)
     }
 
+    /// EXP7: the G-code program extensions a post may have given a job's
+    /// programs (the built-in one first). A job's earlier programs are found
+    /// under any of them, so one left from before the post's extension
+    /// changed is removed; other files in the folder are left alone.
+    pub const PROGRAM_EXTENSIONS: &'static [&'static str] = &[".CNC", ".NC", ".ISO", ".MPF", ".EIA", ".TXT", ".PRG", ".TAP", ".GCODE"];
+
     pub fn name_with(job: &str, sheet: usize, ext: &str) -> String {
         let j: String = job.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
         format!("{}X{}{}", if j.is_empty() { "JOB".into() } else { j }, sheet, ext)

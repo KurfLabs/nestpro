@@ -50,6 +50,12 @@ pub fn start_shop(dir: &Path, name: &str, who: &Who, clock: &Clock, version: &st
     if name.is_empty() {
         return Err("Give the shop a name (name=Acme). Nothing was made.".into());
     }
+    // SH8: a folder that answers "not there", not on a \\server share, is
+    // most likely one on this PC that hasn't been made: said so first.
+    let share = ["\\\\", "//"].iter().any(|p| dir.to_string_lossy().starts_with(p));
+    if !share && crate::library::reach(dir) == crate::library::Reach::NotThere {
+        return Err(format!("{} doesn't exist. If it's a folder on this PC, make it and a Library in it first (Settings → Folders); if it's on a network drive, check the network or the server. Nothing was made.", dir.display()));
+    }
     crate::library::usable(dir)?;
     if let Some(s) = shop::read(dir)? {
         return Err(already(dir, &s));

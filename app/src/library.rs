@@ -1102,14 +1102,33 @@ impl Library {
         // that can't be read just now.
         self.may_store(kind, Some(id)).map_err(|e| e.replace("Nothing was saved.", "Nothing was deleted."))?;
         lock.still_held()?;
-        let _ = std::fs::write(self.deleted_mark(kind, id), b"");
-        let _ = std::fs::remove_file(self.path(kind, id));
-        if kind == Kind::Job {
-            crate::engine::inuse::forget_job(self, id, &lock);
+        // LIB-5: its file must really go (one already gone counts), or
+        // nothing is deleted; a file left would come back at the next
+        // Rescan. The mark goes first so the number stays taken (LB7).
+        let path = self.path(kind, id);
+        let mark = self.deleted_mark(kind, id);
+        let cant = |e: std::io::Error| format!("{} can't be removed ({e}): its file may be open in another program, or the Library folder doesn't let this PC delete files. Nothing was deleted.", record_words(kind, id));
+        let kept = std::fs::read(&path).ok();
+        std::fs::write(&mark, b"").map_err(cant)?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(&mark);
+                return Err(cant(e));
+            }
+            _ => {}
         }
         let mut all = self.entries();
         all.retain(|x| !(x.kind == kind && x.id == id));
-        self.write_index(&all, &lock)?;
+        if let Err(e) = self.write_index(&all, &lock) {
+            // The list still names it: its file is put back.
+            if let Some(b) = kept {
+                let _ = std::fs::write(&path, b);
+            }
+            return Err(e);
+        }
+        if kind == Kind::Job {
+            crate::engine::inuse::forget_job(self, id, &lock);
+        }
         // Its place in its folder tree goes with it (JX10, JX18).
         let _ = crate::folders::change(self, kind, |t, _| t.put(id, crate::folders::TOP));
         Ok(())

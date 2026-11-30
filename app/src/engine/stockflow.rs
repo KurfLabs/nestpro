@@ -489,9 +489,19 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
     let out_of_time = || start.elapsed().as_secs_f64() > st.max_seconds.max(1.0);
     let combo = st.best_combination.then_some(st.combination_min);
     let mut exclude: Vec<String> = vec![];
+    // ST3: how many sheets of a stock item may still be used, once some of
+    // its sheets were dropped for low efficiency (the ones kept).
+    let mut caps: BTreeMap<String, usize> = BTreeMap::new();
     let mut res = None;
     for _ in 0..8 {
-        let (plan, lead) = stock_plan_lead(spec, u, &exclude)?;
+        // SV6: nothing left in stock once the low sheets are dropped: the
+        // last nesting is kept (never thrown away for none).
+        let Some((mut plan, lead)) = stock_plan_lead(spec, u, &exclude) else { break };
+        for s in plan.iter_mut().skip(lead) {
+            if let Some(&c) = caps.get(&s.format.stock_ref) {
+                s.qty = Some(s.qty.map_or(c, |q| q.min(c)));
+            }
+        }
         if plan.iter().skip(lead).all(|s| s.qty == Some(0)) && res.is_some() {
             // Every other sheet is dropped too (only the job's own list is
             // left): keep the last nesting.
@@ -503,19 +513,29 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
         }
         // The sheets from the job's own list are kept whatever their
         // efficiency (JS3); the stock's own after them may be dropped.
-        let low: Vec<String> = r
-            .sheets
-            .iter()
-            .zip(&r.formats)
-            .skip(n_list)
-            .filter(|(s, f)| !f.stock_ref.is_empty() && st.min_efficiency > 0.0 && !stock::keeps_sheet(used_area(parts, s, f, st.eff_mode), f.area_mm2(), st.min_efficiency))
-            .map(|(_, f)| f.stock_ref.clone())
-            .collect();
+        let is_low = |s: &[Placed], f: &SheetFormat| !f.stock_ref.is_empty() && st.min_efficiency > 0.0 && !stock::keeps_sheet(used_area(parts, s, f, st.eff_mode), f.area_mm2(), st.min_efficiency);
+        let stock_sheets = || r.sheets.iter().zip(&r.formats).skip(n_list);
+        let low: Vec<String> = stock_sheets().filter(|(s, f)| is_low(s, f)).map(|(_, f)| f.stock_ref.clone()).collect();
+        // ST3: the low sheet is dropped, not every sheet of its item: the
+        // item keeps the sheets of it that were used well enough.
+        let kept = |rf: &str| stock_sheets().filter(|(s, f)| f.stock_ref == rf && !is_low(s, f)).map(|(_, f)| f.runs()).sum::<usize>();
+        let drops: Vec<(String, usize)> = low.iter().map(|rf| (rf.clone(), kept(rf))).collect();
+        // SV6: a retry that places fewer parts than the nesting in hand isn't
+        // taken: that nesting stays, its low sheet with it.
+        if res.as_ref().is_some_and(|p: &NestResult| nest::pieces_on(&p.sheets, &p.formats) > nest::pieces_on(&r.sheets, &r.formats)) {
+            break;
+        }
         res = Some(r);
         if low.is_empty() || out_of_time() {
             break;
         }
-        exclude.extend(low);
+        for (rf, k) in drops {
+            if k == 0 {
+                exclude.push(rf);
+            } else {
+                caps.insert(rf, k);
+            }
+        }
     }
     res
 }

@@ -121,7 +121,7 @@ fn fit(cfg: &AppSettings, k: usize, job: JobRef, on: &CallMachine) -> Result<(Ve
     let mut bad: Vec<(usize, usize, String)> = vec![];
     for (s, (sheet, plan)) in job.sheets.iter().zip(&plans).enumerate() {
         let f = format_at(job.formats, job.spec, s);
-        let mut issues: Vec<String> = verify_sheet(&parts, sheet, &job.spec.for_format(&f), plan, Some(gap)).into_iter().map(|i| i.text).collect();
+        let mut issues: Vec<String> = verify_sheet(&parts, sheet, &job.spec.for_format(&f), plan, job.cuts.get(s).map_or(&[][..], |v| v.as_slice()), Some(gap)).into_iter().map(|i| i.text).collect();
         let near = sheet.iter().filter(|c| !part_fits_format(&parts, &edge, &f, c)).count();
         if near > 0 {
             issues.push(format!("{near} part(s) inside its {margin} mm margin"));
@@ -190,10 +190,11 @@ pub struct Earlier {
 }
 
 /// This job's program files in `dir` as `post` and the LC5 job name
-/// `blm_job` name them (sheets 1–999): plain G-code, OMAX `.omx`, LC5 `.zip`
-/// and `.XML`. One look at the folder, not one per name. With what was
-/// found, why the folder couldn't be read to the end, if it couldn't.
-fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm_job: &str) -> (Vec<PathBuf>, Option<String>) {
+/// `blm_job` name them (sheets 1–999): plain G-code (under any of the
+/// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`.
+/// One look at the folder, not one per name. With what was found, why the
+/// folder couldn't be read to the end, if it couldn't.
+pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm_job: &str) -> (Vec<PathBuf>, Option<String>) {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         // No job folder there: nothing of this job's.
@@ -205,6 +206,9 @@ fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm_
         let nest = crate::blm::nest_name(blm_job, k);
         for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML")] {
             names.insert(n.to_lowercase());
+        }
+        for ext in crate::post::PostConfig::PROGRAM_EXTENSIONS {
+            names.insert(crate::post::PostConfig::name_with(job_name, k, ext).to_lowercase());
         }
     }
     let mut out: Vec<PathBuf> = vec![];
@@ -239,12 +243,19 @@ pub fn earlier_elsewhere(cfg: &AppSettings, job_name: &str, spec: &SheetSpec, wr
     let mut out: Vec<Earlier> = vec![];
     for (i, m) in cfg.machines.iter().enumerate() {
         let dir = job_dir(cfg, i, job_name);
-        if written.iter().any(|w| same_folder(w, &dir)) {
+        // EXP8: a folder of another job named alike holds none of this
+        // job's; one whose marker can't be read may, so it is left alone
+        // and named to be checked.
+        let owner = super::folder_owner(&dir, job_name);
+        if written.iter().any(|w| same_folder(w, &dir)) || matches!(owner, Some(super::FolderOwner::Other(_))) {
             continue;
         }
         let blm = blm_for(spec, &blm_base(m), job_name);
         let post = load_post(m);
-        let (mut files, mut unread) = job_programs(&dir, job_name, &post, &blm.job);
+        let (mut files, mut unread) = match owner {
+            Some(super::FolderOwner::Unreadable(why)) => (vec![], Some(format!("its {} can't be read, so whose programs it holds isn't known: {why}", super::JOB_MARKER))),
+            _ => job_programs(&dir, job_name, &post, &blm.job),
+        };
         let base = programs_base(cfg, i);
         if unread.is_none() && !dir.exists() {
             // No job folder: none of its programs, unless the folder it writes

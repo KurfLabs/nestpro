@@ -267,6 +267,8 @@ impl App {
         self.sel_part = if self.parts.is_empty() { None } else { Some(0) };
         self.undo.clear();
         self.redo.clear();
+        // A question waiting about the closed or deleted job goes with it.
+        self.drop_question();
         // A question about the closed or deleted job's library part goes
         // with it (LB9), as in open_job.
         if matches!(self.libui.question, Some(crate::libui::SaveQuestion::Part { .. })) {

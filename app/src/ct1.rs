@@ -36,7 +36,9 @@ pub struct MachineTech {
     pub leads: crate::leads::LeadTable,
     /// B156: overlap of the cut past its start before the lead-out, mm.
     pub overlap: f64,
-    /// B157: loop radius, mm.
+    /// B157: loop radius, mm. Read but not used yet: loops are cut at the
+    /// part's own loop size (FEATURES MAC-116).
+    #[allow(dead_code)]
     pub loop_radius: f64,
     /// F000: joint type of quality 1's default record (3 = leads, perpendicular).
     pub joint_type: i32,

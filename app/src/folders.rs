@@ -85,6 +85,9 @@ pub enum Refused {
     Taken { name: String, place: String },
     /// No name.
     NoName,
+    /// A / or \ in a new or changed name: they separate folders in a path
+    /// (LIB-6).
+    Slash(String),
     /// Delete: the folder (`id`) still holds jobs (parts) or folders (JX13).
     NotEmpty { id: u64, name: String, records: usize, folders: usize },
     /// Move: into the folder itself or one of its own folders (JX12).
@@ -112,6 +115,7 @@ impl Refused {
             Refused::Gone(what) => format!("{what} is no longer in the Library: another PC may have deleted it. {again}."),
             Refused::Taken { name, place } => format!("A folder called '{name}' is already in {place} (names are compared without case, error {NAME_TAKEN}). Pick another name."),
             Refused::NoName => "A folder needs a name.".into(),
+            Refused::Slash(name) => format!("A folder name can't hold / or \\ ('{name}'): they separate folders in a path. Pick another name, e.g. with - in their place."),
             Refused::NotEmpty { name, records, folders, .. } => {
                 let mut what = vec![];
                 if *records > 0 {
@@ -128,6 +132,11 @@ impl Refused {
             Refused::Failed(e) => e.clone(),
         }
     }
+}
+
+/// LIB-6: a new or changed folder name holds no / or \.
+fn no_slash(name: &str) -> Result<(), Refused> {
+    if name.contains(['/', '\\']) { Err(Refused::Slash(name.trim().to_string())) } else { Ok(()) }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -237,6 +246,7 @@ impl Tree {
     /// New folder in `parent` (JX4): the next number, after the sibling check.
     pub fn make(&mut self, parent: u64, name: &str) -> Result<u64, Refused> {
         self.need_parent(parent)?;
+        no_slash(name)?;
         let n = self.check_name(parent, name, None)?;
         self.last = self.last.max(self.folders.iter().map(|f| f.id).max().unwrap_or(0)) + 1;
         self.folders.push(Folder { id: self.last, name: n, parent });
@@ -253,6 +263,7 @@ impl Tree {
     /// Change name (JX5): the same sibling check, then only the name changes.
     pub fn rename(&mut self, id: u64, name: &str) -> Result<(), Refused> {
         let parent = self.need(id)?.parent;
+        no_slash(name)?;
         let n = self.check_name(parent, name, Some(id))?;
         if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
             f.name = n;
@@ -322,13 +333,17 @@ impl Tree {
     }
 
     /// The folder reached from the top by `names`, each level found without
-    /// case (JX6) or made when missing (JX19); the top for none.
+    /// case (JX6) or made when missing (JX19); the top for none. A level
+    /// named from a job's folder or a work order may hold / or \: a folder
+    /// of that name made before is used, else one with - in their place
+    /// (LIB-6).
     pub fn folder_made(&mut self, names: &[String]) -> Result<u64, Refused> {
         let mut at = TOP;
         for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-            at = match self.folders.iter().find(|f| f.parent == at && same(&f.name, n)) {
+            let dashed = n.replace(['/', '\\'], "-");
+            at = match self.folders.iter().find(|f| f.parent == at && same(&f.name, n)).or_else(|| self.folders.iter().find(|f| f.parent == at && same(&f.name, &dashed))) {
                 Some(f) => f.id,
-                None => self.make(at, n)?,
+                None => self.make(at, &dashed)?,
             };
         }
         Ok(at)
@@ -557,13 +572,38 @@ mod folders_tests {
         let f = t.file_new(5, None, "Fulcrum › WO-7/8 Acme");
         let top = t.children(TOP);
         assert_eq!(top.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Fulcrum"]);
-        assert_eq!(t.names(f), vec!["Fulcrum".to_string(), "WO-7/8 Acme".to_string()]);
+        // LIB-6: a / or \ in the work order's name becomes - in the
+        // Library's folder name, which a path can reach.
+        assert_eq!(t.names(f), vec!["Fulcrum".to_string(), "WO-7-8 Acme".to_string()]);
+        assert_eq!(t.find("Fulcrum/WO-7-8 Acme"), Some(f));
         assert_eq!(t.folder_of(5), f);
         // A second job of the same work order goes in the same folder.
         assert_eq!(t.file_new(6, None, "Fulcrum › wo-7/8 acme"), f);
         // A library part saved from it is filed the same way.
         let like = PartsFolder::LikeJob { record: None, folder: None, week: "Fulcrum › WO-7/8 Acme".into() };
         assert_eq!(like.names(&Tree::default(), &[]), vec!["Fulcrum".to_string(), "WO-7/8 Acme".to_string()]);
+        assert_eq!(t.folder_made(&like.names(&Tree::default(), &[])).unwrap(), f);
+    }
+
+    #[test]
+    fn a_folder_name_never_holds_a_slash_but_an_old_one_still_works() {
+        // LIB-6: / and \ separate folders in a path: refused in a new or
+        // changed name, saying which.
+        let mut t = Tree::default();
+        for bad in ["WO-7/8 Acme", "A\\B"] {
+            let e = t.make(TOP, bad).unwrap_err().say(Kind::Job, true);
+            assert!(e.contains("/") && e.contains("\\") && e.contains("Pick another name"), "{e}");
+        }
+        let acme = t.make(TOP, "Acme").unwrap();
+        assert!(t.rename(acme, "Acme/2").is_err());
+        // A folder saved with one before is still found and filed into, and
+        // can be renamed.
+        t.folders.push(Folder { id: 9, name: "WO-7/8 Acme".into(), parent: acme });
+        t.last = 9;
+        assert_eq!(t.folder_made(&["Acme".to_string(), "WO-7/8 Acme".to_string()]).unwrap(), 9);
+        assert_eq!(t.find("#9"), Some(9));
+        t.rename(9, "WO-7-8 Acme").unwrap();
+        assert_eq!(t.find("Acme/WO-7-8 Acme"), Some(9));
     }
 
     #[test]

@@ -368,6 +368,12 @@ impl Session {
         // this file does): undo can't step back past it to a file that holds
         // none of them (a save or stock-book would take them again).
         let into_library = name == "library" && out.changed && ops::Args(&args).str("mode").as_deref() == Some("save-job");
+        // A call that left the job as it was (sheets cleared on a job with
+        // none, a booking that already matched) isn't saved: it would use up
+        // the undo step of the last real change.
+        if out.changed && op.kind == Kind::Write && !into_library && serde_json::to_value(&*job).ok() == serde_json::to_value(&before).ok() {
+            out.changed = false;
+        }
         if out.changed && op.kind == Kind::Write {
             self.save(Some(before), lock.as_ref())?;
         }

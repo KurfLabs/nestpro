@@ -897,6 +897,9 @@ impl App {
         self.sel_part = if self.parts.is_empty() { None } else { Some(0) };
         self.undo.clear();
         self.redo.clear();
+        // A question waiting about the last job (its part, sheet settings,
+        // export) goes with it: answered here, it would change this job.
+        self.drop_question();
         // A question about the last job's library part goes with it (LB9):
         // answered here, it would save this job's part of that name.
         if matches!(self.libui.question, Some(crate::libui::SaveQuestion::Part { .. })) {
@@ -1567,6 +1570,7 @@ impl App {
                 p.tech = None;
                 self.status = format!("Changed '{}'; its technology was removed.", p.name);
                 self.parts[idx] = p;
+                engine::refit_placed(&self.parts, &mut self.result.sheets, idx);
             }
         }
         self.stale = true;
@@ -1733,8 +1737,7 @@ impl App {
                                     (false, _) => format!("Export {n} program(s)"),
                                 };
                                 let primary = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(th().accent);
-                                if ui.add(primary).clicked() {
-                                    self.export_with(&ticked);
+                                if ui.add(primary).clicked() && self.export_from_review(&problems, &checks, &ticked) {
                                     close = true;
                                 }
                             } else {
@@ -1745,8 +1748,7 @@ impl App {
                                     self.select_sheet(first);
                                     close = true;
                                 }
-                                if ui.button("Export anyway").clicked() {
-                                    self.export_with(&ticked);
+                                if ui.button("Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked) {
                                     close = true;
                                 }
                             }
@@ -1941,8 +1943,16 @@ impl App {
         }
     }
 
+    /// Close the question waiting for an answer: it was asked about the job
+    /// as it was (a part number, the sheet settings, the review's checks).
+    pub fn drop_question(&mut self) {
+        self.pending = None;
+        self.tech_all_box = false;
+    }
+
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
+            self.drop_question();
             let cur = self.snapshot();
             self.redo.push(cur);
             self.restore(s);
@@ -1954,6 +1964,7 @@ impl App {
 
     pub fn redo(&mut self) {
         if let Some(s) = self.redo.pop() {
+            self.drop_question();
             let cur = self.snapshot();
             self.undo.push(cur);
             self.restore(s);
@@ -2070,29 +2081,11 @@ impl App {
     /// output, the folder and file names — and every sheet checked, so a
     /// program that cuts parts into each other is never written unnoticed.
     pub fn export_checked(&mut self) {
-        let mut bad = vec![];
-        for (k, sheet) in self.result.sheets.iter().enumerate() {
-            let spec = self.sheet_spec(k);
-            let pairs = engine::overlapping(&self.parts, sheet, &spec).len();
-            let off = sheet.iter().filter(|p| !spec.fits(p)).count();
-            if pairs > 0 || off > 0 {
-                bad.push((k, pairs, off));
-            }
-        }
         if self.result.sheets.is_empty() {
             self.status = "Nothing to export — nest first.".into();
             return;
         }
-        // Verify machining on every sheet, so the review can say it passed.
-        self.refresh();
-        let need = self.safe_need();
-        let checks: Vec<(usize, usize)> = (0..self.result.sheets.len())
-            .filter_map(|k| {
-                let (sheet, plan) = (self.result.sheets.get(k)?, self.plans.get(k)?);
-                let n = engine::verify_sheet(&self.parts, sheet, &self.sheet_spec(k), plan, self.nverify.check_safe.then_some(need)).len();
-                (n > 0).then_some((k, n))
-            })
-            .collect();
+        let (bad, checks) = self.export_findings();
         // EXP4: machines ticked before (a machine picked in the review) stay ticked.
         // A machine whose folder still holds this job's programs starts ticked,
         // so exporting again doesn't take them away unasked (EXP6).
@@ -2112,6 +2105,48 @@ impl App {
         }
         self.pending = Some(Pending::ExportReview { problems: bad, checks, also, earlier: vec![] });
         self.review_earlier();
+    }
+
+    /// What the Export review shows about the sheets as they are now: those
+    /// with overlapping parts or parts off the sheet (sheet, pairs, off), and
+    /// Verify machining's problems per sheet (sheet, problems).
+    fn export_findings(&mut self) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+        let mut bad = vec![];
+        for (k, sheet) in self.result.sheets.iter().enumerate() {
+            let spec = self.sheet_spec(k);
+            let pairs = engine::overlapping(&self.parts, sheet, &spec).len();
+            let off = sheet.iter().filter(|p| !spec.fits(p)).count();
+            if pairs > 0 || off > 0 {
+                bad.push((k, pairs, off));
+            }
+        }
+        // Verify machining on every sheet, so the review can say it passed.
+        self.refresh();
+        let need = self.safe_need();
+        let checks = (0..self.result.sheets.len())
+            .filter_map(|k| {
+                let (sheet, plan) = (self.result.sheets.get(k)?, self.plans.get(k)?);
+                let cuts = self.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
+                let n = engine::verify_sheet(&self.parts, sheet, &self.sheet_spec(k), plan, cuts, self.nverify.check_safe.then_some(need)).len();
+                (n > 0).then_some((k, n))
+            })
+            .collect();
+        (bad, checks)
+    }
+
+    /// Export pressed in the review: the sheets are checked again now (a part
+    /// may have been moved since it opened). When they no longer match what
+    /// the review shows (`problems`, `checks`), the review is shown again
+    /// instead of exporting. True when it exported.
+    pub fn export_from_review(&mut self, problems: &[(usize, usize, usize)], checks: &[(usize, usize)], also: &[usize]) -> bool {
+        let (bad, now) = self.export_findings();
+        if bad != problems || now != checks {
+            self.export_checked();
+            self.status = "The sheets changed since the Export review opened: it shows them as they are now. Check it, then export.".into();
+            return false;
+        }
+        self.export_with(also);
+        true
     }
 
     pub fn export(&mut self) {
@@ -2149,10 +2184,10 @@ impl App {
             Ok(ex) => {
                 // GS16: the message names the material, thickness and gas.
                 let names = ex.files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).collect();
-                let what = engine::programs_written(n, &self.spec, &self.blm, self.unit());
+                let what = engine::programs_written(n, &self.result.formats, &self.spec, &self.blm, self.unit());
                 self.last_export = Some((ex.dir.clone(), names, ex.warning.clone(), what));
                 wrote = true;
-                engine::export_note(&ex, n, &self.spec, &self.blm, self.unit())
+                engine::export_note(&ex, n, &self.result.formats, &self.spec, &self.blm, self.unit())
             }
             Err(e) => {
                 // A refused export takes the job's programs with it (BL39).
@@ -2166,7 +2201,7 @@ impl App {
         // A machine written while this one's export stopped still gets the
         // card, with this one's reason first.
         if let (false, Some((dir, files, warning))) = (wrote, first) {
-            let what = engine::programs_written(n, &self.spec, &self.blm, self.unit());
+            let what = engine::programs_written(n, &self.result.formats, &self.spec, &self.blm, self.unit());
             self.last_export = Some((dir, files, warning, what));
             lines.insert(0, (format!("Not written for {}: {status}", engine::overflow::machine_name(&self.cfg, self.cfg.active_machine)), false));
         }
@@ -2205,7 +2240,7 @@ impl App {
             let marks = || (0..n).map(|i| self.remnant_marks(i)).collect();
             match overflow::write(&self.cfg, k, self.job_ref(), &base, &marks, self.cfg.stock.line.edge_offset) {
                 Ok((ex, blm)) => {
-                    said.push((format!("{name}: {}", engine::export_note(&ex, n, &self.spec, &blm, self.unit())), true));
+                    said.push((format!("{name}: {}", engine::export_note(&ex, n, &self.result.formats, &self.spec, &blm, self.unit())), true));
                     if first.is_none() {
                         let files = ex.files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).collect();
                         first = Some((ex.dir.clone(), files, ex.warning.clone()));
@@ -2371,7 +2406,7 @@ impl App {
         self.program = match (self.result.sheets.get(self.cur_sheet), self.plans.get(self.cur_sheet)) {
             // EXP2: no program while a post file can't be read.
             (Some(_), Some(_)) if self.post.refusal().is_some() => format!("( NO PROGRAM: {} )", self.post.refusal().unwrap_or_default().replace(['(', ')'], "")),
-            (Some(s), Some(pl)) => engine::program(self.cur_sheet + 1, &self.parts, s, &self.cur_spec(), pl, self.cut_list(), &self.remnant_marks(self.cur_sheet), &self.post, self.cfg.stock.line.edge_offset),
+            (Some(s), Some(pl)) => engine::program(self.cur_sheet + 1, &self.parts, s, &self.cur_spec(), pl, self.cut_list(), &self.remnant_marks(self.cur_sheet), &self.post, self.cfg.stock.line.edge_offset, crate::nest::runs_at(&self.result.formats, self.cur_sheet)),
             _ => "( NO SHEET NESTED )".into(),
         };
     }
@@ -2407,20 +2442,13 @@ impl App {
     }
 
     pub fn new_job(&mut self) {
-        // UP9: a job read-only here is never emptied in place (Undo would
-        // bring the newer version's job back as this one's to save): a new
-        // job of its own starts instead, with its own undo.
-        if self.read_only().is_some() {
-            let week = self.jobs.get(self.cur_job).map_or_else(String::new, |j| j.week.clone());
-            return self.new_job_in_week(week);
-        }
-        self.checkpoint();
-        self.parts.clear();
-        self.sel_part = None;
-        self.job_name = "New job".into();
-        self.spec = engine::with_prefs(&self.spec, &self.cfg);
-        self.clear_sheets();
-        self.status = "New job — add parts, then press Nest all.".into();
+        // A job is never emptied in place: it would keep the old job's file,
+        // Library record, stock and work order, and Save would write the new
+        // job over the old one. Read-only jobs too (UP9: Undo would bring the
+        // newer version's job back as this one's to save). A new job of its
+        // own starts instead, with its own undo.
+        let week = self.jobs.get(self.cur_job).map_or_else(String::new, |j| j.week.clone());
+        self.new_job_in_week(week);
     }
 
     pub fn add_part(&mut self, shape: Shape) {
@@ -3638,6 +3666,10 @@ fn main() -> eframe::Result {
             if first_run {
                 app.firstrun = Some(startup::FirstRun::default());
             }
+            // LIB-2: settings there but unreadable: said, and never saved over.
+            if let Some(why) = &app.cfg.unreadable {
+                app.status = why.clone();
+            }
             // --first-run[=join] (screenshots): the first-run screen (SH9).
             if let Some(what) = std::env::args().find_map(|a| if a == "--first-run" { Some(String::new()) } else { a.strip_prefix("--first-run=").map(str::to_string) }) {
                 app.demo_first_run(&what);
@@ -4723,6 +4755,37 @@ mod tests {
         assert!(a.status.contains("Removed this job's") && a.status.contains("Demo laser 2's folder"), "{}", a.status);
     }
 
+    /// A question left open is never answered for another job, or for the
+    /// job as it was before Undo; the Export review checks the sheets again
+    /// when Export is pressed.
+    #[test]
+    fn a_question_left_open_is_not_answered_for_another_job() {
+        let d = crate::testdir::TestDir::made("question_job_switch");
+        let mut a = App::new(None);
+        a.cfg.library_dir = d.join("no-library").display().to_string();
+        a.cfg.export_dir = d.join("out").display().to_string();
+        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.run_nesting();
+        a.export_checked();
+        let Some(Pending::ExportReview { problems, checks, .. }) = a.pending.clone() else { panic!("no review: {}", a.status) };
+        assert!(problems.is_empty(), "{problems:?}");
+        // A part nudged onto the other while the review is open.
+        let (x, y) = (a.result.sheets[0][0].x, a.result.sheets[0][0].y);
+        (a.result.sheets[0][1].x, a.result.sheets[0][1].y) = (x, y);
+        assert!(!a.export_from_review(&problems, &checks, &[]), "exported what the review no longer shows");
+        let Some(Pending::ExportReview { problems, .. }) = a.pending.clone() else { panic!("the review closed") };
+        assert_eq!(problems.len(), 1, "the review wasn't checked again");
+        // Undo, and a job switch, close the question.
+        a.add_part(Shape::Disc);
+        a.pending = Some(Pending::TechPartEdit { idx: 0, draft: a.parts[1].clone() });
+        a.undo();
+        assert!(a.pending.is_none(), "the question outlived Undo");
+        a.pending = Some(Pending::NestedSpecChange { new_spec: a.spec.clone() });
+        let other = (0..a.jobs.len()).find(|&i| i != a.cur_job).unwrap();
+        a.open_job(other);
+        assert!(a.pending.is_none(), "the question outlived the job switch");
+    }
+
     #[test]
     fn copy_compact_undo_keep_layout_valid() {
         let mut a = App::new(None);
@@ -4944,6 +5007,26 @@ mod job_tests {
     }
 
     #[test]
+    fn new_job_leaves_the_open_job_and_its_file_alone() {
+        // New job (ribbon and quick access) starts a job of its own: Save
+        // must not write the new job over the file of the one that was open.
+        let dir = crate::testdir::TestDir::made("new_job_own_file");
+        let mut a = App::new(None);
+        a.cfg.library_dir = dir.join("no-library").display().to_string();
+        a.add_part(Shape::Rectangle);
+        let file = dir.join("DEMO-001.snjob");
+        a.save_job_to(&file);
+        assert_eq!(a.job_path.as_deref(), Some(file.as_path()), "{}", a.status);
+        let (old, jobs, parts) = (a.cur_job, a.jobs.len(), a.parts.len());
+        a.new_job();
+        assert_eq!(a.jobs.len(), jobs + 1, "the open job was emptied in place");
+        assert!(a.parts.is_empty() && a.job_path.is_none() && a.job_link.is_none(), "the new job kept the old job's file");
+        a.store_job();
+        assert_eq!(a.jobs[old].parts.len(), parts, "the old job lost its parts");
+        assert!(a.jobs[old].file.as_ref().is_some_and(|l| l.path == file), "the old job lost its file");
+    }
+
+    #[test]
     fn the_window_says_when_a_library_part_is_a_newer_versions_and_when_it_cant_add_parts() {
         // S4 (UP9, UP7).
         let dir = crate::testdir::TestDir::new("newer_part_window");
@@ -4961,6 +5044,26 @@ mod job_tests {
         a.parts.last_mut().unwrap().name = "DEMO-NEW".into();
         a.add_products_to_library();
         assert!(a.status.contains("0 product(s) added") && a.status.contains("Not added: ") && a.status.contains(&why), "{}", a.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_products_refuses_two_parts_of_one_reference() {
+        // LIB-4, PK1: one library part per reference, as for agents.
+        let dir = crate::testdir::TestDir::made("add_products_same_name");
+        let lib = dir.join("Library");
+        crate::library::create(&lib).unwrap();
+        let mut a = App::new(None);
+        a.cfg.library_dir = lib.display().to_string();
+        a.parts.clear();
+        for _ in 0..2 {
+            a.add_part(Shape::Rectangle);
+            a.parts.last_mut().unwrap().name = "DEMO-BRK".into();
+        }
+        a.add_products_to_library();
+        assert!(a.status.contains("Parts 1 and 2 are both 'DEMO-BRK'. Nothing was saved."), "{}", a.status);
+        let products = a.library().map(|l| l.entries().into_iter().filter(|e| e.kind == crate::library::Kind::Product).count()).unwrap_or(0);
+        assert_eq!(products, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

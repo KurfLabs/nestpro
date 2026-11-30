@@ -145,6 +145,11 @@ pub struct AppSettings {
     /// kept in memory only (`save` writes nothing), so a PC whose person
     /// closes the program before choosing gets the screen again. Never saved.
     pub setup_pending: bool,
+    /// LIB-2: the settings file is there but couldn't be read (why, in
+    /// words): these are defaults, or what could be read of a file with
+    /// letters that aren't UTF-8, kept in memory, and nothing is saved over
+    /// the file until a start that reads it. Never saved.
+    pub unreadable: Option<String>,
     /// Start with the example jobs (W09_10 … W12).
     pub examples: bool,
     /// The active job: its library record, reopened at start (the original's
@@ -335,6 +340,7 @@ impl Default for AppSettings {
             export_dir: String::new(),
             library_dir: String::new(),
             setup_pending: false,
+            unreadable: None,
             examples: true,
             active_job: String::new(),
             recent_jobs: vec![],
@@ -564,7 +570,10 @@ impl AppSettings {
                 continue;
             }
             let Some((k, v)) = l.split_once('=') else { continue };
-            let (k, v) = (k.trim(), unesc(v.trim()));
+            // The stock, nesting and smooth lines are plain JSON, written
+            // without escaping: read as written (LIB-1).
+            let raw = v.trim();
+            let (k, v) = (k.trim(), unesc(raw));
             match sec.as_str() {
                 "general" => match k {
                     "lantek_dir" => st.lantek_dir = v,
@@ -587,10 +596,10 @@ impl AppSettings {
                     "show_unbuilt" => st.show_unbuilt = v == "true",
                     "auto_db" => st.auto_db = v != "false",
                     "ui_size" => st.ui_size = ui_size_from(v.parse().unwrap_or(0)),
-                    "stock" => st.stock = serde_json::from_str(&v).unwrap_or_default(),
+                    "stock" => st.stock = serde_json::from_str(raw).unwrap_or_default(),
                     "backups" => st.backups = serde_json::from_str(&v).unwrap_or_default(),
-                    "nesting" => st.nesting = serde_json::from_str::<NestPrefs>(&v).unwrap_or_default().sane(),
-                    "smooth" => st.smooth = serde_json::from_str::<crate::engine::smooth::SmoothSettings>(&v).unwrap_or_default().sane(),
+                    "nesting" => st.nesting = serde_json::from_str::<NestPrefs>(raw).unwrap_or_default().sane(),
+                    "smooth" => st.smooth = serde_json::from_str::<crate::engine::smooth::SmoothSettings>(raw).unwrap_or_default().sane(),
                     "refresh_minutes" => st.refresh_minutes = crate::engine::refresh::period(v.parse::<i64>().unwrap_or(0)),
                     "scroll_speed" => st.scroll_speed = v.parse::<f32>().ok().filter(|x| (0.5..=6.0).contains(x)).unwrap_or(SCROLL_SPEED_DEFAULT),
                     _ if k.starts_with("material") => {
@@ -699,7 +708,12 @@ impl AppSettings {
             return AppSettings::default();
         }
         match Self::read_from(&Self::file()) {
-            Some(s) => s,
+            Some(s) => {
+                if let Some(why) = &s.unreadable {
+                    eprintln!("{why}");
+                }
+                s
+            }
             None => {
                 let mut s = Self::load_from(&Self::file());
                 let dir = lantek_default_dir();
@@ -717,9 +731,26 @@ impl AppSettings {
         Self::read_from(f).unwrap_or_else(|| AppSettings { starter_materials: true, ..AppSettings::default() })
     }
 
-    /// The settings saved in `f`, None when it can't be read.
+    /// The settings saved in `f`, None when there are none. Bytes that
+    /// aren't UTF-8 are read as far as they can be; a file there that can't
+    /// be read at all gives defaults. Either way they are marked
+    /// `unreadable`, which never saves over the file (LIB-2).
     pub fn read_from(f: &Path) -> Option<Self> {
-        std::fs::read_to_string(f).ok().map(|t| Self::parse(&t))
+        match std::fs::read(f) {
+            Ok(b) => Some(match String::from_utf8(b) {
+                Ok(t) => Self::parse(&t),
+                // A save would write the letters it couldn't read as '?' for good.
+                Err(e) => AppSettings {
+                    unreadable: Some(format!("This PC's settings ({}) have letters that aren't UTF-8 (saved by another editor?). They are used as read, but nothing is saved over the file, so changes made now are lost at the next start; close the program, save the file as UTF-8, and start it again.", f.display())),
+                    ..Self::parse(&String::from_utf8_lossy(e.as_bytes()))
+                },
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(AppSettings {
+                unreadable: Some(format!("This PC's settings ({}) couldn't be read ({e}). The program is running on its defaults and saves nothing over them; close it, make sure the file can be opened, and start it again.", f.display())),
+                ..AppSettings::default()
+            }),
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -737,6 +768,9 @@ impl AppSettings {
 
     /// Save the settings in `f`.
     pub fn save_to(&self, f: &Path) -> std::io::Result<()> {
+        if let Some(why) = &self.unreadable {
+            return Err(std::io::Error::other(why.clone()));
+        }
         if let Some(d) = f.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -874,6 +908,84 @@ pub fn unprotect(enc: &str) -> Result<String, String> {
 mod settings_tests {
     use super::*;
 
+    /// LIB-2: a settings file that is there but can't be read is never taken
+    /// for a new install: bytes that aren't UTF-8 are read as far as they
+    /// can be, and any other read error stops every save over the file
+    /// (the window's saves and `setup join`).
+    #[test]
+    fn a_settings_file_that_cant_be_read_is_never_overwritten() {
+        let d = crate::testdir::TestDir::made("settings_unreadable");
+        let f = d.join(FILE_NAME);
+        let mut text = b"[general]\nexport_dir = C:\\\\Programmes\\\\D".to_vec();
+        text.push(0xE9); // é saved by an ANSI editor
+        text.extend_from_slice(b"coupe\nstock = {\"remnants_on_save\":true,\"min_remnant_m2\":0.5}\n");
+        std::fs::write(&f, &text).unwrap();
+        let s = AppSettings::read_from(&f).expect("read as far as it can be");
+        assert!(s.stock.remnants_on_save);
+        assert_eq!(s.stock.min_remnant_m2, 0.5);
+        assert!(s.export_dir.starts_with("C:\\Programmes\\D"));
+        // Used as read, but a save would turn the é into '?' for good:
+        // nothing is saved over the file, and nobody is told it's defaults.
+        let why = s.unreadable.clone().expect("the file is kept from saves");
+        assert!(why.contains("UTF-8") && !why.contains("defaults"), "{why}");
+        assert!(s.save().is_err() && s.save_to(&f).is_err());
+        let r = crate::engine::shop::use_library_folder(&d, &AppSettings::default(), &d.join("Library"));
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(std::fs::read(&f).unwrap(), text, "the file was left as it was");
+        // Not there: a new install, as before.
+        assert!(AppSettings::read_from(&d.join("none.ini")).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Run as root, the file still reads: nothing to show then.
+            if std::fs::read(&f).is_err() {
+                let s = AppSettings::load_from(&f);
+                let why = s.unreadable.clone().expect("said it couldn't be read");
+                assert!(why.contains("couldn't be read"), "{why}");
+                assert!(s.save().is_err() && s.save_to(&f).is_err());
+                let lib = d.join("Library");
+                let r = crate::engine::shop::use_library_folder(&d, &AppSettings::default(), &lib);
+                assert!(r.is_err(), "{r:?}");
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert_eq!(std::fs::read(&f).unwrap(), text, "the file was left as it was");
+            }
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    /// LIB-1: a `"` or `\` in the stock settings' free text (remnant mark,
+    /// reference formats) survives a save and a start; a line saved by an
+    /// earlier version (the same plain JSON) reads the same.
+    #[test]
+    fn stock_text_with_quotes_and_backslashes_survives_a_restart() {
+        let mut s = AppSettings::default();
+        s.stock.remnants_on_save = true;
+        s.stock.min_remnant_m2 = 0.5;
+        s.stock.mark.text = "#301\" x #302\"".into();
+        s.stock.remnant_ref_format = "C:\\new".into();
+        let back = AppSettings::parse(&s.to_text());
+        assert_eq!(back.stock.mark.text, "#301\" x #302\"");
+        assert_eq!(back.stock.remnant_ref_format, "C:\\new");
+        assert!(back.stock.remnants_on_save);
+        assert_eq!(back.stock.min_remnant_m2, 0.5);
+        // An earlier version wrote the JSON as it is, as now.
+        let line = format!("stock = {}\n", serde_json::to_string(&s.stock).unwrap());
+        assert!(s.to_text().contains(&line));
+        let back = AppSettings::parse(&format!("[general]\n{line}"));
+        assert_eq!(back.stock.mark.text, "#301\" x #302\"");
+        assert_eq!(back.stock.remnant_ref_format, "C:\\new");
+        assert_eq!(back.stock.min_remnant_m2, 0.5);
+        // A backslash alone ("C:\\new" in the JSON) is never read as a new line.
+        let mut t = AppSettings::default();
+        t.stock.remnant_ref_format = "C:\\new".into();
+        let back = AppSettings::parse(&format!("[general]\nstock = {}\n", serde_json::to_string(&t.stock).unwrap()));
+        assert_eq!(back.stock.remnant_ref_format, "C:\\new");
+        let plain = AppSettings::parse("[general]\nstock = {\"remnants_on_save\":true,\"min_remnant_m2\":0.5}\n");
+        assert!(plain.stock.remnants_on_save);
+        assert_eq!(plain.stock.min_remnant_m2, 0.5);
+    }
+
     #[test]
     fn material_names_and_aliases_give_the_main_material() {
         // MA6: an alias gives its
@@ -988,6 +1100,7 @@ mod settings_tests {
             export_dir: r"\\server\cnc\out".into(),
             library_dir: r"\\server\shop\library".into(),
             setup_pending: false,
+            unreadable: None,
             examples: false,
             name_format: "[Reference]_[Quantity]_*".into(),
             ref_prefix: "J88-".into(),

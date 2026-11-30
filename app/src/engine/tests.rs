@@ -683,6 +683,85 @@ fn a_jobs_own_sheet_list_is_nested_on_first() {
 }
 
 #[test]
+fn a_poorly_used_last_stock_sheet_is_dropped_not_the_whole_stock() {
+    // NST-3, ST3: under the minimum efficiency only the poorly used sheet is
+    // dropped; the well used sheets of the same stock item stay, and the rest
+    // goes on the job's sheet size (stock may run out).
+    let d = dir("min_eff_one_sheet");
+    let jp = d.join("m.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(stock_ctx(&d));
+    s.ctx.cfg.stock.min_efficiency = 0.5;
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 10}));
+    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 500, "h": 400, "qty": 45}));
+    let r = call(&mut s, "nest", None, json!({}));
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    let refs: Vec<&str> = j.formats.iter().map(|f| f.stock_ref.as_str()).collect();
+    let big: usize = j.formats.iter().filter(|f| f.stock_ref == "BIG").map(|f| f.runs()).sum();
+    assert!(big >= 2, "the well used stock sheets stay: {refs:?} {r}");
+    for (k, (sh, f)) in j.sheets.iter().zip(&j.formats).enumerate() {
+        let used: f64 = sh.iter().map(|p| j.parts[p.part].net_area()).sum();
+        assert!(f.stock_ref.is_empty() || used / f.area_mm2() >= 0.5, "stock sheet {} used under 50 %: {refs:?}", k + 1);
+    }
+    assert_eq!(nest::pieces_on(&j.sheets, &j.formats), 45, "{r}");
+    assert_eq!(big, 2, "{refs:?}");
+    assert!(refs.contains(&""), "the rest on the job's sheet size: {refs:?}");
+    check_sheets(&j);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn stock_only_keeps_every_part_nested_rather_than_drop_a_low_sheet() {
+    // ST3, SV6: with stock only, dropping the poorly used third BIG sheet
+    // would leave parts unnested: the nesting that places them all stays.
+    let d = dir("min_eff_stock_only");
+    let jp = d.join("m.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(stock_ctx(&d));
+    s.ctx.cfg.stock.min_efficiency = 0.5;
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 10}));
+    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 500, "h": 400, "qty": 45}));
+    let r = call(&mut s, "nest", None, json!({"stock": "only"}));
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    let refs: Vec<&str> = j.formats.iter().map(|f| f.stock_ref.as_str()).collect();
+    assert_eq!(nest::pieces_on(&j.sheets, &j.formats), 45, "{refs:?} {r}");
+    assert!(refs.iter().all(|f| *f == "BIG"), "{refs:?} {r}");
+    assert_eq!(nest::sheets_cut(&j.formats, j.sheets.len()), 3, "{r}");
+    check_sheets(&j);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn taking_parts_off_keeps_the_jobs_other_empty_sheets() {
+    // NST-5: unplace and remove-part take out only the sheets they emptied,
+    // and say which; an empty stock sheet added to fill by hand stays booked.
+    let d = dir("keep_empty");
+    let jp = d.join("e.snjob");
+    let jp = jp.to_str().unwrap();
+    let ctx = stock_ctx(&d);
+    let lib = ctx.library_dir.clone();
+    let mut s = Session::new(ctx);
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "E1", "w": 2500, "h": 1250, "thickness": 3, "qty": 3}));
+    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 300, "qty": 4}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    call(&mut s, "stock-book", None, json!({"mode": "book"}));
+    call(&mut s, "sheet-add", None, json!({"ref": "E1"}));
+    let e1 = || crate::stock::Stock::load(&lib).unwrap().get("E1").unwrap().qty;
+    assert_eq!(e1(), 2);
+    let r = call(&mut s, "unplace", None, json!({"sheet": 1, "item": 4}));
+    assert_eq!(jobfile::load(Path::new(jp)).unwrap().sheets.len(), 2, "{r}");
+    assert_eq!(e1(), 2, "the empty stock sheet stays taken: {r}");
+    let r = call(&mut s, "remove-part", None, json!({"part": 1}));
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    assert_eq!((j.sheets.len(), j.format(0).stock_ref.as_str()), (1, "E1"), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("Sheet 1 "), "says which sheet went: {r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn undoing_a_booked_sheet_renest_brings_its_remnant_back() {
     // RN4, RN6: book → re-nest (its remnant is replaced) → undo.
     let d = dir("renest_book");
@@ -1189,6 +1268,327 @@ fn verify_lists_a_hole_too_small_for_the_kerf() {
 }
 
 #[test]
+fn a_cut_line_stays_on_the_sheet_and_clear_of_the_parts_by_half_the_kerf() {
+    // VP4: a 1.5 mm kerf (cutter radius 0.75): a cut line is cut on its
+    // middle, so it must stay 0.75 mm from every part, and on the sheet.
+    crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B002 0.75\n")));
+    let d = dir("cut_line_rule");
+    let jp = d.join("cl.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 2}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 300, "y": 10}));
+    // 0.5 mm from the part's edge at X 110: the kerf would cut into it.
+    let e = err(&mut s, "cut-line", json!({"sheet": 1, "points": "110.5,0;110.5,500"}));
+    assert!(e.contains("part #1") && e.contains("0.75 mm"), "{e}");
+    // Off the sheet (or an X typed for a Y): refused, nothing changes.
+    assert!(err(&mut s, "remnant", json!({"mode": "line", "x": 1100})).contains("off the sheet"));
+    assert!(err(&mut s, "remnant", json!({"mode": "line", "y": -5})).contains("off the sheet"));
+    assert!(err(&mut s, "cut-line", json!({"sheet": 1, "points": "5000,0;5000,500"})).contains("off the sheet"));
+    assert_eq!(jobfile::load(&jp).unwrap().cuts(0).len(), 0);
+    // The automatic line, edge to edge, still goes on and passes Verify.
+    call(&mut s, "remnant", None, json!({"mode": "auto", "sheet": 1}));
+    let v = call(&mut s, "verify", None, json!({}));
+    assert_eq!(v["data"][0]["correct"], true, "{v}");
+    let lx = jobfile::load(&jp).unwrap().cuts(0)[0].pts[0][0];
+    // A part moved onto the line later: Verify names the line and the part,
+    // and no program is written for the sheet.
+    call(&mut s, "move", None, json!({"sheet": 1, "item": 2, "x": lx - 50.0, "y": 10}));
+    let v = call(&mut s, "verify", None, json!({}));
+    assert!(format!("{v}").contains("remnant line 1") && format!("{v}").contains("#2"), "{v}");
+    let e = err(&mut s, "program", json!({"sheet": 1}));
+    assert!(e.contains("remnant line 1"), "{e}");
+    let out = d.join("out");
+    assert!(err(&mut s, "export", json!({"dir": out.to_str().unwrap()})).contains("remnant line 1"));
+    // A line left off the sheet (an older job): Verify and export name it.
+    call(&mut s, "move", None, json!({"sheet": 1, "item": 2, "x": 300, "y": 10}));
+    let mut j = jobfile::load(&jp).unwrap();
+    j.cuts_mut(0).push(crate::cutoff::CutLine { pts: vec![[1200.0, 0.0], [1200.0, 500.0]], kind: crate::cutoff::CutKind::Free });
+    jobfile::save(&jp, &j).unwrap();
+    let v = call(&mut s, "verify", None, json!({}));
+    assert!(format!("{v}").contains("cut line 2") && format!("{v}").contains("off the sheet"), "{v}");
+    assert!(err(&mut s, "export", json!({"dir": out.to_str().unwrap()})).contains("cut line 2"));
+    crate::ct1::set_thread_active(None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_sheet_cut_three_times_says_so_in_its_program_and_the_export() {
+    // SR22: one program per nesting; cut 3 times, its header and the export
+    // message say so (a sheet cut once is written as before).
+    let d = dir("runs_said");
+    let jp = d.join("j2.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 200, "qty": 6}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    assert_eq!(jobfile::load(&jp).unwrap().runs(0), 3);
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    assert!(text.contains("( RUN 3 TIMES - 3 SHEETS )"), "{text}");
+    let out = d.join("out");
+    let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(e["message"].as_str().unwrap().contains("1 program (sheet 1 ×3) written"), "{e}");
+    let files: Vec<PathBuf> = e["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect();
+    assert!(std::fs::read_to_string(&files[0]).unwrap().contains("( RUN 3 TIMES - 3 SHEETS )"), "{files:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_name_with_brackets_and_accents_keeps_the_program_comment_whole() {
+    // EXP9: a control ends a comment at its first ')' and reads plain ASCII.
+    let d = dir("comment_names");
+    let jp = d.join("j8.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 1}));
+    call(&mut s, "edit-part", None, json!({"part": 1, "name": "BRACKET (LEFT) Ø20 Müller"}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    assert!(text.contains("( PART 1 : BRACKET [LEFT] O20 Muller"), "{text}");
+    assert!(text.is_ascii(), "{text}");
+    for l in text.lines().filter(|l| l.contains('(')) {
+        assert!(l.matches('(').count() == 1 && l.matches(')').count() == 1 && l.ends_with(')'), "{l}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_post_with_another_extension_leaves_no_old_program_behind() {
+    // EXP7: exported as .CNC, then the post writes .NC: the old .CNC goes,
+    // a drawing the shop put in the folder stays.
+    let d = dir("ext_change");
+    let jp = d.join("j1.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 1}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let out = d.join("out");
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    let folder = out.join("j1");
+    assert!(folder.join("J1X1.CNC").is_file());
+    std::fs::write(folder.join("J1X1.pdf"), "drawing").unwrap();
+    s.ctx.post.extension = ".NC".into();
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(folder.join("J1X1.NC").is_file() && !folder.join("J1X1.CNC").exists());
+    assert!(folder.join("J1X1.pdf").is_file(), "not a program: left alone");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn two_jobs_named_alike_never_overwrite_each_others_programs() {
+    // EXP8: "Frame 1" and "Frame_1" share a folder and program names: the
+    // second is refused before anything is written or removed.
+    let d = dir("same_folder");
+    let out = d.join("out");
+    let mut s = Session::new(Ctx::builtin());
+    for (file, name, qty) in [("fa.snjob", "Frame 1", 3), ("fb.snjob", "Frame_1", 1)] {
+        call(&mut s, "new", Some(d.join(file).to_str().unwrap()), json!({"w": 500, "h": 300}));
+        call(&mut s, "rename", None, json!({"name": name}));
+        call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 250, "qty": qty}));
+        call(&mut s, "nest", None, json!({"stock": "off", "equal_sheets": false}));
+    }
+    let folder = out.join("Frame_1");
+    call(&mut s, "export", Some(d.join("fa.snjob").to_str().unwrap()), json!({"dir": out.to_str().unwrap()}));
+    let first = std::fs::read_to_string(folder.join("FRAME1X1.CNC")).unwrap();
+    let e = match s.call("export", Some(d.join("fb.snjob").to_str().unwrap()), &json!({"dir": out.to_str().unwrap()})) {
+        Ok(r) => panic!("should be refused, gave {}", r.json),
+        Err(e) => e,
+    };
+    assert!(e.contains("'Frame 1'") && e.contains("rename"), "{e}");
+    assert_eq!(std::fs::read_to_string(folder.join("FRAME1X1.CNC")).unwrap(), first);
+    assert!(folder.join("FRAME1X2.CNC").is_file() && folder.join("FRAME1X3.CNC").is_file());
+    // The same job again is fine; a folder from before the marker is trusted.
+    call(&mut s, "export", Some(d.join("fa.snjob").to_str().unwrap()), json!({"dir": out.to_str().unwrap()}));
+    std::fs::remove_file(folder.join(JOB_MARKER)).unwrap();
+    call(&mut s, "export", Some(d.join("fb.snjob").to_str().unwrap()), json!({"dir": out.to_str().unwrap()}));
+    assert!(!folder.join("FRAME1X2.CNC").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_job_marker_that_cant_be_read_stops_the_export_before_anything_changes() {
+    // EXP8: only a folder with no JOB-NAME.txt is taken for one from before
+    // the marker. One there that can't be read (here saved as UTF-16 by an
+    // editor) stops the export: nothing is written or removed.
+    let d = dir("marker_unreadable");
+    let out = d.join("out");
+    let jp = d.join("fa.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 500, "h": 300}));
+    call(&mut s, "rename", None, json!({"name": "Frame 1"}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 250, "qty": 1}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let folder = out.join("Frame_1");
+    std::fs::create_dir_all(&folder).unwrap();
+    // A sheet 9 an earlier export wrote: a good export takes it out (EXP1).
+    std::fs::write(folder.join("FRAME1X9.CNC"), "G0 X0 Y0\n").unwrap();
+    let marker: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Frame 1".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+    std::fs::write(folder.join(JOB_MARKER), &marker).unwrap();
+    let e = match s.call("export", Some(jp), &json!({"dir": out.to_str().unwrap()})) {
+        Ok(r) => panic!("should be refused, gave {}", r.json),
+        Err(e) => e,
+    };
+    assert!(e.contains(JOB_MARKER) && e.contains("couldn't be read") && e.contains("delete"), "{e}");
+    assert!(folder.join("FRAME1X9.CNC").is_file() && !folder.join("FRAME1X1.CNC").exists(), "nothing written or removed");
+    assert_eq!(std::fs::read(folder.join(JOB_MARKER)).unwrap(), marker);
+    // An empty marker names no job: the folder is this job's.
+    std::fs::write(folder.join(JOB_MARKER), "").unwrap();
+    call(&mut s, "export", Some(jp), json!({"dir": out.to_str().unwrap()}));
+    assert!(folder.join("FRAME1X1.CNC").is_file() && !folder.join("FRAME1X9.CNC").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn another_machines_folder_whose_job_marker_cant_be_read_is_named_not_skipped() {
+    // EXP6, EXP8: an export takes this job's earlier programs out of the
+    // other machines' folders. One marked for another job is left alone and
+    // not named; one whose JOB-NAME.txt can't be read may still hold this
+    // job's programs: nothing there is removed, and the export says so.
+    use crate::machine::MachineKind;
+    use crate::settings::Output;
+    let d = dir("other_marker_unreadable");
+    let mach = |name: &str, programs: &str| crate::settings::Machine { name: name.into(), output: Output::Iso, kind: MachineKind::Laser, programs_dir: d.join(programs).to_string_lossy().into_owned(), ..Default::default() };
+    let cfg = shop_settings(&d.join("Lantek"), "# Demo laser\nB056 6.0\n", vec![mach("Demo laser", "m1"), mach("Demo laser 2", "m2")]);
+    let mut s = squares_job(&d, cfg);
+    let _m = apply_machine(&mut s);
+    let other = d.join("m2").join("squares");
+    std::fs::create_dir_all(&other).unwrap();
+    let old = other.join("SQUARESX1.CNC");
+    std::fs::write(&old, "G0 X0 Y0\n").unwrap();
+    // Saved as UTF-16 by an editor: not plain text.
+    let marker: Vec<u8> = [0xFF, 0xFE].into_iter().chain("squares".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+    std::fs::write(other.join(JOB_MARKER), &marker).unwrap();
+    let e = call(&mut s, "export", None, json!({}));
+    let m = e["message"].as_str().unwrap();
+    assert!(m.contains("Demo laser 2's folder") && m.contains(JOB_MARKER) && m.contains("can't be read"), "{m}");
+    assert!(old.is_file(), "nothing removed: {m}");
+    assert_eq!(std::fs::read(other.join(JOB_MARKER)).unwrap(), marker);
+    // Marked for another job: none of this job's, left alone and not named.
+    std::fs::write(other.join(JOB_MARKER), "Other job\r\n").unwrap();
+    let e = call(&mut s, "export", None, json!({}));
+    let m = e["message"].as_str().unwrap();
+    assert!(!m.contains("Demo laser 2"), "{m}");
+    assert!(old.is_file(), "{m}");
+    // This job's own marker: its earlier programs there go.
+    std::fs::write(other.join(JOB_MARKER), "squares\r\n").unwrap();
+    let e = call(&mut s, "export", None, json!({}));
+    assert!(!old.exists(), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_programs_folder_that_cant_be_looked_through_is_never_said_to_be_clear() {
+    // BL39: a stopped export takes the job's earlier programs out; when it
+    // can't list the folder it says some may be left, not that none is.
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unlisted_folder");
+    let folder = d.join("DEMO-001");
+    std::fs::create_dir_all(&folder).unwrap();
+    let post = crate::post::PostConfig::default();
+    std::fs::write(folder.join(post.file_name("DEMO-001", 1)), "G0 X0 Y0\n").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Run as root, the folder still lists: nothing to show then.
+    let listed = std::fs::read_dir(&folder).is_ok();
+    let note = remove_programs_note(&folder, "DEMO-001", &post, None);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !listed {
+        assert!(note.contains("couldn't be removed") && !note.contains("No program"), "{note}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_corner_loop_never_runs_into_the_next_part_or_off_the_sheet() {
+    // VP5: two plates 5 mm apart, the first on the 10 mm margin, loops of
+    // 15 mm: each loop is made smaller until it is clear, or left out.
+    let d = dir("loop_clear");
+    let jp = d.join("lp.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 115, "y": 10}));
+    call(&mut s, "loops", None, json!({"on": true, "size": 15}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let num = |l: &str, k: char| l.split_whitespace().find_map(|w| w.strip_prefix(k).and_then(|v| v.parse::<f64>().ok()));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut loops = 0;
+    for (n, _) in lines.iter().enumerate().filter(|(_, l)| l.contains("( LOOP )")) {
+        loops += 1;
+        for l in &lines[n + 1..n + 4] {
+            let (x, y) = (num(l, 'X').unwrap(), num(l, 'Y').unwrap());
+            assert!((0.0..=1000.0).contains(&x) && (0.0..=500.0).contains(&y), "loop off the sheet: {l}");
+            let on = |x0: f64| x >= x0 - 0.1 && x <= x0 + 100.1 && (9.9..=60.1).contains(&y);
+            assert!(!on(10.0) && !on(115.0), "loop on a part: {l}");
+        }
+    }
+    assert!(loops >= 2, "the corners away from the edges and the neighbour keep their loops:\n{text}");
+    let v = call(&mut s, "verify", None, json!({}));
+    assert_eq!(v["data"][0]["correct"], true, "{v}");
+    // A loop that still leaves the sheet (here moved there by hand) is named
+    // by Verify and stops the export.
+    let j = jobfile::load(&jp).unwrap();
+    let mut plans = j.plans();
+    let c = plans[0].contours.iter_mut().find(|c| !c.loops.is_empty()).unwrap();
+    c.loops[0].1[1] = [-20.0, 30.0];
+    let issues = stop_issues(&j.parts, &j.sheets[0], &j.spec_at(0), &plans[0], &[]);
+    assert!(issues.iter().any(|i| i.text.contains("loop")), "{:?}", issues.iter().map(|i| &i.text).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_corner_loop_stays_clear_of_the_next_part_with_system_compensation() {
+    // VP5: system compensation moves a loop with its corner and the next
+    // part's path towards it, so a loop made smaller to clear the drawn
+    // part can end up too near. It is left out then (a plain corner): the
+    // program is written and Verify finds no loop astray.
+    let d = dir("loop_comp");
+    let jp = d.join("lc.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 115, "y": 10}));
+    call(&mut s, "loops", None, json!({"on": true, "size": 15}));
+    call(&mut s, "compensation", None, json!({"system": "on"}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    assert!(text.contains("( LOOP )"), "the loops clear of everything stay:\n{text}");
+    let v = call(&mut s, "verify", None, json!({}));
+    assert_eq!(v["data"][0]["correct"], true, "{v}");
+    let j = jobfile::load(&jp).unwrap();
+    let (plans, spec) = (j.plans(), j.spec_at(0));
+    assert!(plans[0].contours.iter().all(|c| c.comp.system), "system compensation is on");
+    assert_eq!(cnc::loops_astray(&plans[0], spec.w, spec.h, crate::kerf::kerf_mm(&spec) * 0.5), vec![]);
+    // A corner whose loop is left out is cut as if it never had one: with
+    // the machine's round corners, the offset path there is the same as with
+    // loops off for the part, not the sharp corner made for a loop.
+    let outline = |plans: Vec<cnc::SheetPlan>| plans.into_iter().next().unwrap().contours.into_iter().find(|c| c.part_no == 1 && !c.inner).unwrap();
+    let with_loops = outline(plans);
+    call(&mut s, "compensation", None, json!({"system": "off"}));
+    let drawn = outline(jobfile::load(&jp).unwrap().plans());
+    call(&mut s, "compensation", None, json!({"system": "on"}));
+    call(&mut s, "loops", None, json!({"on": false}));
+    let bare = outline(jobfile::load(&jp).unwrap().plans());
+    assert!(bare.loops.is_empty() && bare.comp.system);
+    let near = |c: &cnc::Contour, v: [f64; 2]| -> Vec<[f64; 2]> { c.points.iter().copied().filter(|p| (p[0] - v[0]).hypot(p[1] - v[1]) < 2.0).collect() };
+    let mut left_out = 0;
+    for (_, lp) in &drawn.loops {
+        let v = *lp.last().unwrap();
+        if with_loops.loops.iter().any(|(_, l)| { let q = l.last().unwrap(); (q[0] - v[0]).hypot(q[1] - v[1]) < 2.0 }) {
+            continue;
+        }
+        left_out += 1;
+        let (a, b) = (near(&with_loops, v), near(&bare, v));
+        assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-9), "corner {v:?}: {a:?} vs loops off {b:?}");
+    }
+    assert!(left_out > 0, "a loop clear of the drawn parts is left out once the paths are offset");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_agent_arranges_parts_by_hand() {
     // HM1–HM10 through the operations: place, slide to the next part, nudge,
     // move and copy a group, turn and mirror it.
@@ -1359,6 +1759,32 @@ fn overlapping_parts_are_reported_and_the_export_warns() {
     let ex = export(&d, "DEMO-001", &parts, &sheets, &formats, &plans, &spec, &[], &[], &crate::post::PostConfig::default(), None, 0.0).unwrap();
     assert!(ex.warning.as_deref().is_some_and(|w| w.contains("overlap")), "{:?}", ex.warning);
     assert!(ex.files.len() >= 3, "the programs are still written");
+}
+
+#[test]
+fn a_nested_part_made_bigger_is_seen_overlapping_its_neighbours() {
+    // NST-2: the copies of a resized part take its new size where they stand
+    // (same spot, turn and mirror), so the overlap check (QR6) sees them.
+    let d = dir("resize_nested");
+    let jp = d.join("r.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 6}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 300, "qty": 12}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let before = jobfile::load(Path::new(jp)).unwrap().sheets;
+    call(&mut s, "edit-part", None, json!({"part": 1, "w": 600}));
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    for (a, b) in before.iter().flatten().zip(j.sheets.iter().flatten()) {
+        assert_eq!((a.x, a.y, a.turns, a.mirror), (b.x, b.y, b.turns, b.mirror), "left where it was");
+        assert_eq!((b.w, b.h), footprint(&j.parts[0], b.turns), "takes the new size");
+    }
+    let r = call(&mut s, "program", None, json!({"sheet": 1}));
+    assert!(r["message"].as_str().unwrap().contains("overlap"), "{r}");
+    // A copy still carrying its old box is checked by its real outline.
+    let stale: Vec<Placed> = j.sheets[0].iter().map(|p| Placed { w: 300.0, h: 300.0, ..*p }).filter(|p| p.turns == 0).collect();
+    assert!(!overlapping(&j.parts, &stale, &j.spec_at(0)).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -3418,6 +3844,107 @@ fn an_agent_deletes_library_records_but_not_a_job_in_use() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// LIB-5: a library job whose file can't be removed isn't deleted: the
+/// refusal says so before the list is touched, and a Rescan keeps it.
+#[cfg(unix)]
+#[test]
+fn a_library_job_whose_file_cant_be_removed_is_not_said_deleted() {
+    use crate::library::{Kind, Library};
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("agent_delete_cant_remove");
+    let mut ctx = stock_ctx(&d);
+    ctx.who = Who::new("sam", "PROG-1").as_agent();
+    let lib = ctx.library_dir.clone();
+    let mut s = Session::new(ctx);
+    let jp = d.join("DEMO-001.snjob");
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    call(&mut s, "rename", None, json!({"name": "DEMO-001"}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": "DEMO-P1"}));
+    let id = call(&mut s, "library", None, json!({"mode": "save-job"}))["data"]["id"].as_u64().unwrap();
+    let window = Library::open(&lib, &Who::new("kim", "PROG-2"), &Clock::pc()).unwrap();
+    let jobs = window.path(Kind::Job, id).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = s.call("library", None, &json!({"mode": "delete", "kind": "job", "id": id}));
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Run as root, the folder can still be written: nothing to show then.
+    if window.path(Kind::Job, id).exists() {
+        let Err(e) = r else { panic!("said deleted while its file is still there") };
+        assert!(e.contains("Nothing was deleted"), "{e}");
+        assert_eq!(window.entries().iter().filter(|e| e.kind == Kind::Job).count(), 1, "{e}");
+        assert_eq!(window.rescan().iter().filter(|e| e.kind == Kind::Job).count(), 1, "{e}");
+    }
+    // Once it can be removed, it is, and a Rescan doesn't bring it back.
+    call(&mut s, "library", None, json!({"mode": "delete", "kind": "job", "id": id}));
+    assert!(!window.path(Kind::Job, id).exists());
+    assert!(window.rescan().iter().all(|e| e.kind != Kind::Job));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// LIB-3: save-part over many parts keeps the write lock renewed between
+/// parts, so a slow share doesn't run it out; and when a later part fails,
+/// the job keeps the records of the parts saved before it, the reply names
+/// which were saved and which weren't, and saving again isn't refused.
+#[test]
+fn save_part_over_many_parts_keeps_what_was_saved_when_a_later_one_fails() {
+    let d = dir("agent_save_part_partial");
+    let ctx = stock_ctx(&d);
+    let lib = ctx.library_dir.clone();
+    let mut s = Session::new(ctx);
+    let jp = d.join("DEMO-001.snjob");
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    for n in ["DEMO-P1", "DEMO-P2", "DEMO-P3"] {
+        call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": n}));
+    }
+    // Each part takes 25 s to write: the lock is renewed between parts.
+    crate::shared::hooks::set(|step| {
+        if step == "record written" {
+            crate::shared::play_time(std::time::Duration::from_secs(25));
+        }
+    });
+    let r = s.call("library", None, &json!({"mode": "save-part", "parts": "1,2,3"}));
+    crate::shared::hooks::clear();
+    let r = r.map(|r| r.json["message"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|e| e);
+    assert!(r.starts_with("Saved 3 parts into the library"), "{r}");
+
+    // A fourth and fifth: the fifth can't be written (the part folder
+    // turned read-only).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for n in ["DEMO-P4", "DEMO-P5"] {
+            call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": n}));
+        }
+        let parts = crate::library::Library::at(&lib, &Who::new("kim", "PROG-2"), &Clock::pc()).path(crate::library::Kind::Product, 1).parent().unwrap().to_path_buf();
+        let ro = parts.clone();
+        let mut seen = 0;
+        crate::shared::hooks::set(move |step| {
+            if step == "revision checked" {
+                seen += 1;
+                if seen == 2 {
+                    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+        });
+        let r = s.call("library", None, &json!({"mode": "save-part", "parts": "4,5"}));
+        crate::shared::hooks::clear();
+        std::fs::set_permissions(&parts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = match r {
+            Ok(r) => r.json["message"].as_str().unwrap_or_default().to_string(),
+            Err(e) => panic!("the saved part was reported as not saved: {e}"),
+        };
+        // Run as root, the folder can still be written: both are saved.
+        if !m.starts_with("Saved 2 parts") {
+            assert!(m.contains("Saved 'DEMO-P4'") && m.contains("Not saved: 'DEMO-P5'") && m.contains("parts=5"), "{m}");
+            let j = jobfile::load(&jp).unwrap();
+            assert!(j.library_parts.contains_key("DEMO-P4") && !j.library_parts.contains_key("DEMO-P5"), "{:?}", j.library_parts);
+            // Saving again: DEMO-P4 over its own record, DEMO-P5 new.
+            let r = call(&mut s, "library", None, json!({"mode": "save-part", "parts": "4,5"}));
+            assert!(r["message"].as_str().unwrap().starts_with("Saved 2 parts into the library"), "{r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// LB10, LB13: a save-job whose record can't be written fails, but the job
 /// file keeps what it booked; undo can't step back past it, and saving again
 /// takes nothing twice.
@@ -3513,6 +4040,20 @@ fn an_agents_save_part_is_refused_when_the_library_part_was_saved_since() {
 // ---------------------------------------------------------------------------
 // The Library's job folders through the agents' `job-folders` (JX10–JX15).
 // ---------------------------------------------------------------------------
+
+/// LIB-6: a folder name with / or \ couldn't be reached by its path, so an
+/// agent's new or renamed folder is refused, saying which characters.
+#[test]
+fn agents_folder_names_never_hold_a_slash() {
+    let d = dir("job_folders_slash");
+    let mut s = Session::new(stock_ctx(&d));
+    let e = err(&mut s, "job-folders", json!({"mode": "new", "name": "WO-7/8 Acme"}));
+    assert!(e.contains("can't hold / or \\") && e.contains("Pick another name"), "{e}");
+    call(&mut s, "job-folders", None, json!({"mode": "new", "name": "WO-7-8 Acme"}));
+    let e = err(&mut s, "job-folders", json!({"mode": "rename", "folder": "WO-7-8 Acme", "name": "A\\B"}));
+    assert!(e.contains("can't hold / or \\"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
 
 /// LB11 for agents' folders: `job-folders` on a Library that can't be
 /// reached is refused naming its folder and saying what to do, as
@@ -6862,8 +7403,8 @@ fn the_message_after_programs_are_written_names_the_material_thickness_and_gas()
     // One program, and the thickness in inches as the window shows it.
     let spec = SheetSpec { thickness: 12.7, gas: Some(crate::gas::Gas::Water), ..crate::engine::default_spec() };
     let base = crate::blm::BlmSettings::for_machine("Demo laser");
-    assert_eq!(crate::engine::programs_written(1, &spec, &base, crate::units::LenUnit::Mm), "1 program written: Mild steel 12.7 mm, Water");
-    assert_eq!(crate::engine::programs_written(2, &spec, &base, crate::units::LenUnit::Inch), "2 programs written: Mild steel 0.5 in (1/2\"), Water");
+    assert_eq!(crate::engine::programs_written(1, &[], &spec, &base, crate::units::LenUnit::Mm), "1 program written: Mild steel 12.7 mm, Water");
+    assert_eq!(crate::engine::programs_written(2, &[], &spec, &base, crate::units::LenUnit::Inch), "2 programs written: Mild steel 0.5 in (1/2\"), Water");
 }
 
 #[test]
@@ -9354,7 +9895,8 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
         assert!(!job_in(n).exists(), "{n}: {e}");
     }
     assert!(m.contains("Removed this job's 2 earlier program file(s) from Demo LC5's folder"), "{m}");
-    assert!(std::fs::read_dir(job_in("m2")).unwrap().flatten().all(|f| f.path().extension().is_none_or(|x| x == "csv")), "{e}");
+    // Left: the parts report and the job's name (EXP8).
+    assert!(std::fs::read_dir(job_in("m2")).unwrap().flatten().all(|f| f.path().extension().is_none_or(|x| x == "csv") || f.file_name() == JOB_MARKER), "{e}");
     assert!(!m.contains("one machine only"), "only one machine has them: {m}");
     // Two machines that would share a folder are refused before anything is
     // written, whatever the folder's slashes and case.
@@ -9680,8 +10222,9 @@ fn a_shop_folder_that_cant_be_reached_is_named_and_nothing_is_made() {
     let mut s = Session::new(ctx);
     let e = err(&mut s, "shop", json!({"mode": "status"}));
     assert!(e.contains(&share.display().to_string()) && e.contains("can't be reached"), "{e}");
+    // Not a \\server path: most likely a folder on this PC not made yet.
     let e = err(&mut s, "setup", json!({"start": share.to_str().unwrap(), "name": "Acme"}));
-    assert!(e.contains(&share.display().to_string()) && e.contains("can't be reached"), "{e}");
+    assert!(e.contains(&share.display().to_string()) && e.contains("doesn't exist") && e.contains("check the network"), "{e}");
     assert!(!d.join("srv").exists(), "something was made in place of the share");
     // The shop's share as Windows names it, read on any system.
     s.ctx.library_dir = PathBuf::from(r"\\srv\Nesting");
@@ -14151,4 +14694,113 @@ fn part_measure_reads_radii_and_snaps_like_the_part_screen() {
     assert_eq!(three["data"]["angle_deg"], 90.0, "{three}");
     assert!(err(&mut s, "part-measure", json!({"part": 1, "snap": "tangent"})).contains("isn't one of"));
     assert!(err(&mut s, "part-measure", json!({"part": 1, "points": "0,0;1,1;2,2;3,3"})).contains("up to three"));
+}
+
+/// A number that isn't one (inf, 1e999, NaN) is refused where arguments are
+/// read: saved, it would be written as null and the job could never be opened.
+#[test]
+fn a_number_that_isnt_finite_is_refused_and_the_job_still_opens() {
+    let d = dir("non_finite");
+    let jp = d.join("n.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let e = s.call("new", Some(d.join("inf.snjob").to_str().unwrap()), &json!({"w": "inf", "h": 1500})).err().expect("new w=inf should be refused");
+    assert!(e.contains("w:"), "{e}");
+    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
+    for (op, args) in [
+        ("add-shape", json!({"shape": "rectangle", "w": "1e999", "h": 100})),
+        ("add-shape", json!({"shape": "rectangle", "w": 100, "h": "NaN"})),
+        ("set-sheet", json!({"w": "Infinity"})),
+    ] {
+        assert!(err(&mut s, op, args.clone()).contains("number"), "{op} {args}");
+    }
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    for p in ["NaN,0;NaN,1500", "inf,0;inf,1500"] {
+        let e = err(&mut s, "cut-line", json!({"sheet": 1, "points": p}));
+        assert!(e.contains("two numbers"), "{p}: {e}");
+    }
+    call(&mut s, "info", None, json!({}));
+}
+
+/// A job file whose sheet places a part the job doesn't have (a hand edit, a
+/// sync clash) is refused, naming the sheet and the part, instead of crashing.
+#[test]
+fn a_job_file_placing_a_part_it_doesnt_have_is_refused_not_a_crash() {
+    let d = dir("missing_part");
+    let job = d.join("m.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 2}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    v["sheets"][0][1]["part"] = json!(7);
+    std::fs::write(&job, v.to_string()).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let e = s.call("info", Some(jp), &json!({})).err().expect("info should refuse the damaged job");
+    assert!(e.contains("sheet 1") && e.contains("part 8"), "{e}");
+    // The largest part number a file can hold is refused the same way.
+    v["sheets"][0][1]["part"] = json!(usize::MAX);
+    std::fs::write(&job, v.to_string()).unwrap();
+    let e = s.call("info", Some(jp), &json!({})).err().expect("info should refuse the damaged job");
+    assert!(e.contains(&format!("part {}", usize::MAX)), "{e}");
+}
+
+/// Whole numbers are taken as given or refused: a quantity never wraps
+/// round or snaps to 0, and a part number is never rounded.
+#[test]
+fn a_quantity_or_part_number_out_of_range_is_refused_not_wrapped() {
+    let d = dir("whole_numbers");
+    let jp = d.join("q.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 2}));
+    let e = err(&mut s, "add-shape", json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 5_000_000_000u64}));
+    assert!(e.contains("qty"), "{e}");
+    let e = err(&mut s, "edit-part", json!({"part": 1, "qty": -5}));
+    assert!(e.contains("qty") && e.contains("0 or more"), "{e}");
+    let e = err(&mut s, "edit-part", json!({"part": 1.5, "qty": 3}));
+    assert!(e.contains("numbered 1"), "{e}");
+    let info = call(&mut s, "info", None, json!({}));
+    assert_eq!(info["data"]["parts"].as_array().map(Vec::len), Some(1), "{info}");
+}
+
+/// A call that changes nothing doesn't use up undo: `undo` after it takes
+/// back the last real change.
+#[test]
+fn a_call_that_changes_nothing_leaves_undo_alone() {
+    let d = dir("noop_undo");
+    let jp = d.join("u.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100}));
+    call(&mut s, "clear-sheets", None, json!({}));
+    call(&mut s, "undo", None, json!({}));
+    let info = call(&mut s, "info", None, json!({}));
+    assert_eq!(info["data"]["parts"].as_array().map(Vec::len), Some(0), "undo took back the call that changed nothing: {info}");
+    // Across runs too (the copy beside the file).
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100}));
+    call(&mut s, "clear-sheets", None, json!({}));
+    let mut s = Session::new(Ctx::builtin());
+    let _ = s.call("undo", Some(jp.to_str().unwrap()), &json!({})).map_err(|e| panic!("{e}"));
+    let info = call(&mut s, "info", None, json!({}));
+    assert_eq!(info["data"]["parts"].as_array().map(Vec::len), Some(0), "{info}");
+}
+
+/// A turn by a huge angle says the angle it turned by (a whole number of
+/// turns taken off), never "inf°".
+#[test]
+fn a_turn_by_a_huge_angle_says_the_angle_it_turned_by() {
+    let d = dir("huge_turn");
+    let jp = d.join("t.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 100, "qty": 1}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let r = call(&mut s, "turn", None, json!({"sheet": 1, "items": "1", "angle": 1e308}));
+    let m = r["message"].as_str().unwrap();
+    let said: f64 = m.split(" by ").nth(1).and_then(|t| t.split('°').next()).and_then(|n| n.parse().ok()).unwrap_or(f64::NAN);
+    assert!(said.abs() < 360.0 && (said - 1e308 % 360.0).abs() < 0.01, "{m}");
+    assert_eq!(call(&mut s, "turn", None, json!({"sheet": 1, "items": "1", "angle": -90}))["message"].as_str().unwrap().split(';').next(), Some("Turned #1 by -90°"));
 }

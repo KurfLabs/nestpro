@@ -121,7 +121,9 @@ impl Format {
         if first == "ST" || first.starts_with("ST ") || first.starts_with("** ") && head.lines().any(|l| l.trim() == "ST") {
             return Some(Format::Dstv);
         }
-        let lines: Vec<&str> = head.lines().map(str::trim).take(4).collect();
+        // A DXF after a UTF-8 byte-order mark, or with CR-only line ends (IMP-6).
+        let dxf_head: String = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).iter().take(400).map(|&c| c as char).collect();
+        let lines: Vec<&str> = crate::dxf::text_lines(&dxf_head).map(str::trim).take(4).collect();
         if lines.first() == Some(&"0") && lines.get(1) == Some(&"SECTION") {
             return Some(Format::Dxf);
         }
