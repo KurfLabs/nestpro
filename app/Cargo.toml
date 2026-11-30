@@ -13,7 +13,7 @@ eframe = "0.37.0"
 # depending on which fonts the computer has.
 egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-rfd = "0.17.2"
+rfd = "0.18.0"
 miniz_oxide = "0.8.9"
 crc32fast = "1.5.4"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
