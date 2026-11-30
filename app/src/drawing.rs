@@ -5,7 +5,7 @@
 //! green, red dashed axes through the origin and a full-screen cross cursor.
 //! See MECHANICS.md "Opening a part (Drawing module)".
 
-use crate::nest::{self, ElemKind, Part, TextKind, P};
+use crate::nest::{self, Part, TextKind, P};
 use crate::orderpick::ContoursItem;
 use crate::theme::th;
 use crate::ui_parts::*;
@@ -39,29 +39,6 @@ pub const SNAP_PX: f32 = 10.0;
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
-}
-
-/// Point snap modes ("Access to points", the original's point types).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Snap {
-    Picked,
-    End,
-    Mid,
-    Center,
-    Near,
-}
-
-impl Snap {
-    pub const ALL: [Snap; 5] = [Snap::Picked, Snap::End, Snap::Mid, Snap::Center, Snap::Near];
-    pub fn label(self) -> &'static str {
-        match self {
-            Snap::Picked => "Picked point",
-            Snap::End => "End point",
-            Snap::Mid => "Mid-point",
-            Snap::Center => "Center point",
-            Snap::Near => "Near point",
-        }
-    }
 }
 
 /// The Modify → Break elements tool in use on the part (BE1–BE8).
@@ -198,11 +175,8 @@ pub struct DrawView {
     pub machining: bool,
     pub info: bool,
     pub vertices: bool,
-    pub ortho: bool,
-    pub snap: Snap,
-    pub measure_on: bool,
-    /// "Angle between three points" instead of distance and angle.
-    pub angle3: bool,
+    /// The measuring tools (DR7–DR11).
+    pub meas: crate::measureui::Measurer,
     /// The "What's still missing" window.
     pub show_missing: bool,
     /// The last check of the shown part (Verify part / Verify machining):
@@ -214,7 +188,6 @@ pub struct DrawView {
     pub show_unbuilt: bool,
     /// Label every contour with the standard shape it was recognised as.
     pub std_shapes: bool,
-    pub measure: Vec<P>,
     pub zoom_window: bool,
     pub full_screen: bool,
     /// Simulation: seconds into the part's program (None = not simulating).
@@ -260,15 +233,11 @@ impl Default for DrawView {
             machining: true,
             info: true,
             vertices: false,
-            ortho: false,
-            snap: Snap::End,
-            measure_on: false,
-            angle3: false,
+            meas: Default::default(),
             show_missing: false,
             check: None,
             show_unbuilt: false,
             std_shapes: false,
-            measure: vec![],
             zoom_window: false,
             full_screen: false,
             sim: None,
@@ -294,7 +263,7 @@ impl Default for DrawView {
 /// tab and group by group (Ui\Drawing.xml with the original's captions).
 pub const MISSING: &[(&str, &str, &[&str])] = &[
     ("Home", "Draw", &["Delete Geometry", "2D points", "Line segments", "Lines", "Continuous line/arc", "Arc segments", "Full circles", "Squares", "Rectangles", "Modified rectangles", "Polygons", "Obround slots", "Radial slots", "Ovals", "Ellipses", "Pulleys"]),
-    ("Home", "Access to points", &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point", "Quadrant point", "Mixed point"]),
+    ("Home", "Access to points", &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point"]),
     ("Home", "Modify", &["Fillets", "Chamfer", "Offset", "Lengthen elements", "Join elements", "Fitting: By points, Make tangent, Reduce overlappings", "Shorten-lengthen", "Join and fillet"]),
     ("Home", "One-touch Figures", &["One-touch figures 1–12"]),
     ("Home", "Transform", &["Copy", "Move", "Stretch", "Rotate", "Scale", "Place Near", "Mirror", "Break Parts", "Union", "Subtraction", "Intersection", "Change Cutting Direction", "Contour Ordering", "Transform One-Touch Figures"]),
@@ -615,60 +584,9 @@ pub fn verify_machining(plan: &cnc::SheetPlan) -> Vec<String> {
     out
 }
 
-/// Snap a point to the part's elements by the chosen mode.
-pub fn snap_point(elems: &[nest::Element], w: P, tol: f64, mode: Snap) -> P {
-    let d = |a: P, b: P| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
-    let best = |cands: Vec<P>| cands.into_iter().filter(|&c| d(c, w) <= tol).min_by(|a, b| d(*a, w).total_cmp(&d(*b, w))).unwrap_or(w);
-    match mode {
-        Snap::Picked => w,
-        Snap::End => best(elems.iter().flat_map(|e| [e.pts[0], *e.pts.last().unwrap_or(&e.pts[0])]).collect()),
-        Snap::Mid => best(elems.iter().map(|e| e.midpoint()).collect()),
-        Snap::Center => best(
-            elems
-                .iter()
-                .filter(|e| matches!(e.kind, ElemKind::Arc | ElemKind::Circle) && e.pts.len() >= 3)
-                .filter_map(|e| crate::partview::circle_through(e.pts[0], e.pts[e.pts.len() / 3], e.pts[2 * e.pts.len() / 3]).map(|c| c.0))
-                .collect(),
-        ),
-        Snap::Near => {
-            let mut b = (f64::MAX, w);
-            for e in elems {
-                for s in e.pts.windows(2) {
-                    let (a, c) = (s[0], s[1]);
-                    let v = [c[0] - a[0], c[1] - a[1]];
-                    let l2 = (v[0] * v[0] + v[1] * v[1]).max(1e-18);
-                    let t = (((w[0] - a[0]) * v[0] + (w[1] - a[1]) * v[1]) / l2).clamp(0.0, 1.0);
-                    let q = [a[0] + v[0] * t, a[1] + v[1] * t];
-                    if d(q, w) < b.0 {
-                        b = (d(q, w), q);
-                    }
-                }
-            }
-            if b.0 <= tol { b.1 } else { w }
-        }
-    }
-}
-
-/// Angle at `v` between the lines to `a` and to `c` (degrees, 0..180) —
-/// "Angle between three points" (the original's command of that name).
-pub fn angle3(a: P, v: P, c: P) -> f64 {
-    let (u, w) = ([a[0] - v[0], a[1] - v[1]], [c[0] - v[0], c[1] - v[1]]);
-    let (lu, lw) = ((u[0] * u[0] + u[1] * u[1]).sqrt(), (w[0] * w[0] + w[1] * w[1]).sqrt());
-    if lu < 1e-12 || lw < 1e-12 {
-        return 0.0;
-    }
-    ((u[0] * w[0] + u[1] * w[1]) / (lu * lw)).clamp(-1.0, 1.0).acos().to_degrees()
-}
-
 /// Decimals shown by the original's "Distance and Angle" box (its four
 /// read-only fields are created with precision 2, rule DR7).
 pub const MEASURE_DECIMALS: usize = 2;
-
-/// Distance, dX, dY and angle (degrees, 0..360) from a to b.
-pub fn measure(a: P, b: P) -> (f64, f64, f64, f64) {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    ((dx * dx + dy * dy).sqrt(), dx, dy, nest::norm_angle(dy.atan2(dx).to_degrees()))
-}
 
 /// The part as the Drawing module shows it: each contour in its state or
 /// cut quality's colour (CS7; Leave out ones too with `left_out`, while the
@@ -720,15 +638,10 @@ impl App {
         });
         self.grain_group(ui);
         ribbon_group(ui, "Draw", |ui| {
-            let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.snap.label()));
+            let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.meas.snap.label()));
             egui::Popup::menu(&r).show(|ui| {
-                ui.label(RichText::new("Access to points").strong().color(th().text_strong));
-                for m in Snap::ALL {
-                    if ui.selectable_label(self.dv.snap == m, m.label()).clicked() {
-                        self.dv.snap = m;
-                    }
-                }
-                let more: &[&str] = if self.dv.show_unbuilt { &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point", "Quadrant point", "Mixed point"] } else { &[] };
+                self.snap_menu(ui);
+                let more: &[&str] = if self.dv.show_unbuilt { &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point"] } else { &[] };
                 if !more.is_empty() {
                     ui.separator();
                 }
@@ -763,32 +676,7 @@ impl App {
                 _ => {}
             }
         });
-        ribbon_group(ui, "Measure", |ui| {
-            let dist = self.dv.measure_on && !self.dv.angle3;
-            let ang = self.dv.measure_on && self.dv.angle3;
-            let items = [
-                choice("Distance and angle", dist, "Click two points (snaps to the Points mode)"),
-                choice("Angle, 3 points", ang, "Angle between three points: a point, the corner, another point"),
-            ];
-            match minis(ui, &items).map(|k| k + 2) {
-                Some(k @ (2 | 3)) => {
-                    let three = k == 3;
-                    self.dv.measure_on = !(self.dv.measure_on && self.dv.angle3 == three);
-                    self.dv.angle3 = three;
-                    self.dv.measure.clear();
-                    self.dv.zoom_window = false;
-                    self.status = match (self.dv.measure_on, three) {
-                        (false, _) => String::new(),
-                        (true, false) => format!("Distance and angle: click two points ({}). Esc stops.", self.dv.snap.label()),
-                        (true, true) => format!("Angle between three points: click a point, the corner, then another point ({}). Esc stops.", self.dv.snap.label()),
-                    };
-                }
-                _ => {}
-            }
-            if ribbon_button(ui, Icon::Ortho, "Orthogonal", self.dv.ortho, true).on_hover_text("Orthogonal: measured points go straight across or straight up").clicked() {
-                self.dv.ortho = !self.dv.ortho;
-            }
-        });
+        self.measure_group(ui, false);
         if self.dv.show_unbuilt {
             ribbon_group(ui, "Macros", |ui| {
                 let r = dropdown(ui, Icon::Program, "Macros", true);
@@ -854,7 +742,7 @@ impl App {
         self.dv.modify_note = None;
         self.dv.modify_marks.clear();
         if let Some(m) = m {
-            self.dv.measure_on = false;
+            self.dv.meas.stop();
             self.dv.zoom_window = false;
             self.placing_text = false;
             self.cut_panel.row = None;
@@ -1150,6 +1038,8 @@ impl App {
                 self.dv.info = !self.dv.info;
             }
         });
+        // The part can be measured while machining it, too (DR7–DR11).
+        self.measure_group(ui, true);
     }
 
     /// Machining → Compensation → Kerf: the job's control / system
@@ -1316,7 +1206,7 @@ impl App {
             match minis(ui, &items) {
                 Some(0) => {
                     self.dv.zoom_window = !self.dv.zoom_window;
-                    self.dv.measure_on = false;
+                    self.dv.meas.stop();
                 }
                 Some(1) => self.previous_part_view(),
                 Some(2) => {
@@ -1485,47 +1375,6 @@ impl App {
             painter.line_segment([Pos2::new(rect.left(), hp.y), Pos2::new(rect.right(), hp.y)], st);
             painter.line_segment([Pos2::new(hp.x, rect.top()), Pos2::new(hp.x, rect.bottom())], st);
         }
-        // Distance and angle.
-        let pts = &self.dv.measure;
-        if self.dv.angle3 {
-            let col = Color32::from_rgb(56, 220, 230);
-            let mut all: Vec<P> = pts.clone();
-            if all.len() < 3 {
-                if let Some(c) = self.dv.cursor {
-                    all.push(c);
-                }
-            }
-            for w in all.windows(2) {
-                painter.line_segment([to_s(w[0]), to_s(w[1])], Stroke::new(1.6, col));
-            }
-            for &q in &all {
-                painter.circle_stroke(to_s(q), 4.0, Stroke::new(1.5, col));
-            }
-            if all.len() == 3 {
-                let a = angle3(all[0], all[1], all[2]);
-                let txt = format!("Angle {a:.prec$}°", prec = MEASURE_DECIMALS);
-                let g = painter.layout_no_wrap(txt, FontId::proportional(12.5), Color32::WHITE);
-                let r = Rect::from_min_size(to_s(all[1]) + Vec2::new(14.0, -26.0), g.size() + Vec2::new(14.0, 8.0));
-                painter.rect_filled(r, CornerRadius::same(6), th().overlay);
-                painter.galley(r.min + Vec2::new(7.0, 4.0), g, Color32::WHITE);
-            }
-            return;
-        }
-        if let Some(&a) = pts.first() {
-            let b = pts.get(1).copied().or(self.dv.cursor).unwrap_or(a);
-            let col = Color32::from_rgb(56, 220, 230);
-            painter.line_segment([to_s(a), to_s(b)], Stroke::new(1.6, col));
-            painter.circle_stroke(to_s(a), 4.0, Stroke::new(1.5, col));
-            painter.circle_stroke(to_s(b), 4.0, Stroke::new(1.5, col));
-            let (d, dx, dy, ang) = measure(a, b);
-            let p = MEASURE_DECIMALS;
-            let txt = format!("D {d:.p$}   dX {dx:.p$}   dY {dy:.p$}   A {ang:.p$}°");
-            let g = painter.layout_no_wrap(txt, FontId::proportional(12.5), Color32::WHITE);
-            let at = to_s(b) + Vec2::new(14.0, -26.0);
-            let r = Rect::from_min_size(at, g.size() + Vec2::new(14.0, 8.0));
-            painter.rect_filled(r, CornerRadius::same(6), th().overlay);
-            painter.galley(r.min + Vec2::new(7.0, 4.0), g, Color32::WHITE);
-        }
     }
 }
 
@@ -1578,8 +1427,6 @@ mod drawing_tests {
 
     #[test]
     fn three_point_angle_and_missing_list() {
-        assert!((angle3([10.0, 0.0], [0.0, 0.0], [0.0, 5.0]) - 90.0).abs() < 1e-9);
-        assert!((angle3([1.0, 0.0], [0.0, 0.0], [-1.0, 0.0]) - 180.0).abs() < 1e-9);
         // Every tab of the Drawing module is covered, and nothing listed as built is also missing.
         for tab in ["Home", "Technology", "Machining", "View", "Simulation", "Notes", "Utilities"] {
             assert!(MISSING.iter().any(|g| g.0 == tab), "{tab}");
@@ -1589,10 +1436,10 @@ mod drawing_tests {
 
     #[test]
     fn measuring_snaps_and_reads_angles() {
-        let g = part(Shape::Rectangle).geometry();
-        let el = nest::elements_of(&g);
-        assert_eq!(snap_point(&el, [198.0, 2.0], 5.0, Snap::End), [200.0, 0.0]);
-        let (d, _, _, a) = measure([0.0, 0.0], [0.0, 10.0]);
+        let f = crate::engine::measure::features(&crate::engine::contours::list(&part(Shape::Rectangle)));
+        use crate::engine::measure::{distance, snap, Snap};
+        assert_eq!(snap(&f, [198.0, 2.0], 5.0, Snap::End), ([200.0, 0.0], Snap::End));
+        let (d, _, _, a) = distance([0.0, 0.0], [0.0, 10.0]);
         assert!((d - 10.0).abs() < 1e-9 && (a - 90.0).abs() < 1e-9);
     }
 

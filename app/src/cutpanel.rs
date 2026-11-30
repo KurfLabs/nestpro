@@ -770,7 +770,7 @@ impl App {
         let ex = Explain { guide: &guide, unit: self.cfg.nesting.units };
         egui::ScrollArea::vertical().id_salt("cut_panel_rows").show(ui, |ui| {
             if rows_ui(ui, &mut self.cut_panel, &names, ex, locked) {
-                self.dv.measure_on = false;
+                self.dv.meas.stop();
                 self.dv.zoom_window = false;
                 self.placing_text = false;
             }

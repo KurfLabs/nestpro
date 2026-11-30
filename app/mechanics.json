@@ -8223,6 +8223,48 @@
   "group": "break elements",
   "value": "red dashes for what goes, green for new lines, white ring for a break; refusal reason by the pointer",
   "source": "BE15"
+ },
+ {
+  "name": "measured arc: most turn at one point",
+  "group": "measuring",
+  "value": "23°",
+  "source": "DR9"
+ },
+ {
+  "name": "measured arc: pieces the same length within",
+  "group": "measuring",
+  "value": "1 %",
+  "source": "DR9"
+ },
+ {
+  "name": "measured arc: points on the circle within",
+  "group": "measuring",
+  "value": "0.002 mm + 0.001 % of the radius",
+  "source": "DR9"
+ },
+ {
+  "name": "measured line: pieces in line within",
+  "group": "measuring",
+  "value": "0.05°",
+  "source": "DR9"
+ },
+ {
+  "name": "snap reach",
+  "group": "measuring",
+  "value": "10 px on screen",
+  "source": "DR10"
+ },
+ {
+  "name": "default access to points",
+  "group": "measuring",
+  "value": "End point",
+  "source": "DR10"
+ },
+ {
+  "name": "measuring readout decimals",
+  "group": "measuring",
+  "value": "2 in mm, 3 in inches",
+  "source": "DR11"
  }
 ]
 }

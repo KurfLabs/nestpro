@@ -78,6 +78,7 @@ mod omax;
 mod post;
 mod progimport;
 mod qualities;
+mod measureui;
 mod partview;
 mod techui;
 mod testdir;
@@ -2437,6 +2438,8 @@ impl App {
         // (as the agents' remove-part does); the part on the pointer may be gone.
         self.manual_cuts.iter_mut().for_each(Vec::clear);
         self.ghost = None;
+        // Points picked on it go, even when the part shown next looks the same (DR11).
+        self.dv.meas.pts.clear();
         self.sel_part = if self.parts.is_empty() { None } else { Some(idx.min(self.parts.len() - 1)) };
         self.sel_placed = None;
         self.refresh();
@@ -3916,6 +3919,10 @@ fn main() -> eframe::Result {
                 // (IM11). --import-layer=<layer>=<cut|mark|ignore> sets a layer row
                 // and --import-paint="7=mark; 1=leave-out" paints contours, both
                 // through the panel's own functions; --import-row=<state> chooses a row.
+                // --import-measure=<distance|angle|radius>:x,y;… (screenshots).
+                if let Some(m) = std::env::args().find_map(|a| a.strip_prefix("--import-measure=").map(String::from)) {
+                    crate::measureui::pin_for_screenshot(&mut app.importui.meas, &m);
+                }
                 if std::env::args().any(|a| a == "--import-panel") {
                     app.importui.panel.open = true;
                     let (cfg, spec) = (app.cfg.clone(), app.spec.clone());
@@ -4552,6 +4559,17 @@ fn main() -> eframe::Result {
                         app.status = engine::remove_lead(&mut app.parts, idx, &spec, ci, false).unwrap_or_else(|e| e);
                     }
                     app.refresh();
+                }
+            }
+            // --part-measure=<distance|angle|radius>:x,y;x,y (screenshots): a
+            // measurement kept on the part's drawing (DR7–DR11), after the part opens.
+            if let Some(m) = std::env::args().find_map(|a| a.strip_prefix("--part-measure=").map(String::from)) {
+                crate::measureui::pin_for_screenshot(&mut app.dv.meas, &m);
+                // --measure-tab=technology|machining: shown from that tab.
+                match std::env::args().find_map(|a| a.strip_prefix("--measure-tab=").map(String::from)).as_deref() {
+                    Some("technology") => app.tab = Tab::Technology,
+                    Some("machining") => app.tab = Tab::Machining,
+                    _ => {}
                 }
             }
             // --lead-menu=<machine|perpendicular|line|arc|line-arc|corner>

@@ -398,7 +398,7 @@ impl App {
         self.dv.machining = true;
         // Picking replaces the other pointer tools.
         self.cut_panel.row = None;
-        self.dv.measure_on = false;
+        self.dv.meas.stop();
         self.dv.zoom_window = false;
         self.placing_text = false;
         self.status = PICK_HINT.into();
@@ -488,7 +488,7 @@ impl App {
         let Some(on) = self.order_pick.on else { return };
         // Picking belongs to the part it started on, and ends when another
         // pointer tool starts (painting, measuring, zoom window, a text).
-        let other = self.cut_panel.painting() || self.dv.measure_on || self.dv.zoom_window || self.placing_text;
+        let other = self.cut_panel.painting() || self.dv.meas.on || self.dv.zoom_window || self.placing_text;
         if on != idx || self.parts.get(idx).is_none() || other {
             self.order_pick.on = None;
             self.order_pick.sweep = None;

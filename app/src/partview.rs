@@ -184,7 +184,7 @@ impl App {
         self.tab = Tab::Home;
         self.dv.sim = None;
         self.dv.sim_run = false;
-        self.dv.measure.clear();
+        self.dv.meas.pts.clear();
         self.dv.modify = None;
         self.dv.modify_picks.clear();
         self.part_zoom = 1.0;
@@ -517,17 +517,15 @@ impl App {
             self.dv.modify_marks.clear();
             self.dv.modify_part = Some((idx, self.parts.len()));
         }
-        if self.dv.modify.is_some() && (self.dv.measure_on || self.dv.zoom_window || self.placing_text || painting) {
+        if self.dv.modify.is_some() && (self.dv.meas.on || self.dv.zoom_window || self.placing_text || painting) {
             self.dv.modify = None;
             self.dv.modify_picks.clear();
             self.dv.modify_note = None;
             self.dv.modify_marks.clear();
         }
-        // Escape leaves measuring / zoom window.
-        if (self.dv.measure_on || self.dv.zoom_window) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.dv.measure_on = false;
+        // Escape leaves zoom window (measuring stops in its own canvas).
+        if self.dv.zoom_window && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.dv.zoom_window = false;
-            self.dv.measure.clear();
         }
 
         // ---- Placing a text: a preview follows the pointer, a click drops it ----
@@ -567,7 +565,7 @@ impl App {
         let hover = resp.hover_pos().filter(|_| !painting && !modifying).and_then(|hp| capture(&elems, to_w(hp), ap));
         // A lead under the pointer, nearer than the element there (LE9):
         // clicking it picks the lead, whose card changes its shape.
-        let lead_under = resp.hover_pos().filter(|_| !painting && !space && !self.dv.measure_on && !self.placing_text && !modifying).and_then(|hp| {
+        let lead_under = resp.hover_pos().filter(|_| !painting && !space && !self.dv.meas.on && !self.placing_text && !modifying).and_then(|hp| {
             let d = |pts: &[P]| path_dist_px(hp, pts, &to_s);
             let elem_d = hover.and_then(|i| elems.get(i)).map_or(f32::MAX, |e| d(&e.pts));
             plan.contours
@@ -620,29 +618,15 @@ impl App {
             if let (true, false, Some(hp)) = (resp.clicked(), space, resp.hover_pos()) {
                 self.modify_click(to_w(hp), ap);
             }
-        } else if self.dv.measure_on {
-            if let (true, Some(hp)) = (resp.clicked(), resp.hover_pos()) {
-                let tol = (crate::drawing::SNAP_PX / s) as f64;
-                let mut q = crate::drawing::snap_point(&elems, to_w(hp), tol, self.dv.snap);
-                let need = if self.dv.angle3 { 3 } else { 2 };
-                if self.dv.measure.len() >= need {
-                    self.dv.measure.clear();
-                }
-                if let (true, Some(&a)) = (self.dv.ortho, self.dv.measure.last()) {
-                    if (q[0] - a[0]).abs() >= (q[1] - a[1]).abs() { q[1] = a[1] } else { q[0] = a[0] }
-                }
-                self.dv.measure.push(q);
-                let pr = crate::drawing::MEASURE_DECIMALS;
-                if self.dv.angle3 && self.dv.measure.len() == 3 {
-                    let m = &self.dv.measure;
-                    self.status = format!("Angle between three points: {:.pr$}°", crate::drawing::angle3(m[0], m[1], m[2]));
-                } else if !self.dv.angle3 && self.dv.measure.len() == 2 {
-                    let (d, dx, dy, ang) = crate::drawing::measure(self.dv.measure[0], self.dv.measure[1]);
-                    let u = self.cfg.nesting.units;
-                    let k = u.factor();
-                    let pr = if u == crate::units::LenUnit::Inch { pr + 1 } else { pr };
-                    self.status = format!("Distance {:.pr$} {}  ·  dX {:.pr$}  dY {:.pr$}  ·  angle {ang:.pr$}°", d / k, u.suffix(), dx / k, dy / k);
-                }
+        } else if self.dv.meas.on {
+            // Measuring (DR7–DR11): the same tool on every tab of the part screen.
+            let unit = self.cfg.nesting.units;
+            let list = crate::measureui::shown(part, self.cut_panel.open);
+            if let Some(st) = self.dv.meas.showing(idx) {
+                self.status = st;
+            }
+            if let Some(st) = self.dv.meas.canvas(ui, &resp, &list, &to_w, s, unit) {
+                self.status = st;
             }
         } else if let (true, false, Some(ci)) = (resp.clicked(), painting, lead_under) {
             self.sel_lead = Some((idx, ci));
@@ -669,7 +653,7 @@ impl App {
         }
         // Window selection: drag a box to the right for the elements wholly
         // inside it, to the left for every element it touches (E2, SW1, SW2).
-        if resp.drag_started_by(egui::PointerButton::Primary) && !space && !painting {
+        if resp.drag_started_by(egui::PointerButton::Primary) && !space && !painting && !self.dv.meas.on {
             // Where the button went down, so the drag's direction is true.
             self.box_start = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
         }
@@ -740,7 +724,7 @@ impl App {
         }
         for (i, e) in elems.iter().enumerate() {
             let sel = self.sel_elems.contains(&i);
-            if sel || hover == Some(i) {
+            if sel || (hover == Some(i) && !self.dv.meas.on) {
                 let pts: Vec<Pos2> = e.pts.iter().map(|&q| to_s(q)).collect();
                 let st = if sel { Stroke::new(4.0, th().accent_fg) } else { Stroke::new(3.0, Color32::from_white_alpha(170)) };
                 painter.add(EShape::line(pts, st));
@@ -762,7 +746,7 @@ impl App {
             painter.rect_filled(r, CornerRadius::same(6), th().overlay);
             painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
         }
-        if let Some(e) = hover.and_then(|i| elems.get(i)) {
+        if let Some(e) = hover.filter(|_| !self.dv.meas.on).and_then(|i| elems.get(i)) {
             if let Some(hp) = resp.hover_pos() {
                 let txt = format!("{} {}", e.kind.label(), self.cfg.nesting.units.len(e.length, 1));
                 let g = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::WHITE);
@@ -858,7 +842,7 @@ impl App {
                     // The lead-in leans forward, away from the gap (AM6).
                     // Contour painting and cut-order picking keep the
                     // canvas's drag, so a sweep never moves a joint's lead.
-                    if painting {
+                    if painting || self.dv.meas.on {
                         continue;
                     }
                     let h = to_s(back[0]);
@@ -893,8 +877,8 @@ impl App {
             }
             // Drag a lead's free end — the lead-in's pierce, the lead-out's end —
             // to swing or stretch that one lead (LE2); double-click puts it back
-            // (LE6). Space (panning) and contour painting keep the canvas's drag.
-            if c.punch.is_none() && !c.closing && !space && !painting {
+            // (LE6). Space (panning), contour painting and measuring keep the canvas's drag.
+            if c.punch.is_none() && !c.closing && !space && !painting && !self.dv.meas.on {
                 use crate::engine::LeadEnd;
                 let ends = crate::engine::lead_ends(c);
                 let u = self.unit();
@@ -1177,6 +1161,8 @@ impl App {
             self.lead_same_overlay(ui, rect, idx, painting);
             self.lead_card(ui, rect, idx, painting, &plan, &to_s);
         }
+        // Over the part and its machining.
+        self.dv.meas.paint(&painter, &to_s, self.cfg.nesting.units);
         // A joint lead was dragged: all joints of the part take the new lead.
         if let Some((len, ang)) = joint_edit {
             // The lead's distance off the contour is what the joint record keeps (D, AM6).

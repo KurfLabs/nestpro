@@ -383,8 +383,9 @@ pub struct PreviewPart {
     /// The part's name: the file's, or numbered for a file of several parts.
     pub name: String,
     /// Everything the file draws for this part, each piece with the role its
-    /// layer starts with (every layer cut, a format's marking layers marked).
-    pub pieces: Vec<(dxf::LayerRole, Vec<P>)>,
+    /// layer starts with (every layer cut, a format's marking layers marked),
+    /// and whether it closes on itself.
+    pub pieces: Vec<(dxf::LayerRole, Vec<P>, bool)>,
     /// Lower-left and upper-right corners of everything drawn.
     pub min: P,
     pub max: P,
@@ -438,7 +439,7 @@ pub fn drawing_preview(cfg: &AppSettings, spec: &SheetSpec, path: &Path) -> Resu
                         min = [min[0].min(q[0]), min[1].min(q[1])];
                         max = [max[0].max(q[0]), max[1].max(q[1])];
                     }
-                    (roles.get(&p.layer).copied().unwrap_or(dxf::LayerRole::Cut), p.pts.clone())
+                    (roles.get(&p.layer).copied().unwrap_or(dxf::LayerRole::Cut), p.pts.clone(), p.closed)
                 })
                 .collect();
             if min[0] > max[0] {

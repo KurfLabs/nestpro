@@ -22,6 +22,7 @@ pub mod overflow;
 pub mod material;
 pub mod materialedit;
 pub mod materialops;
+pub mod measure;
 pub mod ops;
 pub mod pattern;
 pub mod qualityguide;

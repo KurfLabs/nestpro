@@ -377,6 +377,10 @@ impl App {
                 self.status = "Texts removed.".into();
             }
         });
+        // An opened part can be measured from this tab too (DR7–DR11).
+        if in_part {
+            self.measure_group(ui, true);
+        }
     }
 
     /// 3 × 3 keypad for the lead position (7 8 9 / 4 5 6 / 1 2 3).

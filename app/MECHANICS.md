@@ -971,6 +971,9 @@ Open Drafting, Compare Geometries, Bitmap, Mosaic, lift positions, arcs in pocke
 | DR6 | The view keeps the cursor position in X/Y and shows it in the status bar. |
 | DR7 | **Distance and Angle** shows its results in a box of four read-only number fields, each with precision **2** (two decimals); the box's layout is saved as "DISTANG". |
 | DR8 | **Angle between three points** is its own Review command ("Calculate the angle between three points"). |
+| DR9 | **Measuring reads the drawing's lines, arcs and circles back** from the contour's points (the drawing reader turns each arc into short straight pieces, DX2). A run of three or more points is one arc when its pieces are the same length (within 1 %), each turns the same way by more than 0.05° and no more than **23°** (a full circle is read with at least 16 pieces, so 22.5° each), and every point is on one circle (within 0.002 mm + 0.001 % of the radius). Pieces in line (turning 0.05° or less) are one line. A closed contour wholly on one circle is a circle. Anything else stays straight lines: an octagon is eight lines, and a drawn regular polygon of 16 or more equal sides reads as a circle. | rebuild (estimated) |
+| DR10 | **Where a measuring click lands** (Access to points): the nearest point of the chosen kind within **10 px** on screen, else the point clicked. *End*: a line's or arc's ends. *Mid*: halfway along a line, or the arc's middle on the arc. *Center*: an arc's or circle's centre, also taken when the click is on the arc or circle itself. *Quadrant*: where an arc or circle passes 0°, 90°, 180° or 270° round its centre. *Near*: the nearest point on any line, arc or circle. *Mixed*: the nearest end, middle, centre or quadrant, an end first when two are as near. The point is marked under the pointer before the click (a square for an end, a triangle for a middle, a circle for a centre, a diamond for a quadrant, an hourglass for a near point), with its name, and the measuring line follows it. **Orthogonal** squares only a point that didn't snap. Default End point. The point is taken when the button goes down, so a click that wanders a little still counts. | rebuild; the original's snap kinds observed (names), how each is found and Mixed estimated |
+| DR11 | **Radius** (Measure group): pointing at an arc shows its radius, diameter, sweep and length, at a circle its diameter and radius, at a line its length and angle, with the centre and a radius line drawn; a click keeps it on screen and puts the centre's X / Y in the status line. Distance and angle, Angle between three points and Radius show lengths in the window's unit (UN1), two decimals in mm (DR7), three in inches, and are drawn over the part. **Wherever a drawing is shown**: the part screen's Measure group is on its Home, Technology and Machining tabs (with Access to points beside it on the last two; Home has it in Draw), and the Import drawings preview has the same tools in a row above the drawing, so a drawing can be checked against its print before it is imported. Each screen keeps its own tool, snap and points; points picked on one part go when another is shown. | rebuild (our own tool) |
 
 How the rebuild uses them:
 
@@ -990,7 +993,7 @@ How the rebuild uses them:
   original's C008, until the part is machined, CS8), marking texts green (C053), notes grey, the **red
   dashed axes** through the origin (DR1, C002 style 2) and a **full-view cross cursor** (C011).
   The status bar shows **X / Y** of the cursor (DR6).
-- Home: **Access to points** (picked / end / mid / centre / near) for the measuring tool,
+- Home: **Access to points** (picked / end / mid / centre / quadrant / near / mixed, DR10) for the measuring tools,
   **Distance and Angle** (two clicks: distance, dX, dY, angle; **Orthogonal** squares it),
   **Verify Part** (outline closed and not crossing itself, holes inside and apart, texts on the
   part), **Time and cost** (the summary card), **View Geometry** (element points and direction).
@@ -1016,6 +1019,11 @@ How the rebuild uses them:
   Text and Dimensions on/off.
 - **Angle between three points** (DR8): click a point, the corner, then another point — the
   angle at the corner (0–180°). Distance and Angle and this angle show **2 decimals** (DR7).
+- **Radius** (DR11): an arc's or circle's radius, diameter and centre, or a line's length and
+  angle, so a drawing can be checked against its print. Arcs are read back from the points
+  (DR9); clicks snap to the drawing's real ends, middles, centres and quadrants with a marker
+  under the pointer (DR10). The tools are on the Home, Technology and Machining tabs and in the
+  Import drawings preview. Agents measure the same way with `part-measure`.
 - **What's still missing**: Home and Utilities have a *Still missing* button (also Options →
   "What's still missing in the Drawing module…") listing, tab by tab and group by group, every
   command of the original's Drawing module this rebuild doesn't have yet (152), with what each
