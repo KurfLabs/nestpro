@@ -728,7 +728,7 @@ mod tests {
         // Beside the parts, against the sheet edge.
         let v = semi_auto_lines(&parts, &sheet, 3000.0, 1500.0, SemiMode::ExteriorOrthogonal, &s, 0.15, [2800.0, 200.0], 0.1).unwrap();
         assert!(!v.is_empty());
-        assert!(v.iter().all(|l| crate::cutoff::path_hits_part(&parts, &sheet, &l.pts).is_none()));
+        assert!(v.iter().all(|l| crate::cutoff::path_hits_part(&parts, &sheet, &l.pts, 0.15).is_none()));
         assert!(v.iter().flat_map(|l| l.pts.windows(2)).all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6), "only square cuts: {v:?}");
         // On a part: refused.
         assert!(semi_auto_lines(&parts, &sheet, 3000.0, 1500.0, SemiMode::OptimizedIrregular, &s, 0.15, [300.0, 300.0], 0.1).is_err());
@@ -766,7 +766,7 @@ mod sample_tests {
         let s = super::LineSettings { shape: super::LineShape::Optimized, ..Default::default() };
         let lines = super::auto_lines(&a.parts, sheet, &a.spec, &s, 0.15);
         assert_eq!(lines.len(), 1, "one line, no corner bits");
-        assert!(lines.iter().all(|l| crate::cutoff::path_hits_part(&a.parts, sheet, &l.pts).is_none()));
+        assert!(lines.iter().all(|l| crate::cutoff::path_hits_part(&a.parts, sheet, &l.pts, 0.15).is_none()));
         let area = |l: &[crate::cutoff::CutLine]| crate::remnant::sheet_remnants(&a.parts, sheet, &f, l, 0.3, 0.0, false).iter().map(|o| o.area_mm2()).sum::<f64>();
         let strip = super::auto_lines(&a.parts, sheet, &a.spec, &super::LineSettings { shape: super::LineShape::VerticalStrip, ..s.clone() }, 0.15);
         assert!(area(&lines) > area(&strip), "{} vs {}", area(&lines), area(&strip));

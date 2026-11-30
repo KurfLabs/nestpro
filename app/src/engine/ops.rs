@@ -323,7 +323,7 @@ pub static OPS: &[Op] = &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "auto or delete", choices: &["auto", "delete"] }, PARTS,
         a("every", Ty::Num, "auto: one joint per this many mm of each contour (default: the machine's maximum distance for the part's quality)"),
     ] },
-    Op { name: "machine-tech", group: "Technology", kind: Kind::Read, help: "Which material × thickness section of the machine's technology file applies to the job (or to another material/thickness/gas), picked by the job's material, thickness and gas, and the values it gives: lead and joint tables, joint gap, pierce and loop radius, kerf, part gap and margins (compare with the sheet's; take them with set-sheet machine_spacing=true), the cutting speeds, pierce times and time settings that time the job (from the machine's technology table and time file), and the machine's 12 cut qualities by name and colour (offered = listed in the window's pickers).", args: &[
+    Op { name: "machine-tech", group: "Technology", kind: Kind::Read, help: "Which material × thickness section of the machine's technology file applies to the job (or to another material/thickness/gas), picked by the job's material, thickness and gas, and the values it gives: lead and joint tables, joint gap, pierce radius, kerf, part gap and margins (compare with the sheet's; take them with set-sheet machine_spacing=true), the cutting speeds, pierce times and time settings that time the job (from the machine's technology table and time file), and the machine's 12 cut qualities by name and colour (offered = listed in the window's pickers).", args: &[
         a("material", Ty::Str, "Look at this material instead of the job's (name or number)"), a("thickness", Ty::Num, "Look at this thickness instead of the job's, mm"),
         a("gas", Ty::Str, "Look at this gas instead of the job's (name or number: 1 Nitrogen, 2 Air, 3 Oxygen, 4 Argon, 5 Water)"),
     ] },
@@ -468,6 +468,12 @@ pub fn find(name: &str) -> Option<&'static Op> {
 
 pub struct Args<'a>(pub &'a Value);
 
+/// A number typed as text. Never inf or NaN ("inf", "1e999"): a job or stock
+/// file holding one can't be opened again.
+pub fn finite(t: &str) -> Option<f64> {
+    t.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 impl Args<'_> {
     fn get(&self, k: &str) -> Option<&Value> {
         self.0.get(k).filter(|v| !v.is_null())
@@ -475,16 +481,26 @@ impl Args<'_> {
     pub fn num(&self, k: &str) -> Result<Option<f64>, String> {
         match self.get(k) {
             None => Ok(None),
-            Some(Value::Number(n)) => Ok(n.as_f64()),
-            Some(Value::String(s)) => s.trim().parse().map(Some).map_err(|_| format!("{k}: '{s}' is not a number")),
+            Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).map(Some).ok_or_else(|| format!("{k}: {n} is not a number")),
+            Some(Value::String(s)) => finite(s).map(Some).ok_or_else(|| format!("{k}: '{s}' is not a number")),
             Some(v) => Err(format!("{k}: {v} is not a number")),
         }
     }
     pub fn int(&self, k: &str) -> Result<Option<i64>, String> {
         match self.num(k)? {
             None => Ok(None),
-            Some(f) if f.fract() == 0.0 => Ok(Some(f as i64)),
+            // Never past what an i64 holds exactly, so nothing snaps or wraps.
+            Some(f) if f.fract() == 0.0 && f.abs() <= 9.0e15 => Ok(Some(f as i64)),
+            Some(f) if f.fract() == 0.0 => Err(format!("{k}: {f} is too large")),
             Some(f) => Err(format!("{k}: {f} is not a whole number")),
+        }
+    }
+    /// A quantity: 0 or more, refused (never wrapped or snapped) outside that.
+    pub fn qty(&self, k: &str) -> Result<Option<u32>, String> {
+        match self.int(k)? {
+            Some(n) if n < 0 => Err(format!("{k}: {n} — give how many, 0 or more")),
+            Some(n) => u32::try_from(n).map(Some).map_err(|_| format!("{k}: {n} is more than the most a part can have ({})", u32::MAX)),
+            None => Ok(None),
         }
     }
     pub fn bool(&self, k: &str) -> Result<Option<bool>, String> {
@@ -532,7 +548,7 @@ impl Args<'_> {
         s.split(';')
             .filter(|t| !t.trim().is_empty())
             .map(|t| {
-                let n: Vec<f64> = t.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("{k}: '{t}' is not \"x,y\""))?;
+                let n: Vec<f64> = t.split(',').map(finite).collect::<Option<_>>().ok_or_else(|| format!("{k}: '{t}' is not \"x,y\" (two numbers)"))?;
                 if n.len() == 2 { Ok([n[0], n[1]]) } else { Err(format!("{k}: '{t}' is not \"x,y\"")) }
             })
             .collect::<Result<Vec<P>, String>>()
@@ -699,7 +715,9 @@ pub fn parts_sel(parts: &[Part], v: Option<&Value>, default_all: bool) -> Result
     let one = |t: &Value| -> Result<Vec<usize>, String> {
         match t {
             Value::Number(n) => {
-                let k = n.as_u64().unwrap_or(0) as usize;
+                let Some(k) = n.as_u64().map(|k| k as usize) else {
+                    return Err(format!("there is no part {n}: parts are numbered 1 to {}", parts.len()));
+                };
                 if k >= 1 && k <= parts.len() { Ok(vec![k - 1]) } else { Err(format!("there is no part {k} (the job has {})", parts.len())) }
             }
             Value::String(s) => {
@@ -1184,7 +1202,7 @@ fn machine_tech_report(spec: &SheetSpec, job: &SheetSpec, base: &crate::blm::Blm
             "by_class": crate::leads::CLASS_NAMES.iter().zip(q1.recs.iter()).map(|(n, r)| json!({"class": n, "type": r.kind, "in": r.d_in, "out": r.d_out})).collect::<Vec<_>>(),
         },
         "joints": { "gap": t.joint_gap, "lead": t.joint_lead, "lead_out": t.joint_lead_out, "angle": t.joint_angle, "every": t.joint_every, "fewest": t.joint_min, "most": t.joint_max },
-        "loop_radius": t.loop_radius, "pierce_radius": opt(t.pierce_radius),
+        "pierce_radius": opt(t.pierce_radius),
         "cutter_radius": opt(t.cutter_radius), "kerf": opt(t.cutter_radius.map(|r| 2.0 * r)), "cut_speed": opt(t.cut_speed),
         "speeds": speeds_json(spec, &t),
         "qualities": qualities_json(&t.qualities),
@@ -1903,7 +1921,7 @@ fn parse_sizes(t: &str) -> Result<Vec<[f64; 2]>, String> {
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .map(|x| {
-            let v: Vec<f64> = x.split(['x', 'X', '×', '*']).map(|n| n.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("size '{x}': give length x width in mm, e.g. 1524x1219"))?;
+            let v: Vec<f64> = x.split(['x', 'X', '×', '*']).map(finite).collect::<Option<_>>().ok_or_else(|| format!("size '{x}': give length x width in mm, e.g. 1524x1219"))?;
             match v[..] {
                 [a, b] if a > 0.0 && b > 0.0 => Ok([a, b]),
                 _ => Err(format!("size '{x}': give length x width in mm, both above 0, e.g. 1524x1219")),
@@ -1945,7 +1963,7 @@ fn drops_op(parts: &[Part], sheet: &[Placed], sp: &SheetSpec, ctx: &Ctx, a: &Arg
         None => Ok(Outcome::read(format!("{} way(s) to cut the leftover on sheet {} into standard drops; layout=N cuts it that way (1 is what auto does).", v.len(), s + 1), json!(data))),
         Some(n) => {
             let l = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|i| v.get(i)).ok_or_else(|| format!("layout {n}: give 1 to {}", v.len()))?;
-            set_remnant_lines(parts, sheet, job.cuts_mut(s), l.lines.clone())?;
+            set_remnant_lines(parts, sheet, sp, job.cuts_mut(s), l.lines.clone())?;
             let mut o = Outcome::msg(format!("Standard drops on sheet {}: {} — {:.0}% of the leftover, cut last.", s + 1, l.summary(mm), l.used() * 100.0));
             o.data = data[n as usize - 1].clone();
             Ok(o)
@@ -1954,11 +1972,13 @@ fn drops_op(parts: &[Part], sheet: &[Placed], sp: &SheetSpec, ctx: &Ctx, a: &Arg
 }
 
 /// Put these remnant lines on a sheet in place of its old ones (refused when
-/// one cuts through a part).
-fn set_remnant_lines(parts: &[Part], sheet: &[Placed], list: &mut Vec<CutLine>, lines: Vec<CutLine>) -> Result<(), String> {
+/// one leaves the sheet or cuts into a part, VP4).
+fn set_remnant_lines(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, list: &mut Vec<CutLine>, lines: Vec<CutLine>) -> Result<(), String> {
     for l in &lines {
-        if let Some(i) = cutoff::path_hits_part(parts, sheet, &l.pts) {
-            return Err(format!("That remnant line would cut through part #{} — try another shape or a larger offset.", i + 1));
+        match cutoff::line_clash(parts, sheet, spec, &l.pts) {
+            Some(cutoff::LineClash::Part(i)) => return Err(format!("That remnant line would cut into part #{} — try another shape or a larger offset.", i + 1)),
+            Some(cutoff::LineClash::OffSheet(_)) => return Err("That remnant line runs off the sheet — try another shape.".into()),
+            None => {}
         }
     }
     list.retain(|l| l.kind != CutKind::Remnant);
@@ -1970,7 +1990,7 @@ fn set_remnant_lines(parts: &[Part], sheet: &[Placed], list: &mut Vec<CutLine>, 
 /// has one, there's no remnant, or the line would cut a part).
 pub fn auto_remnant_lines(parts: &[Part], sheet: &[Placed], f: &SheetFormat, spec: &SheetSpec, st: &crate::stock::StockSettings) -> Option<Vec<CutLine>> {
     let (lines, _) = super::drops::auto_cut(parts, sheet, f, spec, st, crate::units::LenUnit::Mm).ok()?;
-    lines.iter().all(|l| cutoff::path_hits_part(parts, sheet, &l.pts).is_none()).then_some(lines)
+    lines.iter().all(|l| cutoff::line_clash(parts, sheet, spec, &l.pts).is_none()).then_some(lines)
 }
 
 fn stock_json(s: &crate::stock::Item, clock: &crate::shared::Clock) -> Value {
@@ -2196,8 +2216,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(v) = h {
                 p.h = v.max(1.0);
             }
-            if let Some(v) = a.int("qty")? {
-                p.qty = v.max(0) as u32;
+            if let Some(v) = a.qty("qty")? {
+                p.qty = v;
             }
             if let Some(v) = a.str("name") {
                 p.name = v;
@@ -2257,8 +2277,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 };
                 let (mut p, n) = imports::chosen_part(&cfg, &job.spec, inc, &roles, &choices, next_color(&job.parts))?;
                 notes.extend(n);
-                if let Some(q) = a.int("qty")? {
-                    p.qty = q.max(0) as u32;
+                if let Some(q) = a.qty("qty")? {
+                    p.qty = q;
                 }
                 if let (Some(n), 1) = (a.str("name"), drawings.len()) {
                     p.name = n;
@@ -2280,8 +2300,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(v) = a.str("name") {
                 d.name = v;
             }
-            if let Some(v) = a.int("qty")? {
-                d.qty = v.max(0) as u32;
+            if let Some(v) = a.qty("qty")? {
+                d.qty = v;
             }
             if let Some(v) = a.bool("rotate")? {
                 d.rotate = v;
@@ -2335,6 +2355,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             }
             let geometry_changed = resized || d.rotate != job.parts[i].rotate || d.rots != job.parts[i].rots;
             job.parts[i] = d;
+            if resized {
+                // NST-2: its nested copies take the new size where they stand.
+                refit_placed(&job.parts, &mut job.sheets, i);
+            }
             if geometry_changed || a.int("qty")?.is_some() || a.str("group").is_some() {
                 job.stale = true;
             }
@@ -2395,11 +2419,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "remove-part" => {
             let i = one_part(job, &a)?;
             let n = job.parts[i].name.clone();
+            let had = job.sheets_with_parts();
             remove_part(&mut job.parts, &mut job.sheets, i);
             job.manual_cuts.iter_mut().for_each(Vec::clear);
-            job.tidy();
+            let gone = job.drop_emptied(&had);
             job.stale = true;
-            Ok(Outcome::msg(format!("Removed '{n}' and its placed copies.")))
+            Ok(Outcome::msg(format!("Removed '{n}' and its placed copies.{gone}")))
         }
         "part-info" => {
             let i = one_part(job, &a)?;
@@ -2592,8 +2617,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     }
                     let mut p = pf.part;
                     p.color = next_color(&job.parts);
-                    if let Some(q) = a.int("qty")? {
-                        p.qty = q.max(0) as u32;
+                    if let Some(q) = a.qty("qty")? {
+                        p.qty = q;
                     }
                     let mut note = String::new();
                     if pf.material != job.spec.material || (pf.thickness - job.spec.thickness).abs() > 1e-6 {
@@ -2616,10 +2641,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     };
                     let folder = a.str("folder").unwrap_or_else(|| job.week.clone());
                     // Two parts of one reference would save over each other.
-                    for (k, &i) in t.iter().enumerate() {
-                        if let Some(&j) = t[..k].iter().find(|&&j| job.parts[j].name == job.parts[i].name) {
-                            return Err(format!("Parts {} and {} are both '{}'. Nothing was saved. Give one a new reference (edit-part name=…) or take it out (remove-part), then save-part again.", j + 1, i + 1, job.parts[i].name));
-                        }
+                    if let Some(two) = super::same_reference(t.iter().map(|&i| (i + 1, job.parts[i].name.as_str()))) {
+                        return Err(format!("{two} Give one a new reference (edit-part name=…) or take it out (remove-part), then save-part again."));
                     }
                     // Over each library part as this job read it, or a new
                     // one (LB7); every part is checked before any is saved.
@@ -2649,7 +2672,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     // UP7: every part, and the list, checked under one hold of
                     // the write lock before the first is saved: none is saved
                     // when one is a newer version's.
-                    let _lock = lib.lock()?;
+                    let mut lock = lib.lock()?;
                     for &to in &to {
                         lib.may_store(crate::library::Kind::Product, to.id())?;
                     }
@@ -2659,15 +2682,26 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         }
                     }
                     let mut ids = vec![];
-                    for (&i, &to) in t.iter().zip(&to) {
-                        match lib.save_product_in(&job.parts[i], &folder, (job.spec.material, &job.material_name), job.spec.thickness, to, &into) {
+                    // LIB-3: a part that fails after others were saved stops
+                    // the rest; the job keeps the records of those saved.
+                    let mut failed = None;
+                    for (k, (&i, &to)) in t.iter().zip(&to).enumerate() {
+                        // A long run on a slow share keeps its lock (LB2).
+                        let saved = lock.renew_if_due().map_err(Refused::Failed).and_then(|_| lib.save_product_in(&job.parts[i], &folder, (job.spec.material, &job.material_name), job.spec.thickness, to, &into));
+                        let why = match saved {
                             Ok(rec) => {
                                 job.library_parts.insert(job.parts[i].name.clone(), rec);
                                 ids.push(rec.id);
+                                continue;
                             }
-                            Err(Refused::Changed(c)) => return Err(refused(c, matches!(to, SaveTo::Read(_)), i)),
-                            Err(r) => return Err(r.words(&ctx.clock)),
+                            Err(Refused::Changed(c)) => refused(c, matches!(to, SaveTo::Read(_)), i),
+                            Err(r) => r.words(&ctx.clock),
+                        };
+                        if k == 0 {
+                            return Err(why);
                         }
+                        failed = Some((k, why));
+                        break;
                     }
                     // Where each is now in the part folders. The parts are
                     // saved by now: a part tree that can't be read only
@@ -2681,7 +2715,16 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         }
                         Err(e) => (Value::Null, format!(" (its part folder can't be shown: {e})")),
                     };
-                    Ok(Outcome { message: format!("Saved {} into the library{at}.", who(job, &t)), data: json!({ "ids": ids, "folders": places }), changed: true, files: vec![] })
+                    let Some((k, why)) = failed else {
+                        return Ok(Outcome { message: format!("Saved {} into the library{at}.", who(job, &t)), data: json!({ "ids": ids, "folders": places }), changed: true, files: vec![] });
+                    };
+                    let (done, left) = t.split_at(k);
+                    let names = |s: &[usize]| s.iter().map(|&i| format!("'{}'", job.parts[i].name)).collect::<Vec<_>>().join(", ");
+                    let nums = left.iter().map(|&i| (i + 1).to_string()).collect::<Vec<_>>().join(",");
+                    let why = why.trim_end_matches('.').replace(". Nothing was saved", "").replace(" Nothing was saved — save again", "").replace("Nothing was saved. ", "");
+                    let message = format!("Saved {} into the library{at}. Not saved: {} ({why}). Save those again with library mode=save-part parts={nums}.", names(done), names(left));
+                    let not_saved: Vec<String> = left.iter().map(|&i| job.parts[i].name.clone()).collect();
+                    Ok(Outcome { message, data: json!({ "ids": ids, "folders": places, "not_saved": not_saved }), changed: true, files: vec![] })
                 }
                 "save-job" => {
                     // Over the job's own record as this file read it (LB10),
@@ -3292,6 +3335,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 if !deg.is_finite() {
                     return Err("angle: give a number of degrees.".into());
                 }
+                // Whole turns taken off, so the turn and the message agree.
+                let deg = deg % 360.0;
                 (arrange::turn_by(&job.parts, &job.sheets[s], &sel, deg, &job.spec, &f, true)?, format!("Turned {} by {}", names(&sel), nest::angle_text(deg)))
             } else {
                 let vertical = match a.str("axis").as_deref().map(str::trim) {
@@ -3397,10 +3442,11 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "unplace" => {
             let s = sheet_idx(job, &a)?;
             let i = item_idx(job, s, &a)?;
+            let had = job.sheets_with_parts();
             let p = job.sheets[s].remove(i);
             job.sheet_changed(s);
-            job.tidy();
-            Ok(Outcome::msg(format!("Took #{} '{}' off sheet {}.", i + 1, job.parts[p.part].name, s + 1)))
+            let gone = job.drop_emptied(&had);
+            Ok(Outcome::msg(format!("Took #{} '{}' off sheet {}.{gone}", i + 1, job.parts[p.part].name, s + 1)))
         }
         "leads" => match a.need_str("mode")?.as_str() {
             "auto" => {
@@ -3604,7 +3650,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     }
                     let (span, q) = t.split_once(':').ok_or_else(|| format!("ranges: '{t}' is not from-to:quality"))?;
                     let (lo, hi) = span.split_once('-').ok_or_else(|| format!("ranges: '{span}' is not from-to"))?;
-                    let num = |s: &str| s.trim().parse::<f64>().map_err(|_| format!("ranges: '{s}' is not a number"));
+                    let num = |s: &str| finite(s).ok_or_else(|| format!("ranges: '{s}' is not a number"));
                     ranges[k] = nest::CutRange { on: true, min_r: num(lo)?, max_r: num(hi)?, quality: range_quality_from(q)? };
                 }
                 let t = parts_sel(&job.parts, a.get("parts"), true)?;
@@ -3739,7 +3785,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 "auto" => {
                     // SD2, SD6, SD7: standard drops when they're on.
                     let (lines, what) = super::drops::auto_cut(&parts, &sheet, &job.format(s), &sp, &ctx.cfg.stock, crate::units::LenUnit::Mm)?;
-                    set_remnant_lines(&parts, &sheet, job.cuts_mut(s), lines)?;
+                    set_remnant_lines(&parts, &sheet, &sp, job.cuts_mut(s), lines)?;
                     if what.starts_with("Standard drops") {
                         return Ok(Outcome::msg(format!("{what} on sheet {}, cut last (mode=drops lists other ways to cut it).", s + 1)));
                     }
@@ -3755,7 +3801,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         },
                         m => return Err(format!("remnant mode '{m}'?")),
                     };
-                    add_cut_line(&parts, &sheet, job.cuts_mut(s), line)?;
+                    add_cut_line(&parts, &sheet, &sp, job.cuts_mut(s), line)?;
                 }
             }
             let m = match remnant_info(&job.parts, &job.sheets[s], &job.format(s), job.cuts(s), crate::kerf::kerf_mm(&job.spec_at(s))) {
@@ -3778,10 +3824,11 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if pts.len() < 2 {
                 return Err("a cut path needs at least 2 points".into());
             }
-            let line = classify_path(pts, &job.spec_at(s));
+            let sp = job.spec_at(s);
+            let line = classify_path(pts, &sp);
             let kind = line.kind;
             let (parts, sheet) = (job.parts.clone(), job.sheets[s].clone());
-            add_cut_line(&parts, &sheet, job.cuts_mut(s), line)?;
+            add_cut_line(&parts, &sheet, &sp, job.cuts_mut(s), line)?;
             Ok(Outcome::msg(if kind == CutKind::Remnant { "Remnant line added (edge to edge) — cut last." } else { "Cut line added — it is cut after the parts." }))
         }
         "verify" => {
@@ -3802,7 +3849,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let res: Vec<Value> = ks
                 .iter()
                 .map(|&k| {
-                    let issues = verify_sheet(&job.parts, &job.sheets[k], &job.spec_at(k), &plans[k], safe);
+                    let issues = verify_sheet(&job.parts, &job.sheets[k], &job.spec_at(k), &plans[k], job.cuts(k), safe);
                     if !issues.is_empty() {
                         bad += 1;
                     }
@@ -3820,8 +3867,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 return Err(why);
             }
             let plans = job.plans();
-            // JOB-41, MAC-46: the same stop as export.
-            let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plans[s]);
+            // JOB-41, MAC-46, VP4: the same stop as export.
+            let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s));
             if !stops.is_empty() {
                 return Err(stop_refusal(s + 1, &stops));
             }
@@ -3845,7 +3892,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         return Err(why);
                     }
                 }
-                program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset)
+                program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s))
             };
             // QR6: say so when parts on the sheet overlap.
             let warn = sheet_overlap_note(&job.parts, s, &job.sheets[s], &job.spec_at(s)).map_or(String::new(), |w| format!(" Warning: {w} and would be cut through each other."));
@@ -3886,7 +3933,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             }
             let (ex, blm, note) = export_one(ctx, job, named.as_deref(), &base)?;
             // GS16: the material, thickness and gas they're for.
-            let mut msg = format!("{}{note}", export_note(&ex, job.sheets.len(), &job.spec, &blm, crate::units::LenUnit::Mm));
+            let mut msg = format!("{}{note}", export_note(&ex, job.sheets.len(), &job.formats, &job.spec, &blm, crate::units::LenUnit::Mm));
             // EXP6: this job's programs left in other machines' folders go.
             if a.str("dir").is_none() {
                 msg += &remove_earlier_from(ctx, job, &[ex.dir.clone()]);
@@ -4000,7 +4047,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
         });
         match res {
             Ok((ex, blm)) => {
-                said.push(format!("{name}: {}", export_note(&ex, job.sheets.len(), &job.spec, &blm, crate::units::LenUnit::Mm)));
+                said.push(format!("{name}: {}", export_note(&ex, job.sheets.len(), &job.formats, &job.spec, &blm, crate::units::LenUnit::Mm)));
                 rows.push(json!({"machine": k + 1, "name": name, "written": true, "folder": ex.dir, "files": ex.files, "warning": ex.warning}));
                 files.extend(ex.files);
                 written.push(ex.dir);

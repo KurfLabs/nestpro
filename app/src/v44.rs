@@ -196,7 +196,8 @@ impl App {
         let mut res = vec![];
         for k in idx {
             let (Some(sheet), Some(plan)) = (self.result.sheets.get(k), self.plans.get(k)) else { continue };
-            let issues = crate::engine::verify_sheet(&self.parts, sheet, &self.sheet_spec(k), plan, self.nverify.check_safe.then_some(need));
+            let cuts = self.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
+            let issues = crate::engine::verify_sheet(&self.parts, sheet, &self.sheet_spec(k), plan, cuts, self.nverify.check_safe.then_some(need));
             res.push((k, issues));
         }
         let bad = res.iter().filter(|r| !r.1.is_empty()).count();

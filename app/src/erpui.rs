@@ -112,12 +112,14 @@ impl Default for ErpUi {
 
 /// A layer's role in an ERP drawing, from its name: marking layers are
 /// marked, drafting layers (dimensions, notes, title block) left out,
-/// everything else cut. (Estimate: common CAD layer names.)
+/// everything else cut. A bend layer is cut-role, so its open lines are
+/// Bend lines, never machined (CS2), as from Import drawings (IMP-4).
+/// (Estimate: common CAD layer names.)
 pub fn guess_role(layer: &str) -> crate::dxf::LayerRole {
     use crate::dxf::LayerRole::*;
     let l = layer.to_ascii_uppercase();
     let has = |ws: &[&str]| ws.iter().any(|w| l.contains(w));
-    if has(&["MARK", "ETCH", "SCRIBE", "ENGRAV", "BEND"]) {
+    if has(&["MARK", "ETCH", "SCRIBE", "ENGRAV"]) {
         Mark
     } else if has(&["DIM", "TEXT", "NOTE", "TITLE", "BORDER", "FRAME", "CENTER", "CENTRE", "HIDDEN", "DEFPOINTS", "ANNO", "HATCH", "VIEWPORT"]) {
         Ignore
@@ -175,15 +177,8 @@ pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &cra
     if !ignored.is_empty() {
         notes.push(format!("{}: layer(s) {} left out", ip.name, ignored.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
     }
-    if rep.open_pieces > 0 {
-        notes.push(format!("{}: {} open piece(s) off the part left out", ip.name, rep.open_pieces));
-    }
-    if rep.open_kept > 0 {
-        notes.push(format!("{}: {} open line(s) kept on the part as Bend line or No cut, never cut", ip.name, rep.open_kept));
-    }
-    if rep.outside_loops > 0 {
-        notes.push(format!("{}: {} outline(s) outside the part left out", ip.name, rep.outside_loops));
-    }
+    // IMP-3: the same notes as every other import route (DW5).
+    notes.extend(crate::engine::import_notes(&ip.name, &rep));
     notes.extend(crate::engine::smooth::on_import(&mut g, smooth, &ip.name));
     let part = Part {
         name: crate::filename::part_reference("", &ip.name, ""),
@@ -1381,9 +1376,44 @@ mod tests {
         assert_eq!(guess_role("0"), LayerRole::Cut);
         assert_eq!(guess_role("Outline"), LayerRole::Cut);
         assert_eq!(guess_role("ETCH"), LayerRole::Mark);
-        assert_eq!(guess_role("Bend Lines"), LayerRole::Mark);
+        // IMP-4: a bend layer is cut-role, so its open lines are Bend lines,
+        // never machined (CS2), as from Import drawings.
+        assert_eq!(guess_role("Bend Lines"), LayerRole::Cut);
         assert_eq!(guess_role("DIMENSIONS"), LayerRole::Ignore);
         assert_eq!(guess_role("Title Block"), LayerRole::Ignore);
+    }
+
+    /// A 100 × 50 mm plate on layer 0, with `more` entities after it.
+    fn plate_mm(more: &str) -> String {
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n0\nLINE\n8\n0\n10\n100\n20\n0\n11\n100\n21\n50\n\
+0\nLINE\n8\n0\n10\n100\n20\n50\n11\n0\n21\n50\n0\nLINE\n8\n0\n10\n0\n20\n50\n11\n0\n21\n0\n{more}0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    fn demo_part() -> ImportPart {
+        let d = erp::Demand { provider: Provider::Fulcrum, job_id: "j1".into(), job_name: "j1".into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty: 1, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into() };
+        ImportPart { name: "DEMO-001".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d], material: None }
+    }
+
+    #[test]
+    fn an_erp_drawing_says_what_its_import_left_out() {
+        // IMP-3: the same import notes as every other import route (DW5).
+        let dxf = plate_mm("0\nINSERT\n8\n0\n2\nDEMO-BOLTS\n10\n10\n20\n10\n");
+        let (_, notes) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("DEMO-001: ignored") && n.contains("block")), "{notes:?}");
+    }
+
+    #[test]
+    fn an_erp_drawings_bend_layer_gives_bend_lines() {
+        // IMP-4: lines on a BEND layer stay Bend lines, never marked.
+        let dxf = plate_mm("0\nLINE\n8\nBEND\n10\n50\n20\n0\n11\n50\n21\n50\n");
+        let (p, notes) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
+        assert!(notes.iter().any(|n| n.contains("Bend line")), "{notes:?}");
+        let g = p.custom.as_ref().unwrap();
+        assert!(g.contours.iter().all(|c| c.state != crate::dxf::ContourState::Mark), "the bend line is marked");
+        assert!(g.contours.iter().any(|c| c.state == crate::dxf::ContourState::BendLine), "no bend line");
     }
 
     /// A 4 × 2 inch plate with its unit in the header, and a dimension line.

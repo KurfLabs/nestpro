@@ -8265,6 +8265,48 @@
   "group": "measuring",
   "value": "2 in mm, 3 in inches",
   "source": "DR11"
+ },
+ {
+  "name": "cut line clearance from parts",
+  "group": "remnants",
+  "value": "half the kerf, at least 0.15 mm (0.1 mm slack above 0.15)",
+  "source": "VP4"
+ },
+ {
+  "name": "cut line reach past the sheet edge",
+  "group": "remnants",
+  "value": "0.05 mm",
+  "source": "VP4"
+ },
+ {
+  "name": "corner loop clearance from other parts",
+  "group": "part technology",
+  "value": "half the kerf; else smaller (lead shortening steps), else left out",
+  "source": "VP5"
+ },
+ {
+  "name": "program extensions swept for a job's old programs",
+  "group": "export",
+  "value": ".CNC .NC .ISO .MPF .EIA .TXT .PRG .TAP .GCODE and the post's",
+  "source": "EXP7"
+ },
+ {
+  "name": "job folder marker file",
+  "group": "export",
+  "value": "JOB-NAME.txt (the job's full name)",
+  "source": "EXP8"
+ },
+ {
+  "name": "G-code comment name characters",
+  "group": "export",
+  "value": "( ) to [ ], accented letters to plain, other non-ASCII to ?",
+  "source": "EXP9"
+ },
+ {
+  "name": "header of a program cut several times",
+  "group": "export",
+  "value": "( RUN N TIMES - N SHEETS ); OMAX: Run N times (N sheets)",
+  "source": "SR22"
  }
 ]
 }

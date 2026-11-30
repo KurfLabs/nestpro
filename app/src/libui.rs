@@ -747,6 +747,12 @@ impl App {
                 return;
             }
         };
+        // PK1: two of the job's parts of one reference would make two
+        // library parts of it: refused, as for agents (LIB-4).
+        if let Some(two) = crate::engine::same_reference(self.parts.iter().enumerate().map(|(i, p)| (i + 1, p.name.as_str()))) {
+            self.status = format!("Library: {two} Give one a new reference or take it out, then add the products again.");
+            return;
+        }
         let known: Vec<String> = lib.entries().iter().filter(|e| e.kind == Kind::Product).map(|e| e.name.clone()).collect();
         let (mut added, mut skipped, mut last, mut refused) = (0, 0, None, None);
         for p in &self.parts {

@@ -667,7 +667,7 @@ pub fn read_in(text: &str, unit_mm: f64) -> Result<Drawing, String> {
 
 /// `read` with the reading choices (paper space, blocks, invisible objects).
 pub fn read_with(text: &str, opts: &crate::formats::dxfread::Options) -> Result<Drawing, String> {
-    let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+    let lines: Vec<&str> = text_lines(text).map(|l| l.trim()).collect();
     let mut pairs: Vec<(i32, &str)> = Vec::with_capacity(lines.len() / 2);
     let mut i = 0;
     while i + 1 < lines.len() {
@@ -677,6 +677,13 @@ pub fn read_with(text: &str, opts: &crate::formats::dxfread::Options) -> Result<
         i += 2;
     }
     crate::formats::dxfread::read(&pairs, opts)
+}
+
+/// A text file's lines after a UTF-8 byte-order mark, if any: ended by LF
+/// or CR LF, or by CR alone in a file with no LF (old Mac line ends, IMP-6).
+pub(crate) fn text_lines(text: &str) -> Box<dyn Iterator<Item = &str> + '_> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.contains('\n') { Box::new(text.lines()) } else { Box::new(text.split('\r')) }
 }
 
 /// Where three or more piece ends meet (within 0.01 mm), the ends alone don't
@@ -1076,6 +1083,44 @@ fn split_at_crossings(chains: &[Vec<P>]) -> Option<(Vec<Vec<P>>, usize)> {
     (n > 0).then_some((out, n))
 }
 
+/// DX4 after joining (IMP-1): a loop lying on another one, every point of
+/// each within the join tolerance of the other's edges (arcs read as chords
+/// allowed for) and the same area, is that contour drawn twice (once closed,
+/// once as lines, arcs or an open polyline): kept once and counted as drawn
+/// twice. Loops that only touch or share an edge stay two.
+fn drop_doubled_loops(loops: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Vec<P>> {
+    let tol = JOIN_TOL + ARC_CHORD_ERR;
+    let bb: Vec<[f64; 4]> = loops.iter().map(|l| l.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])).collect();
+    let mut order: Vec<usize> = (0..loops.len()).collect();
+    order.sort_by(|&a, &b| bb[a][0].total_cmp(&bb[b][0]));
+    let mut gone = vec![false; loops.len()];
+    let mut work = 0usize;
+    let on = |a: &[P], b: &[P], work: &mut usize| {
+        let ix = PolyIndex::new(b);
+        a.iter().all(|&p| ix.near_edge(p, tol, work))
+    };
+    for (k, &i) in order.iter().enumerate() {
+        if gone[i] {
+            continue;
+        }
+        for &j in &order[k + 1..] {
+            if bb[j][0] > bb[i][0] + tol {
+                break;
+            }
+            if gone[j] || (0..4).any(|s| (bb[i][s] - bb[j][s]).abs() > tol) {
+                continue;
+            }
+            let (a, b) = (&loops[i], &loops[j]);
+            let same_area = (area(a) - area(b)).abs() <= crate::nest::perimeter(a).max(crate::nest::perimeter(b)) * tol;
+            if same_area && on(b, a, &mut work) && on(a, b, &mut work) {
+                gone[j] = true;
+                report.duplicates += 1;
+            }
+        }
+    }
+    loops.into_iter().zip(gone).filter(|(_, g)| !g).map(|(l, _)| l).collect()
+}
+
 /// Turn a read drawing into one part, using a role per layer (missing = Cut).
 pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(CustomGeo, ImportReport), String> {
     let role = |l: &str| roles.get(l).copied().unwrap_or_else(|| d.default_role(l));
@@ -1146,8 +1191,11 @@ pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(Custom
     }
     // A loop with a point that isn't a number (a damaged file) can't be an outline.
     let loops: Vec<Vec<P>> = loops.into_iter().filter(|l| l.iter().all(|p| p[0].is_finite() && p[1].is_finite())).map(|l| cleanup(l, eps)).filter(|l| l.len() >= 3).collect();
+    let loops = drop_doubled_loops(loops, &mut report);
     if loops.is_empty() {
-        return Err("No closed outline on the cut layers (pieces don't join within 0.5 mm).".into());
+        // IMP-5: an object the reader left out may be the missing piece.
+        let left = if report.skipped.is_empty() { String::new() } else { format!(" The reader left out {}, which may be what is missing: fix it in the drawing and import it again.", report.skipped.join(", ")) };
+        return Err(format!("No closed outline on the cut layers (pieces don't join within 0.5 mm).{left}"));
     }
     let oi = (0..loops.len()).max_by(|&a, &b| area(&loops[a]).total_cmp(&area(&loops[b]))).unwrap();
     let outline = loops[oi].clone();
@@ -1276,6 +1324,58 @@ pub fn sample_roles() -> BTreeMap<String, LayerRole> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IMP-5: when the outline doesn't close because the reader left a
+    /// damaged object out, the refusal names it.
+    #[test]
+    fn no_closed_outline_names_what_the_reader_left_out() {
+        let arc = |a: &str| format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n90\n21\n0\n0\nARC\n8\n0\n10\n90\n20\n10\n40\n10\n50\n{a}\n51\n0\n\
+0\nLINE\n8\n0\n10\n100\n20\n10\n11\n100\n21\n50\n0\nLINE\n8\n0\n10\n100\n20\n50\n11\n0\n21\n50\n0\nLINE\n8\n0\n10\n0\n20\n50\n11\n0\n21\n0\n0\nENDSEC\n0\nEOF\n");
+        assert!(parse(&arc("270")).is_ok());
+        let e = parse(&arc("2x70")).unwrap_err();
+        assert!(e.starts_with("No closed outline") && e.contains("left out") && e.contains("ARC"), "{e}");
+    }
+
+    /// IMP-6: a DXF that starts with a UTF-8 byte-order mark, or has old
+    /// Mac line ends (CR only), reads like any other.
+    #[test]
+    fn a_dxf_with_a_byte_order_mark_or_cr_line_ends_reads() {
+        let plain = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n50\n10\n0\n20\n50\n0\nENDSEC\n0\nEOF\n";
+        for text in [format!("\u{feff}{plain}"), plain.replace('\n', "\r"), plain.replace('\n', "\r\n")] {
+            let (g, _) = parse(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"));
+            assert!((area(&g.outline) - 5000.0).abs() < 1.0);
+            assert_eq!(crate::formats::Format::sniff(text.as_bytes()), Some(crate::formats::Format::Dxf), "{text:?}");
+        }
+    }
+
+    /// IMP-1 (DX4): an outline or hole drawn twice, once closed and once as
+    /// lines, arcs or an open polyline, is one contour, counted as drawn
+    /// twice; two loops that only touch or share an edge stay two.
+    #[test]
+    fn a_contour_drawn_twice_in_other_pieces_is_cut_once() {
+        let rect_lines = "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n0\nLINE\n8\n0\n10\n100\n20\n0\n11\n100\n21\n50\n\
+0\nLINE\n8\n0\n10\n100\n20\n50\n11\n0\n21\n50\n0\nLINE\n8\n0\n10\n0\n20\n50\n11\n0\n21\n0\n";
+        let poly = |flag: u8, n: usize, extra: &str| format!("0\nLWPOLYLINE\n8\n0\n90\n{n}\n70\n{flag}\n10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n50\n10\n0\n20\n50\n{extra}");
+        let hole = "0\nCIRCLE\n8\n0\n10\n30\n20\n25\n40\n10\n";
+        let arcs = "0\nARC\n8\n0\n10\n30\n20\n25\n40\n10\n50\n45\n51\n225\n0\nARC\n8\n0\n10\n30\n20\n25\n40\n10\n50\n225\n51\n45\n";
+        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
+        for body in [
+            format!("{}{rect_lines}{hole}", poly(1, 4, "")),
+            format!("{}{}{hole}", poly(1, 4, ""), poly(0, 5, "10\n0\n20\n0\n")),
+            format!("{rect_lines}{hole}{arcs}"),
+        ] {
+            let (g, rep) = parse(&file(&body)).unwrap();
+            assert_eq!(g.holes.len(), 1, "{body}");
+            assert!((area(&g.outline) - 5000.0).abs() < 1.0);
+            assert!(rep.duplicates >= 1, "{body}");
+        }
+        // Two squares side by side sharing one edge, inside a plate, and a
+        // third touching the second at a corner: three holes.
+        let sq = |x: f64, y: f64| format!("0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n{x}\n20\n{y}\n10\n{}\n20\n{y}\n10\n{}\n20\n{}\n10\n{x}\n20\n{}\n", x + 10.0, x + 10.0, y + 10.0, y + 10.0);
+        let body = format!("{rect_lines}{}{}{}", sq(10.0, 10.0), sq(20.0, 10.0), sq(30.0, 20.0));
+        let (g, rep) = parse(&file(&body)).unwrap();
+        assert_eq!((g.holes.len(), rep.duplicates), (3, 0));
+    }
 
     #[test]
     fn lines_and_circle_make_a_plate_with_a_hole() {

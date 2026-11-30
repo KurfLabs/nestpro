@@ -1371,6 +1371,16 @@ pub(crate) fn bbox_of(poly: &[P]) -> [f64; 4] {
     poly.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
 }
 
+/// The placement's stored footprint grown to take in its part's outline as
+/// it is now (`outline` in the part's own coordinates), for quick box tests:
+/// a footprint stored before the part was made bigger can't hide it.
+pub fn real_box(outline: &[P], pl: &Placed) -> [f64; 4] {
+    outline.iter().fold(pl.bbox4(), |b, &q| {
+        let q = pl.map(q);
+        [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]
+    })
+}
+
 /// Are two closed contours closer than `gap` anywhere? Element by element, each
 /// pair first tested by its box (like the original does before its exact
 /// segment/arc/circle tests, rule T-S2).
@@ -1412,9 +1422,11 @@ fn inside_clash(inner: &[P], outer: &(Vec<P>, Vec<Vec<P>>), gap: f64) -> bool {
 /// rule T-S1). The boxes are only a quick first
 /// check; round parts use their exact circle; a part may sit in another's hole.
 pub fn clash_exact(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
-    if !a.clashes(b, gap) {
-        return false;
-    }
+    a.clashes(b, gap) && clash_contours(parts, a, b, gap)
+}
+
+/// `clash_exact` without the quick test of the stored boxes.
+pub fn clash_contours(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
     if let (Some((ca, ra)), Some((cb, rb))) = (placed_circle(parts, a), placed_circle(parts, b)) {
         let d = dist(ca, cb);
         // One circle wholly inside the other may sit in its hole: the contours decide.

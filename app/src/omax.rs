@@ -358,9 +358,10 @@ pub fn date_now() -> f64 {
 /// A sheet's `.omx` file (OX1, OX40): OMAX's banner, `2` (tool path data),
 /// file version `2` as OMAX's own layout program writes it, the date, six
 /// reserved lines, a comment block saying what the sheet is, an empty
-/// variables block, then the records. Lines end CR LF.
+/// variables block, then the records. Lines end CR LF. `runs`: how many
+/// times the sheet is cut (SR22).
 #[allow(clippy::too_many_arguments)]
-pub fn program(sheet_no: usize, placed_count: usize, spec: &crate::nest::SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], date: f64) -> String {
+pub fn program(sheet_no: usize, placed_count: usize, runs: usize, spec: &crate::nest::SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], date: f64) -> String {
     let mut s = String::new();
     let mut put = |t: &str| {
         s.push_str(t);
@@ -377,6 +378,9 @@ pub fn program(sheet_no: usize, placed_count: usize, spec: &crate::nest::SheetSp
     put("[COMMENT]");
     put(&format!("Sheet {sheet_no}: {:.0} x {:.0} x {} mm {}", spec.w, spec.h, spec.thickness, crate::engine::material::nearest_name(spec.material)));
     put(&format!("{placed_count} parts, {} pierces, cut {:.0} mm", plan.pierces, plan.cut_len));
+    if runs > 1 {
+        put(&format!("Run {runs} times ({runs} sheets)"));
+    }
     put("[END]");
     put("[VARIABLES]");
     put("[END]");
@@ -559,7 +563,7 @@ mod tests {
         // Half circles clockwise: bow −1.
         assert!((recs[2].bow + 1.0).abs() < 1e-9 && (recs[3].bow + 1.0).abs() < 1e-9, "{recs:?}");
         assert_eq!(recs[2].at, [60.0, 25.0]);
-        let text = program(1, 1, &spec(), &p, &[], 46342.5);
+        let text = program(1, 1, 1, &spec(), &p, &[], 46342.5);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert!(lines[0].starts_with("This is an OMAX (.OMX) file."));
         assert_eq!((lines[1], lines[2], lines[3]), ("2", "2", "46342.5"));
@@ -570,6 +574,18 @@ mod tests {
         // Read back, it cuts what the plan cuts.
         assert_eq!(read(&text).len(), recs.len());
         assert!(check(&text, &p, &[]).is_empty(), "{:?}", check(&text, &p, &[]));
+    }
+
+    #[test]
+    fn a_sheet_cut_several_times_says_so_in_its_comment() {
+        // SR22: the comment block says how many times; once, it is as before.
+        let outside = contour(vec![[0.0, 0.0], [0.0, 50.0], [100.0, 50.0], [100.0, 0.0]], false, vec![[0.0, -5.0], [0.0, 0.0]], 3);
+        let p = plan(vec![outside]);
+        let once = program(1, 1, 1, &spec(), &p, &[], 1.0);
+        let thrice = program(1, 1, 3, &spec(), &p, &[], 1.0);
+        assert!(!once.contains("Run"), "{once}");
+        assert!(thrice.contains(" mm\r\nRun 3 times (3 sheets)\r\n[END]\r\n[VARIABLES]"), "{thrice}");
+        assert_eq!(thrice.replace("Run 3 times (3 sheets)\r\n", ""), once);
     }
 
     #[test]
@@ -595,7 +611,7 @@ mod tests {
         let mut c = contour(pts, false, vec![], 3);
         c.comp.system = true;
         let p = plan(vec![c]);
-        let text = program(1, 1, &spec(), &p, &[], 1.0);
+        let text = program(1, 1, 1, &spec(), &p, &[], 1.0);
         assert!(check(&text, &p, &[]).is_empty(), "{:?}\n{text}", check(&text, &p, &[]));
         assert!(records(&p, &[]).iter().all(|r| r.side == 0));
     }
@@ -619,7 +635,7 @@ mod tests {
         let recs = records(&p, &[]);
         assert!(recs.len() < 10, "{recs:?}");
         assert!(recs.iter().all(|r| r.bow.abs() <= 1.0 + 1e-12));
-        assert!(check(&program(1, 1, &spec(), &p, &[], 1.0), &p, &[]).is_empty());
+        assert!(check(&program(1, 1, 1, &spec(), &p, &[], 1.0), &p, &[]).is_empty());
     }
 
     #[test]
@@ -651,7 +667,7 @@ mod tests {
         let recs = records(&p, &lines);
         let qs: Vec<(i32, u8)> = recs.iter().map(|r| (r.q, r.side)).collect();
         assert_eq!(qs, vec![(10, 0), (6, 0), (10, 0), (1, 0), (0, 0)]);
-        let text = program(1, 0, &spec(), &p, &lines, 1.0);
+        let text = program(1, 0, 1, &spec(), &p, &lines, 1.0);
         assert!(check(&text, &p, &lines).is_empty(), "{:?}", check(&text, &p, &lines));
         // A file that lost the line is caught.
         assert!(!check(&text, &p, &[lines[1].clone(), lines[1].clone()]).is_empty());

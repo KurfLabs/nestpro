@@ -822,11 +822,11 @@ impl<'a> Ctx<'a> {
             }
             Kind::Text { pt, ext, rot, h, s } => {
                 let mm = m.then(&Mat::ocs(*ext));
-                self.text(layer, s, *pt, [rot.cos(), rot.sin(), 0.0], *h, &mm);
+                self.text(layer, s, *pt, [rot.cos(), rot.sin(), 0.0], *h, 7, &mm);
             }
-            Kind::MText { pt, xdir, h, s } => {
+            Kind::MText { pt, xdir, h, attach, s } => {
                 let d = if xdir.iter().all(|v| v.abs() < 1e-12) { [1.0, 0.0, 0.0] } else { *xdir };
-                self.text(layer, s, *pt, d, *h, m);
+                self.text(layer, s, *pt, d, *h, *attach, m);
             }
             Kind::Insert { block, pt, scale, rot, ext, cols, rows, dc, dr } => {
                 counted = false;
@@ -905,7 +905,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn text(&mut self, layer: String, raw: &str, pt: V3, dir: V3, h: f64, m: &Mat) {
+    /// A text at `pt`, its attachment point `attach` (1–9: top, middle,
+    /// bottom row; left, centre, right in each; 7 = the start of the
+    /// baseline, as a TEXT's point). It is marked from the lower left of
+    /// its first letter (IMP-2).
+    fn text(&mut self, layer: String, raw: &str, pt: V3, dir: V3, h: f64, attach: u8, m: &Mat) {
         // Texts copied through block inserts count toward a budget of their own:
         // past it the drawing is refused (DW15), before any copy is made.
         self.text_bytes = self.text_bytes.saturating_add(raw.len());
@@ -917,6 +921,12 @@ impl<'a> Ctx<'a> {
         if s.is_empty() {
             return;
         }
+        let (row, col) = ((attach.clamp(1, 9) - 1) / 3, (attach.clamp(1, 9) - 1) % 3);
+        let along = crate::font::width(&s, h) * col as f64 / 2.0;
+        let down = h * (2 - row) as f64 / 2.0;
+        let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        let u = if dl > 1e-12 { [dir[0] / dl, dir[1] / dl] } else { [1.0, 0.0] };
+        let pt = [pt[0] - along * u[0] + down * u[1], pt[1] - along * u[1] - down * u[0], pt[2]];
         let p = m.apply(pt);
         let d = m.dir(dir);
         let up = m.dir([-dir[1], dir[0], 0.0]);

@@ -151,11 +151,15 @@ fn parse(op: &ops::Op, rest: &[String]) -> Result<(Option<String>, Value, bool),
                 None => (k.to_string(), None),
             };
             let k = k.replace('-', "_");
-            if k == "text" {
+            let takes = |name: &str| op.args.iter().find(|a| a.name == name);
+            // `--text` alone is plain output. With a value (`--text=…`, or a
+            // next word that isn't an option) it is the text of an operation
+            // that takes one (`feedback`, `text`).
+            let valued = v.is_some() || rest.get(i).is_some_and(|n| !n.starts_with("--"));
+            if k == "text" && !(valued && takes("text").is_some()) {
                 text = true;
                 continue;
             }
-            let takes = |name: &str| op.args.iter().find(|a| a.name == name);
             let v = match v {
                 Some(v) => v,
                 // A true/false option alone means true.
@@ -238,4 +242,32 @@ fn op_help(op: &ops::Op) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn text_with_a_value_reaches_an_operation_that_takes_text() {
+        // `--text "…"` and `--text=…` are the text for `feedback` and `text`;
+        // a bare `--text` still means plain output, there and everywhere else.
+        let fb = ops::find("feedback").unwrap();
+        let (_, a, plain) = parse(fb, &words(&["--mode=send", "--kind=problem", "--text", "the nest is wrong"])).unwrap();
+        assert_eq!((a["text"].as_str(), plain), (Some("the nest is wrong"), false));
+        let (_, a, plain) = parse(fb, &words(&["--mode=send", "--text=the nest is wrong", "--text"])).unwrap();
+        assert_eq!((a["text"].as_str(), plain), (Some("the nest is wrong"), true));
+        let (_, a, plain) = parse(fb, &words(&["--mode=list", "--text"])).unwrap();
+        assert_eq!((a.get("text"), plain), (None, true));
+        let tx = ops::find("text").unwrap();
+        let (job, a, plain) = parse(tx, &words(&["t.snjob", "--mode=add", "--parts=1", "--text", "ABC", "--kind=mark"])).unwrap();
+        assert_eq!((job.as_deref(), a["text"].as_str(), plain), (Some("t.snjob"), Some("ABC"), false));
+        let info = ops::find("info").unwrap();
+        let (_, a, plain) = parse(info, &words(&["t.snjob", "--text"])).unwrap();
+        assert_eq!((a.get("text"), plain), (None, true));
+    }
 }

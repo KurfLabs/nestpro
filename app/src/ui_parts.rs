@@ -2526,7 +2526,7 @@ impl App {
         let mt = crate::ct1::for_spec(&self.spec);
         let table = if mt.applied().is_some() { "material table" } else { "global table" };
         let tables = format!(
-            "{}.\nLeads, micro-joints, joint gap, pierce and loop radius come from it; the part gap and margin are offered in Spacing.",
+            "{}.\nLeads, micro-joints, joint gap and pierce radius come from it; the part gap and margin are offered in Spacing.",
             mt.table_label()
         );
         let dim = |t: String| RichText::new(t).size(10.5).color(th().text_dim);
@@ -2968,6 +2968,10 @@ impl App {
                 changed = false;
             } else {
                 self.parts[i] = draft;
+                if geometry_changed {
+                    // NST-2: its nested copies take the new size where they stand.
+                    engine::refit_placed(&self.parts, &mut self.result.sheets, i);
+                }
             }
         }
         let p = &self.parts[i];

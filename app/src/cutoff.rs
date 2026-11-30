@@ -272,18 +272,59 @@ fn remnant_area_of(line: &[P], spec: &SheetSpec) -> f64 {
     remnant_region(line, spec).map_or(0.0, |r| nest::area(&r))
 }
 
-/// Does the path cut into a part? It must stay at least half a cut away from
+/// How far a cut line keeps from every part (VP4): it is cut on its middle
+/// with no compensation, so half the machine's cut width, never less than
+/// half the fallback kerf.
+pub fn line_clearance(spec: &SheetSpec) -> f64 {
+    (crate::kerf::kerf_mm(spec) * 0.5).max(KERF_MM * 0.5)
+}
+
+/// A cut line's ends may reach this far past the sheet edge (the automatic
+/// lines run a hair past it so the remnant comes clean off).
+const EDGE_TOL: f64 = 0.05;
+/// How much nearer than half the cut width a line may come (never under the
+/// fallback's): the rounded automatic lines follow their offset with short
+/// chords, a few hundredths of a millimetre inside it.
+const FIT_TOL: f64 = 0.1;
+
+/// Why a cut line can't be cut on this sheet (VP4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineClash {
+    /// A point of it is off the sheet.
+    OffSheet(P),
+    /// It comes closer than `line_clearance` to this part (index on the sheet).
+    Part(usize),
+}
+
+/// VP4: a cut line must lie on the sheet and keep `line_clearance` from
+/// every part. None when it can be cut.
+pub fn line_clash(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, pts: &[P]) -> Option<LineClash> {
+    let off = |p: &P| !(-EDGE_TOL..=spec.w + EDGE_TOL).contains(&p[0]) || !(-EDGE_TOL..=spec.h + EDGE_TOL).contains(&p[1]);
+    if let Some(&p) = pts.iter().find(|p| off(p)) {
+        return Some(LineClash::OffSheet(p));
+    }
+    path_hits_part(parts, sheet, pts, (line_clearance(spec) - FIT_TOL).max(KERF_MM * 0.5)).map(LineClash::Part)
+}
+
+/// Does the path cut into a part? It must stay at least `clear` away from
 /// every part's outline (RM4: the original checks contours against the
-/// remnant line). Returns the part index hit.
-pub fn path_hits_part(parts: &[Part], sheet: &[Placed], pts: &[P]) -> Option<usize> {
-    // Half the fallback kerf: the check has no sheet (our minimum clearance).
-    let clear = KERF_MM * 0.5;
+/// remnant line; `line_clearance` is how far). Returns the part index hit.
+pub fn path_hits_part(parts: &[Part], sheet: &[Placed], pts: &[P], clear: f64) -> Option<usize> {
+    // The quick test takes the outline as it is now too: a footprint stored
+    // before the part was made bigger can't hide it. Each part's outline is
+    // built once, not once per copy on the sheet.
+    let mut outlines = std::collections::BTreeMap::new();
+    for pl in sheet {
+        outlines.entry(pl.part).or_insert_with(|| parts[pl.part].geometry().outline);
+    }
     for (i, pl) in sheet.iter().enumerate() {
         let (lo, hi) = (pts.iter().fold([f64::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]), pts.iter().fold([f64::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]));
-        if hi[0] < pl.x - clear || lo[0] > pl.x + pl.w + clear || hi[1] < pl.y - clear || lo[1] > pl.y + pl.h + clear {
+        let own = &outlines[&pl.part];
+        let b = nest::real_box(own, pl);
+        if hi[0] < b[0] - clear || lo[0] > b[2] + clear || hi[1] < b[1] - clear || lo[1] > b[3] + clear {
             continue;
         }
-        let (outline, _) = nest::placed_shape(parts, pl);
+        let outline: Vec<P> = own.iter().map(|&q| pl.map(q)).collect();
         if pts.iter().any(|&p| nest::point_in_poly(&outline, p)) {
             return Some(i);
         }
@@ -329,10 +370,10 @@ impl App {
     /// Add a line; a new remnant line replaces the old one (one remnant per sheet).
     pub fn add_cut_line(&mut self, line: CutLine) -> bool {
         let kind = line.kind;
-        let (parts, sheet) = (self.parts.clone(), self.sheet_now().to_vec());
+        let (parts, sheet, spec) = (self.parts.clone(), self.sheet_now().to_vec(), self.cur_spec());
         // Its own undo step (undo brings back cut lines with the layout).
         let before = self.snapshot();
-        if let Err(e) = crate::engine::add_cut_line(&parts, &sheet, self.cut_list_mut(), line) {
+        if let Err(e) = crate::engine::add_cut_line(&parts, &sheet, &spec, self.cut_list_mut(), line) {
             self.status = e;
             return false;
         }
@@ -367,12 +408,20 @@ impl App {
     }
 
     /// Replace the sheet's remnant lines with these (they're refused if one
-    /// cuts through a part).
+    /// leaves the sheet or cuts into a part, VP4).
     pub fn set_remnant_lines(&mut self, lines: Vec<CutLine>, what: &str) -> bool {
+        let spec = self.cur_spec();
         for l in &lines {
-            if let Some(i) = path_hits_part(&self.parts, self.sheet_now(), &l.pts) {
-                self.status = format!("The {what} line would cut through part #{} — try another shape or a larger offset.", i + 1);
-                return false;
+            match line_clash(&self.parts, self.sheet_now(), &spec, &l.pts) {
+                Some(LineClash::Part(i)) => {
+                    self.status = format!("The {what} line would cut into part #{} — try another shape or a larger offset.", i + 1);
+                    return false;
+                }
+                Some(LineClash::OffSheet(_)) => {
+                    self.status = format!("The {what} line runs off the sheet — try another shape.");
+                    return false;
+                }
+                None => {}
             }
         }
         self.checkpoint();
@@ -396,7 +445,7 @@ impl App {
         let ls = self.cfg.stock.line.clone();
         match crate::remline::semi_auto_lines(&self.parts, self.sheet_now(), spec.w, spec.h, mode, &ls, crate::kerf::kerf_mm(&spec) / 2.0, w, self.cfg.stock.min_remnant_m2) {
             Ok(lines) => {
-                if lines.iter().any(|l| path_hits_part(&self.parts, self.sheet_now(), &l.pts).is_some()) {
+                if lines.iter().any(|l| line_clash(&self.parts, self.sheet_now(), &spec, &l.pts).is_some()) {
                     self.status = "That cut would touch a part — try a larger offset.".into();
                     return;
                 }
@@ -473,7 +522,7 @@ impl App {
         self.cur_sheet = i;
         if !self.cut_list().iter().any(|l| l.kind == CutKind::Remnant) {
             if let Ok((lines, _)) = crate::engine::drops::auto_cut(&self.parts, self.sheet_now(), &self.result.format(self.cur_sheet, &self.spec), &self.cur_spec(), &st, self.unit()) {
-                if lines.iter().all(|l| path_hits_part(&self.parts, self.sheet_now(), &l.pts).is_none()) {
+                if lines.iter().all(|l| line_clash(&self.parts, self.sheet_now(), &self.cur_spec(), &l.pts).is_none()) {
                     self.cut_list_mut().extend(lines);
                 }
             }
@@ -538,11 +587,11 @@ impl App {
     pub fn cut_drag_end(&mut self) {
         let Some((i, _, orig)) = self.cut_drag.take() else { return };
         let pts = self.cut_list().get(i).map(|l| l.pts.clone()).unwrap_or_default();
-        if let Some(k) = path_hits_part(&self.parts, self.sheet_now(), &pts) {
+        if let Some(why) = crate::engine::line_refusal(&self.parts, self.sheet_now(), &self.cur_spec(), &pts) {
             if let Some(l) = self.cut_lines.get_mut(self.cur_sheet).and_then(|v| v.get_mut(i)) {
                 l.pts = orig;
             }
-            self.status = format!("The line would cut through part #{} — moved back.", k + 1);
+            self.status = format!("{why} Moved back.");
         } else {
             // Undo puts the line back where the drag started.
             let mut before = self.snapshot();
@@ -811,7 +860,7 @@ impl App {
                 painter.circle_stroke(to_s(p), 5.0, Stroke::new(1.5, Color32::WHITE));
             }
             if prev.len() >= 2 {
-                let bad = path_hits_part(&self.parts, self.sheet_now(), &prev).is_some();
+                let bad = line_clash(&self.parts, self.sheet_now(), &self.cur_spec(), &prev).is_some();
                 let col = if bad { Color32::from_rgb(248, 80, 90) } else { Color32::from_rgb(56, 220, 230) };
                 painter.extend(EShape::dashed_line(&prev.iter().map(|&p| to_s(p)).collect::<Vec<_>>(), Stroke::new(2.0, col), 8.0, 5.0));
                 let edge_to_edge = remnant_region(&prev, &self.cur_spec()).is_some();
@@ -871,15 +920,26 @@ mod cutoff_tests {
         assert!(a_exact > a_straight + 1000.0, "{a_exact} vs {a_straight}");
         let parts = [rect_part(), Part { w: 1200.0, ..rect_part() }];
         let sheet2 = [at(10.0, 10.0), Placed { part: 1, w: 1200.0, ..at(10.0, 320.0) }];
-        assert_eq!(path_hits_part(&parts, &sheet2, &exact_edge(&sheet2, &s, true).unwrap().pts), None);
+        assert_eq!(path_hits_part(&parts, &sheet2, &exact_edge(&sheet2, &s, true).unwrap().pts, KERF_MM * 0.5), None);
     }
 
     #[test]
     fn a_line_through_a_part_is_refused() {
         let parts = [rect_part()];
         let sheet = [at(100.0, 100.0)];
-        assert_eq!(path_hits_part(&parts, &sheet, &[[300.0, 0.0], [300.0, 1000.0]]), Some(0));
-        assert_eq!(path_hits_part(&parts, &sheet, &[[700.0, 0.0], [700.0, 1000.0]]), None);
+        assert_eq!(path_hits_part(&parts, &sheet, &[[300.0, 0.0], [300.0, 1000.0]], KERF_MM * 0.5), Some(0));
+        assert_eq!(path_hits_part(&parts, &sheet, &[[700.0, 0.0], [700.0, 1000.0]], KERF_MM * 0.5), None);
+    }
+
+    #[test]
+    fn a_line_through_a_part_made_bigger_after_nesting_is_refused() {
+        // VP4: a job saved with the part's footprint from before it was made
+        // bigger (200 × 100 stored, 500 × 300 now): the line is tested
+        // against the outline as it is.
+        let parts = [rect_part()];
+        let sheet = [Placed { w: 200.0, h: 100.0, ..at(100.0, 100.0) }];
+        assert_eq!(path_hits_part(&parts, &sheet, &[[500.0, 0.0], [500.0, 1000.0]], KERF_MM * 0.5), Some(0));
+        assert_eq!(path_hits_part(&parts, &sheet, &[[700.0, 0.0], [700.0, 1000.0]], KERF_MM * 0.5), None);
     }
 
     #[test]

@@ -143,6 +143,40 @@ impl<'a> Walker<'a> {
 /// Sharp outer corners (interior angle at most this) get a loop (estimate).
 pub const LOOP_MAX_ANGLE_DEG: f64 = 95.0;
 
+/// VP5: does a corner loop's cut path leave the `w` × `h` sheet (not tested
+/// when it has no size) or come within `clear` of one of `others` (the other
+/// parts' contours)?
+pub fn loop_clash(path: &[P], others: &[&[P]], w: f64, h: f64, clear: f64) -> bool {
+    let off = |q: &P| q[0] < -0.01 || q[1] < -0.01 || q[0] > w + 0.01 || q[1] > h + 0.01;
+    if w > 0.0 && h > 0.0 && path.iter().any(off) {
+        return true;
+    }
+    path.windows(2).any(|s| others.iter().any(|o| (0..o.len()).any(|k| crate::nest::seg_seg_dist(s[0], s[1], o[k], o[(k + 1) % o.len()]) < clear)))
+}
+
+/// VP5: the corner loops on a sheet's plan that leave the sheet or run into
+/// another part, as (contour from 1, placed part index, the corner).
+pub fn loops_astray(plan: &SheetPlan, w: f64, h: f64, clear: f64) -> Vec<(usize, usize, P)> {
+    let mut out = vec![];
+    if plan.contours.iter().all(|c| c.loops.is_empty()) {
+        return out;
+    }
+    let boxes: Vec<[f64; 4]> = plan.contours.iter().map(|o| bbox_of(&o.points)).collect();
+    for (k, c) in plan.contours.iter().enumerate() {
+        for (_, lp) in &c.loops {
+            let Some(&v) = lp.last() else { continue };
+            let path: Vec<P> = std::iter::once(v).chain(lp.iter().copied()).collect();
+            let lb = bbox_of(&path);
+            let near = |b: &[f64; 4]| !(b[0] > lb[2] + clear || lb[0] > b[2] + clear || b[1] > lb[3] + clear || lb[1] > b[3] + clear);
+            let others: Vec<&[P]> = plan.contours.iter().zip(&boxes).filter(|(o, b)| o.part_no != c.part_no && near(b)).map(|(o, _)| o.points.as_slice()).collect();
+            if loop_clash(&path, &others, w, h, clear) {
+                out.push((k + 1, c.part_no.saturating_sub(1), v));
+            }
+        }
+    }
+    out
+}
+
 fn signed_area2(pts: &[P]) -> f64 {
     let n = pts.len();
     (0..n).map(|i| pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1]).sum()
@@ -1056,6 +1090,36 @@ fn auto_order(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech)
 
 /// Like `plan`, with some contours cut by hand first.
 pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[ManualCut]) -> SheetPlan {
+    let (plan, made, clear) = plan_with(parts, placed, spec, manual, &[]);
+    // VP5: system compensation moves a loop with its corner and the other
+    // parts' paths too, so a loop clear of the drawn parts can stray once the
+    // paths are offset. The sheet is then planned again without those loops,
+    // so their corners are offset as plain ones (the machine's corner
+    // setting), as if they never had a loop.
+    let astray = loops_astray(&plan, spec.w, spec.h, clear);
+    if astray.is_empty() {
+        return plan;
+    }
+    let skip: Vec<LoopKey> = astray
+        .iter()
+        .filter_map(|&(k, _, v)| {
+            let j = plan.contours[k - 1].loops.iter().position(|l| l.1.last() == Some(&v))?;
+            made[k - 1].get(j).copied()
+        })
+        .collect();
+    let mut plan = if skip.is_empty() { plan } else { plan_with(parts, placed, spec, manual, &skip).0 };
+    drop_astray_loops(&mut plan, spec.w, spec.h, clear);
+    plan
+}
+
+/// A corner loop by where it is made: (placed part, contour, the corner's
+/// point number on the drawn contour as cut).
+type LoopKey = (usize, usize, usize);
+
+/// The sheet's plan with no loop made at the corners in `skip`; with it, per
+/// planned contour the corners its loops were made at (empty when system
+/// compensation lost one of them), and the clearance a loop keeps (VP5).
+fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[ManualCut], skip: &[LoopKey]) -> (SheetPlan, Vec<Vec<LoopKey>>, f64) {
     // The machine's tables for this sheet's material and thickness (MTL1–MTL7).
     let mt = crate::ct1::for_spec(spec);
     let order = auto_order(placed, spec, &mt);
@@ -1064,6 +1128,7 @@ pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: 
     let timing = Timing::for_spec(spec, &mt);
     let mut times = TimeSplit::default();
     let mut contours = Vec::new();
+    let mut made: Vec<Vec<LoopKey>> = vec![];
     let mut cut_len = 0.0;
     let mut rapid_len = 0.0;
     let mut marks: Vec<(usize, Vec<P>)> = vec![];
@@ -1195,6 +1260,7 @@ pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: 
                 (con.time, con.pierces) = timing.contour(&con);
                 times += con.time;
                 contours.push(con);
+                made.push(vec![]);
                 continue;
             }
             // The lead record: the placement's, else the one a lead moved by
@@ -1415,23 +1481,29 @@ pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: 
             let mut loops: Vec<(usize, Vec<P>)> = vec![];
             if tech.loops && !inner {
                 let n = pts.len();
+                let own = i;
                 for i in 1..n {
                     let (ang, cvx) = corner_at(&pts, i);
-                    if cvx && ang <= LOOP_MAX_ANGLE_DEG {
+                    // VP5: a loop that strayed once the paths were offset is
+                    // not made at all, so its corner is offset as a plain one.
+                    if cvx && ang <= LOOP_MAX_ANGLE_DEG && !skip.contains(&(own, ci, i)) {
                         let v = pts[i];
                         let ia = norm([v[0] - pts[i - 1][0], v[1] - pts[i - 1][1]]);
                         let ob = norm([pts[(i + 1) % n][0] - v[0], pts[(i + 1) % n][1] - v[1]]);
                         let s = tech.loop_size;
                         let out = norm([ia[0] - ob[0], ia[1] - ob[1]]);
-                        loops.push((
-                            i,
-                            vec![
-                                [v[0] + ia[0] * s, v[1] + ia[1] * s],
-                                [v[0] + out[0] * s * 1.4, v[1] + out[1] * s * 1.4],
-                                [v[0] - ob[0] * s, v[1] - ob[1] * s],
-                                v,
-                            ],
-                        ));
+                        let path = vec![v, [v[0] + ia[0] * s, v[1] + ia[1] * s], [v[0] + out[0] * s * 1.4, v[1] + out[1] * s * 1.4], [v[0] - ob[0] * s, v[1] - ob[1] * s], v];
+                        // VP5: a loop that would run into another part (closer
+                        // than half the kerf) or off the sheet is made smaller
+                        // until it is clear, else left out (a plain corner).
+                        let lb = bbox_of(&path);
+                        let near = |b: &[f64; 4]| !(b[0] > lb[2] + cutter_r || lb[0] > b[2] + cutter_r || b[1] > lb[3] + cutter_r || lb[1] > b[3] + cutter_r);
+                        let others: Vec<&[P]> = obst.iter().enumerate().filter(|(j, o)| *j != own && near(&o.0)).flat_map(|(_, o)| o.1.iter().map(|c| c.0.as_slice())).collect();
+                        let clear = |p: &[P]| !loop_clash(p, &others, spec.w, spec.h, cutter_r);
+                        let path = crate::leads::shorten_until(&path, v, mt.leads.shorten, floor, clear);
+                        if clear(&path) {
+                            loops.push((i, path[1..].to_vec()));
+                        }
                     }
                 }
             }
@@ -1440,6 +1512,7 @@ pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: 
             // offset path in place of the drawn one (KC8–KC15).
             let side = crate::kerf::side_for(&pts, inner, true);
             let comp = crate::kerf::resolve(&mt.comp, spec.kerf, inner, qn, cutter_r, side);
+            let loop_at: Vec<usize> = loops.iter().map(|l| l.0).collect();
             let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots };
             match crate::kerf::compensate(&mut con, &comp, &sys_opts) {
                 Err(t) => {
@@ -1463,28 +1536,95 @@ pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: 
             // The next rapid starts where the beam stopped (after the
             // lead-out, the overlap, or the closing joint's lead-out).
             pos = beam_end(&con);
+            // Compensation keeps the loops in order; one it lost leaves the
+            // rest untraced.
+            made.push(if con.loops.len() == loop_at.len() { loop_at.iter().map(|&v| (i, ci, v)).collect() } else { vec![] });
             contours.push(con);
         }
     }
     // Every beam-on is a pierce, joint re-pierces included (CTM10).
     let pierces: usize = contours.iter().map(|c| c.pierces).sum();
-    SheetPlan { contours, kerf_issues, marks, mark_before, mark_len, cut_len, rapid_len, pierces, seconds: times.total(), times, timing }
+    (SheetPlan { contours, kerf_issues, marks, mark_before, mark_len, cut_len, rapid_len, pierces, seconds: times.total(), times, timing }, made, cutter_r)
+}
+
+/// VP5: a loop still astray after the sheet was planned again (one that
+/// couldn't be traced to its corner) is taken off the plan as it is, so the
+/// plan never holds a loop the stop check refuses; the rest is left as it is.
+fn drop_astray_loops(plan: &mut SheetPlan, w: f64, h: f64, clear: f64) {
+    let astray = loops_astray(plan, w, h, clear);
+    if astray.is_empty() {
+        return;
+    }
+    for (k, _, v) in astray {
+        let c = &mut plan.contours[k - 1];
+        let (len0, t0) = (contour_cut_len(c), c.time);
+        c.loops.retain(|(_, lp)| lp.last() != Some(&v));
+        (c.time, c.pierces) = plan.timing.contour(c);
+        plan.cut_len += contour_cut_len(c) - len0;
+        let t = c.time;
+        plan.times += TimeSplit { cut: t.cut - t0.cut, mark: t.mark - t0.mark, rapid: t.rapid - t0.rapid, pierce: t.pierce - t0.pierce, head: t.head - t0.head };
+    }
+    plan.pierces = plan.contours.iter().map(|c| c.pierces).sum();
+    plan.seconds = plan.times.total();
 }
 
 /// Write the sheet's machine program as ISO G-code.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn program(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSpec, plan: &SheetPlan) -> String {
-    program_lines(sheet_no, parts, placed, spec, plan, &[], &crate::post::PostConfig::default())
+    program_lines(sheet_no, parts, placed, spec, plan, &[], &crate::post::PostConfig::default(), 1)
 }
 
 /// The program plus cut lines that belong to no part (free paths, then the
-/// remnant line), cut after every part.
-pub fn program_lines(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], post: &crate::post::PostConfig) -> String {
+/// remnant line), cut after every part; `runs`: how many times the sheet is
+/// cut (SR22).
+#[allow(clippy::too_many_arguments)]
+pub fn program_lines(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], post: &crate::post::PostConfig, runs: usize) -> String {
     // Written in mm with N10, N20… then put into the machine's post form.
-    post.apply(&program_mm(sheet_no, parts, placed, spec, plan, lines, post.circles_one_move))
+    post.apply(&program_mm(sheet_no, parts, placed, spec, plan, lines, post.circles_one_move, runs))
 }
 
-fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], circles_one_move: bool) -> String {
+/// EXP9: a name as a G-code comment can carry it: a control ends a comment at
+/// its first ')' and reads plain ASCII, so brackets become square ones,
+/// accented letters their plain letter and anything else '?'. A plain ASCII
+/// name without brackets is left as it is.
+fn comment_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '(' => out.push('['),
+            ')' => out.push(']'),
+            c if c.is_ascii_control() => out.push(' '),
+            c if c.is_ascii() => out.push(c),
+            'ß' => out.push_str("ss"),
+            'Æ' => out.push_str("AE"),
+            'æ' => out.push_str("ae"),
+            '×' => out.push('x'),
+            _ => out.push(match c {
+                'À'..='Å' => 'A',
+                'à'..='å' => 'a',
+                'Ç' => 'C',
+                'ç' => 'c',
+                'È'..='Ë' => 'E',
+                'è'..='ë' => 'e',
+                'Ì'..='Ï' => 'I',
+                'ì'..='ï' => 'i',
+                'Ñ' => 'N',
+                'ñ' => 'n',
+                'Ò'..='Ö' | 'Ø' => 'O',
+                'ò'..='ö' | 'ø' => 'o',
+                'Ù'..='Ü' => 'U',
+                'ù'..='ü' => 'u',
+                'Ý' => 'Y',
+                'ý' | 'ÿ' => 'y',
+                _ => '?',
+            }),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSpec, plan: &SheetPlan, lines: &[(String, Vec<P>)], circles_one_move: bool, runs: usize) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let mut n = 10;
@@ -1499,10 +1639,14 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
         spec.w,
         spec.h,
         spec.thickness,
-        crate::engine::material::nearest_name(spec.material).to_uppercase()
+        comment_text(&crate::engine::material::nearest_name(spec.material)).to_uppercase()
     );
+    // SR22: one program per nesting; one cut several times says so.
+    if runs > 1 {
+        let _ = writeln!(s, "( RUN {runs} TIMES - {runs} SHEETS )");
+    }
     let _ = writeln!(s, "( {} PARTS, {} PIERCES, CUT {:.0} MM )", placed.len(), plan.pierces, plan.cut_len);
-    let _ = writeln!(s, "( MACHINE {} - TYPE {} )", spec.machine.label().to_uppercase(), spec.machine.family().code());
+    let _ = writeln!(s, "( MACHINE {} - TYPE {} )", comment_text(spec.machine.label()).to_uppercase(), spec.machine.family().code());
     if let Some(c) = plan.contours.iter().find(|c| c.comp.control || c.comp.system) {
         let how = match (c.comp.control, c.comp.system) {
             (true, true) => "CONTROL G41/G42 AND OFFSET PATH",
@@ -1541,7 +1685,7 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
         }
         if c.part_no != last_part {
             let pl = &placed[c.part_no - 1];
-            let _ = writeln!(s, "( PART {} : {}{} )", c.part_no, parts[pl.part].name, if pl.angle() == 0.0 && !pl.mirror { String::new() } else { format!(" ROT{}{}", crate::nest::angle_num(pl.angle()), if pl.mirror { " MIRROR" } else { "" }) });
+            let _ = writeln!(s, "( PART {} : {}{} )", c.part_no, comment_text(&parts[pl.part].name), if pl.angle() == 0.0 && !pl.mirror { String::new() } else { format!(" ROT{}{}", crate::nest::angle_num(pl.angle()), if pl.mirror { " MIRROR" } else { "" }) });
             last_part = c.part_no;
         }
         // The part's marks made before this contour (CO9): with no order set
@@ -1558,7 +1702,7 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
         }
         if let Some(p) = &c.punch {
             // One hit per standard shape, a row of hits when nibbling.
-            let _ = writeln!(s, "( {} )", p.label());
+            let _ = writeln!(s, "( {} )", comment_text(&p.label()));
             for h in &p.hits {
                 line(&mut s, g0(&mut active, *h));
                 line(&mut s, "M12 ( HIT )".into());
@@ -2327,7 +2471,7 @@ mod kerf_plan_tests {
             c.lead_path.clear();
             c.lead_in = c.points[0];
         }
-        let prog = program_mm(1, &parts, &placed, &spec, &bare, &[], false);
+        let prog = program_mm(1, &parts, &placed, &spec, &bare, &[], false, 1);
         let feeds: Vec<&str> = prog.lines().filter_map(|l| l.split_whitespace().find(|w| w.starts_with('F') && w[1..].parse::<f64>().is_ok())).collect();
         assert_eq!(feeds, vec!["F5000", "F9500"], "{prog}");
         // A part with size ranges of its own keeps its quality where none of
@@ -2410,7 +2554,7 @@ mod kerf_plan_tests {
             c.feed = 1234.0;
         }
         let lines = vec![("REMNANT MARK".to_string(), vec![[200.0, 0.0], [200.0, 10.0]]), ("REMNANT LINE".to_string(), vec![[300.0, 0.0], [300.0, 500.0]])];
-        let prog = program_mm(1, &parts, &placed, &spec(), &p, &lines, false);
+        let prog = program_mm(1, &parts, &placed, &spec(), &p, &lines, false, 1);
         let tail = &prog[prog.find("( REMNANT MARK )").unwrap()..];
         let feeds: Vec<&str> = tail.lines().filter_map(|l| l.split_whitespace().find(|w| w.starts_with('F'))).collect();
         assert_eq!(feeds, vec![format!("F{:.0}", p.timing.speeds.mark), format!("F{:.0}", p.timing.speeds.cut_for(1))], "{prog}");

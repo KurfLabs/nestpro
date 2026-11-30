@@ -189,6 +189,13 @@ fn from_bytes(bytes: &[u8]) -> Result<JobFile, String> {
     if j.version > VERSION {
         return Err(format!("made by a newer version (layout {} > {VERSION})", j.version));
     }
+    // Every placed part is one of the job's parts (a hand edit or a sync
+    // clash can break that): refused, naming it, rather than read and crash.
+    for (s, sheet) in j.sheets.iter().enumerate() {
+        if let Some(p) = sheet.iter().find(|p| p.part >= j.parts.len()) {
+            return Err(format!("damaged: sheet {} places part {}, but the job has {} part(s); open an earlier copy of the job (the .snjob~ beside it, or a backup)", s + 1, p.part.saturating_add(1), j.parts.len()));
+        }
+    }
     Ok(with_material(j))
 }
 

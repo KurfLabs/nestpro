@@ -20,7 +20,9 @@ pub enum Kind {
     Ellipse { c: V3, major: V3, ext: V3, ratio: f64, t0: f64, t1: f64 },
     Spline(Spline),
     Text { pt: V3, ext: V3, rot: f64, h: f64, s: String },
-    MText { pt: V3, xdir: V3, h: f64, s: String },
+    /// `attach`: the attachment point, 1–9 (top left … bottom right), the
+    /// one `pt` is (IMP-2).
+    MText { pt: V3, xdir: V3, h: f64, attach: u8, s: String },
     Insert { block: u64, pt: V3, scale: V3, rot: f64, ext: V3, cols: u16, rows: u16, dc: f64, dr: f64 },
     Layer { name: String },
     BlockHeader { name: String, base: V3 },
@@ -58,6 +60,12 @@ pub struct Obj {
 /// The number of vertices a polyline says it owns. Each takes at least a byte
 /// of the object, so a count the object can't hold is a damaged object (DW5);
 /// a real but huge polyline goes on to the point limit (refused whole, DW15).
+/// An MTEXT's attachment point as stored (1–9); none or out of range is top
+/// left (1), the CAD default (IMP-2).
+pub(crate) fn mtext_attach(v: i64) -> u8 {
+    if (1..=9).contains(&v) { v as u8 } else { 1 }
+}
+
 fn owned_count(n: usize, r: &Bits) -> BR<usize> {
     if n > r.left() / 8 { Err(super::bits::Eof) } else { Ok(n) }
 }
@@ -565,12 +573,12 @@ impl<'a> Reader<'a> {
                     r.bd()?;
                 }
                 let h = r.bd()?;
-                r.bs()?;
+                let attach = r.bs()?;
                 r.bs()?;
                 r.bd()?;
                 r.bd()?;
                 let s = tv(r, strs)?;
-                Kind::MText { pt, xdir, h, s }
+                Kind::MText { pt, xdir, h, attach: mtext_attach(attach as i64), s }
             }
             _ => return Ok(None),
         }))

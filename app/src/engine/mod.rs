@@ -403,17 +403,20 @@ pub fn pick_job_gas(spec: &mut SheetSpec, gas: crate::gas::Gas, parts: &mut [Par
 /// GS16: what the message after a job's programs are written starts with:
 /// how many, and the material, thickness and gas they're for ("3 programs
 /// written: Mild steel 12.7 mm, Oxygen"), the thickness in `unit`.
-pub fn programs_written(n: usize, spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
+pub fn programs_written(n: usize, formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
     let mat = material::name_or(spec.material, "?");
-    format!("{n} program{} written: {mat} {}, {}", if n == 1 { "" } else { "s" }, unit.thickness(spec.thickness), job_gas(spec, base).shown())
+    // SR22: a program runs once; the sheets cut more than once say how often.
+    let many: Vec<String> = (0..n).filter(|&k| nest::runs_at(formats, k) > 1).map(|k| format!("sheet {} ×{}", k + 1, nest::runs_at(formats, k))).collect();
+    let many = if many.is_empty() { String::new() } else { format!(" ({})", many.join(", ")) };
+    format!("{n} program{}{many} written: {mat} {}, {}", if n == 1 { "" } else { "s" }, unit.thickness(spec.thickness), job_gas(spec, base).shown())
 }
 
 /// The whole message after an export (GS16): `programs_written`, then what
 /// was written where, and the export's warning.
-pub fn export_note(ex: &Exported, n: usize, spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
+pub fn export_note(ex: &Exported, n: usize, formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
     let what = if base.on { "BLM LC5 program sets (.zip + .XML)" } else { "The programs" };
     let warn = ex.warning.as_ref().map_or(String::new(), |w| format!(" But {w}."));
-    format!("{}. {what} and a parts report are in {}.{warn}", programs_written(n, spec, base, unit), ex.dir.display())
+    format!("{}. {what} and a parts report are in {}.{warn}", programs_written(n, formats, spec, base, unit), ex.dir.display())
 }
 
 impl Ctx {
@@ -526,6 +529,20 @@ pub fn next_color(parts: &[Part]) -> usize {
 /// with alias S355); then a look-alike name (as the XML import does).
 pub fn material_like(text: &str) -> Option<usize> {
     material::like(text)
+}
+
+/// PK1: one library part per reference. Two of the parts being saved with
+/// one name (numbered from 1) would make two library parts of it, or save
+/// over each other: refused, naming the first two (LIB-4).
+pub fn same_reference<'a>(parts: impl IntoIterator<Item = (usize, &'a str)>) -> Option<String> {
+    let mut seen: Vec<(usize, &str)> = vec![];
+    for (n, name) in parts {
+        if let Some(&(m, _)) = seen.iter().find(|(_, s)| *s == name) {
+            return Some(format!("Parts {m} and {n} are both '{name}'. Nothing was saved."));
+        }
+        seen.push((n, name));
+    }
+    None
 }
 
 /// What a drawing's import left out or changed, for the user (every format's
@@ -650,6 +667,16 @@ pub fn insert_part(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: usize
                 p.part += 1;
             }
         }
+    }
+}
+
+/// Part `idx`'s size or shape changed: its copies on the sheets take the new
+/// footprint where they stand, keeping their turn and mirror, so the overlap
+/// and margin checks see the part as it is now (NST-2). Nothing is moved.
+pub fn refit_placed(parts: &[Part], sheets: &mut [Vec<Placed>], idx: usize) {
+    let Some(p) = parts.get(idx) else { return };
+    for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == idx) {
+        *pl = Placed { x: pl.x, y: pl.y, ..nest::oriented(p, idx, pl.angle(), pl.mirror) };
     }
 }
 
@@ -1790,14 +1817,15 @@ pub fn plans(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], sp
 }
 
 /// The ISO program of one sheet (sheet numbers from 1; `spec` with that
-/// sheet's size), cut lines last; `bridge` is the remnant line's edge offset.
+/// sheet's size), cut lines last; `bridge` is the remnant line's edge offset,
+/// `runs` how many times the sheet is cut (SR22).
 #[allow(clippy::too_many_arguments)]
-pub fn program(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64) -> String {
+pub fn program(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64, runs: usize) -> String {
     let blocks = program_blocks(cuts, marks, spec, bridge);
     if post.omax {
-        return crate::omax::program(sheet_no, sheet.len(), spec, plan, &blocks, crate::omax::date_now());
+        return crate::omax::program(sheet_no, sheet.len(), runs, spec, plan, &blocks, crate::omax::date_now());
     }
-    cnc::program_lines(sheet_no, parts, sheet, spec, plan, &blocks, post)
+    cnc::program_lines(sheet_no, parts, sheet, spec, plan, &blocks, post, runs)
 }
 
 /// OM1, OM3: why sheet `sheet_no`'s OMAX file can't be written — what it
@@ -1808,7 +1836,7 @@ pub fn omax_refusal(sheet_no: usize, sheet: &[Placed], spec: &SheetSpec, plan: &
     let mut issues = crate::omax::unsupported(plan);
     if issues.is_empty() {
         let blocks = program_blocks(cuts, marks, spec, bridge);
-        issues = crate::omax::check(&crate::omax::program(sheet_no, sheet.len(), spec, plan, &blocks, 0.0), plan, &blocks);
+        issues = crate::omax::check(&crate::omax::program(sheet_no, sheet.len(), 1, spec, plan, &blocks, 0.0), plan, &blocks);
     }
     (!issues.is_empty()).then(|| format!("Sheet {sheet_no}'s OMAX file wasn't written: {}.", issues.join("; ")))
 }
@@ -1822,11 +1850,21 @@ pub fn program_blocks(cuts: &[CutLine], marks: &[Vec<crate::nest::P>], spec: &Sh
     v
 }
 
+/// Why a cut line can't go on the sheet (VP4), as a refusal that says what
+/// to do instead; None when it can.
+pub fn line_refusal(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, pts: &[P]) -> Option<String> {
+    Some(match cutoff::line_clash(parts, sheet, spec, pts)? {
+        cutoff::LineClash::OffSheet(p) => format!("That line runs off the sheet at {:.1}, {:.1} — the sheet is {:.0} × {:.0} mm: draw it on the sheet.", p[0], p[1], spec.w, spec.h),
+        cutoff::LineClash::Part(i) => format!("That line would cut into part #{} — keep it {:.2} mm (half the cut width) from the parts: draw it through the gaps.", i + 1, cutoff::line_clearance(spec)),
+    })
+}
+
 /// Add a cut line to a sheet's list; a new remnant line replaces the old one
-/// (one remnant per sheet). Refused when it would cut through a part.
-pub fn add_cut_line(parts: &[Part], sheet: &[Placed], list: &mut Vec<CutLine>, line: CutLine) -> Result<(), String> {
-    if let Some(i) = cutoff::path_hits_part(parts, sheet, &line.pts) {
-        return Err(format!("That line would cut through part #{} — draw it through the gaps.", i + 1));
+/// (one remnant per sheet). Refused when it leaves the sheet or would cut
+/// into a part (VP4).
+pub fn add_cut_line(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, list: &mut Vec<CutLine>, line: CutLine) -> Result<(), String> {
+    if let Some(why) = line_refusal(parts, sheet, spec, &line.pts) {
+        return Err(why);
     }
     if line.kind == CutKind::Remnant {
         list.retain(|l| l.kind != CutKind::Remnant);
@@ -1878,7 +1916,7 @@ pub fn manual_pick(parts: &[Part], sheet: &[Placed], list: &mut Vec<ManualCut>, 
 
 /// Verify Machining on one sheet: pierces in the scrap, holes first, leads,
 /// parts inside the sheet, and (when asked) the safe distance between parts.
-pub fn verify_sheet(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, safe: Option<f64>) -> Vec<crate::v44::Issue> {
+pub fn verify_sheet(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], safe: Option<f64>) -> Vec<crate::v44::Issue> {
     use crate::v44::*;
     let mut issues: Vec<Issue> = crate::drawing::verify_machining(plan)
         .into_iter()
@@ -1886,17 +1924,20 @@ pub fn verify_sheet(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &S
         .collect();
     issues.extend(no_lead_issues(plan));
     issues.extend(out_of_zone_issues(parts, sheet, spec.w, spec.h));
-    issues.extend(stop_issues(parts, sheet, spec, plan));
+    issues.extend(stop_issues(parts, sheet, spec, plan, cuts));
     if let Some(need) = safe {
         issues.extend(safe_distance_issues(parts, sheet, need));
     }
     issues
 }
 
-/// What stops an export of the sheet (JOB-41, MAC-46; VP1, VP2): a part whose
-/// drawing would be cut wrong (an outline that crosses itself, a hole outside
-/// the outline or over another hole), and a lead-in that pierces off the sheet.
-pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan) -> Vec<crate::v44::Issue> {
+/// What stops an export of the sheet (JOB-41, MAC-46; VP1, VP2, VP4, VP5): a
+/// part whose drawing would be cut wrong (an outline that crosses itself, a
+/// hole outside the outline or over another hole), a lead-in that pierces off
+/// the sheet, a corner loop that runs off the sheet or into another part, and
+/// a cut line that leaves the sheet or cuts into a part (a part moved onto it
+/// after it was drawn).
+pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine]) -> Vec<crate::v44::Issue> {
     use crate::v44::*;
     let mut out = vec![];
     let mut seen = std::collections::BTreeSet::new();
@@ -1917,6 +1958,23 @@ pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &Sh
             text: format!("contour {k} of '{name}' pierces off the sheet at {:.2}, {:.2} (its lead-in is longer than the room to the edge; raise the sheet margin above the lead length, shorten the lead or move the part in)", q[0], q[1]),
             at: Some((q, q)),
         });
+    }
+    // VP5: a corner loop that still runs off the sheet or into another part.
+    for (k, i, q) in cnc::loops_astray(plan, spec.w, spec.h, crate::kerf::kerf_mm(spec) * 0.5) {
+        let name = sheet.get(i).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
+        out.push(Issue { code: ERR_OVERLAPS, text: format!("contour {k} of '{name}' (#{}): the loop at the corner {:.2}, {:.2} runs off the sheet or into another part (make the loops smaller, switch them off for this part or move it)", i + 1, q[0], q[1]), at: Some((q, q)) });
+    }
+    // VP4: numbered as the sheet lists them (the number cut-line delete= takes).
+    for (n, l) in cuts.iter().enumerate() {
+        let what = format!("{} {}", if l.kind == CutKind::Remnant { "remnant line" } else { "cut line" }, n + 1);
+        match cutoff::line_clash(parts, sheet, spec, &l.pts) {
+            Some(cutoff::LineClash::OffSheet(q)) => out.push(Issue { code: ERR_OUT_OF_ZONE, text: format!("{what} runs off the sheet at {:.2}, {:.2} (delete it or draw it again on the sheet)", q[0], q[1]), at: Some((q, q)) }),
+            Some(cutoff::LineClash::Part(i)) => {
+                let name = sheet.get(i).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
+                out.push(Issue { code: ERR_OVERLAPS, text: format!("{what} cuts into part #{} '{name}' (a cut line keeps {:.2} mm, half the cut width, from the parts: move the part or the line)", i + 1, cutoff::line_clearance(spec)), at: None });
+            }
+            None => {}
+        }
     }
     out
 }
@@ -1940,10 +1998,18 @@ pub fn overlapping(parts: &[Part], sheet: &[Placed], spec: &SheetSpec) -> Vec<(u
     if need <= 0.0 {
         return vec![];
     }
+    // The quick box test takes the stored footprint and the outline's own
+    // box together, so a footprint an edit left behind can't hide a clash.
+    let mut outlines = std::collections::BTreeMap::new();
+    for p in sheet {
+        outlines.entry(p.part).or_insert_with(|| parts[p.part].geometry().outline);
+    }
+    let boxes: Vec<[f64; 4]> = sheet.iter().map(|p| nest::real_box(&outlines[&p.part], p)).collect();
+    let near = |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] + need && b[0] < a[2] + need && a[1] < b[3] + need && b[1] < a[3] + need;
     let mut out = vec![];
     for i in 0..sheet.len() {
         for j in i + 1..sheet.len() {
-            if nest::clash_exact(parts, &sheet[i], &sheet[j], need) {
+            if near(&boxes[i], &boxes[j]) && nest::clash_contours(parts, &sheet[i], &sheet[j], need) {
                 out.push((i, j));
             }
         }
@@ -1974,30 +2040,63 @@ pub struct Exported {
     pub warning: Option<String>,
 }
 
+/// EXP8: the file in a job's program folder that names the job whose
+/// programs it holds (its full name, one line).
+pub const JOB_MARKER: &str = "JOB-NAME.txt";
+
+/// EXP8: why a job's program folder may not be this job's.
+#[derive(Debug, PartialEq)]
+pub enum FolderOwner {
+    /// Its marker names another job (that job's name).
+    Other(String),
+    /// Its marker is there but can't be read (why).
+    Unreadable(String),
+}
+
+/// EXP8: whose programs `dir` holds, when they may not be `job_name`'s. Two
+/// names that differ only in spaces or punctuation ("Frame 1", "Frame_1")
+/// share a folder and program names. A folder with no marker (written
+/// before it), or an empty one, is taken to be this job's; a marker that is
+/// there but can't be read (or isn't text) is not.
+pub fn folder_owner(dir: &Path, job_name: &str) -> Option<FolderOwner> {
+    let other = match std::fs::read(dir.join(JOB_MARKER)) {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(t) => t,
+            Err(_) => return Some(FolderOwner::Unreadable("it isn't plain text".into())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(FolderOwner::Unreadable(e.to_string())),
+    };
+    let other = other.trim();
+    (!other.is_empty() && other.to_lowercase() != job_name.trim().to_lowercase()).then(|| FolderOwner::Other(other.to_string()))
+}
+
 /// File-name-safe job name.
 pub fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
 }
 
 /// Programs an earlier export of this job wrote that this one didn't (`kept`:
-/// a sheet that's gone, or the other program format) are removed, so nobody
-/// runs a sheet that no longer exists (EXP1).
+/// a sheet that's gone, the other program format, or another extension,
+/// EXP7) are removed, so nobody runs a sheet that no longer exists (EXP1).
 fn remove_stale_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm: Option<&crate::blm::BlmSettings>, kept: &[PathBuf]) -> std::io::Result<()> {
     let blm_job = blm.map_or(job_name, |b| b.job.as_str());
+    // Names compared as Windows does: a program written over one named in
+    // another case is the same file.
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let kept: Vec<_> = kept.iter().filter_map(|k| name(k)).collect();
     // One locked file doesn't keep the others: every one is tried.
     let mut first_error = None;
-    for k in 1..=999 {
-        let nest = crate::blm::nest_name(blm_job, k);
-        let omx = crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION);
-        for f in [dir.join(post.iso_file_name(job_name, k)), dir.join(omx), dir.join(format!("{nest}.zip")), dir.join(format!("{nest}.XML"))] {
-            if !kept.contains(&f) && f.is_file() {
-                if let Err(e) = std::fs::remove_file(&f) {
-                    first_error.get_or_insert(e);
-                }
+    let (found, unread) = overflow::job_programs(dir, job_name, post, blm_job);
+    for f in found {
+        if !name(&f).is_some_and(|n| kept.contains(&n)) {
+            if let Err(e) = std::fs::remove_file(&f) {
+                first_error.get_or_insert(e);
             }
         }
     }
-    first_error.map_or(Ok(()), Err)
+    // A folder that couldn't be read to the end may still hold some.
+    first_error.or(unread.map(|u| std::io::Error::other(format!("the folder couldn't be read: {u}")))).map_or(Ok(()), Err)
 }
 
 /// BL39: an export that stops takes the job's earlier programs with it, so they
@@ -2019,16 +2118,37 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         return Err(why);
     }
     let dir = base.join(safe_name(job_name));
+    // EXP8: another job's programs under the same names are neither
+    // overwritten nor removed; nor are those of a folder whose marker can't
+    // be read.
+    match folder_owner(&dir, job_name) {
+        Some(FolderOwner::Other(other)) => {
+            return Err(format!(
+                "Export stopped: {} holds the programs of job '{other}', which are named the same as this job's ({}). Nothing was written or removed: rename this job, or export it to another folder.",
+                dir.display(),
+                post.file_name(job_name, 1)
+            ))
+        }
+        Some(FolderOwner::Unreadable(why)) => {
+            return Err(format!(
+                "Export stopped: {} couldn't be read ({why}), so whose programs are in {} isn't known. Nothing was written or removed: check the folder, and delete {JOB_MARKER} there only if the programs in it are this job's.",
+                dir.join(JOB_MARKER).display(),
+                dir.display()
+            ))
+        }
+        None => {}
+    }
     if sheets.is_empty() {
         // The job's earlier programs would still be there to run.
         let _ = remove_stale_programs(&dir, job_name, post, blm, &[]);
         return Err("Nothing to export — nest first.".into());
     }
-    // JOB-41, MAC-46: a part drawn so it would be cut wrong, or a lead-in that
-    // pierces off the sheet, stops the export before anything is written.
+    // JOB-41, MAC-46, VP4: a part drawn so it would be cut wrong, a lead-in
+    // that pierces off the sheet, or a cut line off the sheet or into a part
+    // stops the export before anything is written.
     for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
         let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
-        let issues = stop_issues(parts, s, spec, pl);
+        let issues = stop_issues(parts, s, spec, pl, cuts.get(k).map_or(&[][..], |v| v.as_slice()));
         if !issues.is_empty() {
             return Err(format!("{}{}", stop_refusal(k + 1, &issues), remove_programs_note(&dir, job_name, post, blm)));
         }
@@ -2063,6 +2183,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     let mut warning = None;
     let res = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(JOB_MARKER), format!("{job_name}\r\n"))?;
         for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
             let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
@@ -2077,7 +2198,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
                 continue;
             }
             let f = dir.join(post.file_name(job_name, k + 1));
-            std::fs::write(&f, program(k + 1, parts, s, spec, pl, c, marks.get(k).map_or(&[][..], |v| v.as_slice()), post, bridge))?;
+            std::fs::write(&f, program(k + 1, parts, s, spec, pl, c, marks.get(k).map_or(&[][..], |v| v.as_slice()), post, bridge, nest::runs_at(formats, k)))?;
             files.push(f);
         }
         remove_stale_programs(&dir, job_name, post, blm, &files)?;
@@ -2248,6 +2369,27 @@ impl JobFile {
     /// Remove the empty sheets (with their cut lines and hand cuts).
     pub fn tidy(&mut self) {
         drop_empty_sheets(&mut self.sheets, &mut self.formats, &self.spec, &mut self.cut_lines, &mut self.manual_cuts, None);
+    }
+
+    /// Take out the sheets that had parts (`had_parts`, before the change)
+    /// and are empty now; a sheet left empty on purpose (one added to fill
+    /// by hand) stays (NST-5). Says which went, or "".
+    pub fn drop_emptied(&mut self, had_parts: &[bool]) -> String {
+        let gone: Vec<usize> = (0..self.sheets.len()).filter(|&k| self.sheets[k].is_empty() && had_parts.get(k).copied().unwrap_or(false)).collect();
+        for &k in gone.iter().rev() {
+            self.remove_sheet(k);
+        }
+        let nos: Vec<String> = gone.iter().map(|k| (k + 1).to_string()).collect();
+        match nos.len() {
+            0 => String::new(),
+            1 => format!(" Sheet {} had no parts left and was taken out.", nos[0]),
+            _ => format!(" Sheets {} had no parts left and were taken out.", nos.join(", ")),
+        }
+    }
+
+    /// Which sheets hold parts now, for `drop_emptied`.
+    pub fn sheets_with_parts(&self) -> Vec<bool> {
+        self.sheets.iter().map(|s| !s.is_empty()).collect()
     }
 
     /// A placement changed: the sheet's hand-picked cut order no longer fits it.

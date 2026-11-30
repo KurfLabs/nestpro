@@ -381,7 +381,8 @@ impl Builder {
                     let a = r.n(50, 0.0);
                     [a.cos(), a.sin(), 0.0]
                 };
-                Kind::MText { pt: r.p(10), xdir, h: r.n(40, 5.0), s }
+                // IMP-2: the point is the attachment point (71).
+                Kind::MText { pt: r.p(10), xdir, h: r.n(40, 5.0), attach: super::dwg::objects::mtext_attach(r.i(71)), s }
             }
             "INSERT" => {
                 let block = self.block(r.s(2).unwrap_or(""));
@@ -665,6 +666,28 @@ mod tests {
         assert_eq!(d.texts.len(), 1);
         assert_eq!(d.texts[0].1, "DEMO-001");
         assert!(d.report.skipped.is_empty(), "{:?}", d.report.skipped);
+    }
+
+    /// IMP-2: an MTEXT's point is its attachment point (71: 1–3 top row,
+    /// 4–6 middle, 7–9 bottom; left, centre, right in each), top left when
+    /// not given; a mark's place is the lower left of its first letter.
+    #[test]
+    fn an_mtext_is_placed_by_its_attachment_point() {
+        let w = crate::font::width("ABC", 5.0);
+        for (a, dx, dy) in [(1, 0.0, -5.0), (2, -w / 2.0, -5.0), (3, -w, -5.0), (4, 0.0, -2.5), (5, -w / 2.0, -2.5), (6, -w, -2.5), (7, 0.0, 0.0), (8, -w / 2.0, 0.0), (9, -w, 0.0), (0, 0.0, -5.0)] {
+            let code = if a == 0 { String::new() } else { format!("71\n{a}\n") };
+            let ents = format!("{}0\nMTEXT\n8\nMARK\n10\n10\n20\n40\n30\n0\n40\n5\n{code}1\nABC\n", square());
+            let d = read(&dxf("", &ents)).unwrap();
+            let at = d.texts[0].2;
+            assert!((at[0] - (10.0 + dx)).abs() < 1e-6 && (at[1] - (40.0 + dy)).abs() < 1e-6, "71={a}: {at:?}");
+        }
+        // Turned a quarter: the shift turns with it.
+        let d = read(&dxf("", &format!("{}0\nMTEXT\n8\nMARK\n10\n10\n20\n40\n30\n0\n40\n5\n71\n1\n11\n0\n21\n1\n31\n0\n1\nABC\n", square()))).unwrap();
+        let at = d.texts[0].2;
+        assert!((at[0] - 15.0).abs() < 1e-6 && (at[1] - 40.0).abs() < 1e-6, "{at:?}");
+        // A TEXT's point is its baseline's start, as before.
+        let d = read(&dxf("", &format!("{}0\nTEXT\n8\nMARK\n10\n10\n20\n40\n30\n0\n40\n5\n1\nABC\n", square()))).unwrap();
+        assert_eq!(d.texts[0].2, [10.0, 40.0]);
     }
 
     /// A 100 × 100 square on layer 0 and a Ø10 circle at x, with extra codes.
