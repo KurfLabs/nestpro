@@ -866,7 +866,7 @@ pub fn protect(password: &str) -> Result<String, String> {
     }
     let script = "$ProgressPreference='SilentlyContinue'; $s = ConvertTo-SecureString $env:NESTPRO_PW -AsPlainText -Force; [Console]::Out.Write(($s | ConvertFrom-SecureString))";
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let out = std::process::Command::new("powershell.exe")
+    let out = crate::dbquery::no_window(&mut std::process::Command::new("powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::dbquery::base64(&utf16)])
         .env("NESTPRO_PW", password)
         .stdin(std::process::Stdio::null())
@@ -881,6 +881,8 @@ pub fn protect(password: &str) -> Result<String, String> {
 }
 
 /// Read back a secret saved with [`protect`] (Windows only, same user and PC).
+/// Each one is read once per run and kept in memory, so searching or
+/// refreshing ERP work doesn't start PowerShell again every time.
 pub fn unprotect(enc: &str) -> Result<String, String> {
     if !cfg!(windows) {
         return Err("reading a remembered token needs Windows (DPAPI) — set it for this session or in the environment instead".into());
@@ -888,25 +890,61 @@ pub fn unprotect(enc: &str) -> Result<String, String> {
     if !enc.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("the remembered token is damaged — enter it again".into());
     }
-    let script = "$ProgressPreference='SilentlyContinue'; $ss = ConvertTo-SecureString $env:NESTPRO_PWENC; [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)))";
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::dbquery::base64(&utf16)])
-        .env("NESTPRO_PWENC", enc)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if out.status.success() && !s.is_empty() {
-        Ok(s)
-    } else {
-        Err("couldn't read the remembered token (saved by another Windows user or PC?) — enter it again".into())
+    read_once(enc, |enc| {
+        let script = "$ProgressPreference='SilentlyContinue'; $ss = ConvertTo-SecureString $env:NESTPRO_PWENC; [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)))";
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let out = crate::dbquery::no_window(&mut std::process::Command::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::dbquery::base64(&utf16)])
+            .env("NESTPRO_PWENC", enc)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !s.is_empty() {
+            Ok(s)
+        } else {
+            Err("couldn't read the remembered token (saved by another Windows user or PC?) — enter it again".into())
+        }
+    })
+}
+
+/// `read` a remembered secret the first time it is asked for; after that,
+/// the copy kept in memory. A failed read is tried again next time.
+fn read_once(enc: &str, read: impl FnOnce(&str) -> Result<String, String>) -> Result<String, String> {
+    static READ: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, s)) = READ.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(e, _)| e == enc) {
+        return Ok(s.clone());
     }
+    let s = read(enc)?;
+    READ.lock().unwrap_or_else(|e| e.into_inner()).push((enc.to_string(), s.clone()));
+    Ok(s)
 }
 
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    /// A remembered token is decrypted once per run, not on every ERP
+    /// search or refresh (each read starts PowerShell); a failed read is
+    /// tried again.
+    #[test]
+    fn remembered_secret_is_read_once() {
+        let calls = std::cell::Cell::new(0);
+        let read = |_: &str| {
+            calls.set(calls.get() + 1);
+            Ok("DEMO-token".to_string())
+        };
+        assert_eq!(read_once("demo01", read).unwrap(), "DEMO-token");
+        assert_eq!(read_once("demo01", read).unwrap(), "DEMO-token");
+        assert_eq!(calls.get(), 1);
+        let fails = |_: &str| -> Result<String, String> {
+            calls.set(calls.get() + 1);
+            Err("no".into())
+        };
+        assert!(read_once("demo02", fails).is_err());
+        assert_eq!(read_once("demo02", read).unwrap(), "DEMO-token");
+        assert_eq!(calls.get(), 3);
+    }
 
     /// LIB-2: a settings file that is there but can't be read is never taken
     /// for a new install: bytes that aren't UTF-8 are read as far as they

@@ -237,7 +237,7 @@ pub fn run_conn(c: &crate::settings::Connection, password: &str, sql: &str) -> R
     // The script goes in as -EncodedCommand (UTF-16LE, base64) so it runs as
     // one block; values travel in the environment.
     let utf16: Vec<u8> = SCRIPT.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let mut child = Command::new("powershell.exe")
+    let mut child = no_window(&mut Command::new("powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &base64(&utf16)])
         .env("NESTPRO_SERVER", &c.server)
         .env("NESTPRO_DB", &c.database)
@@ -291,6 +291,19 @@ pub fn advice(err: &str) -> Option<&'static str> {
     }
 }
 
+/// Start a helper program (PowerShell, a converter) without a console
+/// window. The app has no console of its own on Windows, so each helper
+/// would otherwise pop up a black window while it runs.
+pub fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Standard base64.
 pub fn base64(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -320,6 +333,22 @@ pub fn cell(s: &str) -> String {
 #[cfg(test)]
 mod dbq_tests {
     use super::*;
+
+    /// PowerShell started for the database, ERP tokens or passwords gets
+    /// no console window: it never flashes a black window over the app.
+    #[cfg(windows)]
+    #[test]
+    fn helpers_start_without_a_console_window() {
+        let script = "Add-Type -Namespace W -Name K -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow();'; [Console]::Out.Write([W.K]::GetConsoleWindow().ToInt64())";
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let out = no_window(&mut Command::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &base64(&utf16)])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+    }
 
     #[test]
     #[cfg(windows)]
