@@ -960,19 +960,23 @@ impl App {
                 let body_h = (ui.available_height() - bottom_h).max(200.0);
                 let full_w = ui.available_width();
                 ui.allocate_ui_with_layout(Vec2::new(full_w, body_h), egui::Layout::left_to_right(Align::Min), |ui| {
+                    // 2 px to spare: at a screen size that isn't 100 % the columns
+                    // round to whole pixels and can come out a fraction wider, and a
+                    // body wider than the window makes it grow every frame.
                     let gap = ui.spacing().item_spacing.x;
+                    let fill_w = full_w - 2.0;
                     if panel {
                         // IM11: the preview grows and the cut technology panel sits on
                         // its right; the places column makes room for them.
                         let (list_w, panel_w) = (330.0, 270.0);
-                        let prev_w = (full_w - list_w - panel_w - 2.0 * gap).max(300.0);
+                        let prev_w = (fill_w - list_w - panel_w - 2.0 * gap).max(300.0);
                         ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_list(ui, &rows, list_w, body_h, &mut act));
                         ui.allocate_ui_with_layout(Vec2::new(prev_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_preview_pane(ui, prev_w, unit, &mut act));
                         ui.allocate_ui_with_layout(Vec2::new(panel_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_cut_panel(ui, panel_w, body_h));
                     } else {
                         let side_w = 170.0;
                         let prev_w = 300.0;
-                        let list_w = (full_w - side_w - prev_w - 2.0 * gap).max(240.0);
+                        let list_w = (fill_w - side_w - prev_w - 2.0 * gap).max(240.0);
                         ui.allocate_ui_with_layout(Vec2::new(side_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_places(ui));
                         ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_list(ui, &rows, list_w, body_h, &mut act));
                         ui.allocate_ui_with_layout(Vec2::new(prev_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_preview_pane(ui, prev_w, unit, &mut act));
@@ -2036,5 +2040,29 @@ mod tests {
         assert_eq!(iu.dir, *d);
         assert_eq!(iu.focus.as_deref(), Some(d.join("INCH").as_path()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The window keeps its size while it is open: nothing in it is wider
+    /// than its column, so it doesn't widen itself frame after frame (IM10).
+    /// At the normal and the Large screen size, with and without the cut
+    /// technology panel.
+    #[test]
+    fn the_window_keeps_its_size() {
+        for (zoom, panel) in [(1.0, false), (crate::settings::UI_ZOOM_LARGE, false), (1.0, true), (crate::settings::UI_ZOOM_LARGE, true)] {
+            let (mut a, _d, _) = window_on_layered_plate("size");
+            a.importui.panel.open = panel;
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(2200.0, 1400.0));
+            let mut widths = vec![];
+            for k in 0..40 {
+                let raw = egui::RawInput { time: Some(k as f64 * 0.05), screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(raw, |ui| a.import_window(ui.ctx())).textures_delta.clear();
+                widths.push(ctx.memory(|m| m.area_rect(egui::Id::unique("import_browser"))).expect("the window is shown").width());
+            }
+            let (first, last) = (widths[5], widths[widths.len() - 1]);
+            assert!((last - first).abs() < 1.0, "at {zoom}× (panel {panel}) the window grew from {first} to {last} px wide");
+            assert!(last < 1300.0, "at {zoom}× (panel {panel}) the window is {last} px wide");
+        }
     }
 }
