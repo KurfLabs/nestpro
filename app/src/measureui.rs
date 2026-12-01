@@ -323,10 +323,14 @@ impl Measurer {
     }
 
     /// A compact row of the measuring tools for a screen with no ribbon (the
-    /// Import drawings preview). Returns the status to show.
+    /// Import drawings preview). Returns the status to show. The tools wrap
+    /// onto a second line in a narrow column: a row wider than its column
+    /// makes the window grow wider every frame.
     pub fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let mut out = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            // Each tool stays whole and moves down; its words don't break.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.label(RichText::new("Measure").size(11.5).color(th().text_dim));
             for (k, label, tip) in [
                 (MeasureKind::Distance, "Distance", "Distance and angle: click two points (they snap as Points says)"),
