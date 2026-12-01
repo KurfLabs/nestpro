@@ -72,13 +72,7 @@ pub fn find() -> Option<Converter> {
 }
 
 fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<(), String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::dbquery::no_window(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| format!("it could not be started ({e})"))?;
     let t0 = Instant::now();
     loop {
