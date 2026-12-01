@@ -14576,7 +14576,8 @@ fn an_agent_smooths_a_hole_drawn_as_short_lines_into_arcs() {
     let r = call(&mut s, "smooth", None, json!({"part": 1}));
     let m = r["message"].as_str().unwrap();
     assert!(m.contains("arc(s)") && m.contains("nest again"), "{m}");
-    assert_eq!(r["data"]["contours"], json!([1, 2]), "{r}");
+    // SM23: only the hole; the R10 corner is already a true arc, kept as it is.
+    assert_eq!(r["data"]["contours"], json!([1]), "{r}");
     let arcs = lc5_arcs(jp);
     assert!((1..=4).contains(&arcs[0]) && arcs[1] == 1, "the hole goes out as a few arcs: {arcs:?}");
     let after = jobfile::load(Path::new(jp)).unwrap();
@@ -14610,6 +14611,55 @@ fn an_agent_smooths_a_hole_drawn_as_short_lines_into_arcs() {
     call(&mut s, "new", Some(jp3), json!({"w": 1500, "h": 1000}));
     call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "smooth_tolerance": 0.01}));
     assert_eq!(lc5_arcs(jp3)[0], 0);
+}
+
+#[test]
+fn smooth_says_a_part_of_true_arcs_needs_no_smoothing() {
+    // SM22 through the operations: a slot plate whose slot ends are true
+    // half circles (bulge -1) needs no smoothing at any tolerance that
+    // changes nothing; the faceted plate's hole is named instead.
+    let d = dir("smooth_true_arcs");
+    let dxf = d.join("DEMO-SLOT.dxf");
+    // A 120 × 60 plate with a 15 mm wide slot, drawn as two polylines.
+    let poly = |pts: &[(f64, f64, f64)]| {
+        let mut s = format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n1\n", pts.len());
+        for (x, y, b) in pts {
+            s += &format!("10\n{x}\n20\n{y}\n42\n{b}\n");
+        }
+        s
+    };
+    let plate = poly(&[(0.0, 0.0, 0.0), (120.0, 0.0, 0.0), (120.0, 60.0, 0.0), (0.0, 60.0, 0.0)]);
+    let slot = poly(&[(30.0, 22.5, 0.0), (90.0, 22.5, 1.0), (90.0, 37.5, 0.0), (30.0, 37.5, 1.0)]);
+    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{plate}{slot}0\nENDSEC\n0\nEOF\n")).unwrap();
+    let job = d.join("slot.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap()}));
+    let r = call(&mut s, "smooth", None, json!({"part": 1, "tolerance": 0.05}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("needs no smoothing") && m.contains("true arcs") && !m.contains("larger tolerance"), "{m}");
+    assert_eq!(r["data"]["contours"], json!([]), "{r}");
+
+    // The faceted plate's hole (120 lines off the circle) is named, and only
+    // there is a larger tolerance asked for; its R10 corner is a true arc.
+    let dxf2 = d.join("DEMO-001.dxf");
+    faceted_plate_dxf(&dxf2);
+    let job2 = d.join("faceted.snjob");
+    call(&mut s, "new", Some(job2.to_str().unwrap()), json!({"w": 1500, "h": 1000}));
+    call(&mut s, "import-drawing", None, json!({"path": dxf2.to_str().unwrap()}));
+    let r = call(&mut s, "smooth", None, json!({"part": 1, "tolerance": 0.01}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("contour(s) 1 ") && m.contains("larger tolerance") && m.contains("other curves are already true arcs"), "{m}");
+
+    // A plain plate has nothing to smooth.
+    let dxf3 = d.join("DEMO-RECT.dxf");
+    std::fs::write(&dxf3, format!("0\nSECTION\n2\nENTITIES\n{plate}0\nENDSEC\n0\nEOF\n")).unwrap();
+    let job3 = d.join("rect.snjob");
+    call(&mut s, "new", Some(job3.to_str().unwrap()), json!({"w": 1500, "h": 1000}));
+    call(&mut s, "import-drawing", None, json!({"path": dxf3.to_str().unwrap()}));
+    let r = call(&mut s, "smooth", None, json!({"part": 1}));
+    assert!(r["message"].as_str().unwrap().contains("nothing to smooth"), "{r}");
 }
 
 #[test]

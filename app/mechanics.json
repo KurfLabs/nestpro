@@ -8117,6 +8117,18 @@
   "source": "SM21"
  },
  {
+  "name": "Smooth message when nothing changes",
+  "group": "smoothing",
+  "value": "needs no smoothing (curves already true arcs) / nothing to smooth / names contours with flats",
+  "source": "SM22"
+ },
+ {
+  "name": "Smooth keeps true arcs",
+  "group": "smoothing",
+  "value": "runs the machine arc fit takes are left as they are and end a run",
+  "source": "SM23"
+ },
+ {
   "name": "element end on a straight run",
   "group": "break elements",
   "value": "a turn under 0.0001\u00b0",
@@ -8265,6 +8277,12 @@
   "group": "measuring",
   "value": "2 in mm, 3 in inches",
   "source": "DR11"
+ },
+ {
+  "name": "curves drawn round where cut as arcs",
+  "group": "measuring",
+  "value": "runs the post's arc fit takes (BL38) drawn to 0.25 px; skipped under 0.5 px; only for posts that write arcs",
+  "source": "DR12"
  },
  {
   "name": "cut line clearance from parts",

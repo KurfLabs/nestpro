@@ -280,15 +280,13 @@ fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, 
         };
         painter.add(EShape::mesh(mesh_of(&c.fills, fill)));
         painter.add(EShape::mesh(mesh_of(&c.hole_fills, hole)));
-        for h in &g.holes {
-            painter.add(EShape::closed_line(h.iter().map(|&p| map(p)).collect(), edge));
-        }
-        painter.add(EShape::closed_line(g.outline.iter().map(|&p| map(p)).collect(), edge));
+        paint_round_edges(painter, &g, &map, fill, edge, hole);
         // CS7: No cut contours thin, Bend lines dashed, marks solid, each in
         // its state's colour, as the cut technology panel shows them; neither
         // No cut nor Bend line is machined.
+        let ppm = crate::engine::arcview::px_per_mm(&map);
         for shown in c.shown_only() {
-            let pts: Vec<Pos2> = shown.path().into_iter().map(&map).collect();
+            let pts: Vec<Pos2> = crate::engine::arcview::display_path(&shown.pts, shown.closed, ppm).into_iter().map(&map).collect();
             if shown.state == crate::dxf::ContourState::BendLine {
                 painter.extend(EShape::dashed_line(&pts, Stroke::new(1.3, crate::cutpanel::BEND), 7.0, 3.0));
             } else {
@@ -306,16 +304,48 @@ fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, 
     for f in &g.fills {
         painter.add(EShape::convex_polygon(f.iter().map(|&p| map(p)).collect(), fill, Stroke::NONE));
     }
-    {
-        for h in &g.holes {
-            let pts: Vec<Pos2> = h.iter().map(|&p| map(p)).collect();
-            painter.add(EShape::convex_polygon(pts.clone(), hole, Stroke::NONE));
-            painter.add(EShape::closed_line(pts, edge));
-        }
+    for h in &g.holes {
+        painter.add(EShape::convex_polygon(h.iter().map(|&p| map(p)).collect(), hole, Stroke::NONE));
     }
-    painter.add(EShape::closed_line(g.outline.iter().map(|&p| map(p)).collect(), edge));
+    paint_round_edges(painter, &g, &map, fill, edge, hole);
     if with_texts {
         paint_texts(painter, part, &map, fill);
+    }
+}
+
+/// A part's outline and holes drawn round where the machine cuts them as
+/// arcs (DR12). The fill follows its stored pieces, so the thin sliver
+/// between each piece and its arc is painted in what lies on the arc's
+/// centre side: the part where the curve bends round the part, the
+/// background (`hole`) where it bends round empty space.
+fn paint_round_edges(painter: &egui::Painter, g: &crate::nest::Geo, map: &impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
+    use crate::engine::arcview;
+    let ppm = arcview::px_per_mm(map);
+    let round = arcview::writes_arcs() && crate::blm::ARC_SPAN_TOL * ppm >= arcview::SKIP_BELOW_PX;
+    for (ring, is_hole) in g.holes.iter().map(|h| (h, true)).chain(std::iter::once((&g.outline, false))) {
+        if !round || ring.len() < 4 {
+            painter.add(EShape::closed_line(ring.iter().map(|&p| map(p)).collect(), edge));
+            continue;
+        }
+        let f = arcview::fitted(ring, true);
+        // Which side of the ring is inside it: a ring running anticlockwise
+        // has its inside on the left, where an anticlockwise arc's centre is.
+        let area2: f64 = f.path.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum();
+        for &(i, j, c, ccw) in &f.arcs {
+            let centre_inside = ccw == (area2 > 0.0);
+            // Inside the outline is the part; inside a hole is empty space.
+            let col = if centre_inside != is_hole { fill } else { hole };
+            for q in i..j {
+                let mut sliver = vec![map(f.path[q])];
+                sliver.extend(arcview::chord_arc(f.path[q], f.path[q + 1], c, ccw, ppm).into_iter().map(map));
+                if sliver.len() >= 3 {
+                    painter.add(EShape::convex_polygon(sliver, col, Stroke::NONE));
+                }
+            }
+        }
+        let mut line: Vec<Pos2> = arcview::display_path(ring, true, ppm).into_iter().map(map).collect();
+        line.pop();
+        painter.add(EShape::closed_line(line, edge));
     }
 }
 
