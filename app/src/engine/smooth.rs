@@ -505,14 +505,16 @@ pub struct PartSmoothed {
 /// machine's arc fit already takes needs no smoothing (its curves are true
 /// arcs, only stored as short pieces); a larger tolerance is asked for only
 /// when some contour has a curve drawn as flats.
-fn nothing_smoothed(name: &str, contours: &[Contour], picks: Option<&[usize]>, tol: f64) -> String {
+fn nothing_smoothed(name: &str, contours: &[Contour], picks: Option<&[usize]>, o: &Smooth) -> String {
     let (arcs, flats) = crate::engine::arcview::curve_report(contours, picks);
     let nos = |v: &[usize]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
     match (arcs.is_empty(), flats.is_empty()) {
         (_, false) => format!(
-            "'{name}' not smoothed: the curves of contour(s) {} are drawn as short straight lines, and no run of them lies on one circle within {} mm. A radius drawn with few lines sags more between its points; give a larger tolerance.{}",
+            "'{name}' not smoothed: the curves of contour(s) {} are drawn as short straight lines, and no run of them makes an arc with these settings (tolerance {} mm, largest radius {} mm, fewest lines {}). A radius drawn with few lines sags more between its points; give a larger tolerance.{}",
             nos(&flats),
-            crate::nest::angle_num(tol),
+            crate::nest::angle_num(o.tol),
+            crate::nest::angle_num(o.max_r),
+            o.min_lines,
             if arcs.is_empty() { String::new() } else { " Its other curves are already true arcs.".into() }
         ),
         (false, true) => format!("'{name}' needs no smoothing: its curves are already true arcs, which the drawing keeps as short pieces. Straight edges and corners stay as they are."),
@@ -537,7 +539,7 @@ pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, pic
     let done = smooth_geo(&mut geo, picks, o);
     let what = |p: &Part| format!("Smoothed '{}' (tolerance {} mm): {}.", p.name, crate::nest::angle_num(o.tol), done.summary());
     if done.contours.is_empty() {
-        let message = nothing_smoothed(&old.name, &geo.contour_list(), picks, o.tol);
+        let message = nothing_smoothed(&old.name, &geo.contour_list(), picks, o);
         return Ok(PartSmoothed { message, done, nested: false });
     }
     let mut p = old.clone();

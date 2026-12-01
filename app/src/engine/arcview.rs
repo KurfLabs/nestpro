@@ -198,6 +198,16 @@ fn fit(pts: &[P], closed: bool) -> Fitted {
     }
     let n = ring.len();
     let from = |k: usize| -> Vec<P> { ring[k..].iter().chain(ring[..k].iter()).copied().chain(std::iter::once(ring[k])).collect() };
+    // A corner (a turn over BL7's 30°) is a break no arc runs through: fitted
+    // from there, where the contour happens to start never splits a radius.
+    let turn = |k: usize| {
+        let (a, b, c) = (ring[(k + n - 1) % n], ring[k], ring[(k + 1) % n]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]).to_degrees().abs()
+    };
+    if let Some(k) = (0..n).find(|&k| turn(k) > crate::blm::ARC_MAX_STEP_DEG) {
+        return fitted_from(from(k));
+    }
     // A contour wholly on one circle can't be one arc (less than a full
     // turn), so it is fitted as two halves: no flat where it starts.
     let p0 = from(0);
@@ -208,8 +218,9 @@ fn fit(pts: &[P], closed: bool) -> Fitted {
             return Fitted { arcs: vec![(0, m, *c1, *w1), (m, n, *c2, *w2)], path: p0 };
         }
     }
-    // Otherwise from a break: where the contour starts is one already when
-    // it starts with a straight piece; else the end of its first arc is.
+    // No corner: from a break the fit finds. Where the contour starts is one
+    // already when it starts with a straight piece; else the end of its first
+    // arc is.
     let first = fitted_from(p0);
     match first.arcs.first() {
         Some(&(0, j, _, _)) if j < n => fitted_from(from(j)),
@@ -370,6 +381,18 @@ mod tests {
         pts.rotate_left(k);
         let f = fitted(&pts, true);
         assert_eq!(f.arcs.len(), 2, "{:?}", f.arcs);
+        // A plate edge bending 30° round R5 in three pieces (each sags
+        // 0.02 mm), the contour starting in the middle of the bend: still
+        // one arc.
+        let bend: Vec<P> = (0..4).map(|k| (-90.0 + 10.0 * k as f64).to_radians()).map(|a| [100.0 + 5.0 * a.cos(), 5.0 + 5.0 * a.sin()]).collect();
+        let far = [bend[3][0] + 50.0 * 30f64.to_radians().cos(), bend[3][1] + 50.0 * 30f64.to_radians().sin()];
+        let mut plate = vec![[0.0, 0.0]];
+        plate.extend(bend.iter().copied());
+        plate.extend([far, [0.0, 60.0]]);
+        plate.rotate_left(3);
+        let f = fitted(&plate, true);
+        assert_eq!(f.arcs.len(), 1, "{:?}", f.path);
+        assert!(f.faceted().is_empty());
         // A round hole is two arcs, no flat.
         let f = fitted(&polygon([0.0, 0.0], 3.0, 24), true);
         assert_eq!(f.arcs.len(), 2);
