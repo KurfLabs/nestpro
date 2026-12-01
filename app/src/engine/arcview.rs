@@ -218,14 +218,16 @@ fn fit(pts: &[P], closed: bool) -> Fitted {
             return Fitted { arcs: vec![(0, m, *c1, *w1), (m, n, *c2, *w2)], path: p0 };
         }
     }
-    // No corner: from a break the fit finds. Where the contour starts is one
-    // already when it starts with a straight piece; else the end of its first
-    // arc is.
+    // No corner: from a break the fit finds, the start of an arc (or the
+    // end of one that runs from where the contour starts); with no arc, from
+    // the sharpest bend, so a short run of finer pieces lies whole.
     let first = fitted_from(p0);
-    match first.arcs.first() {
-        Some(&(0, j, _, _)) if j < n => fitted_from(from(j)),
-        _ => first,
-    }
+    let k = match first.arcs.first() {
+        Some(&(0, j, _, _)) => j % n,
+        Some(&(i, _, _, _)) => i,
+        None => (0..n).max_by(|&a, &b| turn(a).total_cmp(&turn(b))).unwrap_or(0),
+    };
+    if k == 0 { first } else { fitted_from(from(k)) }
 }
 
 /// The points to draw a contour through, `px_per_mm` screen pixels to the
@@ -393,6 +395,26 @@ mod tests {
         let f = fitted(&plate, true);
         assert_eq!(f.arcs.len(), 1, "{:?}", f.path);
         assert!(f.faceted().is_empty());
+        // No corner anywhere: a closed R10 curve of three fine 6° pieces and
+        // nineteen 18° ones (each sagging 0.12 mm, cut as flats), starting
+        // inside the fine run: the fine run is still one arc.
+        let ring = |fine: f64, n_fine: usize, coarse: f64, n: usize, from: usize| -> Vec<P> {
+            let mut a = 0.0f64;
+            let mut v: Vec<P> = vec![];
+            for k in 0..n {
+                v.push([10.0 * a.to_radians().cos(), 10.0 * a.to_radians().sin()]);
+                a += if k < n_fine { fine } else { coarse };
+            }
+            v.rotate_left(from);
+            v
+        };
+        let f = fitted(&ring(6.0, 3, 18.0, 22, 1), true);
+        assert_eq!(f.arcs.len(), 1, "{:?}", f.arcs);
+        assert!(!f.faceted().is_empty(), "the coarse pieces are flats");
+        // Three coarse 20° pieces and sixty fine 5° ones, starting inside the
+        // coarse run: the coarse run is still one curve drawn as flats.
+        let f = fitted(&ring(20.0, 3, 5.0, 63, 1), true);
+        assert!(!f.faceted().is_empty(), "{:?}", f.arcs);
         // A round hole is two arcs, no flat.
         let f = fitted(&polygon([0.0, 0.0], 3.0, 24), true);
         assert_eq!(f.arcs.len(), 2);
