@@ -31,6 +31,9 @@ pub const FACETED_MIN_LINES: usize = 3;
 /// A turn the other way up to this (degrees) doesn't end a curve drawn as
 /// flats: its points may zigzag a little off the circle.
 const FLIP_DEG: f64 = 1.0;
+/// Pieces looked at either side of where a closed contour starts, for an arc
+/// running across it.
+const SEAM_WINDOW: usize = 64;
 /// Cached fits kept before the cache starts again.
 const CACHE_MAX: usize = 4096;
 
@@ -217,6 +220,13 @@ fn fit(pts: &[P], closed: bool) -> Fitted {
         if w1 == w2 && (c1[0] - c2[0]).hypot(c1[1] - c2[1]) <= crate::blm::ARC_TOL {
             return Fitted { arcs: vec![(0, m, *c1, *w1), (m, n, *c2, *w2)], path: p0 };
         }
+    }
+    // An arc running across where the contour starts: fitted from its start.
+    // (One reaching back past the window is left to the breaks below.)
+    let m = (n / 2).min(SEAM_WINDOW);
+    let w: Vec<P> = (0..=2 * m).map(|q| ring[(n - m + q) % n]).collect();
+    if let Some((i, _, _)) = runs(&w, &fit_moves(&w)).into_iter().find(|&(i, j, a)| a.is_some() && i > 0 && i < m && j > m) {
+        return fitted_from(from((n - m + i) % n));
     }
     // No corner: from a break the fit finds, the start of an arc (or the
     // end of one that runs from where the contour starts); with no arc, from
@@ -415,6 +425,19 @@ mod tests {
         // coarse run: the coarse run is still one curve drawn as flats.
         let f = fitted(&ring(20.0, 3, 5.0, 63, 1), true);
         assert!(!f.faceted().is_empty(), "{:?}", f.arcs);
+        // An R10 arc of 18 pieces that sag 0.15 mm (cut as flats) closed by
+        // an R1 cap of three 28° pieces, joined without a corner; the contour
+        // starts inside the cap, whose bends are the sharpest: the cap is
+        // still one arc.
+        let al = (2.0 * 42f64.to_radians().sin() / 20.0).asin();
+        let major: Vec<P> = (0..=18).map(|k| al + (TAU - 2.0 * al) * k as f64 / 18.0).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]).collect();
+        let cx = 10.0 * al.cos() - 42f64.to_radians().cos();
+        let mut egg = major;
+        egg.extend([-14.0f64, 14.0].map(|d| [cx + d.to_radians().cos(), d.to_radians().sin()]));
+        let last = egg.len() - 1;
+        egg.rotate_left(last);
+        let f = fitted(&egg, true);
+        assert!(f.arcs.iter().any(|&(i, j, _, _)| j - i == 3), "{:?}", f.arcs);
         // A round hole is two arcs, no flat.
         let f = fitted(&polygon([0.0, 0.0], 3.0, 24), true);
         assert_eq!(f.arcs.len(), 2);
