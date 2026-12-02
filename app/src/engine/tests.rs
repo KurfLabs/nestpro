@@ -61,11 +61,27 @@ fn an_lc5_export_writes_straight_edges_and_refuses_what_it_cant_carry() {
     }).collect();
     assert!(!radii.is_empty() && radii.iter().all(|r| *r < 1.5), "{radii:?}\n{text}");
 
-    // BL39: planned micro-joints stop the export and the program, and the set
-    // written before is gone, so it can't be run by mistake.
-    call(&mut s, "joints", None, json!({"mode": "auto"}));
+    // BL76: plain micro-joints are written. Each piece between two joints
+    // ends with a LASTLINE giving its gap and the next re-pierces after it;
+    // the read-back (BL39) passes the pieces.
+    call(&mut s, "tech-set", None, json!({"joint_type": "gap", "joint_width": 0.8}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(Path::new(&zip).exists());
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let gaps = text.lines().filter(|l| l.starts_with("LASTLINE(0,0,0.8,")).count();
+    let pierces = text.lines().filter(|l| l.starts_with("NEXT_L(")).count();
+    assert!(gaps >= 2 && pierces >= 2 * (gaps / 2 + 1), "{text}");
+    // Each piece runs on its compensation again after the gap.
+    assert_eq!(text.lines().filter(|l| l.starts_with("NEXT_L(")).count(), text.lines().filter(|l| l.contains(" G41 ") || l.contains(" G42 ")).count(), "{text}");
+
+    // BL39: joints with their own leads still stop the export and the
+    // program, and the set written before is gone, so it can't be run by
+    // mistake.
+    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
     let refused = err(&mut s, "export", json!({"dir": out.to_str().unwrap()}));
-    assert!(refused.contains("micro-joints") && refused.contains("nothing was exported"), "{refused}");
+    assert!(refused.contains("micro-joints with leads") && refused.contains("nothing was exported"), "{refused}");
     assert!(!Path::new(&zip).exists());
     assert!(err(&mut s, "program", json!({"sheet": 1})).contains("micro-joints"));
 }
@@ -9932,8 +9948,9 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     assert!(job_in("m1").join("SQUARESX1.CNC").is_file(), "{e}");
     assert!(!job_in("shared").join("SQUARESX1.CNC").exists(), "EXP6: {e}");
     assert_eq!(s.ctx.cfg, cfg);
-    // What the LC5's writer would refuse (micro-joints, BL39) shows before
-    // export, as the review's reason, not only when writing.
+    // What the LC5's writer would refuse (micro-joints with leads, BL39)
+    // shows before export, as the review's reason, not only when writing.
+    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 50}));
     let j = jobfile::load(&d.join("squares.snjob")).unwrap();
     let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j)).unwrap_err();

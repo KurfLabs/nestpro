@@ -289,6 +289,18 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
             Made::Contour(k) if plan.contours[k].punch.is_none() => &plan.contours[k],
             Made::Contour(_) => continue,
         };
+        let comp = c.comp.word().map(|(side, _)| side.word());
+        if !c.joints.is_empty() {
+            // BL76: one cut per piece between the micro-joints, the gaps left
+            // uncut.
+            for mut p in crate::cnc::joint_pieces(c) {
+                p.dedup_by(|a, b| same(a, b));
+                if p.len() >= 2 {
+                    out.push(Cut { pts: p, comp });
+                }
+            }
+            continue;
+        }
         let mut body = c.points.clone();
         if body.len() > 1 {
             body.push(c.points[0]);
@@ -300,18 +312,19 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
         let mut p = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![] };
         p.extend(body);
         p.dedup_by(|a, b| same(a, b));
-        out.push(Cut { pts: p, comp: c.comp.word().map(|(side, _)| side.word()) });
+        out.push(Cut { pts: p, comp });
     }
     out
 }
 
 /// What the LC5 files can't carry yet (MAC-30): a part planned with these would
-/// be cut differently from what the screen and the times show.
+/// be cut differently from what the screen and the times show. Plain
+/// micro-joints are written (BL76); joints with their own leads aren't yet.
 fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String> {
     let mut seen: Vec<(String, &str)> = vec![];
     for c in &plan.contours {
         let name = sheet.get(c.part_no.wrapping_sub(1)).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
-        for (has, what) in [(!c.joints.is_empty(), "micro-joints"), (!c.loops.is_empty(), "corner loops"), (c.punch.is_some(), "punched holes")] {
+        for (has, what) in [(!c.joints.is_empty() && (c.closing || c.joint_leads.iter().any(|(o, i)| !o.is_empty() || !i.is_empty())), "micro-joints with leads (set the joint type to a plain gap)"), (!c.loops.is_empty(), "corner loops"), (c.punch.is_some(), "punched holes")] {
             if has && !seen.iter().any(|s| s.0 == name && s.1 == what) {
                 seen.push((name.to_string(), what));
             }
@@ -631,12 +644,26 @@ mod tests {
     }
 
     #[test]
-    fn planned_micro_joints_are_refused_until_the_files_can_carry_them() {
-        // MAC-30: they'd be cut free with no warning otherwise.
+    fn micro_joints_with_leads_are_refused_until_the_files_can_carry_them() {
+        // MAC-30: they'd be cut differently from the plan otherwise.
         let (parts, placed, mut plan, set) = job();
-        plan.contours[0].joints.push((10.0, 0.5));
+        plan.contours[0].joints.push((10.0, 10.5));
+        plan.contours[0].joint_leads.push((vec![[0.0, 0.0], [1.0, 1.0]], vec![[2.0, 2.0], [3.0, 3.0]]));
         let out = check_set(&set, &parts, &placed, &plan, &[]);
-        assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints")), "{out:?}");
+        assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints with leads")), "{out:?}");
+    }
+
+    #[test]
+    fn plain_micro_joints_are_read_back_piece_by_piece() {
+        // BL76: written with them, the set passes; written without them (the
+        // gaps cut through), it doesn't.
+        let (parts, placed, mut plan, before) = job();
+        let per: f64 = { let p = &plan.contours[0].points; (0..p.len()).map(|i| dist(p[i], p[(i + 1) % p.len()])).sum() };
+        plan.contours[0].joints = vec![(per * 0.3, per * 0.3 + 0.8), (per * 0.7, per * 0.7 + 0.8)];
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &[]), Vec::<String>::new());
+        let out = check_set(&before, &parts, &placed, &plan, &[]);
+        assert!(out.iter().any(|m| m.contains("cuts")), "{out:?}");
     }
 
     #[test]

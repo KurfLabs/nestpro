@@ -350,10 +350,65 @@ impl PathKind {
     }
 }
 
+/// The first three LASTLINE values (BL27, BL76): `0,0,0` where a contour
+/// ends; before a micro-joint gap of more than 0.09 mm and at most 5 mm
+/// `0,<lead-arc radius>,<gap>`, else `1,<lead-arc radius>,0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LastLine {
+    a: u8,
+    r: f64,
+    gap: f64,
+}
+
+impl LastLine {
+    const END: LastLine = LastLine { a: 0, r: 0.0, gap: 0.0 };
+
+    fn before_gap(gap: f64, r: f64) -> LastLine {
+        if gap > 0.09 && gap <= 5.0 {
+            LastLine { a: 0, r, gap }
+        } else {
+            LastLine { a: 1, r, gap: 0.0 }
+        }
+    }
+
+    fn text(self) -> String {
+        let v = |x: f64| if x == 0.0 { "0".to_string() } else { coord(x) };
+        format!("{},{},{}", self.a, v(self.r), v(self.gap))
+    }
+}
+
+/// The radius of a lead-in's arc when the lead is a straight line followed by
+/// an arc that carries straight on from it (BL76: what `LASTLINE` passes before
+/// a micro-joint gap); 0 for any other lead.
+fn lead_arc_radius(lead: &[P]) -> f64 {
+    let moves = fit_moves(lead);
+    match moves[..] {
+        [Move::Line(a), Move::Arc { center, .. }, ..] => {
+            let s = lead[0];
+            let (dx, dy) = (a[0] - s[0], a[1] - s[1]);
+            let (rx, ry) = (a[0] - center[0], a[1] - center[1]);
+            let (l, r) = ((dx * dx + dy * dy).sqrt(), (rx * rx + ry * ry).sqrt());
+            // Tangent: the line runs square to the arc's radius where they meet.
+            if l > 0.0 && r > 0.0 && ((dx * rx + dy * ry) / (l * r)).abs() < 0.02 {
+                r
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
 /// One path (closed contour or open marking line) in the subprogram's form.
 /// `comp` is the contour's compensation word on its first lead-in move
 /// (" G41" / " G42", or "" for none: system compensation or off; KC2).
 fn write_path(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind) {
+    write_piece(s, pts, closed, lead, comp, first, kind, LastLine::END);
+}
+
+/// `write_path` for one piece of a cut, ending with `last`'s LASTLINE values.
+#[allow(clippy::too_many_arguments)]
+fn write_piece(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind, last: LastLine) {
     let mark = kind == PathKind::Mark;
     let mut moves: Vec<P> = pts.to_vec();
     if closed && pts.len() > 1 {
@@ -418,9 +473,11 @@ fn write_path(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, f
         from = end;
     }
     let (a, b) = (moves[n - 2], moves[n - 1]);
-    // BL27: what real programs write on nearly every contour; when the post
-    // writes a 1 and the lead-in arc's radius instead isn't known (MAC-31).
-    let _ = write!(s, "LASTLINE(0,0,0,1,{},{},{},{},0,0)\r\n", coord(a[0]), coord(a[1]), coord(b[0]), coord(b[1]));
+    // BL27: `0,0,0` is what real programs write on nearly every contour; when
+    // the post writes a 1 and the lead-in arc's radius instead isn't known
+    // (MAC-31). Before a micro-joint gap the values say how long the gap is
+    // (BL76).
+    let _ = write!(s, "LASTLINE({},1,{},{},{},{},0,0)\r\n", last.text(), coord(a[0]), coord(a[1]), coord(b[0]), coord(b[1]));
 }
 
 /// One part's subprogram, in the part's own coordinates (origin at its
@@ -446,7 +503,11 @@ pub fn subprogram(name: &str, plan: &SheetPlan, part_no: usize, origin: P) -> St
                 // or a clockwise drawing gets the other word. The LC5 post writes no
                 // corrector number.
                 let comp = c.comp.word().map_or(String::new(), |(side, _)| format!(" {}", side.word()));
-                write_path(&mut s, &p, true, &lead, &comp, first, PathKind::of(plan, c));
+                if c.joints.is_empty() {
+                    write_path(&mut s, &p, true, &lead, &comp, first, PathKind::of(plan, c));
+                } else {
+                    write_joint_pieces(&mut s, c, &rel, &comp, first, PathKind::of(plan, c));
+                }
             }
             Made::Contour(_) => continue,
         }
@@ -454,6 +515,24 @@ pub fn subprogram(name: &str, plan: &SheetPlan, part_no: usize, origin: P) -> St
     }
     s.push_str("ENDGEO\r\nIF R16==1\r\n\t  STOPRE\r\n\t  R16=0\r\n   GOTOB CICLA\r\nENDIF\r\nENDPART\r\nRET\r\n");
     s
+}
+
+/// A contour with micro-joints (BL76): one piece per run of the beam. Each
+/// piece but the last ends with a LASTLINE that gives its gap's length; the
+/// next starts with its own NEXT_L where the gap ends, its compensation word
+/// again and `PROFILE`. Only the first piece has the lead-in.
+fn write_joint_pieces(s: &mut String, c: &crate::cnc::Contour, rel: &dyn Fn(P) -> P, comp: &str, first: bool, kind: PathKind) {
+    let pieces = crate::cnc::joint_pieces(c);
+    let lead_n = if c.lead_path.len() >= 2 { c.lead_path.len() } else { 0 };
+    let lead: Vec<P> = c.lead_path.iter().take(lead_n).map(|&q| rel(q)).collect();
+    let r = lead_arc_radius(&lead);
+    for (k, piece) in pieces.iter().enumerate() {
+        let pts: Vec<P> = piece.iter().map(|&q| rel(q)).collect();
+        let (lead, body) = if k == 0 && lead_n > 0 && pts.len() > lead_n { (&lead[..], &pts[lead_n - 1..]) } else { (&[][..], &pts[..]) };
+        // Piece k stops at joint k; a last piece past every joint ends the contour.
+        let last = c.joints.get(k).map_or(LastLine::END, |j| LastLine::before_gap(j.1 - j.0, r));
+        write_piece(s, body, false, lead, comp, first && k == 0, kind, last);
+    }
 }
 
 /// Which sheet edge a trim end is on (BL11): 1 left (x below the
@@ -1117,6 +1196,24 @@ mod blm_tests {
         assert_eq!((s.gas_id, s.gas_name.as_str()), (3, "Oxygen"));
         let s = BlmSettings::for_spec(&SheetSpec { gas: None, ..spec }, "LC5", "J-1");
         assert_eq!((s.gas_id, s.gas_name.as_str()), (1, "Nitrogen"));
+    }
+
+    #[test]
+    fn a_piece_before_a_micro_joint_says_how_long_the_gap_is() {
+        // BL76: 0.09 < gap <= 5 mm is passed on; outside that, a 1.
+        assert_eq!(LastLine::END.text(), "0,0,0");
+        assert_eq!(LastLine::before_gap(0.8, 0.0).text(), "0,0,0.8");
+        assert_eq!(LastLine::before_gap(2.0, 1.004).text(), "0,1.004,2.");
+        assert_eq!(LastLine::before_gap(0.05, 1.0).text(), "1,1.,0");
+        assert_eq!(LastLine::before_gap(6.0, 0.0).text(), "1,0,0");
+        // The lead's arc radius only for a straight line and an arc that
+        // carries straight on from it.
+        let arc: Vec<P> = (0..=8).map(|k| { let a = std::f64::consts::FRAC_PI_2 * k as f64 / 8.0; [5.0 + 2.0 * a.sin(), 2.0 - 2.0 * a.cos()] }).collect();
+        let mut lead = vec![[0.0, 0.0]];
+        lead.extend(arc.iter().map(|q| [q[0], q[1]]));
+        lead[1] = [5.0, 0.0];
+        assert!((lead_arc_radius(&lead) - 2.0).abs() < 0.01, "{}", lead_arc_radius(&lead));
+        assert_eq!(lead_arc_radius(&[[0.0, 0.0], [5.0, 0.0]]), 0.0);
     }
 
     #[test]
