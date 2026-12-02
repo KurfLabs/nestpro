@@ -228,14 +228,18 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option
 fn size_chip(ui: &mut egui::Ui, on: bool, text: String) -> egui::Response {
     let fill = if on { th().accent_soft } else { th().card };
     let edge = if on { th().accent } else { th().border };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(10, 3))
-        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(12.0).color(if on { th().accent_fg } else { th().text })).extend()))
-        .response
-        .interact(Sense::click())
+    let fg = if on { th().accent_fg } else { th().text };
+    // Painted rather than framed: a Frame claims its rect directly, so a row
+    // of them never wraps in `horizontal_wrapped` and pushes the window wide.
+    let g = ui.painter().layout_no_wrap(text, FontId::proportional(12.0), fg);
+    let pad = vec2(10.0, 3.0);
+    let (rect, r) = ui.allocate_exact_size(g.size() + pad * 2.0, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let edge = if r.hovered() && !on { th().text_dim } else { edge };
+        ui.painter().rect(rect, 12.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        ui.painter().galley(rect.min + pad, g, fg);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A tab of the window: label and a count beside it.
@@ -557,9 +561,13 @@ impl App {
                         }
                     }
                     Tab::Size => {
+                        // The preview's width on the right; the size fields and
+                        // chips take the rest, so the window keeps its width.
+                        let pic = vec2(230.0, 190.0);
+                        let left_w = ui.available_width() - pic.x - 16.0;
                         ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(300.0);
+                                ui.set_width(left_w);
                                 egui::Grid::new("sheet_list_size").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                                     ui.label("Length X");
                                     crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0);
@@ -595,12 +603,13 @@ impl App {
                                 chips(ui, "Common sheet sizes", u.sheet_presets().to_vec());
                                 chips(ui, "This job's sheet", vec![job_size]);
                             });
-                            ui.add_space(8.0);
+                            // 16 between the columns, item spacing included.
+                            ui.add_space(16.0 - ui.spacing().item_spacing.x);
                             // The size drawn with its dimensions, in the job's material.
                             let it = Item::sheet("size", material, thickness, s.w.max(1.0), s.h.max(1.0), 1);
                             ui.vertical(|ui| {
                                 ui.add_space(14.0);
-                                stockpics::item_dimensioned(ui, &it, vec2(230.0, 190.0), u);
+                                stockpics::item_dimensioned(ui, &it, pic, u);
                             });
                         });
                     }
