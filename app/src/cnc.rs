@@ -445,6 +445,16 @@ pub fn contour_cut_len(c: &Contour) -> f64 {
 /// `program_mm`'s walk (lead-in, contour, joints with or without their own
 /// leads, loops, overlap, lead-out).
 pub fn beam_runs(c: &Contour) -> Vec<Vec<P>> {
+    runs_of(c, true)
+}
+
+/// The pieces a contour's micro-joints cut it into, without the overlap and
+/// lead-out past the last joint: what an LC5 program writes (BL76).
+pub fn joint_pieces(c: &Contour) -> Vec<Vec<P>> {
+    runs_of(c, false)
+}
+
+fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
     let mut runs: Vec<Vec<P>> = vec![];
     let mut run: Vec<P> = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![c.lead_in] };
     let n = c.points.len();
@@ -466,7 +476,7 @@ pub fn beam_runs(c: &Contour) -> Vec<Vec<P>> {
         events.push(j.0);
         events.push(j.1);
     }
-    if c.overlap < 0.0 {
+    if tail && c.overlap < 0.0 {
         let end = acc + c.overlap;
         events.retain(|&e| e < end - 1e-6);
         events.push(end);
@@ -519,7 +529,7 @@ pub fn beam_runs(c: &Contour) -> Vec<Vec<P>> {
         }
         (prev, prev_pt) = (d, p);
     }
-    if !ended && beam_on {
+    if tail && !ended && beam_on {
         if c.overlap > 0.0 {
             run.push(point_at(&c.points, c.overlap));
         }

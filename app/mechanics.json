@@ -7465,6 +7465,12 @@
   "source": "BL40"
  },
  {
+  "name": "LC5 micro-joints",
+  "group": "BLM LC5",
+  "value": "plain-gap joints: one piece per beam run; LASTLINE before each gap 0,R,gap (0.09 < gap <= 5 mm) else 1,R,0, R = tangent lead-in arc radius or 0; next piece NEXT_L at the gap's end, compensation again, PROFILE; joints with leads still refused",
+  "source": "BL76"
+ },
+ {
   "name": "OMAX file layout",
   "group": "OMAX output",
   "value": "banner, 2, version, date, 6 [Reserved], [COMMENT]…[END], [VARIABLES][END], records; CR LF; <JOB>X<sheet>.omx",
