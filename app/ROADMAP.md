@@ -100,6 +100,7 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 | Feature | Rebuild | Pri |
 |---|---|---|
 | Headless engine shared by the window, CLI and MCP (`src/engine/`) | Have | |
+| Connecting an agent from the window (Settings → Agents: copy-paste set-up for Claude Code, Codex and others, one-click Claude Desktop, connection test) | Have (`agentsui.rs`, MECHANICS AG5–AG8) | |
 | Operations: job, parts (shapes, DXF + layer roles, library), sheet, nest, place/move/rotate/copy, technology (leads, element leads, leads moved by hand, joints, loops, cut quality, texts), cut order, remnants/cut lines, verify, program, export, sheet stock | Have — 65 operations (`nestpro ops`; `machine-tech` reports the machine-file section for the job; `library-check` is the two-PC test of a shared Library folder; `job-folders` and `part-folders` file Library jobs and parts in folders) | |
 | Pictures for the agent (sheet/part PNG or SVG, numbered elements) | Have | |
 | Every ribbon command mapped to an operation, test-enforced (`nestpro ops --gui`) | Have | |

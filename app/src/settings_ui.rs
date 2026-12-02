@@ -33,6 +33,8 @@ pub enum Section {
     Materials,
     Folders,
     Integrations,
+    /// AG5–AG8: connecting an AI agent.
+    Agents,
     About,
 }
 
@@ -42,7 +44,7 @@ impl Section {
         ("SHOP", &[Section::Shop]),
         ("APP", &[Section::General, Section::Appearance, Section::Shortcuts]),
         ("PRODUCTION", &[Section::Connections, Section::Machines, Section::Nesting, Section::Materials, Section::Folders]),
-        ("INTEGRATIONS", &[Section::Integrations]),
+        ("INTEGRATIONS", &[Section::Integrations, Section::Agents]),
         ("INFO", &[Section::About]),
     ];
     fn title(self) -> &'static str {
@@ -57,6 +59,7 @@ impl Section {
             Section::Materials => "Materials",
             Section::Folders => "Folders",
             Section::Integrations => "ERP / MES",
+            Section::Agents => "Agents",
             Section::About => "About",
         }
     }
@@ -68,10 +71,11 @@ impl Section {
             Section::Shortcuts => "Keys and mouse",
             Section::Connections => "Databases to open",
             Section::Machines => "How programs are written",
-            Section::Nesting => "Units (mm / inch), part gap, moving parts",
+            Section::Nesting => "Units, part gap, moving parts",
             Section::Materials => "The shop's material list",
             Section::Folders => "Imports and exports",
             Section::Integrations => "Fulcrum and other systems",
+            Section::Agents => "Connect Claude and others",
             Section::About => "Version and files",
         }
     }
@@ -79,14 +83,16 @@ impl Section {
         match self {
             Section::Shop => "🏭",
             Section::General => "🔧",
-            Section::Appearance => "◐",
+            Section::Appearance => "🌓",
             Section::Shortcuts => "⌨",
             Section::Connections => "🗄",
             Section::Machines => "⚙",
             Section::Nesting => "▣",
-            Section::Materials => "▦",
+            Section::Materials => "🔩",
             Section::Folders => "📁",
             Section::Integrations => "🔗",
+            // In both bundled emoji fonts (a robot isn't).
+            Section::Agents => "🔌",
             Section::About => "ℹ",
         }
     }
@@ -206,6 +212,8 @@ pub struct SettingsUi {
     /// Updates on a PC of its own (UP11–UP14): the banner, What's new and
     /// the Updates card.
     pub upd: UpdateState,
+    /// Agents page (AG5–AG8).
+    pub agents: crate::agentsui::AgentsUi,
 }
 
 /// UP11–UP14: what this window knows about releases.
@@ -415,6 +423,24 @@ pub(crate) fn page_button(ui: &mut egui::Ui, page: &str, label: &str, enabled: b
     ui.add_enabled(enabled, egui::Button::new(label))
 }
 
+/// `text` cut short with "…" to fit `width`, and whether it was.
+pub(crate) fn elide(ui: &egui::Ui, text: &str, font: egui::FontId, width: f32) -> (String, bool) {
+    let fits = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x <= width;
+    if fits(text) {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 0 {
+        n -= 1;
+        let s = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+        if fits(&s) {
+            return (s, true);
+        }
+    }
+    ("…".into(), true)
+}
+
 /// A labelled row inside a card.
 pub(crate) fn row(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
@@ -601,11 +627,15 @@ impl App {
                             }
                             ui.painter().text(r.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, s.icon(), egui::FontId::proportional(18.0), if sel { t.accent_fg } else { t.text_dim });
                             ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, s.title(), egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
-                            ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, s.hint(), egui::FontId::proportional(11.0), t.text_dim);
+                            // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
+                            let (hint, cut) = elide(ui, s.hint(), egui::FontId::proportional(11.0), r.width() - 50.0);
+                            ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.0), t.text_dim);
+                            let resp = if cut { resp.on_hover_text(s.hint()) } else { resp };
                             if resp.clicked() {
                                 self.setui.section = s;
                                 self.setui.mat_recheck = true;
                                 self.setui.shop = None;
+                                self.setui.agents.desktop = None;
                             }
                             ui.add_space(2.0);
                         }
@@ -633,6 +663,7 @@ impl App {
                             Section::Materials => self.settings_materials(ui),
                             Section::Folders => self.settings_folders(ui),
                             Section::Integrations => self.settings_integrations(ui),
+                            Section::Agents => self.settings_agents(ui),
                         }
                         if !self.setui.note.is_empty() {
                             ui.add_space(6.0);

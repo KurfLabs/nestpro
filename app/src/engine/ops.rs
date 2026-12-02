@@ -4305,6 +4305,13 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("startup.rs/Use this PC only", "gui: this PC keeps its own Library, in the default place; agents work in the Library this PC's settings name"),
     ("startup.rs/Start working", "view: closes the first-run screen"),
     ("Settings → Shop/Make this PC the admin PC", "gui: a person changes the admin PC, after a warning (SH7); shop mode=admin refuses agents with the reason"),
+    // --- Settings → Agents (AG5–AG8): connecting an agent is a person's
+    // choice on this PC; an agent that is connected already has every operation.
+    ("agentsui.rs/Copy", "view: copies a command or settings block to paste into an agent"),
+    ("Settings → Agents/Test the connection", "gui: starts `nestpro mcp` as an agent would; an agent connected to it is the same test"),
+    ("Settings → Agents/Add to Claude Desktop", "gui: changes Claude Desktop's settings on this PC, a person's choice (AG6)"),
+    ("Settings → Agents/Remove from Claude Desktop", "gui: changes Claude Desktop's settings on this PC, a person's choice (AG6)"),
+    ("agentsui.rs/Look again", "view: reads Claude Desktop's settings again"),
     // --- updates on a PC of its own (UP11–UP14) ---
     ("Settings → Shop/Check now", "shop"),
     ("Settings → Shop/What's new", "shop"),

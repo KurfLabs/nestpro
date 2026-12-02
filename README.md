@@ -110,7 +110,10 @@ nestpro ops --gui      # which GUI ribbon command each operation stands for
 
 **MCP server** (`nestpro mcp`, stdio): every operation is a tool, `render`
 also returns the picture, and the server tells the agent how a CAM programmer
-works through a job. Register it with the agent, for example:
+works through a job. **Settings → Agents** in the app does the set-up: it adds
+nestpro to Claude Desktop in one click, gives the command or settings block for
+Claude Code, Codex and other agents with this PC's path filled in, and tests the
+connection. By hand, register it with the agent, for example:
 
 ```bash
 claude mcp add nestpro -- "C:\Program Files\Sheet Nesting\nestpro.exe" mcp     # Claude Code, Windows

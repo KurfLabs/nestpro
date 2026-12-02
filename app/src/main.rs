@@ -1,5 +1,6 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agentsui;
 mod appicon;
 mod backup;
 mod arrange_ui;
@@ -3756,6 +3757,7 @@ fn main() -> eframe::Result {
                     "machines" | "machines-order" | "machines-qualities" | "machines-sizes" => Machines,
                     "materials" => Materials,
                     "erp" | "integrations" => Integrations,
+                    "agents" | "agents-test" => Agents,
                     "folders" => Folders,
                     "nesting" => Nesting,
                     _ => General,
@@ -3765,6 +3767,10 @@ fn main() -> eframe::Result {
                 app.setui.show_order = s == "machines-order";
                 app.setui.show_qualities = s == "machines-qualities";
                 app.setui.show_sizes = s == "machines-sizes";
+                // Screenshots of the Agents page with Test the connection pressed.
+                if s == "agents-test" {
+                    app.setui.agents.start_check();
+                }
                 // Screenshots of Settings → Materials with a material picked.
                 if let Some(n) = std::env::args().find_map(|a| a.strip_prefix("--settings-material=").map(str::to_string)) {
                     // The page lists the materials in the list's order.
