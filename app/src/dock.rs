@@ -710,6 +710,7 @@ impl App {
     fn pane_body_in(&mut self, ui: &mut egui::Ui, id: PaneId, body: Rect) {
         let mut child = ui.new_child(UiBuilder::new().max_rect(body).id_salt(("pane_body", id)));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
+        self.pane_footer(&mut child, id);
         let out = egui::ScrollArea::vertical().id_salt(("pane_scroll", id)).auto_shrink([false, false]).show(&mut child, |ui| {
             ui.add_space(4.0);
             self.pane_body(ui, id);
@@ -791,6 +792,7 @@ impl App {
                 let acts = self.pane_title_bar(ui, hdr, id);
                 self.handle_header(ctx, id, hdr, Vec2::ZERO, acts);
                 if !self.dock.get(id).collapsed {
+                    self.pane_footer(ui, id);
                     let out = egui::ScrollArea::vertical().id_salt(("float_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
                         ui.add_space(4.0);
                         self.pane_body(ui, id);
@@ -1113,6 +1115,18 @@ impl App {
             acts.menu = ctx_menu;
         }
         acts
+    }
+
+    /// What stays at the bottom of a pane while its contents scroll above it:
+    /// the Nesting Explorer's "Nest all will use" bar (JS10), so it is in
+    /// view however long the sheet tree gets.
+    fn pane_footer(&mut self, ui: &mut egui::Ui, id: PaneId) {
+        if id == PaneId::NestTree {
+            egui::Panel::bottom(("pane_footer", id))
+                .frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 4, top: 4, bottom: 4 }))
+                .show_separator_line(false)
+                .show(ui, |ui| self.nest_plan_bar(ui));
+        }
     }
 
     /// The contents of each pane.

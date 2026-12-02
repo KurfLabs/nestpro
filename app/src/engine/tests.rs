@@ -699,6 +699,140 @@ fn a_jobs_own_sheet_list_is_nested_on_first() {
 }
 
 #[test]
+fn an_empty_sheet_shows_zero_usage_not_minus_zero() {
+    let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+    let (u, w, _) = sheet_usage(&[], &[], &spec, &SheetFormat::rect(spec.w, spec.h));
+    assert!(u == 0.0 && u.is_sign_positive() && w.is_sign_positive(), "{u} {w}");
+    assert_eq!(format!("{u:.1}%"), "0.0%");
+}
+
+#[test]
+fn sheets_added_by_hand_are_filled_first_and_kept() {
+    // JS7–JS9: sheet-add puts empty sheets in the job; they stay while
+    // empty, nest fills them first and keeps them as they are once they have
+    // parts, and nests the sheets it made itself again.
+    let d = dir("own_sheets");
+    let jp = d.join("demo.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(stock_ctx(&d));
+    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 5}));
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "D1", "w": 1000, "h": 500, "thickness": 3, "qty": 2}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 30}));
+    let job = || jobfile::load(Path::new(jp)).unwrap();
+    call(&mut s, "nest", None, json!({}));
+    assert!(job().formats.iter().all(|f| !f.own && f.stock_ref == "BIG"), "nest's own sheets");
+
+    // Two empty 1200 × 800 added by hand: after the nested sheet, kept while empty.
+    let r = call(&mut s, "sheet-add", None, json!({"w": 1200, "h": 800, "qty": 2}));
+    assert!(r["message"].as_str().unwrap().contains("Added 2 empty 1200 × 800 mm"), "{r}");
+    let j = job();
+    assert_eq!(j.sheets.len(), 3);
+    assert!(j.sheets[1].is_empty() && j.sheets[2].is_empty() && j.formats[1].own && j.formats[2].own);
+    assert!(j.stale, "the nesting no longer matches the sheets");
+
+    // Nest: the added sheets first, filled; the stock's sheets made again after them.
+    let r = call(&mut s, "nest", None, json!({}));
+    let j = job();
+    assert!(j.formats[..2].iter().all(|f| f.own && (f.w, f.h) == (1200.0, 800.0)), "{:?}", j.formats);
+    assert!(!j.sheets[0].is_empty() && !j.sheets[1].is_empty());
+    assert!(j.formats[2..].iter().all(|f| !f.own && f.stock_ref == "BIG"));
+    assert_eq!(r["data"]["filled"], json!([1, 2]), "{r}");
+    assert_eq!(crate::nest::pieces_on(&j.sheets, &j.formats), 30);
+    check_sheets(&j);
+
+    // Sheet 2 keeps its parts as they are; sheet 1 emptied by hand is filled again.
+    let two = j.sheets[1].clone();
+    let r = call(&mut s, "sheet-empty", None, json!({"sheet": 1}));
+    assert!(r["message"].as_str().unwrap().contains("it stays, empty"), "{r}");
+    assert!(job().sheets[0].is_empty() && job().formats[0].own);
+    let r = call(&mut s, "nest", None, json!({}));
+    let j = job();
+    assert_eq!(j.sheets[1], two, "kept exactly as it was");
+    assert!(!j.sheets[0].is_empty());
+    assert_eq!((r["data"]["kept"].clone(), r["data"]["filled"].clone()), (json!([2]), json!([1])), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("Sheet 2 you added kept its parts"), "{r}");
+    assert_eq!(crate::nest::pieces_on(&j.sheets, &j.formats), 30, "the kept parts aren't nested twice");
+
+    // Emptying a sheet nest made takes it out.
+    let n = j.sheets.len();
+    let r = call(&mut s, "sheet-empty", None, json!({"sheet": n}));
+    assert!(r["message"].as_str().unwrap().contains("took the sheet out"), "{r}");
+    assert_eq!(job().sheets.len(), n - 1);
+
+    // A stock drop: at most what is free; a kept one isn't offered again.
+    assert!(err(&mut s, "sheet-add", json!({"ref": "D1", "qty": 3})).contains("Only 2 of 'D1'"));
+    call(&mut s, "sheet-add", None, json!({"ref": "D1", "qty": 2, "pick": false}));
+    let j = job();
+    assert_eq!((j.spec.w, j.spec.h), (3000.0, 1500.0), "pick=false: the job's sheet stays");
+    call(&mut s, "nest", None, json!({}));
+    let j = job();
+    assert_eq!(j.formats.iter().take(j.sheets.len()).filter(|f| f.stock_ref == "D1").count(), 2, "{:?}", j.formats);
+    assert_eq!(crate::nest::pieces_on(&j.sheets, &j.formats), 30);
+
+    // As many as needed: one empty sheet, and the line on the job's sheet list.
+    let before = job().sheets.len();
+    call(&mut s, "sheet-add", None, json!({"w": 1000, "h": 1000, "as_needed": true}));
+    let j = job();
+    assert_eq!(j.sheets.len(), before + 1);
+    assert_eq!(j.spec.sheet_list.last().map(|l| (l.w, l.h, l.qty)), Some((1000.0, 1000.0, None)));
+    assert!(err(&mut s, "sheet-add", json!({"w": 1000, "h": 1000, "qty": 2, "as_needed": true})).contains("not both"));
+    assert!(err(&mut s, "sheet-add", json!({"w": 8, "h": 8})).contains("edge margin"));
+
+    // Removing an added sheet; undo brings it back.
+    let n = job().sheets.len();
+    call(&mut s, "sheet-delete", None, json!({"sheet": n}));
+    assert_eq!(job().sheets.len(), n - 1);
+    call(&mut s, "undo", None, json!({}));
+    assert_eq!(job().sheets.len(), n);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn added_stock_sheets_share_the_rack_and_empty_sheets_get_no_program() {
+    // JS3, JS7: an added stock sheet and its as-many-as-needed line share
+    // what is on the rack; a locked item can't be added; JS9: an added sheet
+    // left empty gets no CNC program.
+    let d = dir("own_sheets_rack");
+    let jp = d.join("rack.snjob");
+    let jp = jp.to_str().unwrap();
+    let mut s = Session::new(stock_ctx(&d));
+    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "ONE", "w": 1000, "h": 500, "thickness": 3, "qty": 1}));
+    call(&mut s, "stock", None, json!({"mode": "create", "ref": "LCK", "w": 1000, "h": 500, "thickness": 3, "qty": 3, "blocked": true}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 20}));
+    let job = || jobfile::load(Path::new(jp)).unwrap();
+    assert!(err(&mut s, "sheet-add", json!({"ref": "LCK", "pick": false})).contains("locked"));
+    call(&mut s, "sheet-add", None, json!({"ref": "ONE", "as_needed": true, "pick": false}));
+    call(&mut s, "nest", None, json!({}));
+    let j = job();
+    assert_eq!(j.formats.iter().take(j.sheets.len()).filter(|f| f.stock_ref == "ONE").count(), 1, "one on the rack: {:?}", j.formats);
+    assert_eq!(crate::nest::pieces_on(&j.sheets, &j.formats), 20);
+
+    // A 100 × 100 sheet nothing fits stays empty: no program for it.
+    call(&mut s, "sheet-add", None, json!({"w": 100, "h": 100}));
+    call(&mut s, "nest", None, json!({}));
+    let j = job();
+    let k = j.formats.iter().position(|f| f.w == 100.0).unwrap();
+    assert!(j.sheets[k].is_empty() && j.formats[k].own && k + 1 < j.sheets.len(), "{:?}", j.formats);
+    let out = d.join("cnc");
+    let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    let progs = e["files"].as_array().unwrap().iter().filter(|f| !f.as_str().unwrap().ends_with(".csv")).count();
+    assert_eq!(progs, j.sheets.len() - 1, "{e}");
+    let m = e["message"].as_str().unwrap();
+    assert!(m.starts_with(&format!("{progs} programs written")), "{m}");
+    // A cut line on the empty sheet is something to cut: it gets its program.
+    call(&mut s, "sheet-add", None, json!({"w": 1000, "h": 1000}));
+    let n = job().sheets.len();
+    call(&mut s, "cut-line", None, json!({"sheet": n, "points": "500,0;500,1000"}));
+    let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    let files: Vec<&str> = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(files.iter().any(|f| f.ends_with(&format!("X{n}.CNC"))), "{e}");
+    assert!(e["message"].as_str().unwrap().starts_with(&format!("{} programs written", progs + 1)), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_poorly_used_last_stock_sheet_is_dropped_not_the_whole_stock() {
     // NST-3, ST3: under the minimum efficiency only the poorly used sheet is
     // dropped; the well used sheets of the same stock item stay, and the rest
@@ -7419,8 +7553,10 @@ fn the_message_after_programs_are_written_names_the_material_thickness_and_gas()
     // One program, and the thickness in inches as the window shows it.
     let spec = SheetSpec { thickness: 12.7, gas: Some(crate::gas::Gas::Water), ..crate::engine::default_spec() };
     let base = crate::blm::BlmSettings::for_machine("Demo laser");
-    assert_eq!(crate::engine::programs_written(1, &[], &spec, &base, crate::units::LenUnit::Mm), "1 program written: Mild steel 12.7 mm, Water");
-    assert_eq!(crate::engine::programs_written(2, &[], &spec, &base, crate::units::LenUnit::Inch), "2 programs written: Mild steel 0.5 in (1/2\"), Water");
+    let one = vec![Placed { part: 0, x: 0.0, y: 0.0, w: 10.0, h: 10.0, turns: 0, mirror: false, spin: Default::default() }];
+    assert_eq!(crate::engine::programs_written(&[one.clone()], &[], &[], &spec, &base, crate::units::LenUnit::Mm), "1 program written: Mild steel 12.7 mm, Water");
+    // An empty sheet (one added by hand, JS9) gets no program.
+    assert_eq!(crate::engine::programs_written(&[one.clone(), vec![], one], &[], &[], &spec, &base, crate::units::LenUnit::Inch), "2 programs written: Mild steel 0.5 in (1/2\"), Water");
 }
 
 #[test]

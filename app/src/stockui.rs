@@ -213,15 +213,17 @@ impl App {
         let was = (self.spec.w, self.spec.h, self.spec.pick);
         let picked = self.spec.pick_format(&f) && (self.spec.w, self.spec.h, self.spec.pick) != was;
         if self.result.sheets.is_empty() {
-            self.result.push_sheet(f);
+            // ST17, JS7: a sheet added by hand, kept while empty so parts can
+            // be put on it, and filled first by Nest all.
+            self.result.push_sheet(SheetFormat { own: true, ..f });
             self.cur_sheet = 0;
-            // Kept while empty (as Add nesting keeps one), so parts can be put on it.
             self.empty_sheet_kept = Some(0);
         } else {
             self.result.normalise(&self.spec);
-            // SR1: another sheet under the same layout is still cut as often.
-            let cycles = self.result.formats[self.cur_sheet].cycles;
-            self.result.formats[self.cur_sheet] = SheetFormat { cycles, ..f };
+            // SR1: another sheet under the same layout is still cut as often;
+            // a sheet added by hand stays one (JS7).
+            let (cycles, own) = (self.result.formats[self.cur_sheet].cycles, self.result.formats[self.cur_sheet].own);
+            self.result.formats[self.cur_sheet] = SheetFormat { cycles, own, ..f };
         }
         let i = self.cur_sheet;
         let misfits = self.result.sheets[i].iter().filter(|p| !self.fits_sheet(p, i)).count();

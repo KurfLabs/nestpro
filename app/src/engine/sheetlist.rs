@@ -18,15 +18,7 @@ pub const MAX_QTY: u32 = 999;
 /// Refused when the sheet is too small for the edge margin. A stock item is
 /// checked by the caller (`check_stock_item`). Returns what was done.
 pub fn add(spec: &mut SheetSpec, line: ListSheet) -> Result<String, String> {
-    if !(line.w > 0.0 && line.h > 0.0) {
-        return Err("Give a length and a width above 0.".into());
-    }
-    if line.w <= 2.0 * spec.margin || line.h <= 2.0 * spec.margin {
-        return Err(format!("A {} × {} mm sheet has no room inside the {} mm edge margin.", num(line.w), num(line.h), num(spec.margin)));
-    }
-    if line.qty == Some(0) {
-        return Err("Give a quantity of 1 or more, or as many as needed.".into());
-    }
+    check_line(spec, &line)?;
     let n = spec.sheet_list.len();
     if let Some((i, l)) = spec.sheet_list.iter_mut().enumerate().find(|(_, l)| l.same(&line)) {
         l.qty = match (l.qty, line.qty) {
@@ -38,6 +30,62 @@ pub fn add(spec: &mut SheetSpec, line: ListSheet) -> Result<String, String> {
     let what = describe(&line);
     spec.sheet_list.push(line);
     Ok(format!("Added to the job's sheet list as line {}: {what}.", n + 1))
+}
+
+/// A size above 0 with room inside the edge margin, and a quantity of 1 or
+/// more (or as many as needed).
+fn check_line(spec: &SheetSpec, line: &ListSheet) -> Result<(), String> {
+    if !(line.w > 0.0 && line.h > 0.0) {
+        return Err("Give a length and a width above 0.".into());
+    }
+    if line.w <= 2.0 * spec.margin || line.h <= 2.0 * spec.margin {
+        return Err(format!("A {} × {} mm sheet has no room inside the {} mm edge margin.", num(line.w), num(line.h), num(spec.margin)));
+    }
+    if line.qty == Some(0) {
+        return Err("Give a quantity of 1 or more, or as many as needed.".into());
+    }
+    Ok(())
+}
+
+/// The sheet a line stands for, as one the programmer added (JS7).
+pub fn own_format(l: &ListSheet) -> SheetFormat {
+    SheetFormat { w: l.w, h: l.h, outline: l.outline.clone(), stock_ref: l.stock_ref.clone(), remnant: l.remnant, own: true, ..Default::default() }
+}
+
+/// Add sheets to the job (JS7): a number of sheets is that many empty
+/// sheets the programmer added, at the end of the job's sheets; as many as
+/// needed is one empty sheet, and the line goes on the job's sheet list so
+/// Nest all carries on with more of it (JS2). `free`: how many of a stock
+/// item are free for the job (None = no limit). Refused as `add` refuses, and
+/// when the stock has fewer free than asked. Returns the message and the
+/// first new sheet (from 0).
+pub fn add_sheets(spec: &mut SheetSpec, sheets: &mut Vec<Vec<crate::nest::Placed>>, formats: &mut Vec<SheetFormat>, line: ListSheet, free: Option<i32>) -> Result<(String, usize), String> {
+    check_line(spec, &line)?;
+    let n = line.qty.map_or(1, |q| q.min(MAX_QTY)) as usize;
+    if let Some(f) = free.filter(|&f| (f.max(0) as usize) < n) {
+        return Err(match f.max(0) {
+            0 => format!("'{}' has none free in stock for this job.", line.stock_ref),
+            f => format!("Only {f} of '{}' are free in stock for this job — ask for {f} or fewer.", line.stock_ref),
+        });
+    }
+    formats.truncate(sheets.len());
+    while formats.len() < sheets.len() {
+        formats.push(SheetFormat::rect(spec.w, spec.h));
+    }
+    let first = sheets.len();
+    for _ in 0..n {
+        sheets.push(vec![]);
+        formats.push(own_format(&line));
+    }
+    let what = describe(&ListSheet { qty: None, ..line.clone() });
+    let what = what.trim_end_matches(", as many as needed");
+    let nos = if n == 1 { format!("sheet {}", first + 1) } else { format!("sheets {}–{}", first + 1, first + n) };
+    let mut m = format!("Added {} {what}: {nos}, empty. Drag parts onto {}, or Nest all fills {} first.", if n == 1 { "an empty".to_string() } else { format!("{n} empty") }, if n == 1 { "it" } else { "them" }, if n == 1 { "it" } else { "them" });
+    if line.qty.is_none() {
+        add(spec, line)?;
+        m += " As many as needed: Nest all goes on with more of it once that one is full.";
+    }
+    Ok((m, first))
 }
 
 /// Can this stock item go on the job's list (JS4)? Its material and thickness
@@ -125,6 +173,9 @@ fn num(v: f64) -> String {
 pub fn slots(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i32>, st: &StockSettings, exclude: &[String]) -> (Vec<FormatSlot>, Vec<String>) {
     let mut out = vec![];
     let mut notes = vec![];
+    // JS3: lines of the same stock item share what is free of it, so an
+    // added sheet and its as-many-as-needed line don't both count it (JS7).
+    let mut taken: BTreeMap<&str, usize> = BTreeMap::new();
     for (k, l) in spec.sheet_list.iter().enumerate() {
         let qty = l.qty.map(|q| q as usize);
         if l.stock_ref.is_empty() {
@@ -149,15 +200,21 @@ pub fn slots(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i3
             notes.push(skip("it's a remnant this job cut itself.".into()));
             continue;
         }
-        let free = (it.qty + held.get(r).copied().unwrap_or(0)).max(0) as usize;
+        let before = taken.get(r.as_str()).copied().unwrap_or(0);
+        let free = ((it.qty + held.get(r).copied().unwrap_or(0)).max(0) as usize).saturating_sub(before);
         let qty = if st.allow_no_stock {
             qty
         } else {
             if free == 0 {
-                notes.push(skip("none of it is left in stock.".into()));
+                // All of it already went to the lines above: nothing to say.
+                if before == 0 {
+                    notes.push(skip("none of it is left in stock.".into()));
+                }
                 continue;
             }
-            Some(qty.map_or(free, |q| q.min(free)))
+            let q = qty.map_or(free, |q| q.min(free));
+            taken.insert(r.as_str(), before + q);
+            Some(q)
         };
         let mut f = SheetFormat::from_stock(it);
         // A remnant is turned for the machine as it's loaded (RE26).

@@ -252,6 +252,30 @@ impl NestOn {
         }
     }
 
+    /// Where Nest all goes after the job's own sheets and sheet list, one
+    /// step per chip on the Nesting Explorer's "Nest all will use" bar
+    /// (JS10): ["Stock (14 sheets)", "Job's size 78.74 × 39.37"].
+    pub fn steps(&self, size: &str) -> Vec<String> {
+        let job = format!("Job's size {size}");
+        if self.picked {
+            match &self.mode {
+                NestOnMode::StockThenSize => return vec![format!("{size} from stock ({})", self.counts()), format!("More {size}")],
+                NestOnMode::StockOnly => return vec![format!("{size} from stock ({})", self.counts())],
+                NestOnMode::NoneInStock => return vec![format!("{size} (none in stock)")],
+                NestOnMode::NoSheets => return vec![format!("Nothing: no {size} in stock")],
+                _ => {}
+            }
+        }
+        match &self.mode {
+            NestOnMode::StockThenSize => vec![format!("Stock ({})", self.counts()), job],
+            NestOnMode::StockOnly => vec![format!("Stock only ({})", self.counts())],
+            NestOnMode::Grouped => vec![format!("{job} (groups nest in zones)")],
+            NestOnMode::NoSheets => vec!["Nothing: none in stock".into()],
+            NestOnMode::Unreachable(_) => vec![format!("{job} (stock not reachable)")],
+            NestOnMode::StockOff | NestOnMode::NoneInStock | NestOnMode::NoLibrary => vec![job],
+        }
+    }
+
     /// Shorter, for the Home tab: "From stock: 14 sheets", or "78.74 × 39.37 in sheet".
     pub fn short(&self, size: &str) -> String {
         self.then_list(self.short_rest(size))

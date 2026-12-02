@@ -2737,25 +2737,32 @@ impl App {
         let mut renest = None;
         let mut add_size = false;
         let mut cycles = None;
+        let mut take_off = None;
+        let mut remove = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let job = egui::CollapsingHeader::new(RichText::new(&self.job_name).strong())
                 .id_salt("job_node")
                 .default_open(true)
                 .show(ui, |ui| {
-                    // JS5: the job's own sheets to nest on, above its nested sheets.
-                    self.sheet_list_node(ui);
                     if self.result.sheets.is_empty() {
-                        ui.label(RichText::new("No sheets — press Nest all").weak());
+                        ui.label(RichText::new("No sheets — Nest all, or + Sheet below").weak());
                     }
                     for (i, s) in self.result.sheets.iter().enumerate() {
-                        let title = format!("{}W {}", i + 1, self.sheet_label(i, 3));
+                        // JS9: a sheet added by hand carries a pin; an empty one says so.
+                        let own = self.result.format(i, &self.spec).own;
+                        let title = format!("{}{}W {}{}", if own { "📌 " } else { "" }, i + 1, self.sheet_label(i, 3), if s.is_empty() { " · empty" } else { "" });
                         let txt = if i == self.cur_sheet {
                             RichText::new(title).background_color(th().accent_soft)
+                        } else if s.is_empty() {
+                            RichText::new(title).color(th().text_dim)
                         } else {
                             RichText::new(title)
                         };
                         let resp = egui::CollapsingHeader::new(txt).id_salt(("sheet_node", i)).default_open(i == 0).show(ui, |ui| {
+                            if s.is_empty() {
+                                ui.label(RichText::new("Drag parts here from Parts View, or Nest all fills it").size(11.0).color(th().text_dim));
+                            }
                             for (pi, part) in self.parts.iter().enumerate() {
                                 let count = s.iter().filter(|p| p.part == pi).count();
                                 if count == 0 {
@@ -2777,7 +2784,12 @@ impl App {
                         if resp.header_response.clicked() {
                             pick_sheet = Some(i);
                         }
-                        resp.header_response.context_menu(|ui| {
+                        let header = if own {
+                            resp.header_response.on_hover_text("You added this sheet: it stays while empty, Nest all fills it first and keeps it as it is once it has parts.")
+                        } else {
+                            resp.header_response
+                        };
+                        header.context_menu(|ui| {
                             if ui.button("Nest this sheet again").on_hover_text("Only the parts already on this sheet; the other sheets stay as they are").clicked() {
                                 renest = Some(i);
                                 ui.close();
@@ -2786,12 +2798,22 @@ impl App {
                                 cycles = Some(i);
                                 ui.close();
                             }
+                            ui.separator();
+                            let tip = if own { "Its parts are no longer nested; the sheet stays, empty, and Nest all fills it first" } else { "Its parts are no longer nested and the sheet goes; Nest all nests them again" };
+                            if ui.add_enabled_ui(!s.is_empty(), |ui| ui.button("Take the parts off").on_hover_text(tip).clicked()).inner {
+                                take_off = Some(i);
+                                ui.close();
+                            }
+                            if ui.button("Remove this sheet").on_hover_text("The sheet goes; its parts are no longer nested").clicked() {
+                                remove = Some(i);
+                                ui.close();
+                            }
                         });
                     }
                 });
-            // JS1: right-click the job to add a sheet size, stock sheet or drop to nest on.
-            job.header_response.on_hover_text("Right-click to add a sheet size or drop for this job to nest on").context_menu(|ui| {
-                if ui.button("Add sheet size…").on_hover_text("Add a size, stock sheet, remnant or drop to this job's sheet list; Nest all fills the list first").clicked() {
+            // JS7: right-click the job to add sheets: a size, stock sheet or drop.
+            job.header_response.on_hover_text("Right-click to add sheets to this job").context_menu(|ui| {
+                if ui.button("Add sheets…").on_hover_text("Add empty sheets to the job: a size, stock sheet, remnant or drop. Place parts on them by hand, or Nest all fills them first").clicked() {
                     add_size = true;
                     ui.close();
                 }
@@ -2813,6 +2835,12 @@ impl App {
         if let Some(i) = cycles {
             self.select_sheet(i);
             self.open_cycles(i);
+        }
+        if let Some(i) = take_off {
+            self.take_parts_off_sheet(i);
+        }
+        if let Some(i) = remove {
+            self.remove_sheet(i);
         }
     }
 

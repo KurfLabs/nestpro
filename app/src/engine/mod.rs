@@ -404,20 +404,29 @@ pub fn pick_job_gas(spec: &mut SheetSpec, gas: crate::gas::Gas, parts: &mut [Par
 /// GS16: what the message after a job's programs are written starts with:
 /// how many, and the material, thickness and gas they're for ("3 programs
 /// written: Mild steel 12.7 mm, Oxygen"), the thickness in `unit`.
-pub fn programs_written(n: usize, formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
+pub fn programs_written(sheets: &[Vec<Placed>], cuts: &[Vec<CutLine>], formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
     let mat = material::name_or(spec.material, "?");
+    // JS9: a sheet with nothing to cut gets no program.
+    let with = || (0..sheets.len()).filter(|&k| has_work(sheets, cuts, k));
+    let n = with().count();
     // SR22: a program runs once; the sheets cut more than once say how often.
-    let many: Vec<String> = (0..n).filter(|&k| nest::runs_at(formats, k) > 1).map(|k| format!("sheet {} ×{}", k + 1, nest::runs_at(formats, k))).collect();
+    let many: Vec<String> = with().filter(|&k| nest::runs_at(formats, k) > 1).map(|k| format!("sheet {} ×{}", k + 1, nest::runs_at(formats, k))).collect();
     let many = if many.is_empty() { String::new() } else { format!(" ({})", many.join(", ")) };
     format!("{n} program{}{many} written: {mat} {}, {}", if n == 1 { "" } else { "s" }, unit.thickness(spec.thickness), job_gas(spec, base).shown())
 }
 
+/// Sheet `k` has something to cut: parts or a cut line. An empty sheet
+/// added by hand has nothing, and gets no program (JS9).
+pub fn has_work(sheets: &[Vec<Placed>], cuts: &[Vec<CutLine>], k: usize) -> bool {
+    sheets.get(k).is_some_and(|s| !s.is_empty()) || cuts.get(k).is_some_and(|c| !c.is_empty())
+}
+
 /// The whole message after an export (GS16): `programs_written`, then what
 /// was written where, and the export's warning.
-pub fn export_note(ex: &Exported, n: usize, formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
+pub fn export_note(ex: &Exported, sheets: &[Vec<Placed>], cuts: &[Vec<CutLine>], formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
     let what = if base.on { "BLM LC5 program sets (.zip + .XML)" } else { "The programs" };
     let warn = ex.warning.as_ref().map_or(String::new(), |w| format!(" But {w}."));
-    format!("{}. {what} and a parts report are in {}.{warn}", programs_written(n, formats, spec, base, unit), ex.dir.display())
+    format!("{}. {what} and a parts report are in {}.{warn}", programs_written(sheets, cuts, formats, spec, base, unit), ex.dir.display())
 }
 
 impl Ctx {
@@ -818,6 +827,145 @@ pub fn nest_all(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Optio
     r
 }
 
+/// What Nest all did with the job's sheets (JS8): for each sheet of the new
+/// nesting, the sheet it was before when it is one the programmer added.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeptSheets {
+    /// Per new sheet: the old sheet it is (one the programmer added), if any.
+    pub from: Vec<Option<usize>>,
+    /// New sheet numbers (from 0) kept as they were, with their parts.
+    pub kept: Vec<usize>,
+    /// Empty added sheets Nest all filled.
+    pub filled: Vec<usize>,
+    /// Empty added sheets still empty: nothing left to nest fits them.
+    pub empty: Vec<usize>,
+}
+
+impl KeptSheets {
+    /// Nothing was kept: every sheet is new.
+    fn none(n: usize) -> Self {
+        KeptSheets { from: vec![None; n], ..Default::default() }
+    }
+
+    /// Per-sheet things (cut lines, hand-picked cut order) for the new
+    /// sheets: a kept sheet keeps its own, every other sheet starts empty.
+    pub fn carry<T: Clone>(&self, old: &[Vec<T>]) -> Vec<Vec<T>> {
+        self.from.iter().enumerate().map(|(i, k)| match k {
+            Some(k) if self.kept.contains(&i) => old.get(*k).cloned().unwrap_or_default(),
+            _ => vec![],
+        }).collect()
+    }
+
+    /// " Sheets 1 and 2 (added by hand) were kept as they were; sheet 3
+    /// stays empty: nothing left fits it." — or "".
+    pub fn note(&self) -> String {
+        let nos = |v: &[usize]| {
+            let n: Vec<String> = v.iter().map(|k| (k + 1).to_string()).collect();
+            match n.len() {
+                0 => String::new(),
+                1 => format!("Sheet {}", n[0]),
+                _ => format!("Sheets {} and {}", n[..n.len() - 1].join(", "), n[n.len() - 1]),
+            }
+        };
+        let mut s = String::new();
+        if !self.kept.is_empty() {
+            s += &format!(" {} you added kept {} parts as {} — right-click → Take the parts off to nest on {} again.", nos(&self.kept), if self.kept.len() == 1 { "its" } else { "their" }, if self.kept.len() == 1 { "it was" } else { "they were" }, if self.kept.len() == 1 { "it" } else { "them" });
+        }
+        if !self.empty.is_empty() {
+            s += &format!(" {} you added {} empty: nothing left to nest fits {}.", nos(&self.empty), if self.empty.len() == 1 { "stays" } else { "stay" }, if self.empty.len() == 1 { "it" } else { "them" });
+        }
+        s
+    }
+}
+
+/// The same sheet to fill: the same stock item, or a size of its own within
+/// `SIZE_TOL` either way round (a remnant may come back turned for the
+/// machine, RE26).
+fn same_sheet(a: &SheetFormat, b: &SheetFormat) -> bool {
+    if !b.stock_ref.is_empty() || !a.stock_ref.is_empty() {
+        return a.stock_ref == b.stock_ref;
+    }
+    let t = nest::SIZE_TOL;
+    (a.w - b.w).abs() < t && (a.h - b.h).abs() < t
+}
+
+/// Nest all (JS8). The sheets the programmer added stay: those with parts
+/// exactly as they are, the empty ones filled first, in their order. The
+/// parts not on them are nested as `nest_all` nests (the job's sheet list,
+/// the stock, the job's sheet size), and the sheets Nest all made before are
+/// made again. The added sheets come first, in their order, then the new
+/// ones. A stock sheet a kept sheet uses isn't offered again.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_keeping(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool, sheets: &[Vec<Placed>], formats: &[SheetFormat]) -> (NestResult, KeptSheets) {
+    let fmt = |k: usize| format_at(formats, spec, k);
+    let own: Vec<usize> = (0..sheets.len()).filter(|&k| fmt(k).own).collect();
+    // Groups in their own zones nest on the job's sheet size only (STK-28).
+    let zoned = group_nest && nest::part_groups(parts).len() > 1;
+    if own.is_empty() {
+        let r = nest_all(parts, spec, group_nest, stock, equal);
+        let n = r.sheets.len();
+        return (r, KeptSheets::none(n));
+    }
+    let kept: Vec<usize> = own.iter().copied().filter(|&k| !sheets[k].is_empty()).collect();
+    // What is left to nest once the kept sheets are counted (SR1: each as
+    // often as it is cut). The parts keep their numbers.
+    let mut left = parts.to_vec();
+    let kept_sheets: Vec<Vec<Placed>> = kept.iter().map(|&k| sheets[k].clone()).collect();
+    let kept_formats: Vec<SheetFormat> = kept.iter().map(|&k| fmt(k)).collect();
+    for (i, p) in left.iter_mut().enumerate() {
+        p.qty = p.qty.saturating_sub(nest::placed_on(&kept_sheets, &kept_formats, i) as u32);
+    }
+    // The empty added sheets go first, one sheet each, as lines of the
+    // job's sheet list (JS3 then takes them before the rest of it).
+    let mut spec2 = spec.clone();
+    spec2.sheet_list = own
+        .iter()
+        .filter(|&&k| sheets[k].is_empty())
+        .map(|&k| {
+            let f = fmt(k);
+            nest::ListSheet { w: f.w, h: f.h, stock_ref: f.stock_ref.clone(), remnant: f.remnant, qty: Some(1), outline: f.outline.clone() }
+        })
+        .chain(spec.sheet_list.iter().cloned())
+        .collect();
+    // A stock sheet a kept sheet is cut from isn't free for the rest.
+    let mut held = stock.map(|u| u.held.clone()).unwrap_or_default();
+    for f in &kept_formats {
+        if !f.stock_ref.is_empty() {
+            *held.entry(f.stock_ref.clone()).or_default() -= f.runs() as i32;
+        }
+    }
+    let stock2 = stock.map(|u| stockflow::StockUse { dir: u.dir.clone(), st: u.st, held: &held, exclude: u.exclude.clone() });
+    let any_left = left.iter().any(|p| p.qty > 0);
+    let r = if any_left { nest_all(&left, &spec2, group_nest, stock2.as_ref(), equal) } else { NestResult::default() };
+    let mut new: Vec<(Vec<Placed>, SheetFormat)> = r.sheets.into_iter().zip(r.formats).collect();
+    let mut out = NestResult { method: r.method, tried: r.tried, ..Default::default() };
+    let mut ks = KeptSheets::default();
+    for &k in &own {
+        let at = out.sheets.len();
+        if !sheets[k].is_empty() {
+            out.sheets.push(sheets[k].clone());
+            out.formats.push(fmt(k));
+            ks.kept.push(at);
+        } else if let Some(i) = new.iter().position(|(_, f)| same_sheet(f, &fmt(k))).filter(|_| !zoned) {
+            let (s, f) = new.remove(i);
+            out.sheets.push(s);
+            out.formats.push(SheetFormat { own: true, ..f });
+            ks.filled.push(at);
+        } else {
+            out.sheets.push(vec![]);
+            out.formats.push(fmt(k));
+            ks.empty.push(at);
+        }
+        ks.from.push(Some(k));
+    }
+    for (s, f) in new {
+        out.sheets.push(s);
+        out.formats.push(f);
+        ks.from.push(None);
+    }
+    (out, ks)
+}
+
 /// Compact on a remnant: it slides parts toward the lower-left corner of the
 /// sheet's box, where a shaped remnant may have no material (CP1).
 pub const COMPACT_REMNANT: &str = "Compact works on whole rectangular sheets only — on a remnant it could slide parts off its outline. Move them by hand, or Nest sheet.";
@@ -969,7 +1117,8 @@ pub fn free_spot(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFo
 /// counts by its real area, not its box (SS7, SS15).
 pub fn sheet_usage(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat) -> (f64, f64, f64) {
     let spec = spec.for_format(f);
-    let area: f64 = sheet.iter().map(|p| parts[p.part].net_area()).sum();
+    // A fold from 0.0, not sum(): an empty float sum is -0.0, shown as "-0.0 %".
+    let area = sheet.iter().fold(0.0, |a, p| a + parts[p.part].net_area());
     let used_x = sheet.iter().map(|p| p.x + p.w).fold(0.0, f64::max);
     let cut_x = (used_x + spec.gap).min(spec.w);
     let sheet_area = f.area_mm2().max(1.0);
@@ -2139,7 +2288,8 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         }
         None => {}
     }
-    if sheets.is_empty() {
+    // JS9: an empty sheet the programmer added has nothing to cut.
+    if !(0..sheets.len()).any(|k| has_work(sheets, cuts, k)) {
         // The job's earlier programs would still be there to run.
         let _ = remove_stale_programs(&dir, job_name, post, blm, &[]);
         return Err("Nothing to export — nest first.".into());
@@ -2186,6 +2336,10 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(JOB_MARKER), format!("{job_name}\r\n"))?;
         for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
+            // JS9: no program for a sheet with nothing to cut; the others keep their numbers.
+            if !has_work(sheets, cuts, k) {
+                continue;
+            }
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
             let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
             if let Some(set) = sets.get(k) {
@@ -2225,10 +2379,12 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
 }
 
 /// Drop the empty sheets (and their formats, cut lines and hand cuts), except
-/// `keep`. Formats are filled in first (the job's sheet size) so they stay in
-/// step with the sheets.
+/// `keep` and the sheets the programmer added (JS9: they stay while empty).
+/// Formats are filled in first (the job's sheet size) so they stay in step
+/// with the sheets.
 pub fn drop_empty_sheets(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, spec: &SheetSpec, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>, keep: Option<usize>) -> bool {
-    let mask: Vec<bool> = sheets.iter().enumerate().map(|(k, s)| !s.is_empty() || Some(k) == keep).collect();
+    let own = |k: usize| formats.get(k).is_some_and(|f| f.own);
+    let mask: Vec<bool> = sheets.iter().enumerate().map(|(k, s)| !s.is_empty() || Some(k) == keep || own(k)).collect();
     if mask.iter().all(|m| *m) {
         return false;
     }
@@ -2249,6 +2405,52 @@ pub fn drop_empty_sheets(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetF
     filt(cuts, &mask);
     filt(manual, &mask);
     true
+}
+
+/// Take sheet `k` out with its format, cut lines and hand cuts (its parts
+/// are no longer nested).
+pub fn remove_sheet_at(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>, k: usize) {
+    if k < sheets.len() {
+        sheets.remove(k);
+    }
+    if k < formats.len() {
+        formats.remove(k);
+    }
+    if k < cuts.len() {
+        cuts.remove(k);
+    }
+    if k < manual.len() {
+        manual.remove(k);
+    }
+}
+
+/// Take every part off sheet `k` (JS9), with its cut lines and hand-picked
+/// cut order: they are no longer nested, and Nest all nests them again. A
+/// sheet added by hand stays, empty, for Nest all to fill first; any other
+/// sheet goes. Returns how many parts came off (each as often as the sheet
+/// is cut, SR1) and whether the sheet stayed.
+pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>, spec: &SheetSpec, k: usize) -> (usize, bool) {
+    if k >= sheets.len() {
+        return (0, false);
+    }
+    formats.truncate(sheets.len());
+    while formats.len() < sheets.len() {
+        formats.push(SheetFormat::rect(spec.w, spec.h));
+    }
+    let n = sheets[k].len() * formats[k].runs();
+    if formats[k].own {
+        sheets[k].clear();
+        if let Some(c) = cuts.get_mut(k) {
+            c.clear();
+        }
+        if let Some(m) = manual.get_mut(k) {
+            m.clear();
+        }
+        (n, true)
+    } else {
+        remove_sheet_at(sheets, formats, cuts, manual, k);
+        (n, false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2303,16 +2505,13 @@ impl JobFile {
     /// Take sheet `k` out (its parts are no longer nested).
     pub fn remove_sheet(&mut self, k: usize) {
         self.normalise_formats();
-        if k < self.sheets.len() {
-            self.sheets.remove(k);
-            self.formats.remove(k);
-        }
-        if k < self.cut_lines.len() {
-            self.cut_lines.remove(k);
-        }
-        if k < self.manual_cuts.len() {
-            self.manual_cuts.remove(k);
-        }
+        remove_sheet_at(&mut self.sheets, &mut self.formats, &mut self.cut_lines, &mut self.manual_cuts, k);
+    }
+
+    /// Take every part off sheet `k` (JS9); see `take_parts_off`.
+    pub fn take_parts_off(&mut self, k: usize) -> (usize, bool) {
+        let spec = self.spec.clone();
+        take_parts_off(&mut self.sheets, &mut self.formats, &mut self.cut_lines, &mut self.manual_cuts, &spec, k)
     }
 
     /// The job's sheets as the stock's remnant generation sees them.
@@ -2374,9 +2573,11 @@ impl JobFile {
 
     /// Take out the sheets that had parts (`had_parts`, before the change)
     /// and are empty now; a sheet left empty on purpose (one added to fill
-    /// by hand) stays (NST-5). Says which went, or "".
+    /// by hand) stays (NST-5), and so does every sheet the programmer added
+    /// (JS9). Says which went, or "".
     pub fn drop_emptied(&mut self, had_parts: &[bool]) -> String {
-        let gone: Vec<usize> = (0..self.sheets.len()).filter(|&k| self.sheets[k].is_empty() && had_parts.get(k).copied().unwrap_or(false)).collect();
+        self.normalise_formats();
+        let gone: Vec<usize> = (0..self.sheets.len()).filter(|&k| self.sheets[k].is_empty() && had_parts.get(k).copied().unwrap_or(false) && !self.formats[k].own).collect();
         for &k in gone.iter().rev() {
             self.remove_sheet(k);
         }
