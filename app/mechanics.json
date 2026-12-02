@@ -5557,6 +5557,30 @@
   "source": "MECHANICS AG4"
  },
  {
+  "name": "Settings → Agents gives this program's path and, from it, the Claude Code command, Codex config.toml block and mcpServers JSON, each with Copy; every one starts <program> mcp",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG5"
+ },
+ {
+  "name": "Add to Claude Desktop writes nestpro into its settings (Store install first on Windows), keeping the rest and a .bak; unreadable settings are never written over",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG6"
+ },
+ {
+  "name": "Test the connection starts <program> mcp, initializes and lists tools, then stops it; waits at most",
+  "group": "agents",
+  "value": "20 s",
+  "source": "MECHANICS AG7"
+ },
+ {
+  "name": "connecting an agent is done by a person in the window; no operation changes another program's settings",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG8"
+ },
+ {
   "name": "use stock item and re-nest",
   "group": "nesting one sheet again",
   "value": "all or nothing: the sheet takes the item and its parts are re-nested, or nothing changes and the message says why; the main choice when parts would no longer fit",
