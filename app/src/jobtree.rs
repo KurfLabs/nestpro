@@ -319,7 +319,8 @@ impl App {
             return;
         }
         self.checkpoint();
-        self.result.push_sheet(crate::nest::SheetFormat::rect(self.spec.w, self.spec.h));
+        // JS7: a sheet added by hand: it stays while empty, Nest all fills it first.
+        self.result.push_sheet(crate::nest::SheetFormat { own: true, ..crate::nest::SheetFormat::rect(self.spec.w, self.spec.h) });
         self.mark_cam_changed();
         self.cur_sheet = self.result.sheets.len() - 1;
         self.empty_sheet_kept = Some(self.cur_sheet);

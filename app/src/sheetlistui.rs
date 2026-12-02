@@ -1,12 +1,14 @@
-//! The job's own sheet list on screen (JS1–JS6): its rows in the Nesting
-//! Explorer (drawn sheets, how many, drag to reorder, click or right-click
-//! for the line's menu) and the Add sheets window (stock cards, or a size of
-//! its own with a preview). The rules are `engine::sheetlist`, which the
-//! agents' `sheet-list` operation calls too.
+//! The job's own sheets on screen: the Add sheets window (stock cards, or a
+//! size of its own with a preview), which puts empty sheets in the job
+//! (JS7), and the Nesting Explorer's "Nest all will use" bar (JS10): the
+//! empty sheets added, the job's sheet list (click a line for how many,
+//! move or remove) and then the stock and the job's sheet size. The rules
+//! are `engine::sheetlist`, which the agents' `sheet-add` and `sheet-list`
+//! operations call too.
 
 use crate::engine::sheetlist;
-use crate::nest::{ListSheet, SheetSpec};
-use crate::stock::{self, Item, Stock};
+use crate::nest::ListSheet;
+use crate::stock::{Item, Stock};
 use crate::stockpics;
 use crate::theme::th;
 use crate::App;
@@ -63,29 +65,6 @@ enum Act {
     Remove,
 }
 
-/// Dragging a line of the list to another place.
-#[derive(Clone, Copy)]
-struct LineDrag(usize);
-
-/// A line drawn as the stock window draws a sheet: the job's material, a
-/// remnant's real shape and amber edge.
-fn line_item(l: &ListSheet, spec: &SheetSpec) -> Item {
-    let mut it = Item::sheet(if l.stock_ref.is_empty() { "size" } else { &l.stock_ref }, spec.material, spec.thickness, l.w, l.h, 1);
-    if l.remnant {
-        it.kind = stock::Kind::UserRemnant;
-        it.outline = l.outline.clone();
-    }
-    it
-}
-
-/// Draw `it` to fit inside `r`, centred.
-fn paint_fit(p: &egui::Painter, r: Rect, it: &Item) {
-    let s = stockpics::common_scale([it], r.size());
-    let d = vec2(it.length as f32 * s, it.width as f32 * s);
-    let origin = pos2(r.center().x - d.x / 2.0, r.center().y + d.y / 2.0);
-    stockpics::paint_item(&p.with_clip_rect(r.expand(1.0)), origin, s, it);
-}
-
 /// A rounded pill of text, right-aligned at `right`; returns its box.
 fn pill(p: &egui::Painter, right: egui::Pos2, text: &str, bg: Color32, fg: Color32, size: f32) -> Rect {
     let g = p.layout_no_wrap(text.to_string(), FontId::proportional(size), fg);
@@ -113,29 +92,41 @@ fn line_texts(l: &ListSheet, u: crate::units::LenUnit) -> (String, String, Color
     }
 }
 
-/// One line of the list in the Nesting Explorer: its place, the sheet
-/// drawn, what it is, and how many.
-fn list_row(ui: &mut egui::Ui, i: usize, l: &ListSheet, spec: &SheetSpec, u: crate::units::LenUnit) -> egui::Response {
-    let w = ui.available_width().max(160.0);
-    let (rect, r) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click_and_drag());
-    let p = ui.painter();
-    if r.hovered() || r.dragged() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r)) {
-        p.rect_filled(rect, 5.0, th().hover);
+/// One step of the "Nest all will use" bar (JS10): its number in a circle,
+/// then what it is; a step that leads nowhere in the warning colour.
+fn plan_chip(ui: &mut egui::Ui, n: usize, text: &str, click: bool, warn: bool) -> egui::Response {
+    let fg = if warn { th().warn_fg } else { th().text };
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), fg);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 22.0), if click { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let open = click && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
+        let fill = if open || (click && r.hovered()) { th().hover } else { th().field };
+        let edge = if click && r.hovered() { th().accent_border } else { th().border };
+        p.rect(rect, 5.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let c = pos2(rect.left() + 12.0, rect.center().y);
+        p.circle_filled(c, 7.5, if warn { th().warn_bg } else { th().accent_soft });
+        p.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(10.0), if warn { th().warn_fg } else { th().accent_fg });
+        p.galley(pos2(rect.left() + 24.0, rect.center().y - g.size().y / 2.0), g, fg);
     }
-    let c = rect.center().y;
-    p.text(pos2(rect.left() + 6.0, c), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(11.0), th().text_dim);
-    let pic = Rect::from_center_size(pos2(rect.left() + 29.0, c), vec2(30.0, 22.0));
-    paint_fit(p, pic, &line_item(l, spec));
-    let right = pos2(rect.right() - 6.0, c);
-    let pr = pill(p, right, &qty_pill(l.qty), th().accent_soft, th().accent_fg, 12.0);
-    let (a, b, bc) = line_texts(l, u);
-    let tp = p.with_clip_rect(Rect::from_min_max(pos2(pic.right() + 8.0, rect.top()), pos2(pr.left() - 4.0, rect.bottom())));
-    tp.text(pos2(pic.right() + 7.0, c - 7.5), Align2::LEFT_CENTER, a, FontId::proportional(13.0), th().text_strong);
-    tp.text(pos2(pic.right() + 7.0, c + 8.0), Align2::LEFT_CENTER, b, FontId::proportional(11.0), bc);
-    if r.hovered() && !r.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if click {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
     }
-    r
+}
+
+/// The small arrow between two steps of the bar, drawn (the app's font has
+/// no arrow character).
+fn plan_arrow(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let (c, s) = (rect.center(), Stroke::new(1.2, th().text_dim));
+        let p = ui.painter();
+        p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x + 4.0, c.y)], s);
+        p.line_segment([pos2(c.x + 1.0, c.y - 3.0), pos2(c.x + 4.0, c.y)], s);
+        p.line_segment([pos2(c.x + 1.0, c.y + 3.0), pos2(c.x + 4.0, c.y)], s);
+    }
 }
 
 /// The line's menu: how many, move, remove.
@@ -215,7 +206,7 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option
     y += 19.0;
     p.text(pos2(x, y), Align2::LEFT_TOP, u.size(it.length, it.width, 0), FontId::proportional(11.5), th().text);
     if let Some(q) = listed {
-        pill(p, pos2(rect.right() - 8.0, y + 8.0), &format!("on list {}", qty_pill(q)), th().ok_bg, th().ok_fg, 10.5);
+        pill(p, pos2(rect.right() - 8.0, y + 8.0), &format!("in job {}", qty_pill(q)), th().ok_bg, th().ok_fg, 10.5);
     }
     if on {
         p.circle_filled(rect.left_top() + vec2(12.0, 12.0), 8.0, th().accent);
@@ -296,13 +287,81 @@ impl App {
         self.sheet_list_ui.qty = 2;
     }
 
-    /// Add a line to the job's sheet list (JS1): one undo step.
-    pub fn add_sheet_list_line(&mut self, l: ListSheet) -> Result<String, String> {
+    /// Add sheets to the job (JS7): that many empty sheets added by hand
+    /// (as many as needed: one, and the line on the job's sheet list), the
+    /// first of them shown. One undo step.
+    pub fn add_job_sheets(&mut self, l: ListSheet) -> Result<String, String> {
+        // A stock sheet: still in the stock as it is now, not locked, and at
+        // most what is free of it for this job.
+        let free = if l.stock_ref.is_empty() {
+            None
+        } else {
+            let st = Stock::load(&self.library_dir()).map_err(|e| format!("The sheet stock can't be read: {e}"))?;
+            let it = st.get(&l.stock_ref).ok_or_else(|| format!("'{}' is no longer in the sheet stock.", l.stock_ref))?;
+            sheetlist::check_stock_item(&self.spec, it)?;
+            (!self.cfg.stock.allow_no_stock).then(|| crate::engine::stockflow::free_beyond(it, &self.held, &self.result.formats, self.result.sheets.len(), None))
+        };
         let before = self.snapshot();
-        let m = sheetlist::add(&mut self.spec, l)?;
+        let nested = self.result.sheets.iter().any(|s| !s.is_empty());
+        let (m, first) = sheetlist::add_sheets(&mut self.spec, &mut self.result.sheets, &mut self.result.formats, l, free)?;
         self.push_undo(before);
-        self.sheet_list_changed();
+        if nested {
+            self.stale = true;
+        }
+        self.mark_cam_changed();
+        self.cur_sheet = first;
+        self.sel_placed = None;
+        self.refresh();
         Ok(m)
+    }
+
+    /// Right-click a sheet → Take the parts off (JS9): one undo step.
+    pub fn take_parts_off_sheet(&mut self, i: usize) {
+        if i >= self.result.sheets.len() {
+            return;
+        }
+        let before = self.snapshot();
+        let (n, stayed) = crate::engine::take_parts_off(&mut self.result.sheets, &mut self.result.formats, &mut self.cut_lines, &mut self.manual_cuts, &self.spec, i);
+        self.push_undo(before);
+        // The sheet shown changed: no cut line or simulation of the one before.
+        self.sel_placed = None;
+        self.sel_cut = None;
+        self.ssim = None;
+        self.stale = true;
+        self.mark_cam_changed();
+        if !stayed && self.cur_sheet > i {
+            self.cur_sheet -= 1;
+        }
+        self.refresh();
+        self.status = if stayed {
+            format!("Took the {n} part(s) off sheet {}; it stays, empty, and Nest all fills it first (Ctrl+Z puts them back).", i + 1)
+        } else {
+            format!("Took the {n} part(s) off sheet {} and the sheet went; Nest all nests them again (Ctrl+Z puts them back).", i + 1)
+        };
+    }
+
+    /// Right-click a sheet → Remove this sheet: one undo step.
+    pub fn remove_sheet(&mut self, i: usize) {
+        if i >= self.result.sheets.len() {
+            return;
+        }
+        let before = self.snapshot();
+        let n = self.result.sheets[i].len() * crate::nest::runs_at(&self.result.formats, i);
+        crate::engine::remove_sheet_at(&mut self.result.sheets, &mut self.result.formats, &mut self.cut_lines, &mut self.manual_cuts, i);
+        self.push_undo(before);
+        // The sheet shown changed: no cut line or simulation of the one before.
+        self.sel_placed = None;
+        self.sel_cut = None;
+        self.ssim = None;
+        if n > 0 {
+            self.stale = true;
+        }
+        self.mark_cam_changed();
+        if self.cur_sheet > i {
+            self.cur_sheet -= 1;
+        }
+        self.refresh();
+        self.status = format!("Sheet {} removed{} (Ctrl+Z puts it back).", i + 1, if n > 0 { format!(" — its {n} part(s) are no longer nested") } else { String::new() });
     }
 
     /// Take line `i` off the job's sheet list.
@@ -343,95 +402,68 @@ impl App {
         self.refresh();
     }
 
-    /// The job's sheet list in the Nesting Explorer (JS5): a header with
-    /// Add, then one drawn row per line. Click or right-click a row for its
-    /// menu; drag it to change the order.
-    pub(crate) fn sheet_list_node(&mut self, ui: &mut egui::Ui) {
+    /// The "Nest all will use" bar under the Nesting Explorer's tree (JS10):
+    /// what Nest all nests on, in its order. First the empty sheets added by
+    /// hand (they are in the tree above), then each line of the job's sheet
+    /// list (click one for how many, move or remove), then the stock and
+    /// the job's sheet size as the Do All options say. "+ Sheet" opens Add
+    /// sheets.
+    pub(crate) fn nest_plan_bar(&mut self, ui: &mut egui::Ui) {
         let u = self.unit();
-        let n = self.spec.sheet_list.len();
-        if n == 0 {
-            // Empty: one dashed row that says what it's for.
-            let w = ui.available_width().max(160.0);
-            let (rect, r) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-            let p = ui.painter();
-            if r.hovered() {
-                p.rect_filled(rect.shrink(2.0), 5.0, th().hover);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            stockpics::dashed_rect(p, rect.shrink(2.0), Stroke::new(1.0, th().accent_border));
-            p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "+  Add sheet sizes or drops", FontId::proportional(12.5), th().accent_fg);
-            if r.on_hover_text("Pick the sizes, stock sheets, remnants or drops this job nests on: Nest all fills them first, top to bottom").clicked() {
-                self.open_sheet_list_add();
-            }
-            return;
-        }
+        let on = self.nest_on(ui.ctx());
+        let grouped = self.group_nest && crate::nest::part_groups(&self.parts).len() > 1;
+        let empty: Vec<usize> = (0..self.result.sheets.len()).filter(|&k| self.result.sheets[k].is_empty() && self.result.format(k, &self.spec).own).collect();
+        let list = self.spec.sheet_list.clone();
         let mut act: Option<(usize, Act)> = None;
         let mut add = false;
-        let mut clear = false;
-        let id = ui.make_persistent_id("sheet_list_node");
-        let spec = self.spec.clone();
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-            .show_header(ui, |ui| {
-                let h = ui.label(RichText::new("Sheets to nest on").strong().color(th().text_strong));
-                h.on_hover_text("This job's own sheets: Nest all fills them first, top to bottom, then goes on with the stock and the job's sheet size as the Do All options say. Drag a row to change the order.").context_menu(|ui| {
-                    if ui.button("Add sheet size…").clicked() {
-                        add = true;
-                        ui.close();
-                    }
-                    if ui.button("Clear the list").on_hover_text("Nest all goes back to the stock and the job's sheet size").clicked() {
-                        clear = true;
-                        ui.close();
-                    }
-                });
+        egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(6).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("NEST ALL WILL USE").size(10.5).color(th().text_dim))
+                    .on_hover_text("Where Nest all puts the parts that aren't on a sheet you added, in this order. Sheets you added that have parts stay as they are.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = ui.add(egui::Button::new(RichText::new("+ Add").size(12.0).color(th().accent_fg)).frame(false));
-                    if b.on_hover_text("Add a sheet size, stock sheet, remnant or drop").clicked() {
+                    ui.visuals_mut().button_frame = false;
+                    let b = ui.button(RichText::new("+ Sheet").size(12.0).color(th().accent_fg));
+                    if b.on_hover_text("Add sheets to the job: a size, stock sheet, remnant or drop. They show up empty in the tree; open one to place parts by hand, or Nest all fills them first.").clicked() {
                         add = true;
                     }
                 });
-            })
-            .body(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (i, l) in spec.sheet_list.iter().enumerate() {
-                    let r = list_row(ui, i, l, &spec, u);
-                    let tip = format!("{}. {}\nClick or right-click to change how many, move or remove it. Drag to change the order.", i + 1, sheetlist::describe(l));
-                    // Drag to reorder: a line between rows shows where it lands.
-                    if r.drag_started() {
-                        egui::DragAndDrop::set_payload(ui.ctx(), LineDrag(i));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                let mut n = 0;
+                let mut step = |ui: &mut egui::Ui| {
+                    if n > 0 {
+                        plan_arrow(ui);
                     }
-                    if r.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    n += 1;
+                    n
+                };
+                if !grouped {
+                    if !empty.is_empty() {
+                        let k = step(ui);
+                        let nos: Vec<String> = empty.iter().map(|i| (i + 1).to_string()).collect();
+                        let text = if empty.len() == 1 { format!("Empty sheet {}", nos[0]) } else { format!("{} empty sheets", empty.len()) };
+                        plan_chip(ui, k, &text, false, false).on_hover_text(format!("Sheet {} in the tree above: you added {}, and Nest all fills {} first.", nos.join(", "), if empty.len() == 1 { "it" } else { "them" }, if empty.len() == 1 { "it" } else { "them" }));
                     }
-                    let below = ui.ctx().pointer_interact_pos().is_some_and(|p| p.y > r.rect.center().y);
-                    if let Some(from) = r.dnd_hover_payload::<LineDrag>().filter(|f| f.0 != i) {
-                        let _ = from;
-                        let y = if below { r.rect.bottom() + 1.0 } else { r.rect.top() - 1.0 };
-                        ui.painter().line_segment([pos2(r.rect.left() + 4.0, y), pos2(r.rect.right() - 4.0, y)], Stroke::new(2.5, th().accent));
+                    for (i, l) in list.iter().enumerate() {
+                        let k = step(ui);
+                        let (a, _, _) = line_texts(l, u);
+                        let text = format!("{a} {}", if l.qty.is_none() { "as needed".to_string() } else { qty_pill(l.qty) });
+                        let r = plan_chip(ui, k, &text, true, false).on_hover_text(format!("{}\nClick to change how many, move or remove it.", sheetlist::describe(l)));
+                        egui::Popup::menu(&r).show(|ui| {
+                            if let Some(a) = line_menu(ui, i, list.len(), l, u) {
+                                act = Some((i, a));
+                            }
+                        });
                     }
-                    if let Some(from) = r.dnd_release_payload::<LineDrag>() {
-                        let before = if below { i + 1 } else { i };
-                        let to = if from.0 < before { before - 1 } else { before };
-                        if to != from.0 {
-                            act = Some((from.0, Act::Move(to)));
-                        }
-                    }
-                    let n = spec.sheet_list.len();
-                    if egui::DragAndDrop::has_any_payload(ui.ctx()) {
-                        continue;
-                    }
-                    let r = r.on_hover_text(tip);
-                    // One menu, opened by a click or a right-click.
-                    let mut menu = egui::Popup::menu(&r);
-                    if r.secondary_clicked() {
-                        menu = menu.open_memory(Some(egui::SetOpenCommand::Bool(true)));
-                    }
-                    menu.show(|ui| {
-                        if let Some(a) = line_menu(ui, i, n, l, u) {
-                            act = Some((i, a));
-                        }
-                    });
+                }
+                for t in on.steps(&u.dims(self.spec.w, self.spec.h, 0)) {
+                    let k = step(ui);
+                    plan_chip(ui, k, &t, false, on.warn()).on_hover_text(if grouped { "Groups nest in their own zones on the job's sheet size; the sheets you added and the sheet list aren't used." } else { "Set on the Sheet tab: Nest on" });
                 }
             });
+        });
         match act {
             Some((i, Act::Qty(q))) => {
                 let before = self.snapshot();
@@ -448,9 +480,6 @@ impl App {
         }
         if add {
             self.open_sheet_list_add();
-        }
-        if clear {
-            self.clear_sheet_list();
         }
     }
 
@@ -472,16 +501,22 @@ impl App {
         let (material, thickness) = (self.spec.material, self.spec.thickness);
         let drops = self.cfg.stock.drops.sizes.clone();
         let listed: Vec<ListSheet> = self.spec.sheet_list.clone();
+        let in_job: Vec<String> = self.result.formats.iter().take(self.result.sheets.len()).map(|f| f.stock_ref.clone()).collect();
         let job_size = (self.spec.w, self.spec.h);
         let s = &mut self.sheet_list_ui;
-        let on_list = |r: &str| listed.iter().find(|l| l.stock_ref == r).map(|l| l.qty);
-        egui::Window::new("Add sheets to nest on").open(&mut open).collapsible(false).resizable(false).min_width(580.0).max_width(580.0).anchor(Align2::CENTER_TOP, [0.0, 110.0]).show(ctx, |ui| {
+        // What the job takes of a stock item already: its sheets, or all
+        // of it when its list line asks for as many as needed.
+        let on_list = |r: &str| match listed.iter().find(|l| l.stock_ref == r && l.qty.is_none()) {
+            Some(_) => Some(None),
+            None => Some(in_job.iter().filter(|f| *f == r).count() as u32).filter(|&n| n > 0).map(Some),
+        };
+        egui::Window::new("Add sheets").open(&mut open).collapsible(false).resizable(false).min_width(580.0).max_width(580.0).anchor(Align2::CENTER_TOP, [0.0, 110.0]).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             // What the sheets are for: the job's material, and the rule.
             ui.horizontal(|ui| {
                 stockpics::swatch(ui, material, vec2(18.0, 18.0));
                 ui.label(RichText::new(&mat).strong().color(th().text_strong));
-                ui.label(RichText::new("· Nest all fills the job's list first, top to bottom").color(th().text_dim));
+                ui.label(RichText::new("· They go in the job empty: place parts on them by hand, or Nest all fills them first").color(th().text_dim));
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -623,7 +658,7 @@ impl App {
                     stepper(ui, &mut s.qty);
                 });
                 ui.add_space(6.0);
-                ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text("Nest all puts on this sheet everything that fits it; the lines after it get only what doesn't");
+                ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text("One empty sheet now; Nest all adds more of it as long as parts need them");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Done").clicked() {
                         close = true;
@@ -652,9 +687,9 @@ impl App {
             }
         });
         if let Some(l) = add {
-            let r = self.add_sheet_list_line(l);
+            let r = self.add_job_sheets(l);
             if let Ok(m) = &r {
-                self.status = format!("{m} Nest all to use it.");
+                self.status = m.clone();
             }
             self.sheet_list_ui.said = Some(match r {
                 Ok(m) => (format!("{m} Add another, or Done."), true),

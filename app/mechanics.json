@@ -7997,10 +7997,52 @@
   "source": "JS3"
  },
  {
+  "name": "lines of one stock item",
+  "group": "job sheet list",
+  "value": "share what is free of it, in the list's order",
+  "source": "JS3"
+ },
+ {
   "name": "listed stock line most sheets",
   "group": "job sheet list",
   "value": "what the stock has plus what the job holds, unless sheets with too little stock may be used",
   "source": "JS4"
+ },
+ {
+  "name": "sheets added by hand per Add",
+  "group": "job sheet list",
+  "value": "the number asked for (1 to 999), or 1 for as many as needed (and a sheet list line)",
+  "source": "JS7"
+ },
+ {
+  "name": "added sheet with parts at Nest all",
+  "group": "job sheet list",
+  "value": "kept exactly as it is; its parts count as nested",
+  "source": "JS8"
+ },
+ {
+  "name": "empty added sheets at Nest all",
+  "group": "job sheet list",
+  "value": "filled first, in the job's order, one sheet each; left empty when nothing fits",
+  "source": "JS8"
+ },
+ {
+  "name": "Nest all sheet order",
+  "group": "job sheet list",
+  "value": "the sheets added by hand in their order, then the new ones",
+  "source": "JS8"
+ },
+ {
+  "name": "empty added sheet",
+  "group": "job sheet list",
+  "value": "never taken out by opening, saving or changing the job",
+  "source": "JS9"
+ },
+ {
+  "name": "sheet with nothing to cut at export",
+  "group": "job sheet list",
+  "value": "no CNC program; the other sheets keep their numbers",
+  "source": "JS9"
  },
  {
   "name": "sheet cycles",

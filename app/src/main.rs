@@ -2184,10 +2184,10 @@ impl App {
             Ok(ex) => {
                 // GS16: the message names the material, thickness and gas.
                 let names = ex.files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).collect();
-                let what = engine::programs_written(n, &self.result.formats, &self.spec, &self.blm, self.unit());
+                let what = engine::programs_written(&self.result.sheets, &self.cut_lines, &self.result.formats, &self.spec, &self.blm, self.unit());
                 self.last_export = Some((ex.dir.clone(), names, ex.warning.clone(), what));
                 wrote = true;
-                engine::export_note(&ex, n, &self.result.formats, &self.spec, &self.blm, self.unit())
+                engine::export_note(&ex, &self.result.sheets, &self.cut_lines, &self.result.formats, &self.spec, &self.blm, self.unit())
             }
             Err(e) => {
                 // A refused export takes the job's programs with it (BL39).
@@ -2201,7 +2201,7 @@ impl App {
         // A machine written while this one's export stopped still gets the
         // card, with this one's reason first.
         if let (false, Some((dir, files, warning))) = (wrote, first) {
-            let what = engine::programs_written(n, &self.result.formats, &self.spec, &self.blm, self.unit());
+            let what = engine::programs_written(&self.result.sheets, &self.cut_lines, &self.result.formats, &self.spec, &self.blm, self.unit());
             self.last_export = Some((dir, files, warning, what));
             lines.insert(0, (format!("Not written for {}: {status}", engine::overflow::machine_name(&self.cfg, self.cfg.active_machine)), false));
         }
@@ -2240,7 +2240,7 @@ impl App {
             let marks = || (0..n).map(|i| self.remnant_marks(i)).collect();
             match overflow::write(&self.cfg, k, self.job_ref(), &base, &marks, self.cfg.stock.line.edge_offset) {
                 Ok((ex, blm)) => {
-                    said.push((format!("{name}: {}", engine::export_note(&ex, n, &self.result.formats, &self.spec, &blm, self.unit())), true));
+                    said.push((format!("{name}: {}", engine::export_note(&ex, &self.result.sheets, &self.cut_lines, &self.result.formats, &self.spec, &blm, self.unit())), true));
                     if first.is_none() {
                         let files = ex.files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).collect();
                         first = Some((ex.dir.clone(), files, ex.warning.clone()));
@@ -2278,17 +2278,22 @@ impl App {
         // compaction on rectangular sheets.
         // Hand work that a new nesting replaces: said in the status line, so
         // nobody loses it without knowing (Ctrl+Z brings it back).
-        let lost_order = self.manual_cuts.iter().filter(|s| !s.is_empty()).count();
-        let lost_lines: usize = self.cut_lines.iter().map(|s| s.len()).sum();
         // JS4: the job's sheet list as this nesting reads it (its own
         // remnants are those of the nesting it replaces).
         let list_notes = engine::stockflow::list_slots(&self.spec, Some(&self.stock_use())).1;
-        self.result = engine::nest_all(&self.parts, &self.spec, self.group_nest, Some(&self.stock_use()), self.cfg.stock.equal_sheets);
-        self.manual_cuts.clear();
+        // JS8: the sheets added by hand stay (with parts as they are, empty
+        // ones filled first); every other sheet is nested again.
+        let (r, kept) = engine::nest_keeping(&self.parts, &self.spec, self.group_nest, Some(&self.stock_use()), self.cfg.stock.equal_sheets, &self.result.sheets, &self.result.formats);
+        let lost_order = (0..self.result.sheets.len()).filter(|&k| self.manual_cuts.get(k).is_some_and(|m| !m.is_empty()) && !kept.kept.iter().any(|&i| kept.from[i] == Some(k))).count();
+        let lost_lines: usize = (0..self.result.sheets.len()).filter(|&k| !kept.kept.iter().any(|&i| kept.from[i] == Some(k))).map(|k| self.cut_lines.get(k).map_or(0, |c| c.len())).sum();
+        self.manual_cuts = kept.carry(&self.manual_cuts);
+        self.cut_lines = kept.carry(&self.cut_lines);
+        self.result = r;
         self.ssim = None;
-        self.cut_lines.clear();
         if self.cfg.stock.lines_after_nesting {
-            self.auto_lines_all_sheets();
+            for i in (0..self.result.sheets.len()).filter(|i| !kept.kept.contains(i)) {
+                self.auto_lines_sheet(i);
+            }
         }
         self.mark_cam_changed();
         self.sel_cut = None;
@@ -2305,6 +2310,7 @@ impl App {
         } else {
             format!("{} of {} parts nested — some are larger than the sheet.", placed, need)
         };
+        self.status += &kept.note();
         // From the stock, but the Library can't be reached: said so (LB11).
         if !(self.group_nest && nest::part_groups(&self.parts).len() > 1) {
             if let Some(n) = engine::stockflow::stock_unreachable_note(&self.stock_use()) {
@@ -2620,6 +2626,17 @@ impl App {
         self.sheet_spec(self.cur_sheet)
     }
 
+    /// What the "changed since the last nest" banner says: an empty sheet
+    /// added by hand first (JS9: Nest all fills it), else the old line.
+    fn stale_text(&self) -> String {
+        let empty: Vec<String> = (0..self.result.sheets.len()).filter(|&k| self.result.sheets[k].is_empty() && self.result.format(k, &self.spec).own).map(|k| (k + 1).to_string()).collect();
+        match empty.len() {
+            0 => "Parts or sheet changed since the last nest".into(),
+            1 => format!("Sheet {} you added is empty — Nest all fills it first", empty[0]),
+            _ => format!("Sheets {} you added are empty — Nest all fills them first", empty.join(", ")),
+        }
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         if self.stale {
             egui::Frame::new()
@@ -2629,7 +2646,7 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("⚠ Parts or sheet changed since the last nest").color(th().warn_fg));
+                        ui.label(RichText::new(format!("⚠ {}", self.stale_text())).color(th().warn_fg));
                         let b = egui::Button::new(RichText::new("Nest all again").color(Color32::WHITE).strong()).fill(th().accent).corner_radius(CornerRadius::same(6));
                         if ui.add(b).clicked() {
                             self.run_nesting();
@@ -4060,18 +4077,23 @@ fn main() -> eframe::Result {
                 });
                 app.stockui.sel = Some("DEMO-R1".into());
             }
-            // --sheet-list (screenshots): the job's own sheet list (JS5) with a
-            // made-up remnant from --stock-demo and two sizes, nested on;
-            // --sheet-list-add: the Add sheet size window open too (JS1).
+            // --sheet-list (screenshots): sheets added to the job (JS7) — a
+            // made-up remnant from --stock-demo, two of one size and one size
+            // as many as needed — then nested; --sheet-list-add: the Add
+            // sheets window open too (JS1).
             if std::env::args().any(|a| a == "--sheet-list") {
                 app.workspace = Workspace::Nesting;
                 if let Some(it) = stock::Stock::load(&app.library_dir()).ok().and_then(|s| s.get("DEMO-R1").cloned()) {
-                    let _ = app.add_sheet_list_line(crate::nest::ListSheet::stock(&it, Some(1)));
+                    let _ = app.add_job_sheets(crate::nest::ListSheet::stock(&it, Some(1)));
                 }
-                let _ = app.add_sheet_list_line(crate::nest::ListSheet::size(1219.2, 609.6, Some(2)));
-                let _ = app.add_sheet_list_line(crate::nest::ListSheet::size(1524.0, 1219.2, None));
+                let _ = app.add_job_sheets(crate::nest::ListSheet::size(1219.2, 609.6, Some(2)));
+                let _ = app.add_job_sheets(crate::nest::ListSheet::size(1524.0, 1219.2, None));
                 if !app.parts.is_empty() {
                     app.run_nesting();
+                }
+                // --sheet-list-empty: one more sheet added after nesting, still empty (JS9).
+                if std::env::args().any(|a| a == "--sheet-list-empty") {
+                    let _ = app.add_job_sheets(crate::nest::ListSheet::size(1524.0, 1219.2, Some(1)));
                 }
                 if std::env::args().any(|a| a == "--sheet-list-add") {
                     app.open_sheet_list_add();

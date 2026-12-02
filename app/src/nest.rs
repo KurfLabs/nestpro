@@ -1729,6 +1729,12 @@ pub struct SheetFormat {
     /// 0 and 1 both mean one.
     #[serde(default, skip_serializing_if = "once")]
     pub made_each: u32,
+    /// A sheet the programmer added (Add sheets, Add nesting, a stock sheet
+    /// put on a job with nothing nested, agents' `sheet-add`) rather than
+    /// one Nest all made: it stays while empty, and Nest all fills it first
+    /// and keeps it as it is once it has parts (JS7, JS8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 fn once(c: &u32) -> bool {
