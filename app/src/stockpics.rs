@@ -198,13 +198,16 @@ pub fn item_scaled(ui: &mut Ui, it: &Item, size: Vec2, scale: f32) -> Response {
 pub fn item_dimensioned(ui: &mut Ui, it: &Item, size: Vec2, u: crate::units::LenUnit) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
-    let inner = Rect::from_min_max(rect.min + vec2(18.0, 4.0), rect.max - vec2(4.0, 18.0));
+    let dim = th().text_dim;
+    let font = egui::FontId::proportional(11.0);
+    // The width label stands rotated left of its dimension line: leave room
+    // for its height there, so it isn't clipped at the picture's edge.
+    let g = ui.painter().layout_no_wrap(u.len(it.width, 0), font.clone(), dim);
+    let inner = Rect::from_min_max(rect.min + vec2(12.0 + g.size().y, 4.0), rect.max - vec2(4.0, 18.0));
     let s = common_scale([it], inner.size());
     let d = vec2(it.length as f32 * s, it.width as f32 * s);
     let origin = pos2(inner.center().x - d.x / 2.0, inner.center().y + d.y / 2.0);
     let bx = paint_item(&p, origin, s, it);
-    let dim = th().text_dim;
-    let font = egui::FontId::proportional(11.0);
     let y = bx.bottom() + 8.0;
     p.line_segment([pos2(bx.left(), y), pos2(bx.right(), y)], Stroke::new(1.0, dim));
     for x in [bx.left(), bx.right()] {
@@ -216,7 +219,6 @@ pub fn item_dimensioned(ui: &mut Ui, it: &Item, size: Vec2, u: crate::units::Len
     for yy in [bx.top(), bx.bottom()] {
         p.line_segment([pos2(x - 3.0, yy), pos2(x + 3.0, yy)], Stroke::new(1.0, dim));
     }
-    let g = ui.painter().layout_no_wrap(u.len(it.width, 0), font, dim);
     let at = pos2(x - 2.0 - g.size().y, bx.center().y + g.size().x / 2.0);
     p.add(egui::epaint::TextShape::new(at, g, dim).with_angle(-std::f32::consts::FRAC_PI_2));
 }
