@@ -6,6 +6,7 @@
 //! agent can run (the registry the CLI and the MCP tools are built from);
 //! `render.rs` draws a sheet or a part to PNG/SVG so an agent can look at it.
 
+pub mod arcview;
 pub mod arrange;
 pub mod breakelems;
 pub mod catalogue;

@@ -725,7 +725,9 @@ impl App {
         for (i, e) in elems.iter().enumerate() {
             let sel = self.sel_elems.contains(&i);
             if sel || (hover == Some(i) && !self.dv.meas.on) {
-                let pts: Vec<Pos2> = e.pts.iter().map(|&q| to_s(q)).collect();
+                // DR12: the highlight sits on the curve as it is drawn.
+                let circle = e.kind == crate::nest::ElemKind::Circle;
+                let pts: Vec<Pos2> = crate::engine::arcview::display_path(&e.pts, circle, s as f64).into_iter().map(to_s).collect();
                 let st = if sel { Stroke::new(4.0, th().accent_fg) } else { Stroke::new(3.0, Color32::from_white_alpha(170)) };
                 painter.add(EShape::line(pts, st));
                 if sel {

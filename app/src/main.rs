@@ -3206,6 +3206,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // DR12: curves are drawn round where this machine's program cuts them as arcs.
+        crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax);
         self.frames += 1;
         self.quit_guard(&ctx);
         // The active job (ORDENACT.SYS in the original): the open job's library
@@ -3789,6 +3791,10 @@ fn main() -> eframe::Result {
                     }
                     _ => Tab::Home,
                 };
+            }
+            // --plain-colours: the part screen without Classic colours (part filled).
+            if std::env::args().any(|a| a == "--plain-colours") {
+                app.dv.lantek_colors = false;
             }
             // --smooth-window: the part screen's Smooth window open (SM21).
             if std::env::args().any(|a| a == "--smooth-window") {

@@ -361,6 +361,27 @@ fn smooth_path(pts: &[P], o: &Smooth) -> (Vec<P>, Count) {
     (out, count)
 }
 
+/// Which of a contour's `pieces` pieces (from its first point, as `path`
+/// walks them) lie in a run the machine's arc fit takes (DR12).
+fn true_arc_pieces(c: &Contour, pieces: usize) -> Vec<bool> {
+    let mut locked = vec![false; pieces];
+    let f = crate::engine::arcview::fitted(&c.pts, c.closed);
+    let n = f.path.len().saturating_sub(1);
+    if f.arcs.is_empty() || n == 0 {
+        return locked;
+    }
+    // A closed contour is fitted from a break: where that point is here.
+    let r = if c.closed { c.pts.iter().position(|p| *p == f.path[0]).unwrap_or(0) } else { 0 };
+    for &(i, j, _, _) in &f.arcs {
+        for q in i..j {
+            if let Some(l) = locked.get_mut((q + r) % n) {
+                *l = true;
+            }
+        }
+    }
+    locked
+}
+
 /// Smooth one contour; None when nothing changed.
 pub fn smooth_contour(c: &Contour, o: &Smooth) -> Option<(Contour, Count)> {
     // SM12: a contour of one line has nothing to smooth.
@@ -368,7 +389,28 @@ pub fn smooth_contour(c: &Contour, o: &Smooth) -> Option<(Contour, Count)> {
         return None;
     }
     let path = c.path();
-    let (mut pts, count) = smooth_path(&path, o);
+    // SM23: runs the machine already cuts as arcs (DR12) are true arcs, kept
+    // as they are, as the original keeps its arcs; the lines between them are
+    // smoothed on their own.
+    let locked = true_arc_pieces(c, path.len() - 1);
+    let (mut pts, mut count) = (vec![path[0]], Count::default());
+    let mut k = 0;
+    while k + 1 < path.len() {
+        if locked[k] {
+            pts.push(path[k + 1]);
+            k += 1;
+            continue;
+        }
+        let mut e = k;
+        while e + 1 < path.len() && !locked[e] {
+            e += 1;
+        }
+        let (seg, n) = smooth_path(&path[k..=e], o);
+        pts.extend_from_slice(&seg[1..]);
+        count.arcs += n.arcs;
+        count.lines += n.lines;
+        k = e;
+    }
     if count.arcs == 0 {
         return None;
     }
@@ -459,6 +501,28 @@ pub struct PartSmoothed {
 /// part screen's Smooth command and agents' `smooth` do (SM21). Its picked
 /// lead-ins, micro-joints and moved leads, and its nested copies, keep their
 /// places.
+/// What Smooth says when it changed nothing (SM22): a part whose curves the
+/// machine's arc fit already takes needs no smoothing (its curves are true
+/// arcs, only stored as short pieces); a larger tolerance is asked for only
+/// when some contour has a curve drawn as flats.
+fn nothing_smoothed(name: &str, contours: &[Contour], picks: Option<&[usize]>, o: &Smooth) -> String {
+    let (arcs, flats) = crate::engine::arcview::curve_report(contours, picks);
+    let nos = |v: &[usize]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
+    match (arcs.is_empty(), flats.is_empty()) {
+        (_, false) => format!(
+            "'{name}' not smoothed: the curves of contour(s) {} are drawn as short straight lines, and no run of them makes an arc with these settings (tolerance {} mm, largest radius {} mm, fewest lines {}). A radius drawn with few lines sags more between its points; give a larger tolerance{}.{}",
+            nos(&flats),
+            crate::nest::angle_num(o.tol),
+            crate::nest::angle_num(o.max_r),
+            o.min_lines,
+            if o.min_lines > 2 { ", or fewer lines per arc" } else { "" },
+            if arcs.is_empty() { String::new() } else { " Its other curves are already true arcs.".into() }
+        ),
+        (false, true) => format!("'{name}' needs no smoothing: its curves are already true arcs, which the drawing keeps as short pieces. Straight edges and corners stay as they are."),
+        (true, true) => format!("'{name}' has nothing to smooth: it has no curves, only straight edges and corners."),
+    }
+}
+
 pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, picks: Option<&[usize]>, o: &Smooth) -> Result<PartSmoothed, String> {
     o.check()?;
     let Some(old) = parts.get(i) else { return Err(format!("There is no part {} (the job has {}).", i + 1, parts.len())) };
@@ -476,7 +540,7 @@ pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, pic
     let done = smooth_geo(&mut geo, picks, o);
     let what = |p: &Part| format!("Smoothed '{}' (tolerance {} mm): {}.", p.name, crate::nest::angle_num(o.tol), done.summary());
     if done.contours.is_empty() {
-        let message = format!("'{}' not smoothed: no run of its lines lies on one circle within {} mm. A radius drawn with few lines sags more between its points; give a larger tolerance.", old.name, crate::nest::angle_num(o.tol));
+        let message = nothing_smoothed(&old.name, &geo.contour_list(), picks, o);
         return Ok(PartSmoothed { message, done, nested: false });
     }
     let mut p = old.clone();
@@ -531,6 +595,24 @@ mod tests {
         (0..n).map(|k| k as f64 * TAU / n as f64).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
     }
 
+    /// Every other point moved `amp` further from `c`: a curve drawn as
+    /// lines whose points miss the circle by more than the machine's arc fit
+    /// allows (0.005 mm, BL7), so the machine cuts it as flats and Smooth has
+    /// work to do; drawn exactly on the circle, the fit already takes it as a
+    /// true arc and Smooth leaves it (SM23).
+    fn off_circle(pts: Vec<P>, c: P, amp: f64) -> Vec<P> {
+        pts.into_iter()
+            .enumerate()
+            .map(|(k, p)| {
+                if k % 2 == 0 {
+                    return p;
+                }
+                let d = dist(p, c);
+                [c[0] + (p[0] - c[0]) * (d + amp) / d, c[1] + (p[1] - c[1]) * (d + amp) / d]
+            })
+            .collect()
+    }
+
     fn max_gap(pts: &[P], c: P, r: f64) -> f64 {
         let mut path = pts.to_vec();
         path.push(pts[0]);
@@ -542,12 +624,11 @@ mod tests {
     /// the true circle (the app's own 0.1 mm), through the same start point.
     #[test]
     fn a_fine_polygon_hole_becomes_arcs_under_a_half_circle() {
-        let c = Contour::new(polygon([50.0, 50.0], 20.0, 360), true, ContourState::Cut);
-        // Each 1° chord sags 0.0030 mm: within 0.05.
+        let c = Contour::new(off_circle(polygon([50.0, 50.0], 20.0, 360), [50.0, 50.0], 0.01), true, ContourState::Cut);
+        // Each 1° chord sags 0.0030 mm, every other corner 0.01 mm out: within 0.05.
         let (s, n) = smooth_contour(&c, &Smooth::IMPORT).expect("smoothed");
-        // Two arcs of 179°; the last two lines stay, their points too nearly
-        // in a row (within 0.01 mm) to make an arc.
-        assert_eq!(n, Count { arcs: 2, lines: 358 });
+        // Two arcs, each under a half circle; the last line stays.
+        assert_eq!(n, Count { arcs: 2, lines: 359 });
         assert_eq!(s.pts[0], c.pts[0]);
         assert!(s.pts.len() < 360, "{} points", s.pts.len());
         assert!(max_gap(&s.pts, [50.0, 50.0], 20.0) <= crate::dxf::ARC_CHORD_ERR + 1e-6);
@@ -577,10 +658,8 @@ mod tests {
         // A 100 × 60 plate with its top-right corner rounded R10 in 18 lines,
         // its straight edges drawn as several pieces.
         let mut pts = vec![[0.0, 0.0], [50.0, 0.0], [100.0, 0.0], [100.0, 25.0], [100.0, 50.0]];
-        for k in 1..18 {
-            let a = PI / 2.0 * k as f64 / 18.0;
-            pts.push([90.0 + 10.0 * a.cos(), 50.0 + 10.0 * a.sin()]);
-        }
+        let corner: Vec<P> = (1..18).map(|k| PI / 2.0 * k as f64 / 18.0).map(|a| [90.0 + 10.0 * a.cos(), 50.0 + 10.0 * a.sin()]).collect();
+        pts.extend(off_circle(corner, [90.0, 50.0], 0.01));
         pts.extend([[90.0, 60.0], [40.0, 60.0], [0.0, 60.0], [0.0, 30.0]]);
         let c = Contour::new(pts.clone(), true, ContourState::Cut);
         for tol in [0.5, 2.54] {
@@ -593,7 +672,7 @@ mod tests {
             assert!(s.pts.contains(&q), "{q:?} lost");
         }
         // The arc's points lie on R10.
-        assert!(s.pts.iter().filter(|p| p[0] > 90.0 && p[1] > 50.0).all(|&p| (dist(p, [90.0, 50.0]) - 10.0).abs() < 1e-6));
+        assert!(s.pts.iter().filter(|p| p[0] > 90.0 && p[1] > 50.0).all(|&p| (dist(p, [90.0, 50.0]) - 10.0).abs() < 0.02));
     }
 
     /// SM12 (own): a corner turning more than 30° stays a corner: a small
@@ -613,10 +692,7 @@ mod tests {
     fn a_short_arc_goes_to_the_machine_as_an_arc() {
         // A 20° bend of R10 drawn as 20 lines between two straight edges.
         let mut pts = vec![[0.0, -40.0], [10.0, -40.0]];
-        for k in 0..=20 {
-            let a = (20.0 * k as f64 / 20.0).to_radians();
-            pts.push([10.0 * a.cos(), 10.0 * a.sin()]);
-        }
+        pts.extend(off_circle((0..=20).map(|k| (k as f64).to_radians()).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]).collect(), [0.0, 0.0], 0.01));
         pts.push([0.0, 30.0]);
         let c = Contour::new(pts, true, ContourState::Cut);
         let (s, n) = smooth_contour(&c, &Smooth::IMPORT).expect("smoothed");
@@ -626,7 +702,7 @@ mod tests {
         // The same bend ending the contour: the BLM post writes the last move
         // as a straight, and the rest is still one arc.
         let mut pts: Vec<P> = vec![[10.0 * 20f64.to_radians().cos(), 10.0 * 20f64.to_radians().sin()], [0.0, 30.0], [0.0, -40.0], [10.0, -40.0]];
-        pts.extend((0..20).map(|k| (k as f64).to_radians()).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]));
+        pts.extend(off_circle((0..20).map(|k| (k as f64).to_radians()).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]).collect(), [0.0, 0.0], 0.01));
         let c = Contour::new(pts, true, ContourState::Cut);
         let (s, n) = smooth_contour(&c, &Smooth::IMPORT).expect("smoothed");
         assert_eq!(n, Count { arcs: 1, lines: 20 });
@@ -651,11 +727,35 @@ mod tests {
         assert!(sag <= o.tol + 1e-9, "sags {sag} mm");
     }
 
-    /// SM15: a tolerance under the joining tolerance (0.01 mm) is held to:
-    /// 4° chords of R10 sag 0.006 mm, too much at 0.001 mm.
+    /// SM23: a radius the machine already cuts as an arc is a true arc and
+    /// stays as it is; a radius drawn as flats on the same contour is smoothed.
+    #[test]
+    fn a_true_arc_is_kept_and_only_the_flats_are_smoothed() {
+        // A 100 × 60 plate: top-right corner a true R10 arc split as the
+        // import splits arcs, top-left corner R10 drawn as 18 lines off it.
+        let true_arc = crate::dxf::arc_points([90.0, 50.0], 10.0, 0.0, PI / 2.0);
+        let flats: Vec<P> = (1..18).map(|k| PI / 2.0 + PI / 2.0 * k as f64 / 18.0).map(|a| [10.0 + 10.0 * a.cos(), 50.0 + 10.0 * a.sin()]).collect();
+        let mut pts = vec![[0.0, 0.0], [100.0, 0.0]];
+        pts.extend(true_arc.iter().copied());
+        pts.push([10.0, 60.0]);
+        pts.extend(off_circle(flats, [10.0, 50.0], 0.01));
+        pts.push([0.0, 50.0]);
+        let c = Contour::new(pts, true, ContourState::Cut);
+        let (s, n) = smooth_contour(&c, &Smooth::COMMAND).expect("the flats are smoothed");
+        assert_eq!(n, Count { arcs: 1, lines: 18 });
+        let k = s.pts.iter().position(|p| *p == true_arc[0]).expect("the true arc starts where it did");
+        assert_eq!(&s.pts[k..k + true_arc.len()], &true_arc[..], "the true arc's points are untouched");
+        // Exactly on the circle, the plate has nothing left to smooth.
+        let c = Contour::new(polygon([50.0, 50.0], 20.0, 360), true, ContourState::Cut);
+        assert!(smooth_contour(&c, &Smooth::COMMAND).is_none());
+    }
+
+    /// SM15: a tolerance under the joining tolerance (0.01 mm) is held to.
     #[test]
     fn a_tolerance_under_a_hundredth_is_held_to() {
-        let c = Contour::new(polygon([0.0, 0.0], 10.0, 90), true, ContourState::Cut);
+        // 2° chords of R10 sag 0.0015 mm, every other corner 0.006 mm out:
+        // too much at 0.001 mm, within 0.01 mm.
+        let c = Contour::new(off_circle(polygon([0.0, 0.0], 10.0, 180), [0.0, 0.0], 0.006), true, ContourState::Cut);
         assert!(smooth_contour(&c, &Smooth { tol: 0.001, ..Smooth::IMPORT }).is_none());
         assert!(smooth_contour(&c, &Smooth { tol: 0.01, ..Smooth::IMPORT }).is_some());
     }
@@ -678,11 +778,13 @@ mod tests {
     /// SM14: a run that would need a radius over the largest stays lines.
     #[test]
     fn a_radius_over_the_largest_stays_lines() {
-        let mut pts: Vec<P> = (0..=20).map(|k| PI / 2.0 + 0.002 * (k as f64 - 10.0)).map(|a| [1000.0 * a.cos(), 1000.0 * a.sin() - 1000.0]).collect();
-        pts.extend([[20.0, -50.0], [-20.0, -50.0]]);
+        // R6000: over the machine's largest arc (5000 mm, BL7), so it is cut
+        // as flats and is Smooth's to take or leave.
+        let mut pts: Vec<P> = (0..=20).map(|k| PI / 2.0 + 0.002 * (k as f64 - 10.0)).map(|a| [6000.0 * a.cos(), 6000.0 * a.sin() - 6000.0]).collect();
+        pts.extend([[120.0, -50.0], [-120.0, -50.0]]);
         let c = Contour::new(pts, true, ContourState::Cut);
         assert!(smooth_contour(&c, &Smooth::IMPORT).is_some());
-        assert!(smooth_contour(&c, &Smooth { max_r: 500.0, ..Smooth::IMPORT }).is_none());
+        assert!(smooth_contour(&c, &Smooth { max_r: 5500.0, ..Smooth::IMPORT }).is_none());
     }
 
     /// A round hole stays round: smoothed, its points spread unevenly over
@@ -708,7 +810,7 @@ mod tests {
     #[test]
     fn a_shared_lead_lost_by_smoothing_is_named() {
         let hole = |at: P, from: usize| {
-            let mut v = polygon(at, 10.0, 24);
+            let mut v = off_circle(polygon(at, 10.0, 24), at, 0.01);
             v.rotate_left(from);
             v
         };
