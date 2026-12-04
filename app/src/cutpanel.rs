@@ -1143,10 +1143,12 @@ pub(crate) mod tests {
         assert!(a.paint_gathered(0, &(0..8).collect::<Vec<_>>(), Row::Mark, false));
         assert_eq!(states(&a), ["mark", "mark", "mark", "mark", "mark", "cut", "mark", "mark"]);
         assert!(a.status.contains("Contour 6 left as it is") && a.status.contains("outline"), "{}", a.status);
-        // With Cut over the holes and the open lines: the open lines can't be cut yet.
+        // With Cut over the holes and the open lines: the stray line inside
+        // the plate is cut through; the bend line runs from edge to edge, so
+        // cut it would split the part, and it stays as it is (CS9).
         assert!(a.paint_gathered(0, &[0, 1, 6, 7], Row::Cut(None), false));
-        assert_eq!(states(&a), ["cut", "cut", "mark", "mark", "mark", "cut", "mark", "mark"]);
-        assert!(a.status.contains("Contours 7, 8 left as they are") && a.status.contains("open line"), "{}", a.status);
+        assert_eq!(states(&a), ["cut", "cut", "mark", "mark", "mark", "cut", "mark", "cut"]);
+        assert!(a.status.contains("Contour 7 left as it is") && a.status.contains("open line"), "{}", a.status);
         // Nothing in it can take the row: nothing changes, nothing to undo.
         let steps = a.undo.len();
         assert!(!a.paint_gathered(0, &[5], Row::Mark, false));

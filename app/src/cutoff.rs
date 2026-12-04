@@ -791,7 +791,8 @@ impl App {
                 painter.galley(rr.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
             }
         }
-        // The automatic marks on the remnants (engraved before the remnant line).
+        // The sheet's own marks and the automatic marks on the remnants
+        // (engraved before the remnant line).
         for st in self.remnant_marks(self.cur_sheet) {
             let pts: Vec<Pos2> = st.iter().map(|&p| to_s(p)).collect();
             painter.add(EShape::line(pts, Stroke::new(1.2, Color32::from_rgb(255, 240, 200))));

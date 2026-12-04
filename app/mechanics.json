@@ -2871,6 +2871,18 @@
    "source": "CO29"
   },
   {
+   "name": "opened program cut order",
+   "group": "cut order",
+   "value": "a part opened from an LC5 set keeps its subprogram's order as its order set by hand: marks, open lines cut through and holes as the program has them, outline last",
+   "source": "CO30"
+  },
+  {
+   "name": "sheet part order",
+   "group": "cut order",
+   "value": "with the machine file's cut order criterion (B444) at 0, its default: the parts in their order on the sheet (as nested, opened or placed), each part sitting in another part's hole moved just before that part, deepest first; any other criterion, or ticked off in Settings → Machines: zone by zone",
+   "source": "CO31"
+  },
+  {
    "name": "hole order settings read",
    "group": "cut order",
    "value": "B565 order mode (default 1, by proximity), B566 start corner (0), B567 direction (1, rows), B568 orthogonality tolerance (1.0 mm), B587 cut small holes first (off), B588 / B589 / B590 big-hole length, width and offset (0); a value the setting doesn't have keeps the default",
@@ -5613,8 +5625,14 @@
  {
   "name": "LC5 free margins",
   "group": "blm",
-  "value": "room left around everything written, lead-ins, marking and cut-off lines included; 0.1 mm or less is 0",
+  "value": "room left around everything written, lead-ins, marking and cut-off lines included, as each subprogram is called (ORIG and turn), arcs to their furthest bulge; 0.1 mm or less is 0",
   "source": "MECHANICS BL17"
+ },
+ {
+  "name": "LC5 film burning",
+  "group": "blm",
+  "value": "R16=1 in every subprogram when the technology record's S001 (else CT1 A018) is 1 or 2; else R16=chk_pret",
+  "source": "MECHANICS BL19"
  },
  {
   "name": "LC5 LASTLINE start",
@@ -7485,13 +7503,13 @@
  {
   "name": "LC5 cut-off stopping on another",
   "group": "BLM LC5",
-  "value": "from its sheet-edge end: trim start, straight to the meeting point, no HD_DWN_OFF, no run-on; cut before the cut-off it stops on; read-back allows 0.125 mm past the meeting point",
+  "value": "from its sheet-edge end: trim start, straight to the meeting point, no HD_DWN_OFF, no run-on; cut before the cut-off it stops on, in the same cut-off subprogram (BL86); read-back allows 0.125 mm past the meeting point",
   "source": "BL40"
  },
  {
   "name": "LC5 micro-joints",
   "group": "BLM LC5",
-  "value": "plain-gap joints: one piece per beam run; LASTLINE before each gap 0,R,gap (0.09 < gap <= 5 mm) else 1,R,0, R = tangent lead-in arc radius or 0; next piece NEXT_L at the gap's end, compensation again, PROFILE; joints with leads still refused",
+  "value": "plain-gap joints: one piece per beam run; LASTLINE before each gap 0,R,gap (0.09 < gap <= 5 mm) else 1,R,0, R = the tangent lead-in arc's radius as written (rounded centre to rounded end) or 0; next piece NEXT_L at the gap's end, compensation again, PROFILE; joints with leads still refused",
   "source": "BL76"
  },
  {
@@ -8397,6 +8415,199 @@
   "group": "export",
   "value": "( RUN N TIMES - N SHEETS ); OMAX: Run N times (N sheets)",
   "source": "SR22"
+ },
+ {
+  "name": "LC5 LASTLINE",
+  "group": "BLM LC5",
+  "value": "last move: type 1 straight / 2 clockwise arc / 3 anticlockwise, start (last point written), end, arc centre from start; a,b,c = 1,<lead-in arc radius or 0>,0 with the automatic end micro-joint, else 0,0,0",
+  "source": "BL27"
+ },
+ {
+  "name": "LC5 PROFILE place",
+  "group": "BLM LC5",
+  "value": "after the lead-in's first move (first two of three); after the compensation move without a lead-in",
+  "source": "BL25"
+ },
+ {
+  "name": "LC5 CORNER",
+  "group": "BLM LC5",
+  "value": "inside angle at a move's end < min(Z043, 90.1 deg), arcs by their tangents; lead-in end counts; cut: after PROFILE when PROFILE is next; mark: before it; not after the last move; a part opened from a program keeps that program's CORNER marks at its own joins, the angle deciding which visits of a join the path comes back to",
+  "source": "BL28"
+ },
+ {
+  "name": "LC5 automatic end micro-joint",
+  "group": "BLM LC5",
+  "value": "CT1 A341 on, A566 class bits (hole/outside per small/medium/large), A567 length by quality, A568 length, A569-A572 class sizes; measured on the part as drawn; LASTLINE(1,...)",
+  "source": "BL68"
+ },
+ {
+  "name": "LC5 subprogram origin",
+  "group": "BLM LC5",
+  "value": "lowest x and y of everything written: lead-in starts, marks, moves, arc bulges reaching over 0.005 mm past the lowest move end; measured before rounding to the machine step",
+  "source": "BL77"
+ },
+ {
+  "name": "LC5 marking stroke",
+  "group": "BLM LC5",
+  "value": "more than one move: G40 on the first move, PROFILE inside the first straight (Z028 in, halfway when shorter; exactly Z028 long: written whole, then PROFILE); no straight before the last move: PROFILE before the last move; one move: PROFILE, LASTLINE; an opened program's own split point within 0.006 mm, and its empty move there, kept",
+  "source": "BL78"
+ },
+ {
+  "name": "LC5 marking stroke run-on",
+  "group": "BLM LC5",
+  "value": "a stroke starting where the last ended has no NEXT_L of its own",
+  "source": "BL79"
+ },
+ {
+  "name": "LC5 whole circle",
+  "group": "BLM LC5",
+  "value": "two half arcs from the start to the opposite point and back",
+  "source": "BL80"
+ },
+ {
+  "name": "Automatic leads on copies",
+  "group": "Leads",
+  "value": "placed on the part's first copy cut, by zone as it lies; other copies take the same leads turned and mirrored with them",
+  "source": "AL14"
+ },
+ {
+  "name": "Leads kept from an opened program",
+  "group": "Leads",
+  "value": "a part opened from an LC5 set starts each contour where the program cut it (corner starts off); the lead record is the one the tables give at that start: a corner type only on a corner it may take, else the next record",
+  "source": "AL15"
+ },
+ {
+  "name": "Kept start in a rounded corner",
+  "group": "Leads",
+  "value": "a kept start inside an arc between two edges, bending at least 0.5 degrees, may take the corner lead type as if at the sharp corner of the two edges' lines",
+  "source": "AL16"
+ },
+ {
+  "name": "Lead inside a curve",
+  "group": "Leads",
+  "value": "a start inside an arc builds its lead on the arc's tangent there: a square lead and the corner type at a rounded corner run in along the radius; at a sharp corner the corner type runs on from the first side",
+  "source": "AL17"
+ },
+ {
+  "name": "LC5 turned copies",
+  "group": "BLM LC5",
+  "value": "a copy whose machining matches the first copy's once turned calls its subprogram with ORIG(x,y,turn), turn in whole degrees 0-359; subprograms numbered in first-call order; part-degree turns and other mirrors get their own",
+  "source": "BL81"
+ },
+ {
+  "name": "LC5 machine step",
+  "group": "BLM LC5",
+  "value": "subprogram pierce points, move ends and arc centres rounded to CF1 A005 (0.005 mm); split points and sheet ORIG not; whole circle centre by best fit, half-way point the drawing's own within 0.0125 mm",
+  "source": "BL82"
+ },
+ {
+  "name": "LC5 arcs read back",
+  "group": "BLM LC5",
+  "value": "opened program: arcs as even pieces (at least 4) on the radius halfway between the ends' radii; a cut closes only when over 10x its gap; written back: centre of the circle through the points between the ends when both ends are within 0.0075 mm of it; no arc past the program's own move ends (a hole cut as three arcs stays three); marks and open lines keep the move ends too; one program arc between two of its move ends is written back as that arc with its centre, however flat",
+  "source": "BL83"
+ },
+ {
+  "name": "Opened program leads",
+  "group": "Leads",
+  "value": "a part opened from a program keeps each cut's lead-in as the program had it (pierce point, straight or straight + the program's arc, none where it pierced on the contour, no lead-out but the program's own, AL19) while its leads come from the tables at kept starts; corner starts on, its own lead type, Auto lead-ins or a hand edit give table or hand leads",
+  "source": "AL18"
+ },
+ {
+  "name": "LC5 cut-off run-past",
+  "group": "BLM LC5",
+  "value": "a straight cut-off runs 0.02 mm past each sheet edge it meets (ORIG 0.02 outside the start edge), an L's leg 0.02 mm past the cut it stops on; margins measured to those ends",
+  "source": "BL84"
+ },
+ {
+  "name": "LC5 cut-off subprogram",
+  "group": "BLM LC5",
+  "value": "one per sheet, called once at the first line's start; each line ; + NEXT_L, numbers from that ORIG, a later line's way-in pair = its start + (start - approach); a stepped cut-off as a trim with CORNER at its corners; FINAL_CUT sized as written, PartXMax/PartYMax to the remnant lines' written ends",
+  "source": "BL86"
+ },
+ {
+  "name": "LC5 marks on the sheet",
+  "group": "BLM LC5",
+  "value": "the sheet's own marks and remnant marks first in the cut-off subprogram: ;<last part called>, strokes as marking (first NEXT_L flag 0), ORIG at the first stroke's start; an opened set keeps them as the sheet's own",
+  "source": "BL87"
+ },
+ {
+  "name": "open line cut through",
+  "group": "part technology",
+  "value": {"cut": "from its first point to its last, pierced at its start, no lead, joints or kerf compensation", "quality": "the outline's, or set by hand", "refused": "a line that leaves the part or touches the outline at more than one point (it could split the part)", "time": "pierce + the line at its feed + beam off, head down and up", "opened program": "an open path in a part's subprogram stays an open line the part cuts"},
+  "source": "CS9"
+ },
+ {
+  "name": "open lines in the automatic part order",
+  "group": "cut order",
+  "value": "marks, then open lines cut through in number order, then holes, the outline last",
+  "source": "CO32",
+  "estimated": true
+ },
+ {
+  "name": "LC5 open line cut through",
+  "group": "BLM LC5",
+  "value": "NEXT_L at the line's first point (flag 0 first in the part, else 1; pierce code from the record; its quality), PROFILE at once with no lead-in or G41/G42, its moves, LASTLINE last",
+  "source": "BL85"
+ },
+ {
+  "name": "LC5 free margins",
+  "group": "BLM LC5",
+  "value": "R23/R24 room to the far X/Y edges, R523/R524 to the near ones, on everything written as each part is called; points' extremes on the 0.005 mm step, arc bulges exact, an arc's start a point; never below 0, 0.1 mm or less = 0",
+  "source": "BL17"
+ },
+ {
+  "name": "Read-back closing point",
+  "group": "import",
+  "value": "a cut closes at the point of its path it comes back to most nearly, so a small hole's lead-in arc pieces within the closing distance don't close it early",
+  "source": "BL88"
+ },
+ {
+  "name": "LC5 stroke run back on",
+  "group": "BLM LC5",
+  "value": "a marking stroke from where the one before started: no NEXT_L, no G40; head not there: a plain move back, no PROFILE; one move after a closed stroke: no PROFILE",
+  "source": "BL89"
+ },
+ {
+  "name": "Opened end micro-joints",
+  "group": "import",
+  "value": "a part opened from a program keeps the automatic end micro-joint on exactly the contours whose LASTLINE began with 1",
+  "source": "BL90"
+ },
+ {
+  "name": "Opened cut-off call place",
+  "group": "import",
+  "value": "an opened program's cut-off is called right after the part it followed while that part is where it was, else last",
+  "source": "BL91"
+ },
+ {
+  "name": "Opened subprogram blocks",
+  "group": "import",
+  "value": "parts an opened program made with one call are written back as one subprogram, one call from the block's zero, while every part is still where it was; XML execution count the block's",
+  "source": "BL92"
+ },
+ {
+  "name": "Opened subprogram zero",
+  "group": "import",
+  "value": "a part made alone in an opened program keeps its subprogram's zero for unturned, unmirrored copies while its cut starts within 0.01 mm of where it did; else the low-left corner",
+  "source": "BL93"
+ },
+ {
+  "name": "LC5 overlap and lead-out",
+  "group": "BLM LC5",
+  "value": "a contour run on past its start writes the overlap's moves; a one-move lead-out is its own LASTLINE 0,0,0 after the contour's; a whole circle run on past its start = two equal arcs over the turn and the overlap",
+  "source": "BL94"
+ },
+ {
+  "name": "LC5 stroke plain end",
+  "group": "BLM LC5",
+  "value": "an opened program's marking stroke that ended on a plain move (no LASTLINE) ends so again, its last move counting for the PROFILE split (a one-move stroke is split too)",
+  "source": "BL95"
+ },
+ {
+  "name": "Opened overlap and lead-out",
+  "group": "Leads",
+  "value": "a part opened from a program keeps a cut's overlap (run past its start by more than 0.01 mm and less than half its length) and its one-move lead-out; none for a copy mirrored the other way",
+  "source": "AL19"
  }
 ]
 }

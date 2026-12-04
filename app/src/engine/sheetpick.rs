@@ -132,7 +132,7 @@ pub fn sweep(parts: &[Part], placed: &[Placed], done: &[bool], path: &[P], half:
 /// finish (`done`) are skipped.
 pub fn boxed(parts: &[Part], placed: &[Placed], spec: &SheetSpec, done: &[bool], w: &Window) -> Gathered {
     let mut g = Gathered::default();
-    for i in cnc::sheet_order(placed, spec).into_iter().filter(|&i| w.takes_placed(parts, &placed[i])) {
+    for i in cnc::sheet_order(parts, placed, spec).into_iter().filter(|&i| w.takes_placed(parts, &placed[i])) {
         g.meet(i, done);
     }
     g
@@ -304,9 +304,14 @@ mod tests {
     fn a_box_takes_the_whole_parts_inside_in_the_automatic_order() {
         let (parts, placed) = sheet();
         let right = Window::dragged;
-        // Round the three plates: number order would be #1, #2, #3; the
-        // automatic order goes left to right.
+        // Round the three plates: the automatic order is their order on the
+        // sheet, #1, #2, #3 (CO31).
         let g = boxed(&parts, &placed, &spec(), &NONE, &right([0.0, 0.0], [520.0, 100.0]));
+        assert_eq!(g.add, vec![0, 1, 2]);
+        // Zone by zone it goes left to right.
+        crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B444 1\n")));
+        let g = boxed(&parts, &placed, &spec(), &NONE, &right([0.0, 0.0], [520.0, 100.0]));
+        crate::ct1::set_thread_active(None);
         assert_eq!(g.add, vec![1, 2, 0]);
         // Half of #1 inside: only whole parts count.
         let g = boxed(&parts, &placed, &spec(), &NONE, &right([0.0, 0.0], [450.0, 100.0]));
@@ -321,7 +326,7 @@ mod tests {
         let (parts, placed) = sheet();
         // The box half over #1, dragged the other way: #1 too.
         let g = boxed(&parts, &placed, &spec(), &NONE, &Window::dragged([450.0, 100.0], [0.0, 0.0]));
-        assert_eq!(g.add, vec![1, 2, 0]);
+        assert_eq!(g.add, vec![0, 1, 2]);
         // A small box over the frame's rim and into its hole, short of the
         // square in the hole: the frame alone.
         let g = boxed(&parts, &placed, &spec(), &NONE, &Window::dragged([120.0, 360.0], [60.0, 340.0]));

@@ -35,9 +35,12 @@ pub enum Look {
 /// by their state.
 pub fn looks(part: &Part, mt: &crate::ct1::MachineTech) -> Vec<Look> {
     let tech = part.tech.unwrap_or_default();
-    list(part)
-        .iter()
+    let list = list(part);
+    let outline = dxf::outline_index(&list).map_or(&[][..], |o| &list[o].pts[..]);
+    list.iter()
         .map(|c| match c.state {
+            // CS9: an open line cut through, at its outline's quality.
+            ContourState::Cut if !c.closed => Look::Cut(crate::cnc::open_cut_quality(&tech, mt, outline, c.quality)),
             ContourState::Cut => Look::Cut(crate::cnc::contour_quality(&tech, mt, &c.pts, c.quality).0),
             ContourState::Mark => Look::Mark,
             ContourState::NoCut => Look::NoCut,
@@ -193,7 +196,7 @@ fn store(part: &mut Part, list: Vec<Contour>) {
 }
 
 /// Why contour `k` (from 0) of `list` can't be set to `state` (CS4): the
-/// outline is always cut, and an open line can't be cut yet.
+/// outline is always cut, and an open line is cut only on the part (CS9).
 fn state_refusal(list: &[Contour], k: usize, state: ContourState) -> Option<String> {
     if Some(k) == dxf::outline_index(list) && state != ContourState::Cut {
         return Some(format!(
@@ -203,8 +206,35 @@ fn state_refusal(list: &[Contour], k: usize, state: ContourState) -> Option<Stri
         ));
     }
     if !list[k].closed && state == ContourState::Cut {
+        return open_cut_refusal(list, k);
+    }
+    None
+}
+
+/// How close (mm) an open line's point must be to the outline to touch it.
+const TOUCH: f64 = dxf::JOIN_TOL;
+
+/// Why open line `k` can't be cut through (CS9): it must lie on the part,
+/// inside its outline, and may reach the outline at one end only, so that
+/// cutting it can't split the part.
+fn open_cut_refusal(list: &[Contour], k: usize) -> Option<String> {
+    let outline = &list[dxf::outline_index(list)?].pts;
+    let line = &list[k].pts;
+    let n = outline.len();
+    let edges = || (0..n).map(|i| (outline[i], outline[(i + 1) % n]));
+    let on_edge = |p: P| edges().any(|(a, b)| crate::nest::seg_dist(p, a, b) <= TOUCH);
+    // A piece crosses the outline where it passes through an edge, not
+    // where it only ends on one.
+    let crosses = line.windows(2).any(|w| edges().any(|(a, b)| crate::nest::segs_cross(w[0], w[1], a, b) && crate::nest::seg_dist(w[0], a, b) > TOUCH && crate::nest::seg_dist(w[1], a, b) > TOUCH));
+    if crosses || !line.iter().all(|&p| on_edge(p) || crate::nest::point_in_poly(outline, p)) {
         return Some(format!(
-            "Contour {} is an open line: cutting open lines isn't built yet (FEATURES TEC-22), and cut through the part it could split it. Set it to mark, no-cut, bend-line or leave-out.",
+            "Contour {} is an open line that runs outside the part's outline: only a line on the part can be cut through. Set it to mark, no-cut, bend-line or leave-out.",
+            k + 1
+        ));
+    }
+    if line.iter().filter(|&&p| on_edge(p)).count() > 1 {
+        return Some(format!(
+            "Contour {} is an open line that meets the part's outline more than once: cut through, it could split the part. Set it to mark, no-cut, bend-line or leave-out.",
             k + 1
         ));
     }
@@ -213,7 +243,7 @@ fn state_refusal(list: &[Contour], k: usize, state: ContourState) -> Option<Stri
 
 /// Set contours (numbers from 0) of an imported part to a state; with `same`,
 /// every contour of the same shape as one of them too (CS4, CS5). The outline
-/// is always Cut and an open line can't be cut yet: those are refused, with
+/// is always Cut and an open line is cut only on the part (CS9): those are refused, with
 /// the reason, and the part is left as it was. Leads and joints placed on a
 /// contour stay on it, or go when it is no longer cut. A contour no longer
 /// cut loses a quality set on it by hand (CQ6).
@@ -282,12 +312,11 @@ pub struct QualityChange {
 /// Why contour `k` (from 0) can't take a cut quality: it is a mark, or isn't
 /// cut at all (CQ6). `q` is the quality asked for, for what to do instead.
 fn not_cut(c: &Contour, k: usize, q: &str) -> String {
-    let open = "it is an open line, and open lines can't be cut yet (FEATURES TEC-22)";
-    match (c.state, c.closed) {
-        (ContourState::Mark, true) => format!("Contour {} is a mark: marks are always made with the machine's marking quality and no pierce, so it can't be given a cutting quality. Leave it a mark, or to cut it instead set state=cut quality={q}.", k + 1),
-        (ContourState::Mark, false) => format!("Contour {} is a mark: marks are always made with the machine's marking quality and no pierce, so it can't be given a cutting quality. Leave it a mark: {open}.", k + 1),
-        (st, true) => format!("Contour {} is set to {}: it isn't cut, so it takes no cut quality. To cut it at that quality, set state=cut quality={q}.", k + 1, st.label()),
-        (st, false) => format!("Contour {} is set to {}: it isn't cut, so it takes no cut quality, and {open}.", k + 1, st.label()),
+    // An open line on the part can be cut through too (CS9).
+    let through = if c.closed { "" } else { " (an open line is cut only where it lies on the part)" };
+    match c.state {
+        ContourState::Mark => format!("Contour {} is a mark: marks are always made with the machine's marking quality and no pierce, so it can't be given a cutting quality. Leave it a mark, or to cut it instead set state=cut quality={q}{through}.", k + 1),
+        st => format!("Contour {} is set to {}: it isn't cut, so it takes no cut quality. To cut it at that quality, set state=cut quality={q}{through}.", k + 1, st.label()),
     }
 }
 

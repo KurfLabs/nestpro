@@ -1261,6 +1261,14 @@ impl Placed {
     pub fn angle(&self) -> f64 {
         (self.turns % 4) as f64 * 90.0 + self.spin.deg
     }
+    /// Where a sheet point is on the part as drawn: `map` undone.
+    pub fn unmap(&self, q: P) -> P {
+        let o = self.map([0.0, 0.0]);
+        let (x, y) = (self.map([1.0, 0.0]), self.map([0.0, 1.0]));
+        let (a, b, d) = ([x[0] - o[0], x[1] - o[1]], [y[0] - o[0], y[1] - o[1]], [q[0] - o[0], q[1] - o[1]]);
+        let det = a[0] * b[1] - a[1] * b[0];
+        [(d[0] * b[1] - d[1] * b[0]) / det, (a[0] * d[1] - a[1] * d[0]) / det]
+    }
     /// Map a point in the part's local coordinates onto the sheet.
     pub fn map(&self, p: P) -> P {
         if !self.spin.is_none() {
@@ -1735,6 +1743,41 @@ pub struct SheetFormat {
     /// and keeps it as it is once it has parts (JS7, JS8).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// Marks made on this sheet that belong to no part, in sheet coordinates:
+    /// the texts an opened program marked on it, kept as its strokes (BL87).
+    /// Marked before the cut-off lines, like the remnant marks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Vec<P>>,
+    /// Where the part sits (its `Placed` x, y) that the program this sheet
+    /// was opened from called its cut-off subprogram right after, when it
+    /// didn't call it last (BL91). None: the cut-offs are cut last (BL86).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off_after: Option<P>,
+    /// Parts the program this sheet was opened from made with one
+    /// subprogram call (BL92): written back as one while they all stay put.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<ProgramBlock>,
+}
+
+/// Parts one subprogram call made (BL92): that call's ORIG point, where what
+/// it cut starts (its lowest-left point, as BL77 measures it), and where the
+/// parts sit (their `Placed` x, y), in the order it cut them.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProgramBlock {
+    pub orig: P,
+    #[serde(default)]
+    pub low: P,
+    pub parts: Vec<P>,
+}
+
+/// How the program a sheet was opened from laid it out, as far as it still
+/// holds: the part its cut-off is called right after (BL91), and the parts
+/// called as one subprogram, with that call's ORIG point and where what it
+/// cut starts (BL92); indices in the sheet's parts.
+#[derive(Clone, Debug, Default)]
+pub struct ProgramLayout {
+    pub cut_after: Option<usize>,
+    pub blocks: Vec<(P, P, Vec<usize>)>,
 }
 
 fn once(c: &u32) -> bool {
@@ -1744,6 +1787,24 @@ fn once(c: &u32) -> bool {
 impl SheetFormat {
     pub fn rect(w: f64, h: f64) -> Self {
         SheetFormat { w, h, ..Default::default() }
+    }
+    /// The part in `sheet` the cut-off subprogram is called right after
+    /// (BL91): the one still where the opened program had it. None when the
+    /// cut-offs go last, or that part was moved or taken off.
+    pub fn cut_off_after_in(&self, sheet: &[Placed]) -> Option<usize> {
+        let at = self.cut_off_after?;
+        sheet.iter().position(|p| (p.x - at[0]).abs() < 1e-6 && (p.y - at[1]).abs() < 1e-6)
+    }
+    /// What `sheet` still keeps of the opened program's layout: a block
+    /// whose parts aren't all where it had them is written part by part.
+    pub fn layout_in(&self, sheet: &[Placed]) -> ProgramLayout {
+        let at = |q: P| sheet.iter().position(|p| (p.x - q[0]).abs() < 1e-6 && (p.y - q[1]).abs() < 1e-6);
+        let blocks = self
+            .blocks
+            .iter()
+            .filter_map(|b| b.parts.iter().map(|&q| at(q)).collect::<Option<Vec<usize>>>().filter(|v| v.len() >= 2).map(|v| (b.orig, b.low, v)))
+            .collect();
+        ProgramLayout { cut_after: self.cut_off_after_in(sheet), blocks }
     }
     /// The sheet's real area in mm² (its outline's, else W × H).
     pub fn area_mm2(&self) -> f64 {
@@ -2003,14 +2064,14 @@ fn single(parts: &[Part], i: usize) -> Option<Item> {
     None
 }
 
-fn seg_dist(p: P, a: P, b: P) -> f64 {
+pub(crate) fn seg_dist(p: P, a: P, b: P) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let l2 = ab[0] * ab[0] + ab[1] * ab[1];
     let t = if l2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
     ((p[0] - a[0] - ab[0] * t).powi(2) + (p[1] - a[1] - ab[1] * t).powi(2)).sqrt()
 }
 
-fn segs_cross(a: P, b: P, c: P, d: P) -> bool {
+pub(crate) fn segs_cross(a: P, b: P, c: P, d: P) -> bool {
     let o = |p: P, q: P, r: P| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
     let (d1, d2, d3, d4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
     (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)

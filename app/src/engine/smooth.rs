@@ -819,7 +819,7 @@ mod tests {
         // Holes first, the outline last (CS1).
         let mut contours: Vec<Contour> = holes.iter().map(|h| Contour::new(h.clone(), true, ContourState::Cut)).collect();
         contours.push(Contour::new(outline.clone(), true, ContourState::Cut));
-        let mut g = CustomGeo { outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![] };
+        let mut g = CustomGeo { outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
         g.apply_states();
         let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
         let spec = crate::nest::SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
@@ -846,7 +846,7 @@ mod tests {
         let outline = polygon([50.0, 50.0], 50.0, 22);
         let lo = outline.iter().fold([f64::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
         let outline: Vec<P> = outline.iter().map(|p| [p[0] - lo[0], p[1] - lo[1]]).collect();
-        let mut g = CustomGeo { outline: outline.clone(), holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 0.0, h: 0.0, contours: vec![Contour::new(outline, true, ContourState::Cut)], hand_order: vec![] };
+        let mut g = CustomGeo { outline: outline.clone(), holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 0.0, h: 0.0, contours: vec![Contour::new(outline, true, ContourState::Cut)], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
         g.apply_states();
         let hi = g.outline.iter().fold([f64::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         (g.w, g.h) = (hi[0], hi[1]);

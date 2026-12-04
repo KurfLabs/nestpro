@@ -170,7 +170,7 @@ pub static OPS: &[Op] = &[
     Op { name: "import-xml", group: "Job", kind: Kind::Global, help: "Import a Lantek import XML (DXF Import / Parts Import): one new job file per material and thickness, each product's drawing (Fich) or its library product, with its quantity and rotations.", args: &[
         r("path", Ty::Path, "The XML file"), a("dir", Ty::Path, "Folder for the new job files (default: next to the XML)"), a("force", Ty::Bool, "Overwrite job files that exist"),
     ] },
-    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp) as a new editable job: its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line.", args: &[
+    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp) as a new editable job: its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three.", args: &[
         r("path", Ty::Path, "The program set (.zip / .XML / .nxp)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
     ] },
     Op { name: "drawing-layers", group: "Parts", kind: Kind::Global, help: "List a part drawing's layers (DXF/DWG layers, IGES levels, DSTV blocks, ESSI cut/mark…) and how many objects each holds, before importing it. Objects the drawing hides (frozen or off layers, invisible) or draws in a centre / hidden / dashed line type get their own row, such as `0 [CENTER]`, that starts as left out. Each part's size, holes and contours (numbered as part-info numbers them, with the state each starts in) are given as the part comes in with `layers`, so import-drawing's `contours` can be chosen before importing. Also answers to dxf-layers.", args: &[
@@ -221,7 +221,7 @@ pub static OPS: &[Op] = &[
         c("snap", &["picked", "end", "mid", "center", "quadrant", "near", "mixed"], "What each point snaps to (default picked: the point as given): end and mid of lines and arcs, center of arcs and circles (also from a point on one), quadrant points at 0/90/180/270°, near = nearest point on the drawing, mixed = the nearest end, mid, center or quadrant"),
         a("reach", Ty::Num, "How far, in mm, a point may be from what it snaps to (default 1)"),
     ] },
-    Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut, open lines can't be cut yet, and a mark always uses the machine's marking quality.", args: &[
+    Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut; an open line can be cut only where it lies on the part and meets its outline at one end at most (it is cut through from one end to the other, with no lead and no kerf compensation); a mark always uses the machine's marking quality.", args: &[
         PART, r("contours", Ty::Str, "Contour numbers from part-info, e.g. \"5\", \"1,3\" or \"2-4\""),
         c("state", CONTOUR_STATES, "What the contours become (state, quality or both)"),
         c("quality", QUALITIES, "Cut quality set by hand on cut contours: the machine's quality 1-12, or auto = the part's size ranges and quality and the machine's size bands decide (state, quality or both)"),
@@ -1098,6 +1098,14 @@ fn part_info(job: &JobFile, i: usize) -> Value {
                 // Auto by size from the shop's own table (CQ9), not the machine file's.
                 let shop = from == cnc::QualityFrom::SizeBand && mt.size_bands().1 == crate::ct1::SizesFrom::Settings;
                 v["quality_from"] = json!(if shop { "shop size table" } else { from.label() });
+            } else if c.state == dxf::ContourState::Cut {
+                // CS9: an open line cut through takes the outline's
+                // quality unless one is set on it by hand.
+                let outline = dxf::outline_index(&list).map_or(&[][..], |o| &list[o].pts[..]);
+                let q = cnc::open_cut_quality(&tech, &mt, outline, c.quality);
+                v["quality"] = json!(q.number());
+                v["quality_name"] = json!(mt.qualities.label(q));
+                v["quality_from"] = json!(if c.quality.is_some() { cnc::QualityFrom::Hand.label() } else { "the outline's" });
             }
             // Its leads as cut (LE1): what lead-edit changes.
             if let Some(pc) = numbers.iter().position(|&x| x == k).and_then(|ci| plan.contours.iter().find(|pc| pc.contour == ci)) {
@@ -1320,8 +1328,11 @@ fn order_from(t: &crate::ct1::MachineTech, changed: bool, codes: &[&str]) -> &'s
     }
 }
 
-/// The sheet's order in shop words (CZ1–CZ6).
+/// The sheet's order in shop words (CO31, CZ1–CZ6).
 fn sheet_order_words(o: &crate::ct1::SheetOrder) -> String {
+    if o.as_placed {
+        return "the parts in the order they are on the sheet (as nested, opened or placed), each part sitting in another part's hole before that hole".to_string();
+    }
     let zones = if o.zones_x <= 1 && o.zones_y <= 1 { "one zone over the whole sheet".to_string() } else { format!("{} × {} zones", o.zones_x.max(1), o.zones_y.max(1)) };
     let (each, back) = if o.zigzag { ("the first", ", every other one back") } else { ("each", "") };
     let way = match (o.horizontal, o.start_left, o.start_bottom) {
@@ -1335,17 +1346,18 @@ fn sheet_order_words(o: &crate::ct1::SheetOrder) -> String {
 /// machine file alone gives (CO16).
 fn sheet_order_json(t: &crate::ct1::MachineTech) -> Value {
     let (o, f, c) = (&t.sheet_order, t.file_order().sheet, &t.order_changes);
-    let values = |o: &crate::ct1::SheetOrder| json!({"start_corner": o.corner_label(), "direction": if o.horizontal { "rows" } else { "columns" }, "zigzag": o.zigzag, "zones": [o.zones_x, o.zones_y]});
+    let values = |o: &crate::ct1::SheetOrder| json!({"parts": if o.as_placed { "as placed" } else { "zone by zone" }, "start_corner": o.corner_label(), "direction": if o.horizontal { "rows" } else { "columns" }, "zigzag": o.zigzag, "zones": [o.zones_x, o.zones_y]});
     let mut v = values(o);
     v["cuts"] = json!(sheet_order_words(o));
     v["from"] = json!({
+        "parts": order_from(t, c.as_placed.is_some(), &["B444"]),
         "start_corner": order_from(t, c.start_left.is_some() || c.start_bottom.is_some(), &["B110"]),
         "direction": order_from(t, c.rows.is_some(), &["B114"]),
         "zigzag": order_from(t, c.zigzag.is_some(), &["B115"]),
         "zones": order_from(t, c.zones_x.is_some() || c.zones_y.is_some(), &["B122", "B123"]),
     });
     v["machine_file"] = values(&f);
-    if t.file_says_top() {
+    if !o.as_placed && t.file_says_top() {
         v["note"] = json!("The machine file's start bottom is off, but the sheet is cut from the bottom row up, as programs from the machine are (MECHANICS CZ6, CO28). A top corner can be set in Settings → Machines.");
     }
     v
@@ -3906,10 +3918,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if !stops.is_empty() {
                 return Err(stop_refusal(s + 1, &stops));
             }
+            let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
             let text = if on.blm.on {
-                let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
+                let layout = job.formats.get(s).map(|f| f.layout_in(&job.sheets[s])).unwrap_or_default();
+                let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
                 // BL39: the same refusal as export.
-                let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plans[s], job.cuts(s));
+                let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plans[s], job.cuts(s), &marks);
                 if !issues.is_empty() {
                     return Err(readback::refusal(s + 1, &issues));
                 }
@@ -3919,7 +3933,6 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 }
                 t
             } else {
-                let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
                 // OM1, OM3: the same refusal as export.
                 if on.post.omax {
                     if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
@@ -4344,6 +4357,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("stockui.rs/Deal with equal sheets", "nest"),
     // Settings → Machines → Pick quality by size (CQ9): agents read the rows (`qualities`).
     ("settings_ui.rs/+ Add row", "todo: [TEC-37] machine settings are changed in the app only"),
+    ("settings_ui.rs/in the order they are on the sheet", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports the sheet order in use (CO31)"),
     ("settings_ui.rs/↑", "todo: [TEC-37] machine settings are changed in the app only"),
     ("dock.rs/Reset panel layout", "view:"),
     // Open jobs (the window's list): an agent's job is its file.

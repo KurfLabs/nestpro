@@ -84,11 +84,29 @@ pub struct Contour {
     pub contour: usize,
     /// The lead record (0–7, by contour class) its leads were built from.
     pub lead_rec: usize,
+    /// Its micro-joint at the end of the contour, mm (BL68: the machine's
+    /// automatic end micro-joint by contour size); None = none.
+    pub end_micro: Option<f64>,
     /// Its lead-in or lead-out end was placed by hand (LE1).
     pub lead_hand: bool,
     /// Where its lead-in and lead-out meet the drawn contour, and their ends
     /// (LE1, LE2): what a drag and part-info measure from, compensation or not.
     pub lead_spots: [crate::leads::LeadSpot; 2],
+    /// Its points where the program its part was opened from ended one move
+    /// and began the next (BL83): the LC5 post runs no arc past one.
+    pub ends: Vec<P>,
+    /// Those of `ends` that program marked as sharp corners (BL28).
+    pub corners: Vec<P>,
+    /// Its overlap and lead-out are the ones the program its part was
+    /// opened from had (AL19): the LC5 post writes them (BL94), and no
+    /// others (MAC-30).
+    pub kept_tail: bool,
+}
+
+/// A point of a part's drawing as a key to a tenth of a micron, so a point
+/// placed on a sheet and taken back finds itself.
+fn end_key(q: P) -> (i64, i64) {
+    ((q[0] * 1e4).round() as i64, (q[1] * 1e4).round() as i64)
 }
 
 /// Point at distance `d` along the closed polyline `pts` (starting at pts[0]).
@@ -106,6 +124,29 @@ pub fn point_at(pts: &[P], d: f64) -> P {
         acc += l;
     }
     pts[0]
+}
+
+/// The points a closed contour's overlap runs through: on from its start
+/// along `pts` for `overlap` mm, ending where the overlap ends (the start
+/// itself not included). Empty for no overlap.
+pub fn overlap_run(pts: &[P], overlap: f64) -> Vec<P> {
+    let mut out = vec![];
+    let n = pts.len();
+    if overlap <= 0.0 || n < 2 {
+        return out;
+    }
+    let mut left = overlap;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let l = dist(a, b);
+        if l >= left {
+            out.push([a[0] + (b[0] - a[0]) * left / l, a[1] + (b[1] - a[1]) * left / l]);
+            return out;
+        }
+        left -= l;
+        out.push(b);
+    }
+    out
 }
 
 /// Points along a closed polyline at distances that never go backwards: one
@@ -530,9 +571,8 @@ fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
         (prev, prev_pt) = (d, p);
     }
     if tail && !ended && beam_on {
-        if c.overlap > 0.0 {
-            run.push(point_at(&c.points, c.overlap));
-        }
+        // The overlap runs on along the contour, round its curves too.
+        run.extend(overlap_run(&c.points, c.overlap));
         run.extend(c.lead_out_path.iter().skip(1).copied());
     }
     if run.len() >= 2 {
@@ -573,10 +613,11 @@ pub struct SheetPlan {
     /// Contours system compensation can't cut (fully or in part), our check:
     /// (part number, hole?, what).
     pub kerf_issues: Vec<(usize, bool, String)>,
-    /// Marking lines per part number (from drawing layers set to "Mark").
-    pub marks: Vec<(usize, Vec<P>)>,
-    /// Per marking line: how many contours are cut before it (program order).
-    pub mark_before: Vec<usize>,
+    /// The open paths the parts make, in program order: their marking lines
+    /// (from contours set to Mark) and the open lines they cut through (CS9).
+    pub paths: Vec<OpenPath>,
+    /// Per open path: how many contours are cut before it (program order).
+    pub path_before: Vec<usize>,
     pub mark_len: f64,
     pub cut_len: f64,
     pub rapid_len: f64,
@@ -588,22 +629,52 @@ pub struct SheetPlan {
     pub timing: Timing,
 }
 
-/// One thing a part's program makes (CO9): a marking line (its place in
-/// `SheetPlan::marks`) or a contour (its place in `SheetPlan::contours`).
+/// One thing a part's program makes (CO9): an open path, a marking line or
+/// an open line cut through (its place in `SheetPlan::paths`), or a contour
+/// (its place in `SheetPlan::contours`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Made {
-    Mark(usize),
+    Path(usize),
     Contour(usize),
 }
 
+/// A path a part's program makes that isn't a closed contour (CO9): a
+/// marking line, or an open line cut through the sheet (CS9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenPath {
+    /// The placed part, from 1.
+    pub part_no: usize,
+    /// Its points on the sheet, from where it starts.
+    pub pts: Vec<P>,
+    /// Cut through at this quality (1–12) and speed (mm/min): pierced at its
+    /// first point and cut to its last, with no lead-in, lead-out or kerf
+    /// compensation (CS9). None: marked.
+    pub cut: Option<(usize, f64)>,
+    /// Its points where the program its part was opened from ended one move
+    /// and began the next (BL83): no arc runs past one.
+    pub ends: Vec<P>,
+    /// Those of `ends` that program marked as sharp corners (BL28).
+    pub corners: Vec<P>,
+    /// That program ended this marking stroke on a plain move, not a
+    /// LASTLINE (BL95).
+    pub plain_end: bool,
+}
+
+impl OpenPath {
+    /// A marking line of part `part_no`.
+    pub fn mark(part_no: usize, pts: Vec<P>) -> OpenPath {
+        OpenPath { part_no, pts, cut: None, ends: vec![], corners: vec![], plain_end: false }
+    }
+}
+
 impl SheetPlan {
-    /// The marking lines of part `part_no` (from 1) the plan makes before
-    /// its contour `k` (`mark_before`) and not yet `written`, in plan order;
-    /// they count as written now (CO9).
-    pub fn marks_due(&self, part_no: usize, k: usize, written: &mut [bool]) -> Vec<usize> {
+    /// The open paths of part `part_no` (from 1) the plan makes before its
+    /// contour `k` (`path_before`) and not yet `written`, in plan order; they
+    /// count as written now (CO9).
+    pub fn paths_due(&self, part_no: usize, k: usize, written: &mut [bool]) -> Vec<usize> {
         let mut out = vec![];
-        for (j, m) in self.marks.iter().enumerate() {
-            if m.0 == part_no && !written[j] && self.mark_before.get(j).is_none_or(|&b| b <= k) {
+        for (j, m) in self.paths.iter().enumerate() {
+            if m.part_no == part_no && !written[j] && self.path_before.get(j).is_none_or(|&b| b <= k) {
                 written[j] = true;
                 out.push(j);
             }
@@ -612,18 +683,23 @@ impl SheetPlan {
     }
 
     /// What part `part_no` (from 1) makes, in program order (CO9): each
-    /// marking line before the contour the plan makes it before, any left
-    /// after its last contour. A part's own program (the LC5 subprogram)
-    /// writes it in this order.
+    /// open path before the contour the plan makes it before, any left after
+    /// its last contour. A part's own program (the LC5 subprogram) writes it
+    /// in this order.
     pub fn part_order(&self, part_no: usize) -> Vec<Made> {
-        let mut written = vec![false; self.marks.len()];
+        let mut written = vec![false; self.paths.len()];
         let mut out = vec![];
         for k in (0..self.contours.len()).filter(|&k| self.contours[k].part_no == part_no) {
-            out.extend(self.marks_due(part_no, k, &mut written).into_iter().map(Made::Mark));
+            out.extend(self.paths_due(part_no, k, &mut written).into_iter().map(Made::Path));
             out.push(Made::Contour(k));
         }
-        out.extend(self.marks_due(part_no, usize::MAX, &mut written).into_iter().map(Made::Mark));
+        out.extend(self.paths_due(part_no, usize::MAX, &mut written).into_iter().map(Made::Path));
         out
+    }
+
+    /// The pierces of its open lines cut through (CS9): one each.
+    fn open_pierces(&self) -> usize {
+        self.paths.iter().filter(|p| p.cut.is_some()).count()
     }
 }
 
@@ -642,7 +718,9 @@ impl Timing {
     pub fn for_spec(spec: &SheetSpec, mt: &crate::ct1::MachineTech) -> Timing {
         let files = &mt.speed_files;
         let keys = crate::techtable::Keys::for_spec(spec, files.gas);
-        let speeds = crate::techtable::Speeds::resolve(files, &keys, mt.cut_speed, cut_speed(spec.material, spec.thickness), mt.mark_speed, mt.rapid_speed);
+        let mut speeds = crate::techtable::Speeds::resolve(files, &keys, mt.cut_speed, cut_speed(spec.material, spec.thickness), mt.mark_speed, mt.rapid_speed);
+        // BL19: the record's film burning, else the machine's.
+        speeds.vaporize = Some(speeds.vaporize.unwrap_or(mt.vaporize));
         let settings = files.time.clone();
         let rapid_acc = crate::cuttime::accel_for(&settings.rapid_acc, spec.thickness);
         let line_acc = crate::cuttime::accel_for(&settings.line_acc, spec.thickness);
@@ -668,6 +746,19 @@ impl Timing {
     pub fn mark(&self, path: &[P]) -> TimeSplit {
         let s = &self.settings;
         TimeSplit { mark: crate::cuttime::path_secs(path, self.speeds.mark, s.v90, &self.line_acc) * s.factors[crate::cuttime::F_MARK], head: s.head_down + s.head_up, ..Default::default() }
+    }
+
+    /// An open line cut through (CS9) at quality `quality` and speed `feed`:
+    /// head down, one pierce, the cut along it, beam off and head up, as one
+    /// beam run of a contour (CTM10, CTM11).
+    pub fn open_cut(&self, path: &[P], quality: usize, feed: f64) -> TimeSplit {
+        let s = &self.settings;
+        TimeSplit {
+            pierce: self.speeds.pierce_for(quality) * s.factors[crate::cuttime::F_PIERCE],
+            cut: crate::cuttime::path_secs(path, feed, s.v90, &self.line_acc) * s.factors[crate::cuttime::F_CUT],
+            head: s.cut_off + s.head_down + s.head_up,
+            ..Default::default()
+        }
     }
 
     /// One contour (CTM4, CTM5, CTM10–CTM12): head down, then each beam run —
@@ -1032,34 +1123,44 @@ pub fn contour_quality(tech: &PartTech, mt: &crate::ct1::MachineTech, pts: &[P],
     }
 }
 
-/// The marks of a part (by their place in its drawing's `marks`) to make
-/// before its next cut (CO9), following its cut order `steps`: those before
-/// the first of its cuts not yet `cut`, and before its outline (`last`)
-/// every one left. Each is given once: `made` keeps which are.
-fn marks_to_make(steps: &[Step], cut: &[bool], made: &mut [bool], last: bool) -> Vec<usize> {
+/// The cut quality of an open line a part cuts through (CS9): the quality
+/// set on it by hand (CQ6), else its outline's (`outline`, CQ1), as the
+/// original's programs cut them (estimated).
+pub fn open_cut_quality(tech: &PartTech, mt: &crate::ct1::MachineTech, outline: &[P], hand: Option<CutQuality>) -> CutQuality {
+    hand.unwrap_or_else(|| contour_quality(tech, mt, outline, None).0)
+}
+
+/// The marks and open lines cut through of a part (`Step::Mark` and
+/// `Step::Open`, by their place in its drawing's lists) to make before its
+/// next cut (CO9, CO32), following its cut order `steps`: those before the
+/// first of its cuts not yet `cut`, and before its outline (`last`) every
+/// one left. Each is given once: `marks` and `open` keep which are.
+fn paths_to_make(steps: &[Step], cut: &[bool], marks: &mut [bool], open: &mut [bool], last: bool) -> Vec<Step> {
     let upto = steps.iter().position(|s| matches!(*s, Step::Cut(c) if !cut.get(c).copied().unwrap_or(true))).unwrap_or(steps.len());
-    let mut due: Vec<usize> = steps[..upto]
-        .iter()
-        .filter_map(|s| match *s {
-            Step::Mark(m) => Some(m),
-            Step::Cut(_) => None,
-        })
-        .collect();
+    let mut due: Vec<Step> = steps[..upto].iter().copied().filter(|s| !matches!(s, Step::Cut(_))).collect();
     if last {
-        due.extend(0..made.len());
+        due.extend((0..marks.len()).map(Step::Mark).chain((0..open.len()).map(Step::Open)));
     }
-    due.retain(|&m| m < made.len() && !std::mem::replace(&mut made[m], true));
+    due.retain(|s| match *s {
+        Step::Mark(m) => m < marks.len() && !std::mem::replace(&mut marks[m], true),
+        Step::Open(m) => m < open.len() && !std::mem::replace(&mut open[m], true),
+        Step::Cut(_) => false,
+    });
     due
 }
 
-/// The sheet's automatic part order (CO1, CZ4, CZ5): zone by zone, nearest
-/// first, parts sitting in another part's hole before it. A box in Manual
+/// The sheet's automatic part order: the parts in their order on the sheet
+/// (CO31), or zone by zone, nearest first (CZ4, CZ5); either way a part
+/// sitting in another part's hole goes before it (CO1). A box in Manual
 /// cutting takes its parts in this order among themselves (MM9).
-pub fn sheet_order(placed: &[Placed], spec: &SheetSpec) -> Vec<usize> {
-    auto_order(placed, spec, &crate::ct1::for_spec(spec))
+pub fn sheet_order(parts: &[Part], placed: &[Placed], spec: &SheetSpec) -> Vec<usize> {
+    auto_order(parts, placed, spec, &crate::ct1::for_spec(spec))
 }
 
-fn auto_order(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech) -> Vec<usize> {
+fn auto_order(parts: &[Part], placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech) -> Vec<usize> {
+    if mt.sheet_order.as_placed {
+        return placed_order(parts, placed);
+    }
     let mut left: Vec<usize> = (0..placed.len()).collect();
     let mut order = Vec::new();
     let mut at: P = [0.0, 0.0];
@@ -1098,6 +1199,60 @@ fn auto_order(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech)
     order
 }
 
+/// CO31: the parts in their order on the sheet (as nested, opened or placed),
+/// each one sitting in another part's hole moved just before that part, so
+/// the whole part is cut after it (CO1; the LC5 calls a part once). Parts in
+/// holes of parts in holes go deepest first. A part merely inside another
+/// part's box, not in one of its holes, keeps its place.
+fn placed_order(parts: &[Part], placed: &[Placed]) -> Vec<usize> {
+    // The parts sitting in each part's holes, in their order on the sheet.
+    let inside: Vec<Vec<usize>> = placed
+        .iter()
+        .enumerate()
+        .map(|(i, pl)| {
+            let holes: Vec<(Vec<P>, [f64; 4])> = sheet_contours(&parts[pl.part], pl)
+                .into_iter()
+                .filter(|c| c.1)
+                .map(|(h, _)| {
+                    let b = h.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+                    (h, b)
+                })
+                .collect();
+            if holes.is_empty() {
+                return vec![];
+            }
+            placed
+                .iter()
+                .enumerate()
+                .filter(|&(j, o)| {
+                    // Parts never overlap, so one point of the outline in a hole puts the part in it.
+                    let Some(&first) = parts[o.part].geometry().outline.first() else { return false };
+                    let q = o.map(first);
+                    j != i && holes.iter().any(|(h, b)| q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3] && crate::nest::point_in_poly(h, q))
+                })
+                .map(|(j, _)| j)
+                .collect()
+        })
+        .collect();
+    fn visit(i: usize, inside: &[Vec<usize>], state: &mut [u8], order: &mut Vec<usize>) {
+        if state[i] != 0 {
+            return;
+        }
+        state[i] = 1;
+        for &j in &inside[i] {
+            visit(j, inside, state, order);
+        }
+        state[i] = 2;
+        order.push(i);
+    }
+    let mut state = vec![0u8; placed.len()];
+    let mut order = Vec::with_capacity(placed.len());
+    for i in 0..placed.len() {
+        visit(i, &inside, &mut state, &mut order);
+    }
+    order
+}
+
 /// Like `plan`, with some contours cut by hand first.
 pub fn plan_manual(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[ManualCut]) -> SheetPlan {
     let (plan, made, clear) = plan_with(parts, placed, spec, manual, &[]);
@@ -1132,7 +1287,7 @@ type LoopKey = (usize, usize, usize);
 fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[ManualCut], skip: &[LoopKey]) -> (SheetPlan, Vec<Vec<LoopKey>>, f64) {
     // The machine's tables for this sheet's material and thickness (MTL1–MTL7).
     let mt = crate::ct1::for_spec(spec);
-    let order = auto_order(placed, spec, &mt);
+    let order = auto_order(parts, placed, spec, &mt);
 
     // Speeds and time settings for this sheet (CTM1–CTM16, TT1–TT10).
     let timing = Timing::for_spec(spec, &mt);
@@ -1141,9 +1296,9 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     let mut made: Vec<Vec<LoopKey>> = vec![];
     let mut cut_len = 0.0;
     let mut rapid_len = 0.0;
-    let mut marks: Vec<(usize, Vec<P>)> = vec![];
+    let mut paths: Vec<OpenPath> = vec![];
     let mut mark_len = 0.0;
-    let mut mark_before: Vec<usize> = vec![];
+    let mut path_before: Vec<usize> = vec![];
     let mut pos: P = [0.0, 0.0];
     // Each part's cut order (CO8, CO9): the jobs follow it, and its marks
     // are made at their place in it.
@@ -1161,11 +1316,26 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     // Per placed part: which of its contours are cut and its marks made.
     let mut cut_done: Vec<Vec<bool>> = obst.iter().map(|o| vec![false; o.1.len()]).collect();
     let mut mark_done: Vec<Vec<bool>> = placed.iter().map(|pl| vec![false; parts[pl.part].custom.as_ref().map_or(0, |g| g.marks.len())]).collect();
+    // Each part's open lines cut through (CS9), with their qualities set by
+    // hand, and which each placed part has cut.
+    let open_cuts: Vec<Vec<(Vec<P>, Option<CutQuality>)>> = parts.iter().map(|p| if p.shape == crate::nest::Shape::Custom { p.custom.as_ref().map_or_else(Vec::new, |g| g.open_cut_paths()) } else { vec![] }).collect();
+    let mut open_done: Vec<Vec<bool>> = placed.iter().map(|pl| vec![false; open_cuts[pl.part].len()]).collect();
     // Each part's qualities set by hand, by cut contour (CQ6).
     let hand: Vec<Vec<Option<CutQuality>>> = parts.iter().map(Part::cut_qualities).collect();
     // Each placed part's leads moved by hand, by cut contour: its own, or one
     // shared by the holes of its shape (LE1, LE8).
     let hand_leads = by_part(parts, placed, crate::engine::hand_leads);
+    // Where the program each part was opened from ended its moves (BL83).
+    let program_ends: Vec<std::collections::HashSet<(i64, i64)>> = parts.iter().map(|p| p.custom.as_ref().map_or_else(Default::default, |c| c.program_ends.iter().map(|&q| end_key(q)).collect())).collect();
+    // And which of those ends it marked as sharp corners (BL28).
+    let program_corners: Vec<std::collections::HashSet<(i64, i64)>> = parts.iter().map(|p| p.custom.as_ref().map_or_else(Default::default, |c| c.program_corners.iter().map(|&q| end_key(q)).collect())).collect();
+    // Each part's first copy in the cut order: its automatic leads are placed
+    // there, as it lies on the sheet, and every other copy takes the same
+    // leads turned with it (AL14).
+    let mut first_copy: Vec<Option<usize>> = vec![None; parts.len()];
+    for &(i, _, _) in &jobs {
+        first_copy[placed[i].part].get_or_insert(i);
+    }
     for (i, ci, man) in jobs {
         let pl = &placed[i];
         let part = &parts[pl.part];
@@ -1185,22 +1355,50 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
         // The part's marks due before this cut (CO9): with no order set by
         // hand, all of them before its first cut, while the part is still
         // held by the sheet.
-        let due = marks_to_make(&steps[pl.part], &cut_done[i], &mut mark_done[i], ci + 1 == cut_done[i].len());
+        let due = paths_to_make(&steps[pl.part], &cut_done[i], &mut mark_done[i], &mut open_done[i], ci + 1 == cut_done[i].len());
         cut_done[i][ci] = true;
         if let Some(c) = &part.custom {
-            for m in due.iter().map(|&m| &c.marks[m]) {
+            for step in due {
+                let (m, cut) = match step {
+                    Step::Mark(m) => (&c.marks[m], None),
+                    // CS9: cut through at its outline's quality, or its own.
+                    Step::Open(m) => {
+                        let (pts, q) = &open_cuts[pl.part][m];
+                        let outline = obst[i].1.last().map_or(&[][..], |o| &o.0[..]);
+                        let q = open_cut_quality(&base.for_side(false), &mt, outline, *q);
+                        (pts, Some((q.number(), timing.feed(q))))
+                    }
+                    Step::Cut(_) => continue,
+                };
                 let pts: Vec<P> = m.iter().map(|&p| pl.map(p)).collect();
                 if pts.len() < 2 {
                     continue;
                 }
+                let (ends_at, corners_at) = (&program_ends[pl.part], &program_corners[pl.part]);
+                let mut ends: Vec<P> = m.iter().zip(&pts).filter(|(p, _)| ends_at.contains(&end_key(**p))).map(|(_, &q)| q).collect();
+                // BL78: and where the program switched compensation off on it.
+                if let Some(c) = &part.custom {
+                    ends.extend(c.program_splits.iter().filter(|&&q| m.windows(2).any(|w| crate::nest::seg_dist(q, w[0], w[1]) <= 0.0075)).map(|&q| pl.map(q)));
+                }
+                let corners: Vec<P> = m.iter().zip(&pts).filter(|(p, _)| corners_at.contains(&end_key(**p))).map(|(_, &q)| q).collect();
+                // BL95: a stroke the program ended on a plain move.
+                let plain_end = cut.is_none() && part.custom.as_ref().is_some_and(|c| m.last().is_some_and(|&e| c.program_plain_ends.iter().any(|&q| end_key(q) == end_key(e))));
                 rapid_len += dist(pos, pts[0]);
                 let l: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
-                mark_len += l;
                 times.rapid += timing.rapid(pos, pts[0]);
-                times += timing.mark(&pts);
+                match cut {
+                    Some((q, feed)) => {
+                        cut_len += l;
+                        times += timing.open_cut(&pts, q, feed);
+                    }
+                    None => {
+                        mark_len += l;
+                        times += timing.mark(&pts);
+                    }
+                }
                 pos = *pts.last().unwrap();
-                mark_before.push(contours.len());
-                marks.push((i + 1, pts));
+                path_before.push(contours.len());
+                paths.push(OpenPath { part_no: i + 1, pts, cut, ends, corners, plain_end });
             }
         }
         // Marking and special texts are marked with the marking technology;
@@ -1217,8 +1415,8 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     times.rapid += timing.rapid(pos, pts[0]);
                     times += timing.mark(&pts);
                     pos = *pts.last().unwrap();
-                    mark_before.push(contours.len());
-                    marks.push((i + 1, pts));
+                    path_before.push(contours.len());
+                    paths.push(OpenPath::mark(i + 1, pts));
                 }
             }
         }
@@ -1239,6 +1437,16 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             // its own (a pierce only slid along stays bare, LE10).
             let bare = side.off && picked.is_none() && edit.is_none_or(|e| e.kind.is_none() && e.lead_in.is_none() && e.lead_out.is_none());
             let auto = tech.corner_start && !bare && man.is_none() && picked.is_none() && edit.is_none() && pts.len() >= 3;
+            // AL15: with corner starts off the contour starts where it is
+            // drawn (a program's part, where its leads were), with the lead
+            // the tables give there.
+            let kept = !tech.corner_start && !bare && man.is_none() && picked.is_none() && edit.is_none() && pts.len() >= 3;
+            // AL18: there, a part opened from a program keeps the lead-in the
+            // program cut each contour with, while its leads come from the
+            // machine's tables.
+            let program = if kept && tech.lead_type == LeadType::Machine { part.custom.as_ref().and_then(|c| c.program_lead(pl.unmap(pts[0]))) } else { None };
+            // BL90: and the end micro-joint the program gave each contour.
+            let program_joint = part.custom.as_ref().and_then(|c| c.program_end_joint(pl.unmap(pts[0])));
             let mut placement = None;
             if let Some((sp, rev)) = man {
                 if rev {
@@ -1250,10 +1458,19 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             } else if let Some(mp) = picked {
                 pts = start_at_point(pts, mp);
             } else if auto {
-                placement = crate::leads::place(&pts, inner, class, circle, &lq, &recs, zone, LEAD_ZONE5_POINT, tol, mt.leads.ang_tol);
+                // AL14: placed on the part's first copy as it lies on the
+                // sheet; another copy takes that place on itself.
+                let r = first_copy[pl.part].filter(|&r| obst[r].1.get(ci).is_some_and(|c| c.0.len() == pts.len())).unwrap_or(i);
+                let (at_pts, at_circle) = if r == i { (&pts, circle) } else { (&obst[r].1[ci].0, crate::leads::classify(&obst[r].1[ci].0, inner).1) };
+                placement = crate::leads::place(at_pts, inner, class, at_circle, &lq, &recs, zone, LEAD_ZONE5_POINT, tol, mt.leads.ang_tol);
+                if r != i {
+                    placement = placement.map(|p| crate::leads::Placement { at: pl.map(placed[r].unmap(p.at)), ..p });
+                }
                 if let Some(p) = placement {
                     pts = start_at_point(pts, p.at);
                 }
+            } else if kept {
+                placement = crate::leads::at_start(&pts, inner, class, circle, &lq, &recs, mt.leads.ang_tol);
             }
             // Punching / combined machines: a standard shape is one hit, other
             // contours on a punching machine are nibbled (see machine.rs).
@@ -1266,7 +1483,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     pos = h;
                 }
                 let first = p.hits.first().copied().unwrap_or(pts[0]);
-                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default() };
+                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], kept_tail: false };
                 (con.time, con.pierces) = timing.contour(&con);
                 times += con.time;
                 contours.push(con);
@@ -1285,15 +1502,45 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             }
             // No lead: found no place (AL3), deleted on this side (LE12), or
             // removed from this contour by hand (LE11).
-            if (auto && placement.is_none()) || bare || removed {
+            if ((auto || kept) && placement.is_none()) || bare || removed {
                 rec.kind = 0;
             }
             let at_corner = |q: &[P]| (corner_at(q, 0).0 - 180.0).abs() > crate::nest::ELEMENT_CORNER_DEG;
             if matches!(rec.kind, 10 | 11) && !placement.is_some_and(|p| p.corner) && !at_corner(&pts) {
                 rec.kind = 1;
             }
-            let hand = edit.map_or_else(crate::leads::Hand::default, |e| crate::leads::Hand { lead_in: e.lead_in, lead_out: e.lead_out });
-            let mut geo = crate::leads::build_hand(&pts, inner, &rec, circle, lq.limit_to_centre, tol, hand);
+            let mut hand = edit.map_or_else(crate::leads::Hand::default, |e| crate::leads::Hand { lead_in: e.lead_in, lead_out: e.lead_out });
+            // AL18: from the program's pierce, straight or with its arc into
+            // the contour; none where it pierced on the start. Its lead-out, if
+            // it had one, goes on below (AL19).
+            if let Some(k) = program {
+                let (len, deg) = crate::leads::hand_from(&pts, inner, circle, pl.map(k.pierce));
+                let kind = if len <= 1e-6 { 0 } else if k.arc.is_some() { 13 } else { 1 };
+                rec = LeadRec { kind, d_in: len, a_in: 90.0, r_in: k.radius(), d_out: 0.0, a_out: 0.0, r_out: 0.0, ..rec };
+                hand = crate::leads::Hand { lead_in: (kind != 0).then_some((len, deg)), lead_out: None };
+            }
+            let mut geo = crate::leads::build_hand(&pts, inner, &rec, circle, lq.limit_to_centre && program.is_none(), tol, hand);
+            // On a copy that isn't mirrored the lead is the program's, move
+            // for move; a mirrored one, cut the other way, is built from it.
+            if let Some(k) = program.filter(|_| rec.kind != 0 && !pl.mirror) {
+                let mut lead = vec![pl.map(k.pierce)];
+                match k.arc {
+                    Some((a, c, ccw)) => {
+                        lead.push(pl.map(a));
+                        lead.extend(crate::progimport::arc_points(pl.map(a), pts[0], pl.map(c), ccw));
+                    }
+                    None => lead.push(pts[0]),
+                }
+                geo.lead_in = lead;
+            }
+            // AL19: and it runs on past its start and leaves the contour as the
+            // program did; a mirrored copy, cut the other way, has neither.
+            let mut kept_tail = false;
+            if let Some(k) = program {
+                geo.overlap = if pl.mirror { 0.0 } else { k.overlap };
+                geo.lead_out = k.out.filter(|_| !pl.mirror).map_or(vec![], |o| o.path().into_iter().map(|q| pl.map(q)).collect());
+                kept_tail = !pl.mirror;
+            }
             // Collision test (B185, AL11): automatic leads move along the
             // contour (B187 tries) and/or shorten (B186 per step, floor
             // max(2·tol, B295)) until clear of every contour on the sheet. Without
@@ -1322,6 +1569,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     if !bad(&g2, &p2) {
                         pts = p2;
                         geo = g2;
+                        kept_tail = false;
                         break;
                     }
                 }
@@ -1523,7 +1771,27 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let side = crate::kerf::side_for(&pts, inner, true);
             let comp = crate::kerf::resolve(&mt.comp, spec.kerf, inner, qn, cutter_r, side);
             let loop_at: Vec<usize> = loops.iter().map(|l| l.0).collect();
-            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots };
+            // BL68: the end micro-joint goes by the contour's box in the part's
+            // own orientation (before the nest turned it), on contours without
+            // micro-joints. BL90: a part opened from a program has it where
+            // the program wrote one (`LASTLINE(1,…)`, a 0 mm joint); the
+            // original classed the part as drawn, which a program written
+            // turned no longer shows.
+            let end_micro = if !joints.is_empty() {
+                None
+            } else if let Some(had) = program_joint {
+                had.then_some(0.0)
+            } else {
+                let (s, c) = (-pl.angle()).to_radians().sin_cos();
+                let own: Vec<P> = pts.iter().map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c]).collect();
+                let b = bbox_of(&own);
+                mt.end_micro.length(b[2] - b[0], b[3] - b[1], inner, mt.joint_gap)
+            };
+            let ends_at = &program_ends[pl.part];
+            let ends: Vec<P> = if ends_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| ends_at.contains(&end_key(pl.unmap(q)))).collect() };
+            let corners_at = &program_corners[pl.part];
+            let corners: Vec<P> = if corners_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| corners_at.contains(&end_key(pl.unmap(q)))).collect() };
+            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, kept_tail };
             match crate::kerf::compensate(&mut con, &comp, &sys_opts) {
                 Err(t) => {
                     // Not cut at all: no pierce, no time (our check, KC18).
@@ -1552,9 +1820,11 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             contours.push(con);
         }
     }
-    // Every beam-on is a pierce, joint re-pierces included (CTM10).
-    let pierces: usize = contours.iter().map(|c| c.pierces).sum();
-    (SheetPlan { contours, kerf_issues, marks, mark_before, mark_len, cut_len, rapid_len, pierces, seconds: times.total(), times, timing }, made, cutter_r)
+    // Every beam-on is a pierce, joint re-pierces and open lines cut through
+    // included (CTM10, CS9).
+    let mut plan = SheetPlan { contours, kerf_issues, paths, path_before, mark_len, cut_len, rapid_len, pierces: 0, seconds: times.total(), times, timing };
+    plan.pierces = plan.contours.iter().map(|c| c.pierces).sum::<usize>() + plan.open_pierces();
+    (plan, made, cutter_r)
 }
 
 /// VP5: a loop still astray after the sheet was planned again (one that
@@ -1574,7 +1844,7 @@ fn drop_astray_loops(plan: &mut SheetPlan, w: f64, h: f64, clear: f64) {
         let t = c.time;
         plan.times += TimeSplit { cut: t.cut - t0.cut, mark: t.mark - t0.mark, rapid: t.rapid - t0.rapid, pierce: t.pierce - t0.pierce, head: t.head - t0.head };
     }
-    plan.pierces = plan.contours.iter().map(|c| c.pierces).sum();
+    plan.pierces = plan.contours.iter().map(|c| c.pierces).sum::<usize>() + plan.open_pierces();
     plan.seconds = plan.times.total();
 }
 
@@ -1688,7 +1958,7 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
         format!("G0 {off}X{:.2} Y{:.2}", p[0], p[1])
     };
     let mut last_part = 0;
-    let mut written = vec![false; plan.marks.len()];
+    let mut written = vec![false; plan.paths.len()];
     for (k, c) in plan.contours.iter().enumerate() {
         if c.manual {
             let _ = writeln!(s, "( MANUAL CUT )");
@@ -1698,17 +1968,24 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
             let _ = writeln!(s, "( PART {} : {}{} )", c.part_no, comment_text(&parts[pl.part].name), if pl.angle() == 0.0 && !pl.mirror { String::new() } else { format!(" ROT{}{}", crate::nest::angle_num(pl.angle()), if pl.mirror { " MIRROR" } else { "" }) });
             last_part = c.part_no;
         }
-        // The part's marks made before this contour (CO9): with no order set
-        // by hand, all of them at its first contour.
-        for j in plan.marks_due(c.part_no, k, &mut written) {
-            let m = &plan.marks[j].1;
+        // The part's marks and open lines cut through made before this
+        // contour (CO9, CO32): with no order set by hand, all of them at its
+        // first contour.
+        for j in plan.paths_due(c.part_no, k, &mut written) {
+            let m = &plan.paths[j].pts;
             line(&mut s, g0(&mut active, m[0]));
-            line(&mut s, "M10 ( MARK ON )".into());
+            // CS9: an open line is pierced at its start and cut to its end,
+            // with no lead and no compensation.
+            let (on, off, feed) = match plan.paths[j].cut {
+                Some((_, feed)) => ("M07 ( PIERCE OPEN LINE )", "M08", feed),
+                None => ("M10 ( MARK ON )", "M11 ( MARK OFF )", plan.timing.speeds.mark),
+            };
+            line(&mut s, on.into());
             for (n, q) in m.iter().skip(1).enumerate() {
-                let f = if n == 0 { feed_word(&mut last_f, plan.timing.speeds.mark) } else { String::new() };
+                let f = if n == 0 { feed_word(&mut last_f, feed) } else { String::new() };
                 line(&mut s, format!("G1 X{:.2} Y{:.2}{f}", q[0], q[1]));
             }
-            line(&mut s, "M11 ( MARK OFF )".into());
+            line(&mut s, off.into());
         }
         if let Some(p) = &c.punch {
             // One hit per standard shape, a row of hits when nibbling.
@@ -2300,7 +2577,7 @@ mod kerf_plan_tests {
     }
     /// A drawing part from outline and holes as drawn (direction kept).
     fn drawn(outline: Vec<P>, holes: Vec<Vec<P>>) -> Part {
-        let g = crate::dxf::CustomGeo { w: 100.0, h: 60.0, outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], contours: vec![], hand_order: vec![] };
+        let g = crate::dxf::CustomGeo { w: 100.0, h: 60.0, outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
         part(Shape::Custom, 100.0, 60.0, Some(g))
     }
     fn sides(p: &SheetPlan) -> Vec<(bool, Side)> {
@@ -2446,7 +2723,7 @@ mod kerf_plan_tests {
             let a = k as f64 * std::f64::consts::TAU / 48.0;
             [100.0 + 3.0 * a.cos(), 50.0 + 3.0 * a.sin()]
         }).collect();
-        part.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { outline: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], holes: vec![hole], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 200.0, h: 100.0, contours: vec![], hand_order: vec![] }));
+        part.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { outline: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], holes: vec![hole], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 200.0, h: 100.0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] }));
         part.shape = Shape::Custom;
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material, thickness, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
@@ -2544,14 +2821,28 @@ mod kerf_plan_tests {
     #[test]
     fn rings_in_rings_are_cut_from_the_inside_out() {
         crate::ct1::set_thread_active(None);
-        // A frame in a frame's hole with a part in its hole: the innermost
-        // first, or the middle frame's hole drops with the uncut part in it.
-        let parts = vec![part(Shape::Rectangle, 300.0, 300.0, None)];
-        let placed = vec![at(10.0, 10.0, 300.0, 300.0, false), at(50.0, 50.0, 200.0, 200.0, false), at(100.0, 100.0, 50.0, 50.0, false)];
+        // A frame in a frame's hole with a part in its hole, placed outside
+        // in: the innermost first, or the middle frame's hole drops with the
+        // uncut part in it (CO31, CO2).
+        let square = |a: f64, b: f64| vec![[a, a], [b, a], [b, b], [a, b]];
+        let frame = |size: f64, hole: Option<(f64, f64)>| {
+            let mut p = drawn(square(0.0, size), hole.map(|(a, b)| vec![square(a, b)]).unwrap_or_default());
+            p.w = size;
+            p.h = size;
+            p
+        };
+        let parts = vec![frame(300.0, Some((30.0, 270.0))), frame(200.0, Some((40.0, 160.0))), frame(50.0, None)];
+        let placed = [(0, 10.0, 300.0), (1, 50.0, 200.0), (2, 100.0, 50.0)].map(|(k, xy, size)| Placed { part: k, ..at(xy, xy, size, size, false) });
         let p = plan(&parts, &placed, &spec());
         let mut order: Vec<usize> = p.contours.iter().map(|c| c.part_no).collect();
         order.dedup();
         assert_eq!(order, vec![3, 2, 1]);
+        // A part only inside another's box, not in a hole, keeps its place.
+        let solid = vec![part(Shape::Rectangle, 300.0, 300.0, None)];
+        let boxed = vec![at(10.0, 10.0, 300.0, 300.0, false), at(50.0, 50.0, 200.0, 200.0, false), at(100.0, 100.0, 50.0, 50.0, false)];
+        let mut order: Vec<usize> = plan(&solid, &boxed, &spec()).contours.iter().map(|c| c.part_no).collect();
+        order.dedup();
+        assert_eq!(order, vec![1, 2, 3]);
     }
 
     #[test]
@@ -2589,11 +2880,11 @@ mod kerf_plan_tests {
         assert!(sub[..at_profile].contains("G01 G42 X"), "{sub}");
         // Two copies whose leads differ get a subprogram each.
         let set = crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J");
-        let one = crate::blm::sheet_set(1, &parts, &placed, &spec(), &p, &[], &set, 1);
+        let one = crate::blm::sheet_set(1, &parts, &placed, &spec(), &p, &[], &[], &Default::default(), &set, 1);
         assert_eq!(one.spf.iter().filter(|f| f.0.contains("70")).count(), 1, "same leads: one subprogram");
         let c2 = p.contours.iter_mut().find(|c| c.part_no == 2).unwrap();
         c2.lead_path[0][0] -= 3.0;
-        let two = crate::blm::sheet_set(1, &parts, &placed, &spec(), &p, &[], &set, 1);
+        let two = crate::blm::sheet_set(1, &parts, &placed, &spec(), &p, &[], &[], &Default::default(), &set, 1);
         assert_eq!(two.spf.iter().filter(|f| f.0.contains("70")).count(), 2, "{:?}", two.spf.iter().map(|f| &f.0).collect::<Vec<_>>());
     }
 }
@@ -2624,6 +2915,24 @@ mod edge_lead_tests {
         // Flush with no room at all, it can't be: the check names it.
         let off = crate::drawing::pierces_off_sheet(&super::plan(&[plate(false)], &flush, &spec), spec.w, spec.h);
         assert_eq!(off.len(), 1, "{off:?}");
+    }
+
+    #[test]
+    fn every_copy_takes_the_leads_of_the_first_copy_cut_turned_with_it() {
+        // AL14: the lead goes by the zone (here bottom-left) on the copy cut
+        // first, as it lies; a copy turned 180° has it at its own top right.
+        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 0.0, gap: 5.0, material: 0, thickness: 5.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let mut p = plate(true);
+        (p.w, p.h) = (200.0, 100.0);
+        p.tech = p.tech.map(|t| PartTech { position: 1, ..t });
+        let sheet = vec![Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }, Placed { part: 0, x: 400.0, y: 50.0, w: 200.0, h: 100.0, turns: 2, mirror: false, spin: Default::default() }];
+        let plan = super::plan(&[p], &sheet, &spec);
+        let start = |n: usize| plan.contours.iter().find(|c| c.part_no == n && !c.inner).unwrap().points[0];
+        let (a, b) = (start(1), start(2));
+        assert!(a[0] < 150.0 && a[1] < 100.0, "the first copy's lead is at its bottom left: {a:?}");
+        let want = sheet[1].map(sheet[0].unmap(a));
+        assert!((b[0] - want[0]).abs() < 1e-6 && (b[1] - want[1]).abs() < 1e-6, "{b:?} is not {want:?}");
+        assert!(b[0] > 500.0 && b[1] > 100.0, "the turned copy has it at its top right: {b:?}");
     }
 }
 

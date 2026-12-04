@@ -60,6 +60,8 @@ pub struct MachineTech {
     pub joint_max: u32,
     /// F136–F149 (+ F121/F122): fewest/most joints by contour size.
     pub joint_sizes: crate::nest::AutoJoints,
+    /// Automatic micro-joint at the end of each contour, by contour size (BL68).
+    pub end_micro: EndMicro,
     /// F133–F135: joint overlap test (> 0 on), shortening per step, tries.
     pub joint_test: i32,
     pub joint_shorten: f64,
@@ -116,6 +118,9 @@ pub struct MachineTech {
     pub rapid_speed: Option<f64>,
     /// A063: marking speed of the cutting head, mm/min (CTM9).
     pub mark_speed: Option<f64>,
+    /// A018: burn the sheet's film off before cutting, 0 no, 1 the lead-ins,
+    /// 2 everything (BL19); a technology table record's S001 wins.
+    pub vaporize: u32,
     /// The machine's time settings and technology table (`.TM1` / `.TT1`, TT1).
     pub speed_files: Arc<crate::techtable::SpeedFiles>,
     /// A093: the machine marks one section per material and thickness as the
@@ -165,6 +170,64 @@ impl SizesFrom {
     }
 }
 
+/// Automatic micro-joint at the end of each contour (BL68): with A341 on and
+/// A566 naming the size classes it applies to, every cut contour without
+/// micro-joints in one of those classes is given an end micro-joint of A568
+/// mm (A567 on: the quality's joint gap instead). The class is the contour's
+/// box in the part's own orientation: small = length ≤ A569 and width ≤ A570,
+/// large = length ≥ A571 and width ≥ A572, medium the rest. A566 bits: small
+/// hole 1, small outside 2, medium hole 4, medium outside 8, large hole 0x10,
+/// large outside 0x20.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndMicro {
+    pub on: bool,
+    pub mask: u32,
+    pub by_quality: bool,
+    pub value: f64,
+    pub small: [f64; 2],
+    pub large: [f64; 2],
+}
+
+impl Default for EndMicro {
+    /// Off, as the machine file shipped with the original has it.
+    fn default() -> Self {
+        EndMicro { on: false, mask: 0, by_quality: true, value: 0.1, small: [0.0, 0.0], large: [99999.999, 99999.999] }
+    }
+}
+
+impl EndMicro {
+    pub fn from_codes(m: &HashMap<String, String>) -> EndMicro {
+        let d = EndMicro::default();
+        let f = |k: &str, def: f64| m.get(k).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(def);
+        EndMicro {
+            on: f("A341", 0.0) > 0.0,
+            mask: f("A566", 0.0).max(0.0) as u32,
+            by_quality: m.get("A567").map_or(d.by_quality, |v| v.trim() == "ON"),
+            value: f("A568", d.value),
+            small: [f("A569", d.small[0]), f("A570", d.small[1])],
+            large: [f("A571", d.large[0]), f("A572", d.large[1])],
+        }
+    }
+
+    /// The end micro-joint length a cut contour gets (BL68): `w` × `h` is its
+    /// box in the part's own orientation, `quality_gap` the joint gap of its
+    /// cut quality. None when it gets none.
+    pub fn length(&self, w: f64, h: f64, hole: bool, quality_gap: f64) -> Option<f64> {
+        if !self.on || self.mask == 0 {
+            return None;
+        }
+        let class = if w <= self.small[0] && h <= self.small[1] {
+            0
+        } else if w >= self.large[0] && h >= self.large[1] {
+            2
+        } else {
+            1
+        };
+        let bit = (1u32 << (2 * class)) << u32::from(!hole);
+        (self.mask & bit != 0).then_some(if self.by_quality { quality_gap } else { self.value })
+    }
+}
+
 impl Default for MachineTech {
     /// The values in C:\Lantek\Expert\MchFiles\PstAdi06.CT1 (the BLM laser).
     fn default() -> Self {
@@ -193,6 +256,7 @@ impl Default for MachineTech {
             joint_min: 0,
             joint_max: 32767,
             joint_sizes: crate::nest::AutoJoints { max: 32767, ..Default::default() },
+            end_micro: EndMicro::default(),
             joint_test: -1,
             joint_shorten: -1.0,
             joint_tries: -1,
@@ -217,6 +281,7 @@ impl Default for MachineTech {
             cut_speed: None,
             rapid_speed: None,
             mark_speed: None,
+            vaporize: 0,
             speed_files: Arc::new(Default::default()),
             default_rule: false,
             file: Arc::new(MachineFile::default()),
@@ -880,6 +945,7 @@ impl MachineTech {
             joint_min: jmin,
             joint_max: jmax,
             joint_sizes,
+            end_micro: EndMicro::from_codes(m),
             joint_test: i("F133", d.joint_test),
             joint_shorten: f("F134", d.joint_shorten),
             joint_tries: i("F135", d.joint_tries),
@@ -907,6 +973,7 @@ impl MachineTech {
             cut_speed: num("A058"),
             rapid_speed: num("A051"),
             mark_speed: num("A063"),
+            vaporize: num("A018").map_or(0, |v| v.clamp(0.0, 2.0).round() as u32),
             speed_files: d.speed_files.clone(),
             default_rule: m.get("A093").is_some_and(|v| v == "ON"),
             file: d.file.clone(),
@@ -1209,24 +1276,38 @@ mod ct1_tests {
         let mut placed: Vec<Placed> = (0..14).map(|k| Placed { part: 0, x: 10.0, y: 10.0 + 83.2 * k as f64, w: 1180.0, h: 73.2, turns: 0, mirror: false, spin: Default::default() }).collect();
         placed.reverse();
         let spec = SheetSpec { w: 1200.15, h: 1219.2, margin: 10.0, gap: 10.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let plan = crate::cnc::plan(&parts, &placed, &spec);
-        let ys: Vec<f64> = plan.contours.iter().map(|c| placed[c.part_no - 1].y).collect();
-        assert!(ys.windows(2).all(|w| w[0] <= w[1]), "{ys:?}");
+        let ys = |t: &str| {
+            set_thread_active(Some(MachineTech::from_text(t)));
+            let plan = crate::cnc::plan(&parts, &placed, &spec);
+            set_thread_active(None);
+            plan.contours.iter().map(|c| placed[c.part_no - 1].y).collect::<Vec<f64>>()
+        };
+        // CO31: in their order on the sheet, here top down; the real
+        // program's own list ran bottom up (CO28).
+        let listed = ys("B444 0\n");
+        assert!(listed.windows(2).all(|w| w[0] >= w[1]), "{listed:?}");
+        // Zone by zone, with the machine file's start bottom off: bottom up (CZ6).
+        let zoned = ys("B111 OFF\nB444 1\n");
+        assert!(zoned.windows(2).all(|w| w[0] <= w[1]), "{zoned:?}");
     }
 
     #[test]
     fn the_sheet_order_is_read_from_the_machine_file_and_the_sheet_starts_at_the_bottom() {
         // A machine file that sets nothing, and none: the BLM file's values
         // (CZ3), the left column first, bottom up, columns, no zig-zag, 20 × 10.
-        let built_in = SheetOrder { zones_x: 20, zones_y: 10, start_left: true, start_bottom: true, horizontal: false, zigzag: false };
+        // The parts are cut in their order on the sheet (CO31, B444 0).
+        let built_in = SheetOrder { zones_x: 20, zones_y: 10, start_left: true, start_bottom: true, horizontal: false, zigzag: false, as_placed: true };
         assert_eq!(MachineTech::default().sheet_order, built_in);
         assert_eq!(MachineTech::from_text("").sheet_order, built_in);
         assert_eq!(MachineTech::from_text("# Demo laser\nB244 7.0\n").sheet_order, built_in);
         assert!(!MachineTech::from_text("").file_says_top());
         // A made-up file that sets every one: start bottom off is shown and
         // reported, but the sheet still starts at the bottom (CZ6, CO28).
-        let t = MachineTech::from_text("# Demo laser\nB110 OFF\nB111 OFF\nB114 ON\nB115 ON\nB122 4\nB123 0\n");
-        assert_eq!(t.sheet_order, SheetOrder { zones_x: 4, zones_y: 0, start_left: false, start_bottom: true, horizontal: true, zigzag: true });
+        let t = MachineTech::from_text("# Demo laser\nB110 OFF\nB111 OFF\nB114 ON\nB115 ON\nB122 4\nB123 0\nB444 12\n");
+        assert_eq!(t.sheet_order, SheetOrder { zones_x: 4, zones_y: 0, start_left: false, start_bottom: true, horizontal: true, zigzag: true, as_placed: false });
+        // CO31: only criterion 0 keeps the parts in their order on the sheet.
+        assert!(MachineTech::from_text("B444 0\n").sheet_order.as_placed);
+        assert!(!MachineTech::from_text("B444 1\n").sheet_order.as_placed);
         assert!(t.file_says_top());
         assert!(!MachineTech::from_text("B111 ON\n").file_says_top());
         // A material section doesn't change them.
@@ -1248,12 +1329,12 @@ mod ct1_tests {
         assert_eq!(OrderChanges::default().apply(file), file);
         // Every value changed.
         let c = OrderChanges {
-            start_left: Some(false), start_bottom: Some(false), rows: Some(true), zigzag: Some(true), zones_x: Some(3), zones_y: Some(1),
+            start_left: Some(false), start_bottom: Some(false), rows: Some(true), zigzag: Some(true), zones_x: Some(3), zones_y: Some(1), as_placed: Some(false),
             hole_mode: Some(0), hole_start_corner: Some(1), hole_columns: Some(true), orthogonality_tolerance: Some(2.0),
             small_holes_first: Some(true), big_hole_min_length: Some(40.0), big_hole_min_width: Some(30.0), big_hole_offset: Some(2.5),
         };
         let o = c.apply(file);
-        assert_eq!(o.sheet, SheetOrder { zones_x: 3, zones_y: 1, start_left: false, start_bottom: false, horizontal: true, zigzag: true });
+        assert_eq!(o.sheet, SheetOrder { zones_x: 3, zones_y: 1, start_left: false, start_bottom: false, horizontal: true, zigzag: true, as_placed: false });
         assert_eq!(o.holes, HoleOrder { mode: HoleMode::None, corner: 1, columns: true, ortho_tol: 2.0, small_first: true, big_length: 40.0, big_width: 30.0, big_offset: 2.5, tol: file.holes.tol });
         // `between` gives back exactly those changes, and none for the file's own values.
         assert_eq!(OrderChanges::between(&file, &o), c);
@@ -1279,7 +1360,7 @@ mod ct1_tests {
         // A 200 × 200 sheet in 2 × 2 zones: lower left (LL), upper left (UL),
         // lower right (LR), upper right (UR).
         let (ll, ul, lr, ur) = ([0.0, 0.0, 100.0, 100.0], [0.0, 100.0, 100.0, 200.0], [100.0, 0.0, 200.0, 100.0], [100.0, 100.0, 200.0, 200.0]);
-        let order = |start_left: bool, start_bottom: bool, horizontal: bool, zigzag: bool| zones(200.0, 200.0, &SheetOrder { zones_x: 2, zones_y: 2, start_left, start_bottom, horizontal, zigzag });
+        let order = |start_left: bool, start_bottom: bool, horizontal: bool, zigzag: bool| zones(200.0, 200.0, &SheetOrder { zones_x: 2, zones_y: 2, start_left, start_bottom, horizontal, zigzag, as_placed: false });
         // Columns, every one run the same way.
         assert_eq!(order(true, true, false, false), vec![ll, ul, lr, ur]);
         assert_eq!(order(false, true, false, false), vec![lr, ur, ll, ul]);
@@ -1356,12 +1437,16 @@ pub struct SheetOrder {
     pub horizontal: bool,
     /// B115: every other row or column runs back.
     pub zigzag: bool,
+    /// CO31: the parts are cut in the order they are on the sheet (the
+    /// machine file's cut order criterion B444 at 0, its default), not zone
+    /// by zone; the zones above then don't apply.
+    pub as_placed: bool,
 }
 
 impl Default for SheetOrder {
     /// The BLM machine file's values (CZ3), with the bottom start (CZ6).
     fn default() -> Self {
-        SheetOrder { zones_x: 20, zones_y: 10, start_left: true, start_bottom: true, horizontal: false, zigzag: false }
+        SheetOrder { zones_x: 20, zones_y: 10, start_left: true, start_bottom: true, horizontal: false, zigzag: false, as_placed: true }
     }
 }
 
@@ -1380,6 +1465,8 @@ impl SheetOrder {
             start_bottom: d.start_bottom,
             horizontal: on("B114", d.horizontal),
             zigzag: on("B115", d.zigzag),
+            // CO31: criterion 0 keeps the parts in their order on the sheet.
+            as_placed: m.get("B444").map_or(d.as_placed, |v| v.trim().parse::<f64>().is_ok_and(|c| c == 0.0)),
         }
     }
 
@@ -1432,6 +1519,9 @@ pub struct OrderChanges {
     pub zones_x: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "one_value")]
     pub zones_y: Option<u32>,
+    /// CO31: the parts in their order on the sheet, else zone by zone (B444).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "one_value")]
+    pub as_placed: Option<bool>,
     /// Order mode of the holes by its number in the machine file (B565).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "one_value")]
     pub hole_mode: Option<u8>,
@@ -1519,6 +1609,7 @@ impl OrderChanges {
         s.zigzag = c.zigzag.unwrap_or(s.zigzag);
         s.zones_x = c.zones_x.unwrap_or(s.zones_x);
         s.zones_y = c.zones_y.unwrap_or(s.zones_y);
+        s.as_placed = c.as_placed.unwrap_or(s.as_placed);
         h.mode = c.hole_mode.and_then(HoleMode::from_code).unwrap_or(h.mode);
         h.corner = c.hole_start_corner.unwrap_or(h.corner);
         h.columns = c.hole_columns.unwrap_or(h.columns);
@@ -1541,6 +1632,7 @@ impl OrderChanges {
             zigzag: changed(fs.zigzag, ws.zigzag),
             zones_x: changed(fs.zones_x, ws.zones_x),
             zones_y: changed(fs.zones_y, ws.zones_y),
+            as_placed: changed(fs.as_placed, ws.as_placed),
             hole_mode: changed(fh.mode.code(), wh.mode.code()),
             hole_start_corner: changed(fh.corner, wh.corner),
             hole_columns: changed(fh.columns, wh.columns),
@@ -1552,9 +1644,10 @@ impl OrderChanges {
         }
     }
 
-    /// The sheet order is changed (start corner, rows or columns, zig-zag, zones).
+    /// The sheet order is changed (parts as placed or by zones, start corner,
+    /// rows or columns, zig-zag, zones).
     pub fn sheet_changed(&self) -> bool {
-        self.start_left.is_some() || self.start_bottom.is_some() || self.rows.is_some() || self.zigzag.is_some() || self.zones_x.is_some() || self.zones_y.is_some()
+        self.as_placed.is_some() || self.start_left.is_some() || self.start_bottom.is_some() || self.rows.is_some() || self.zigzag.is_some() || self.zones_x.is_some() || self.zones_y.is_some()
     }
 }
 

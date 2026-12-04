@@ -62,6 +62,95 @@ pub struct CustomGeo {
     /// order set by hand, as in every part saved before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hand_order: Vec<Vec<usize>>,
+    /// The lead-in each cut had in the machine program the part was opened
+    /// from (AL18), found by where its contour starts. Empty: the tables
+    /// give every lead, as for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_leads: Vec<ProgramLead>,
+    /// Where that program ended one move and began the next (BL83), so its
+    /// arcs are written back as it had them. Empty for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_ends: Vec<P>,
+    /// Which of those ends the program marked as sharp corners (`CORNER`,
+    /// BL28), so they are marked again where the angle, read from points it
+    /// rounded, can't tell. Empty for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_corners: Vec<P>,
+    /// Where the contours start that the program gave the automatic end
+    /// micro-joint (`LASTLINE(1,…)`, BL68); its other contours had none
+    /// (BL90). Empty for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_end_joints: Vec<P>,
+    /// Where the zero of the subprogram it came from sits on the part, and
+    /// the lowest-left point of what that subprogram cut (as BL77 measures
+    /// it), when it made only this part: a copy written again at its own turn
+    /// is called from that zero while its cut still starts there (BL93). None
+    /// for a drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_origin: Option<[P; 2]>,
+    /// Where the program it came from switched compensation off inside a
+    /// marking stroke's first straight (BL78): it worked those points out
+    /// before rounding, so they are kept as written. Empty for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_splits: Vec<P>,
+    /// Where the program it came from ended a marking stroke on a plain
+    /// move rather than a LASTLINE (BL95): the stroke ends that way again.
+    /// Empty for a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_plain_ends: Vec<P>,
+}
+
+/// The lead-in one cut had in the machine program its part was opened from
+/// (AL18): where the contour starts, where the head pierced, and the arc the
+/// lead ran into the contour on, if any: where it began, its centre and
+/// whether it turned anticlockwise. A pierce on the start itself is a cut the
+/// program made with no lead-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProgramLead {
+    pub at: P,
+    pub pierce: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<(P, P, bool)>,
+    /// How far the cut ran on past where it started (its overlap, mm; AL19).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub overlap: f64,
+    /// The one move it left the contour on after that (its lead-out; AL19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<ProgramLeadOut>,
+}
+
+/// A program's lead-out of one move (AL19): where it began (the end of the
+/// overlap, or the contour's start), where it ended, and its arc's centre and
+/// whether it turned anticlockwise, when it is an arc.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProgramLeadOut {
+    pub from: P,
+    pub to: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<(P, bool)>,
+}
+
+impl ProgramLeadOut {
+    /// Its path from where it began, an arc in short straights.
+    pub fn path(&self) -> Vec<P> {
+        let mut v = vec![self.from];
+        match self.arc {
+            Some((c, ccw)) => v.extend(crate::progimport::arc_points(self.from, self.to, c, ccw)),
+            None => v.push(self.to),
+        }
+        v
+    }
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl ProgramLead {
+    /// The radius of its arc into the contour; 0 = straight in.
+    pub fn radius(&self) -> f64 {
+        self.arc.map_or(0.0, |(a, c, _)| (a[0] - c[0]).hypot(a[1] - c[1]))
+    }
 }
 
 /// What happens to one contour of a part (CS1, `GLOSSARY.md`).
@@ -167,7 +256,28 @@ pub fn cut_order(list: &[Contour]) -> Vec<usize> {
     v
 }
 
+/// The open lines a part cuts through (CS9): its open contours set to Cut,
+/// in number order. They aren't in `cut_order`: a sheet cuts each as an open
+/// path from one end to the other, at its place in the part's order (CO32).
+pub fn open_cuts(list: &[Contour]) -> Vec<usize> {
+    (0..list.len()).filter(|&k| !list[k].closed && list[k].state == ContourState::Cut).collect()
+}
+
 impl CustomGeo {
+    /// The program's lead-in for the contour that starts at `at` (part
+    /// coordinates), if the part was opened from a program and that contour
+    /// still starts where the program cut it (AL18).
+    pub fn program_lead(&self, at: P) -> Option<ProgramLead> {
+        self.program_leads.iter().copied().find(|l| (l.at[0] - at[0]).abs() < 1e-4 && (l.at[1] - at[1]).abs() < 1e-4)
+    }
+
+    /// Whether the program the part was opened from gave the contour that
+    /// starts at `at` (part coordinates) the automatic end micro-joint
+    /// (BL90); None for a part from a drawing.
+    pub fn program_end_joint(&self, at: P) -> Option<bool> {
+        (!self.program_ends.is_empty()).then(|| self.program_end_joints.iter().any(|q| (q[0] - at[0]).abs() < 1e-4 && (q[1] - at[1]).abs() < 1e-4))
+    }
+
     /// The contours in number order (CS1): the part's own list, or for a part
     /// saved before contour states its holes and outline as Cut and its
     /// marking lines as Mark (closed ones among the holes).
@@ -199,6 +309,13 @@ impl CustomGeo {
             *k += 1;
         }
         out
+    }
+
+    /// The open lines it cuts through (CS9), in number order, each with the
+    /// quality set on it by hand (CQ6). None for a part saved before contour
+    /// states.
+    pub fn open_cut_paths(&self) -> Vec<(Vec<P>, Option<crate::nest::CutQuality>)> {
+        open_cuts(&self.contours).into_iter().map(|k| (self.contours[k].pts.clone(), self.contours[k].quality)).collect()
     }
 
     /// The quality set by hand on each contour the part cuts, in the order of
@@ -1275,7 +1392,7 @@ pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(Custom
             Some(crate::nest::PartText { text: text.clone(), at: [at[0] - ox, at[1] - oy], height: *height, angle: *angle, curve: 0.0, kind })
         })
         .collect();
-    let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts, w: mx - ox, h: my - oy, contours, hand_order: vec![] };
+    let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts, w: mx - ox, h: my - oy, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
     g.apply_states();
     Ok((g, report))
 }

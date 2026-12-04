@@ -413,6 +413,9 @@ pub struct Elem {
 
 /// Segment length ratio that splits a straight from a tangent arc (our own estimate).
 pub const ELEMENT_LENGTH_RATIO: f64 = 2.0;
+/// Least bend at a start for it to lie on a curve (AL16): two straights that
+/// meet almost in line are one edge, not a rounded corner (degrees).
+const ROUNDED_MIN_BEND_DEG: f64 = 0.5;
 
 fn turn_at(pts: &[P], i: usize) -> f64 {
     let n = pts.len();
@@ -677,6 +680,105 @@ pub fn place(pts: &[P], inner: bool, class: Class, circle: Option<(P, f64)>, q: 
     }
 }
 
+/// The lead a contour gets where it already starts (`pts[0]`), for a part
+/// whose starts are kept (AL15): the record the automatic placement would
+/// take there. A corner type only on a corner it may take (AL5), else the
+/// class's next record (contour 1, 2, 3 in turn, AL3); a round part too
+/// small for the table gets none (AL4).
+pub fn at_start(pts: &[P], inner: bool, class: Class, circle: Option<(P, f64)>, q: &LeadQuality, recs: &[LeadRec; 8], ang_tol: f64) -> Option<Placement> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let at = pts[0];
+    // A start in the middle of a rounded corner stands for that corner: the
+    // corner its two edges would make (the original leads straight in there).
+    let fillet = rounded_corner(pts);
+    let corner_ok = |kind: u8| corner_valid(pts, 0, inner, kind, q, ang_tol) || fillet.as_ref().is_some_and(|f| corner_valid(f, 0, inner, kind, q, ang_tol));
+    match class {
+        Class::General => {
+            for k in 5..8 {
+                let kind = recs[k].kind;
+                if kind == 0 {
+                    if k == 5 {
+                        return None;
+                    }
+                    continue;
+                }
+                if kind == 10 || kind == 11 {
+                    if corner_ok(kind) {
+                        return Some(Placement { at, rec: k, corner: true });
+                    }
+                    continue;
+                }
+                return Some(Placement { at, rec: k, corner: false });
+            }
+            None
+        }
+        _ => {
+            let k = class.rec();
+            if recs[k].kind == 0 {
+                return None;
+            }
+            if class == Class::RoundPart && !q.force {
+                let (_, r) = circle?;
+                if std::f64::consts::TAU * r + 1e-6 < q.min_len || r + 1e-6 < q.min_radius {
+                    return None;
+                }
+            }
+            let corner = recs[k].kind == 10 && matches!(class, Class::RectHole | Class::RectPart) && (turn_at(pts, 0) > crate::nest::ELEMENT_CORNER_DEG || fillet.is_some());
+            Some(Placement { at, rec: k, corner })
+        }
+    }
+}
+
+/// When the contour starts inside an arc between two other elements (a
+/// rounded corner), the contour with that arc replaced by the sharp corner
+/// where its neighbours' lines meet, starting there; None otherwise.
+fn rounded_corner(pts: &[P]) -> Option<Vec<P>> {
+    let n = pts.len();
+    // The start bends as a curve does: not a corner, nor a point on a
+    // straight edge.
+    let bend = turn_at(pts, 0);
+    if n < 5 || bend > crate::nest::ELEMENT_CORNER_DEG || bend < ROUNDED_MIN_BEND_DEG {
+        return None;
+    }
+    let (la, lb) = (dist(pts[n - 1], pts[0]), dist(pts[0], pts[1]));
+    if la > lb * ELEMENT_LENGTH_RATIO || lb > la * ELEMENT_LENGTH_RATIO {
+        return None;
+    }
+    // The arc's first and last points: the breaks either side of the start.
+    let mut s = n - 1;
+    while !is_break(pts, s) {
+        s -= 1;
+        if s == 0 {
+            return None;
+        }
+    }
+    let mut e = 1;
+    while !is_break(pts, e) {
+        e += 1;
+        if e >= s {
+            return None;
+        }
+    }
+    // Both sides of the start bend the same way: one arc, not two straights.
+    if turn_at(pts, n - 1) < 1.0 && turn_at(pts, 1) < 1.0 {
+        return None;
+    }
+    let d1 = norm([pts[s][0] - pts[s - 1][0], pts[s][1] - pts[s - 1][1]]);
+    let d2 = norm([pts[(e + 1) % n][0] - pts[e][0], pts[(e + 1) % n][1] - pts[e][1]]);
+    let den = d1[0] * d2[1] - d1[1] * d2[0];
+    if den.abs() < 1e-6 {
+        return None;
+    }
+    let (a, b) = (pts[s], pts[e]);
+    let t = ((b[0] - a[0]) * d2[1] - (b[1] - a[1]) * d2[0]) / den;
+    let v = [a[0] + d1[0] * t, a[1] + d1[1] * t];
+    let mut out = vec![v];
+    out.extend((e..=s).map(|i| pts[i]));
+    Some(out)
+}
+
 // ---------------------------------------------------------------------------
 // Lead shapes
 // ---------------------------------------------------------------------------
@@ -809,8 +911,38 @@ fn frame_at(pts: &[P], inner: bool, circle: Option<(P, f64)>, p: P, t_poly: P) -
 /// Where the lead-in arrives: the contour's start, the cutting direction
 /// leaving it and the scrap normal there.
 pub fn in_frame(pts: &[P], inner: bool, circle: Option<(P, f64)>) -> (P, P, P) {
-    let (t, n) = frame_at(pts, inner, circle, pts[0], dir_at(pts, 0.0, false));
+    let t = curve_tangent(pts).unwrap_or_else(|| dir_at(pts, 0.0, false));
+    let (t, n) = frame_at(pts, inner, circle, pts[0], t);
     (pts[0], t, n)
+}
+
+/// Does the contour start inside a curve: it bends there as a curve does
+/// (not a corner, not a straight), between pieces alike that run on into the
+/// curve on both sides?
+pub fn starts_inside_curve(pts: &[P]) -> bool {
+    let n = pts.len();
+    if n < 5 {
+        return false;
+    }
+    let bend = turn_at(pts, 0);
+    let (la, lb) = (dist(pts[n - 1], pts[0]), dist(pts[0], pts[1]));
+    (ROUNDED_MIN_BEND_DEG..=crate::nest::ELEMENT_CORNER_DEG).contains(&bend) && la <= lb * ELEMENT_LENGTH_RATIO && lb <= la * ELEMENT_LENGTH_RATIO && !is_break(pts, 1) && !is_break(pts, n - 1)
+}
+
+/// The cutting direction at a start inside a curve (AL17): square to the
+/// radius of the circle through the start and the points either side, so a
+/// lead square to the contour runs along that radius, not square to the
+/// piece after the start.
+fn curve_tangent(pts: &[P]) -> Option<P> {
+    if !starts_inside_curve(pts) {
+        return None;
+    }
+    let n = pts.len();
+    let (c, _) = crate::partview::circle_through(pts[n - 1], pts[0], pts[1])?;
+    let u = norm([pts[0][0] - c[0], pts[0][1] - c[1]]);
+    let t = [-u[1], u[0]];
+    let ahead = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]];
+    Some(if t[0] * ahead[0] + t[1] * ahead[1] >= 0.0 { t } else { [-t[0], -t[1]] })
 }
 
 /// Where the lead-out leaves: `ov` along the contour (the overlap; 0 = the
@@ -877,7 +1009,10 @@ fn build_rec(pts: &[P], inner: bool, r: &LeadRec, circle: Option<(P, f64)>, tol:
         10 => {
             // Corner (AL7): the lead-in extends the first side backwards past the
             // corner; the lead-out extends the last side forwards. No overlap (our choice).
-            let lin = vec![[start[0] - t_first[0] * r.d_in, start[1] - t_first[1] * r.d_in], start];
+            // Inside a rounded corner (AL16) the lead-in runs straight in along
+            // the radius (AL17).
+            let back = if starts_inside_curve(pts) { [-n_first[0], -n_first[1]] } else { t_first };
+            let lin = vec![[start[0] - back[0] * r.d_in, start[1] - back[1] * r.d_in], start];
             let lout = if out_ok(r.d_out) { vec![start, [start[0] + t_last[0] * r.d_out, start[1] + t_last[1] * r.d_out]] } else { vec![] };
             LeadGeo { lead_in: lin, lead_out: lout, overlap: 0.0 }
         }
@@ -945,6 +1080,15 @@ pub const HAND_ANGLE_STEP: f64 = 1.0;
 pub fn hand_local(len: f64, deg: f64, lead_in: bool) -> P {
     let (s, c) = deg.to_radians().sin_cos();
     [if lead_in { -len * c } else { len * c }, len * s]
+}
+
+/// The lead-in a hand gives (length, angle, as `hand_local`) that pierces at
+/// `pierce` for a contour starting at `pts[0]` (AL18).
+pub fn hand_from(pts: &[P], inner: bool, circle: Option<(P, f64)>, pierce: P) -> (f64, f64) {
+    let (o, t, n) = in_frame(pts, inner, circle);
+    let d = [pierce[0] - o[0], pierce[1] - o[1]];
+    let (x, y) = (d[0] * t[0] + d[1] * t[1], d[0] * n[0] + d[1] * n[1]);
+    (x.hypot(y), y.atan2(-x).to_degrees())
 }
 
 /// The arc a record's lead-in and lead-out meet the contour with (types 12
@@ -1243,6 +1387,79 @@ mod lead_tests {
         // Hole zone −1 takes the outer zone; min element ≥ |B156| + 4·tol.
         assert_eq!((q1.zone_for(true, None), q1.zone_for(true, Some(9)), q1.zone_for(false, Some(9))), (3, 9, 9));
         assert!(q1.min_len >= 0.5 + 4.0 * LIN_TOL);
+    }
+
+    #[test]
+    fn a_kept_start_takes_the_corner_lead_only_on_a_corner_it_may_take() {
+        // AL15: an L-shaped part (general class). Contour 1 is a corner type,
+        // contour 2 a straight one.
+        let q = LeadQuality::default();
+        let mut recs = q.recs;
+        recs[5] = LeadRec { kind: 10, ..recs[5] };
+        recs[6] = LeadRec { kind: 5, ..recs[6] };
+        let l = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 30.0], [30.0, 30.0], [30.0, 80.0], [0.0, 80.0]];
+        // Started on its outside corner at (0, 0): the corner lead.
+        let p = at_start(&l, false, Class::General, None, &q, &recs, 1.0).unwrap();
+        assert_eq!((p.at, p.rec, p.corner), ([0.0, 0.0], 5, true));
+        // Started on the inside corner (30, 30), which points into the part: contour 2.
+        let mut inside = l.clone();
+        inside.rotate_left(3);
+        let p = at_start(&inside, false, Class::General, None, &q, &recs, 1.0).unwrap();
+        assert_eq!((p.at, p.rec, p.corner), ([30.0, 30.0], 6, false));
+        // Contour 1 at type 0: no lead, as the automatic placement (AL3).
+        recs[5].kind = 0;
+        assert!(at_start(&l, false, Class::General, None, &q, &recs, 1.0).is_none());
+        // A rounded corner (R5) started in its middle counts as the corner;
+        // a start on a straight does not.
+        recs[5].kind = 10;
+        let arc = |c: P, a0: f64| (0..=9).map(move |k| {
+            let t = (a0 + 10.0 * k as f64).to_radians();
+            [c[0] + 5.0 * t.cos(), c[1] + 5.0 * t.sin()]
+        });
+        let mut rr: Vec<P> = arc([5.0, 5.0], 180.0).chain(arc([95.0, 5.0], 270.0)).chain(arc([95.0, 45.0], 0.0)).chain(arc([5.0, 45.0], 90.0)).collect();
+        // A point halfway along the bottom edge.
+        rr.insert(10, [50.0, 0.0]);
+        rr.rotate_left(5);
+        let p = at_start(&rr, false, Class::General, None, &q, &recs, 1.0).unwrap();
+        assert_eq!((p.rec, p.corner), (5, true), "{:?}", rr[0]);
+        rr.rotate_left(5);
+        let p = at_start(&rr, false, Class::General, None, &q, &recs, 1.0).unwrap();
+        assert_eq!((p.rec, p.corner), (6, false), "{:?}", rr[0]);
+        // On a rectangle's straight between two rounded corners, a start where
+        // the edge bends a hundredth of a degree is no corner either: it gets
+        // its class's lead, not one built for a corner.
+        rr[0] = [50.0, 0.01];
+        let mut rect = q.recs;
+        rect[Class::RectPart.rec()].kind = 10;
+        let p = at_start(&rr, false, Class::RectPart, None, &q, &rect, 1.0).unwrap();
+        assert!(!p.corner, "{:?}", rr[0]);
+    }
+
+    #[test]
+    fn a_lead_inside_a_curve_runs_along_its_radius() {
+        // AL17: a rounded rectangle (R5 corners in pieces of 10°) started
+        // inside its lower-left corner, at 220°. A lead square to the
+        // contour and the corner type there both run in along the radius
+        // (centre (5, 5)), not square to the piece after the start.
+        let arc = |c: P, a0: f64| (0..=9).map(move |k| {
+            let t = (a0 + 10.0 * k as f64).to_radians();
+            [c[0] + 5.0 * t.cos(), c[1] + 5.0 * t.sin()]
+        });
+        let mut rr: Vec<P> = arc([5.0, 5.0], 180.0).chain(arc([95.0, 5.0], 270.0)).chain(arc([95.0, 45.0], 0.0)).chain(arc([5.0, 45.0], 90.0)).collect();
+        rr.rotate_left(4);
+        assert!(starts_inside_curve(&rr));
+        let on_radius = |q: P, r: f64| {
+            let t = 220f64.to_radians();
+            dist(q, [5.0 + r * t.cos(), 5.0 + r * t.sin()]) < 1e-9
+        };
+        let square = build(&rr, false, &LeadRec { overlap: 0.0, ..LeadRec::new(1, (3.0, 0.0), (45.0, 45.0), (1.0, 1.0)) }, None, false, LIN_TOL);
+        assert!(on_radius(square.lead_in[0], 8.0), "{:?}", square.lead_in);
+        let corner = build(&rr, false, &LeadRec::new(10, (4.0, 0.0), (45.0, 45.0), (1.0, 1.0)), None, false, LIN_TOL);
+        assert!(on_radius(corner.lead_in[0], 9.0), "{:?}", corner.lead_in);
+        // On a sharp corner the corner type still runs on from the first side.
+        let sq = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
+        assert!(!starts_inside_curve(&sq));
+        assert_eq!(build(&sq, false, &LeadRec::new(10, (4.0, 0.0), (45.0, 45.0), (1.0, 1.0)), None, false, LIN_TOL).lead_in, vec![[-4.0, 0.0], [0.0, 0.0]]);
     }
 
     #[test]

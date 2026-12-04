@@ -59,14 +59,24 @@ pub fn ops(plan: &SheetPlan, part_names: &[String]) -> Vec<Op> {
     let mut out = vec![];
     let mut pos: P = [0.0, 0.0];
     let name_of = |no: usize| part_names.get(no.wrapping_sub(1)).cloned().unwrap_or_default();
-    // The markings in the plan's order: those due before contour `k`.
+    // The markings and open lines cut through (CS9) in the plan's order:
+    // those due before contour `k`.
     let mut next_mark = 0;
     let mut marks_upto = |k: usize, out: &mut Vec<Op>, pos: &mut P| {
-        while next_mark < plan.marks.len() && plan.mark_before.get(next_mark).is_none_or(|&b| b <= k) {
-            let (no, m) = &plan.marks[next_mark];
+        while next_mark < plan.paths.len() && plan.path_before.get(next_mark).is_none_or(|&b| b <= k) {
+            let crate::cnc::OpenPath { part_no: no, pts: m, cut, .. } = &plan.paths[next_mark];
             if let Some(&s) = m.first() {
                 out.push(rapid(*pos, s, None));
-                out.push(Op { kind: OpKind::Mark, label: format!("Mark contour : part {no} ({})", name_of(*no)), path: m.clone(), secs: tm.mark(m).total(), contour: None });
+                match cut {
+                    Some((q, feed)) => {
+                        // Pierced at its start, then cut along the line.
+                        let t = tm.open_cut(m, *q, *feed);
+                        let what = format!("open line of part {no} ({})", name_of(*no));
+                        out.push(Op { kind: OpKind::Pierce, label: format!("Pierce {what}"), path: vec![s], secs: t.pierce, contour: None });
+                        out.push(Op { kind: OpKind::Cut, label: format!("Cut {what}"), path: m.clone(), secs: t.cut + t.head, contour: None });
+                    }
+                    None => out.push(Op { kind: OpKind::Mark, label: format!("Mark contour : part {no} ({})", name_of(*no)), path: m.clone(), secs: tm.mark(m).total(), contour: None }),
+                }
                 *pos = *m.last().unwrap_or(&s);
             }
             next_mark += 1;
