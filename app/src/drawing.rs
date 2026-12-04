@@ -463,6 +463,9 @@ pub fn verify_part(part: &Part) -> Vec<String> {
 
 /// Whether a closed contour crosses or touches itself away from its corners.
 /// Edges are swept by x, so a long outline is checked in step with its size.
+/// A crossing that closes off a loop of under GLITCH_AREA doesn't count
+/// (VP1): a glitch in the drawing narrower than any kerf, which the beam
+/// cuts away and the original's posts write as drawn.
 fn crosses_itself(poly: &[P]) -> bool {
     let n = poly.len();
     let mut segs: Vec<(f64, f64, usize)> = (0..n).map(|i| (poly[i][0].min(poly[(i + 1) % n][0]), poly[i][0].max(poly[(i + 1) % n][0]), i)).collect();
@@ -481,12 +484,38 @@ fn crosses_itself(poly: &[P]) -> bool {
             if a[1].max(b[1]) < c[1].min(d[1]) - 1e-9 || c[1].max(d[1]) < a[1].min(b[1]) - 1e-9 {
                 continue;
             }
-            if nest::seg_seg_dist(a, b, c, d) < 1e-9 {
+            if nest::seg_seg_dist(a, b, c, d) < 1e-9 && !glitch_loop(poly, i, j) {
                 return true;
             }
         }
     }
     false
+}
+
+/// The largest loop a self-crossing may close off and still be cut as drawn
+/// (mm², VP1): a fifth of a 0.5 mm square.
+const GLITCH_AREA: f64 = 0.05;
+
+/// Whether edges `i` and `j` of a closed contour, crossing or touching,
+/// close off a loop of under GLITCH_AREA on one side of the crossing.
+fn glitch_loop(poly: &[P], i: usize, j: usize) -> bool {
+    let n = poly.len();
+    let (lo, hi) = (i.min(j), i.max(j));
+    let (a, b, c, d) = (poly[lo], poly[(lo + 1) % n], poly[hi], poly[(hi + 1) % n]);
+    // Where they cross; where they only touch, near enough the first's end.
+    let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+    let den = r[0] * s[1] - r[1] * s[0];
+    let x = if den.abs() < 1e-12 {
+        b
+    } else {
+        let t = ((c[0] - a[0]) * s[1] - (c[1] - a[1]) * s[0]) / den;
+        [a[0] + t * r[0], a[1] + t * r[1]]
+    };
+    // The loop between them, and what is left: the two add up to the whole.
+    let mut l = vec![x];
+    l.extend_from_slice(&poly[lo + 1..=hi]);
+    let (part, all) = (crate::dxf::signed_area(&l), crate::dxf::signed_area(poly));
+    part.abs().min((all - part).abs()) < GLITCH_AREA
 }
 
 /// The part's geometry problems that would cut it wrong (JOB-41, VP1): an
@@ -1388,6 +1417,21 @@ mod drawing_tests {
     }
 
     #[test]
+    fn a_sliver_where_an_outline_crosses_itself_is_cut_as_drawn() {
+        // VP1: a 0.3 mm loop a few microns wide where the outline's top
+        // edge doubles back across itself is cut as drawn; a bow tie isn't.
+        let sliver = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [59.91, 49.215], [59.515, 50.0], [59.805, 50.005], [56.3, 49.925], [0.0, 50.0]];
+        assert!(nest::seg_seg_dist(sliver[3], sliver[4], sliver[5], sliver[6]) < 1e-9, "the edges cross");
+        assert!(!crosses_itself(&sliver));
+        let bow = vec![[0.0, 0.0], [100.0, 50.0], [100.0, 0.0], [0.0, 50.0]];
+        assert!(crosses_itself(&bow));
+        // A crossing near the start closes the same small loop the other way.
+        let mut turned = sliver.clone();
+        turned.rotate_left(4);
+        assert!(!crosses_itself(&turned));
+    }
+
+    #[test]
     fn built_in_parts_verify_clean() {
         for sh in Shape::ALL {
             if sh == Shape::Custom {
@@ -1449,7 +1493,7 @@ mod drawing_tests {
         use crate::dxf::{Contour, ContourState, CustomGeo};
         let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let contours = vec![Contour::new(rect(20.0, 10.0, 60.0, 30.0), true, ContourState::Cut), Contour::new(rect(0.0, 0.0, 100.0, 50.0), true, ContourState::Cut), Contour::new(vec![[30.0, 30.0], [30.0, 45.0]], false, ContourState::NoCut)];
-        let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![] };
+        let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
         g.apply_states();
         let mut a = crate::App::new(None);
         a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(std::sync::Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];

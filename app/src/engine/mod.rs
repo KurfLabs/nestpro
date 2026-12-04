@@ -2313,8 +2313,10 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
             let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
-            let set = crate::blm::sheet_set(k + 1, parts, s, spec, pl, c, b, nest::runs_at(formats, k));
-            let issues = readback::check_set(&set, parts, s, pl, c);
+            let m = marks.get(k).map_or(&[][..], |v| v.as_slice());
+            let layout = formats.get(k).map(|f| f.layout_in(s)).unwrap_or_default();
+            let set = crate::blm::sheet_set(k + 1, parts, s, spec, pl, c, m, &layout, b, nest::runs_at(formats, k));
+            let issues = readback::check_set(&set, parts, s, pl, c, m);
             if !issues.is_empty() {
                 return Err(format!("{}{}", readback::refusal(k + 1, &issues), remove_programs_note(&dir, job_name, post, blm)));
             }

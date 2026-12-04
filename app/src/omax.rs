@@ -302,13 +302,19 @@ pub fn unsupported(plan: &SheetPlan) -> Vec<String> {
 /// `engine::program_blocks` gives them), then the last point at quality 0.
 pub fn records(plan: &SheetPlan, lines: &[(String, Vec<P>)]) -> Vec<Record> {
     let mut p = Path { recs: vec![], cur: [0.0, 0.0] };
-    let mut written = vec![false; plan.marks.len()];
+    let mut written = vec![false; plan.paths.len()];
     for (k, c) in plan.contours.iter().enumerate() {
-        for j in plan.marks_due(c.part_no, k, &mut written) {
-            let m = &plan.marks[j].1;
-            if let Some(&first) = m.first() {
+        for j in plan.paths_due(c.part_no, k, &mut written) {
+            let m = &plan.paths[j];
+            // A marking line is etched; an open line cut through (CS9) is
+            // cut on the line at its quality.
+            let q = match m.cut {
+                Some((q, _)) => quality(q),
+                None => Some(Q_ETCH),
+            };
+            if let (Some(&first), Some(q)) = (m.pts.first(), q) {
                 p.traverse(first);
-                p.cut(&m[1..], Q_ETCH, 0);
+                p.cut(&m.pts[1..], q, 0);
             }
         }
         if c.punch.is_some() {
@@ -524,6 +530,10 @@ mod tests {
             lead_rec: 0,
             lead_hand: false,
             lead_spots: Default::default(),
+            end_micro: None,
+            ends: vec![],
+            corners: vec![],
+            kept_tail: false,
         }
     }
 
@@ -536,8 +546,8 @@ mod tests {
         SheetPlan {
             contours,
             kerf_issues: vec![],
-            marks: vec![],
-            mark_before: vec![],
+            paths: vec![],
+            path_before: vec![],
             mark_len: 0.0,
             cut_len: 0.0,
             rapid_len: 0.0,

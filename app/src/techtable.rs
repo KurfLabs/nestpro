@@ -29,7 +29,8 @@ pub struct Record {
     pub default: bool,
     /// A009: configuration alias ("" = none).
     pub alias: String,
-    /// Every B/C/D line of the record, by code.
+    /// Every B/C/D line of the record, by code; an S line (`S001 index type
+    /// value`) by its value.
     pub codes: HashMap<String, f64>,
 }
 
@@ -54,6 +55,13 @@ impl Record {
     /// has none.
     pub fn pierce_mode(&self, q: usize) -> Option<u32> {
         self.qfield(q, 26).filter(|&v| v >= 0.0).map(|v| v.round() as u32)
+    }
+
+    /// Whether the cut burns off the sheet's film first (BL19): S001's value,
+    /// 0 no, 1 the lead-ins, 2 everything; None for -1 or no S001 line (the
+    /// machine's own setting then decides).
+    pub fn vaporize(&self) -> Option<u32> {
+        self.num("S001").filter(|&v| v >= 0.0).map(|v| v.round() as u32)
     }
 
     /// Marking speed, mm/min: C009, the same for every quality (TT6).
@@ -199,6 +207,12 @@ impl Table {
                 "A009" => r.alias = val.trim_matches('"').trim().to_string(),
                 _ if matches!(b[0], b'B' | b'C' | b'D') => {
                     if let Some(v) = num {
+                        r.codes.insert(code.to_string(), v);
+                    }
+                }
+                // `S001 -1 0 2`: index, type, value; the value counts (BL19).
+                _ if b[0] == b'S' => {
+                    if let Some(v) = val.split_whitespace().last().and_then(|v| v.parse::<f64>().ok()) {
                         r.codes.insert(code.to_string(), v);
                     }
                 }
@@ -375,6 +389,9 @@ pub struct Speeds {
     /// Which qualities 1–12 took their cutting speed from the table's record
     /// (the others took the fallback), for the quality guide (CQ8).
     pub from_table: [bool; 13],
+    /// Film burning before the cut (BL19): the picked record's S001, else
+    /// the machine's own setting (`Timing::for_spec`); 0 none, 1 lead-ins, 2 all.
+    pub vaporize: Option<u32>,
     pub source: SpeedSource,
     /// Some qualities had no table speed and took the fallback (our choice, FEATURES MAC-20).
     pub fell_back: bool,
@@ -429,7 +446,8 @@ impl Speeds {
             _ if active.is_some() => SpeedSource::Machine,
             _ => SpeedSource::Estimate,
         };
-        Speeds { cut, mark, rapid: rapid.filter(|&v| v > 0.001).unwrap_or(RAPID_DEFAULT), pierce, pierce_mode, from_table, source, fell_back }
+        let vaporize = picked.and_then(|(r, _)| r.vaporize());
+        Speeds { cut, mark, rapid: rapid.filter(|&v| v > 0.001).unwrap_or(RAPID_DEFAULT), pierce, pierce_mode, from_table, vaporize, source, fell_back }
     }
 
     pub fn cut_for(&self, q: usize) -> f64 {
@@ -443,6 +461,12 @@ impl Speeds {
     /// The table's pierce mode for quality `q` (BL22); None without one.
     pub fn pierce_mode(&self, q: usize) -> Option<u32> {
         self.pierce_mode.get(q).copied().flatten().filter(|_| q >= 1)
+    }
+
+    /// The sheet's film is burnt off before it is cut (BL19): the LC5 runs
+    /// each part twice, the first time with `R16=1`.
+    pub fn vaporizes(&self) -> bool {
+        self.vaporize.is_some_and(|v| v > 0)
     }
 
     /// One line for the window and agents.
@@ -486,6 +510,18 @@ mod tests {
         assert_eq!((r.cut_speed(1), r.cut_speed(2), r.cut_speed(3)), (Some(1500.0), Some(5000.0), Some(9500.0)));
         assert_eq!(r.cut_speed(4), None);
         assert_eq!(r.mark_speed(), Some(7500.0));
+    }
+
+    #[test]
+    fn a_record_says_whether_the_film_is_burnt_off_first() {
+        // BL19: S001's last number, -1 = the machine decides.
+        let t = Table::from_text("W000 3\nA000 \"##MATEXP0210##\"\nA001 2.2\nA002 2.6\nS001 -1 0 -1\n\
+             A000 \"##MATEXP0210##\"\nA001 2.7\nA002 3.2\nS001 -1 0 2\nA000 \"##MATEXP0210##\"\nA001 3.3\nA002 4.1\n");
+        assert_eq!(t.records.iter().map(Record::vaporize).collect::<Vec<_>>(), [None, Some(2), None]);
+        let files = SpeedFiles { table: Some(t), ..Default::default() };
+        let s = |th| Speeds::resolve(&files, &keys("210", th, 1), None, 4500.0, None, None);
+        assert!(s(3.175).vaporizes() && !s(2.286).vaporizes() && !s(3.5).vaporizes());
+        assert_eq!(s(2.286).vaporize, None);
     }
 
     #[test]

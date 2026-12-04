@@ -80,10 +80,11 @@ impl App {
         stockflow::nest_from_stock(&self.parts, &self.spec, &self.stock_use())
     }
 
-    /// The automatic marks on sheet `i`'s remnants (RF9–RF10).
+    /// The marks on sheet `i` that belong to no part: its own (BL87), then
+    /// the automatic marks on its remnants (RF9–RF10).
     pub fn remnant_marks(&self, i: usize) -> Vec<Vec<nest::P>> {
         if !self.cfg.stock.mark.on {
-            return vec![];
+            return self.result.formats.get(i).map_or_else(Vec::new, |f| if self.spec.machine == crate::machine::MachineKind::Punch { vec![] } else { f.marks.clone() });
         }
         stockflow::remnant_marks(&Stock::load_cached(&self.library_dir()), &self.job_sheets(), &self.result.formats, i, &self.cfg.stock)
     }

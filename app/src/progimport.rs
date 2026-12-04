@@ -6,7 +6,7 @@
 //! a placed part, the header gives sheet, material and thickness, the XML
 //! gives the part names, and a cut-off (FINAL_CUT) becomes a remnant line.
 
-use crate::dxf::CustomGeo;
+use crate::dxf::{Contour, ContourState, CustomGeo};
 use crate::nest::P;
 
 /// Arcs are rebuilt with a point at least every this many degrees.
@@ -33,10 +33,21 @@ pub struct Imported {
     pub xml_gas: Option<(String, String)>,
     /// (part name, subprogram, geometry)
     pub parts: Vec<(String, String, CustomGeo)>,
-    /// (part index, x, y) of the part's lower-left corner on the sheet.
-    pub placed: Vec<(usize, f64, f64)>,
+    /// (part index, x, y, turn): where the part's own origin (its drawing's
+    /// lower-left corner) lands on the sheet, and the call's turn in degrees.
+    pub placed: Vec<(usize, f64, f64, f64)>,
     /// Open cut paths in sheet coordinates (cut-offs, free cut lines).
     pub cuts: Vec<Vec<P>>,
+    /// Marks on the sheet that belong to no part (a text marked on it), in
+    /// sheet coordinates, as the program wrote them (BL87).
+    pub marks: Vec<Vec<P>>,
+    /// The call (index in `placed`) the cut-off subprogram came right after,
+    /// when it didn't come last (BL91).
+    pub cut_after: Option<usize>,
+    /// The calls of a subprogram that made several parts (BL92): its ORIG
+    /// point, where what it cut starts (as BL77 measures it), and the parts
+    /// it placed (indices in `placed`), in order.
+    pub blocks: Vec<(P, P, Vec<usize>)>,
     pub notes: Vec<String>,
 }
 
@@ -116,18 +127,71 @@ pub fn arc_points(a: P, b: P, c: P, ccw: bool) -> Vec<P> {
     let sweep = a1 - a0;
     // Big radii need finer steps than the angle alone, to stay within the
     // drawing tolerance the LC5 output's arc fit allows (BL38).
-    let n = ((sweep.abs().to_degrees() / ARC_STEP_DEG).ceil() as usize).max(crate::dxf::arc_segments(r, sweep.abs()));
+    // At least one more piece than the LC5 output needs to write it back as
+    // an arc (a 9° bend of a 3 mm radius stays an arc, not two straights), so
+    // three points lie between its ends.
+    let n = ((sweep.abs().to_degrees() / ARC_STEP_DEG).ceil() as usize).max(crate::dxf::arc_segments(r, sweep.abs())).max(crate::blm::ARC_MIN_MOVES + 1);
+    // The program rounds the ends and the centre each on their own (BL82),
+    // so the end can sit a few microns off the start's radius: the points
+    // between them sit halfway, on one circle round the centre the program
+    // gave, which the post reads back from them (BL83); a whole circle's two
+    // halves stay alike.
+    let rb = ((b[0] - c[0]).powi(2) + (b[1] - c[1]).powi(2)).sqrt();
+    let rm = (r + rb) / 2.0;
     let mut v: Vec<P> = (1..n).map(|k| {
         let t = a0 + sweep * k as f64 / n as f64;
-        [c[0] + r * t.cos(), c[1] + r * t.sin()]
+        [c[0] + rm * t.cos(), c[1] + rm * t.sin()]
     }).collect();
     v.push(b);
     v
 }
 
 /// One part subprogram: closed cut contours, open cut paths, marking paths.
+#[cfg(test)]
 pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
+    let (loops, open, marks, ..) = read_sub(text);
+    (loops, open, marks)
+}
+
+/// What a part subprogram makes, in the order it makes it (CO30): its n-th
+/// closed contour, open path or marking line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    Loop(usize),
+    Open(usize),
+    Mark(usize),
+}
+
+/// The part name a subprogram gives in the comment after `INITPART(1)`
+/// (`;600101`), if it gives one.
+fn sub_title(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).skip_while(|l| !l.starts_with("INITPART"));
+    lines.next()?;
+    lines.next().and_then(|l| l.strip_prefix(';')).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// `parse_sub`, with the lead-in each closed contour was cut with (AL18),
+/// where the program shows it plainly: a straight from the pierce, maybe
+/// with an arc into the contour, or none; and where its moves end (BL83); and what it made, in order;
+/// and the move ends it marked `CORNER` (BL28); and where the contours start
+/// that it gave the automatic end micro-joint (BL90). A cut that ran on past
+/// its start closes there, its lead-in keeping that overlap and the one move
+/// it left on after (AL19).
+#[allow(clippy::type_complexity)]
+fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dxf::ProgramLead>, Vec<P>, Vec<Piece>, Vec<P>, Vec<P>, Vec<P>, Vec<P>) {
     let (mut loops, mut open, mut marks) = (vec![], vec![], vec![]);
+    // Where marking strokes ended on a plain move, no LASTLINE (BL95).
+    let mut plain: Vec<P> = vec![];
+    let mut end_joints = vec![];
+    // Where marking strokes switched compensation off inside a straight (BL78).
+    let mut splits: Vec<P> = vec![];
+    let mut leads = vec![];
+    let mut seq = vec![];
+    let mut ends = vec![];
+    let mut corners = vec![];
+    // The first move after PROFILE, when it is an arc (start, centre, end,
+    // anticlockwise): the original's laser lead ends on one there (AL18).
+    let mut first_arc: Option<Option<(P, P, P, bool)>> = None;
     let mut cur: P = [0.0, 0.0];
     let mut path: Vec<P> = vec![];
     let mut profile = false;
@@ -136,25 +200,78 @@ pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
     // Where the head pierced (NEXT_L): a contour without a lead-in starts
     // there, its first piece (carrying G41/G42) before PROFILE (BL24).
     let mut pierce: P = [0.0, 0.0];
-    let finish = |path: &mut Vec<P>, mark: bool, pierce: P, loops: &mut Vec<Vec<P>>, open: &mut Vec<Vec<P>>, marks: &mut Vec<Vec<P>>| {
+    // Where a marking stroke's PROFILE split its first straight (BL78).
+    let mut split: Option<usize> = None;
+    // Whether the last move was an arc.
+    let mut last_arc = false;
+    // Right after a marking stroke's LASTLINE, and then whether a move with
+    // no G40 came first (BL89).
+    let mut back = false;
+    let mut returned = false;
+    // A cut contour's moves after PROFILE as written (from, to, its arc's
+    // centre and turn, where `from` is in `path`), to find an overlap (AL19).
+    let mut cut_moves: Vec<Cut1> = vec![];
+    // Right after a cut contour's LASTLINE: its lead-in, which a LASTLINE
+    // next takes as its lead-out (AL19).
+    let mut after: Option<usize> = None;
+    let finish = |path: &mut Vec<P>, split: &mut Option<usize>, mark: bool, pierce: P, first_arc: Option<(P, P, P, bool)>, loops: &mut Vec<Vec<P>>, open: &mut Vec<Vec<P>>, marks: &mut Vec<Vec<P>>, leads: &mut Vec<crate::dxf::ProgramLead>, seq: &mut Vec<Piece>, splits: &mut Vec<P>| {
         if path.len() >= 2 {
             let l = *path.last().unwrap();
             let near = |q: &P| ((q[0] - l[0]).powi(2) + (q[1] - l[1]).powi(2)).sqrt() < CLOSE_TOL;
             // The contour closes where the path comes back to: its start, or
             // — after Lantek's lead-in arc (a move right after PROFILE) — the
             // end of that arc, or — without a lead-in — the pierce point.
-            let mut start = (0..path.len().saturating_sub(3)).find(|&i| near(&path[i]));
-            if start.is_none() && !mark && path.len() >= 3 && near(&pierce) {
+            // A path no longer than a few times its gap is a sliver cut open
+            // (a 1° arc, say), not a contour that comes back on itself.
+            let long: f64 = path.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).sum();
+            let gap = |q: &P| ((q[0] - l[0]).powi(2) + (q[1] - l[1]).powi(2)).sqrt();
+            let closes = |q: &P| near(q) && long > 10.0 * gap(q);
+            // The point it comes back to most nearly: on a small hole a
+            // lead-in arc's last pieces can be within the closing distance
+            // too, a step short of where the contour starts (BL88).
+            let mut start = (0..path.len().saturating_sub(3)).filter(|&i| closes(&path[i])).min_by(|&a, &b| gap(&path[a]).total_cmp(&gap(&path[b])));
+            let mut bare = false;
+            if start.is_none() && !mark && path.len() >= 3 && closes(&pierce) {
                 path.insert(0, pierce);
                 start = Some(0);
+                bare = true;
             }
             let mut p = std::mem::take(path);
             if mark {
+                // BL78's split point sits on the stroke's first straight:
+                // drop it so the line reads back as drawn.
+                if let Some(k) = split.take().filter(|&k| k > 0 && k + 1 < p.len()) {
+                    let (a, q, b) = (p[k - 1], p[k], p[k + 1]);
+                    let (ab, aq) = ([b[0] - a[0], b[1] - a[1]], [q[0] - a[0], q[1] - a[1]]);
+                    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+                    let t = (aq[0] * ab[0] + aq[1] * ab[1]) / len2.max(1e-12);
+                    // Off the line by no more than the program's rounding
+                    // of the three points to 0.005 mm can move it (a
+                    // 0.05 mm straight split halfway, BL78).
+                    let off = (ab[0] * aq[1] - ab[1] * aq[0]).abs() / len2.sqrt().max(1e-12);
+                    if off <= 0.0075 && t > 0.0 && t < 1.0 {
+                        splits.push(p.remove(k));
+                    }
+                }
+                seq.push(Piece::Mark(marks.len()));
                 marks.push(p);
             } else if let Some(i) = start {
                 p.pop();
-                loops.push(p.split_off(i));
+                let lp = p.split_off(i);
+                // AL18: its lead-in, when plain to see: a straight from the
+                // pierce to where the contour starts, or to an arc (the first
+                // move after PROFILE) that ends there, or no lead at all.
+                let lead = match (bare, i, first_arc) {
+                    (true, _, _) => Some(crate::dxf::ProgramLead { at: lp[0], pierce: lp[0], ..Default::default() }),
+                    (false, 0, _) => Some(crate::dxf::ProgramLead { at: lp[0], pierce, ..Default::default() }),
+                    (false, _, Some((from, c, end, ccw))) if lp[0] == end => Some(crate::dxf::ProgramLead { at: lp[0], pierce, arc: Some((from, c, ccw)), ..Default::default() }),
+                    _ => None,
+                };
+                leads.extend(lead);
+                seq.push(Piece::Loop(loops.len()));
+                loops.push(lp);
             } else {
+                seq.push(Piece::Open(open.len()));
                 open.push(p);
             }
         }
@@ -162,8 +279,20 @@ pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
     };
     for raw in text.lines() {
         let l = raw.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let lead_out_of = after.take();
+        if mark && path.len() >= 2 && (l.starts_with("NEXT_L(") || l == "ENDGEO") {
+            plain.extend(path.last().copied());
+        }
         if let Some(a) = inside(l, "NEXT_L(") {
-            finish(&mut path, mark, pierce, &mut loops, &mut open, &mut marks);
+            finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
+            cut_moves.clear();
+            first_arc = None;
+            last_arc = false;
+            back = false;
+            returned = false;
             let v = nums(&a);
             cur = [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
             pierce = cur;
@@ -176,32 +305,79 @@ pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
             if v.len() >= 10 {
                 path.push([v[8], v[9]]);
             }
+        } else if l == "CORNER" {
+            // The join where the head is now is a sharp corner (BL28).
+            if started {
+                corners.push(cur);
+            }
         } else if l == "PROFILE" {
             profile = true;
-            path.push(cur);
+            returned = false;
+            if path.last() != Some(&cur) {
+                path.push(cur);
+            }
+            // Only inside a straight: the move into it a straight too.
+            split = (mark && path.len() >= 2 && !last_arc).then(|| path.len() - 1);
         } else if l.starts_with("G01") || l.starts_with("G02") || l.starts_with("G03") || l.starts_with("G1 ") || l.starts_with("G2 ") || l.starts_with("G3 ") {
             if !started {
                 continue;
             }
             let (x, y, i, j) = words(l);
             let to = [x.unwrap_or(cur[0]), y.unwrap_or(cur[1])];
-            if !profile {
+            if !profile && !mark {
                 cur = to; // lead-in: the contour starts where it ends
                 continue;
             }
+            // BL89: a move with no G40 straight after a marking stroke's
+            // LASTLINE. Followed by PROFILE it is the next stroke's first
+            // piece, as with G40 (BL79); with no PROFILE before the stroke's
+            // LASTLINE it took the head back to where the stroke before
+            // started, and the stroke starts there, without it.
+            if std::mem::take(&mut back) {
+                returned = path.is_empty() && !l.contains("G40");
+            }
+            // A marking stroke has no lead-in: its moves before PROFILE (the
+            // G40 switch, BL78) are part of it, from where it starts.
+            if path.is_empty() {
+                path.push(cur);
+            }
             let g = l.split_whitespace().next().unwrap_or("");
-            if g == "G02" || g == "G2" || g == "G03" || g == "G3" {
+            let arc = g == "G02" || g == "G2" || g == "G03" || g == "G3";
+            if profile {
+                first_arc.get_or_insert(arc.then(|| (cur, [cur[0] + i, cur[1] + j], to, g.ends_with('3'))));
+            }
+            // ... and the move out of it.
+            if arc && split == Some(path.len() - 1) {
+                split = None;
+            }
+            last_arc = arc;
+            if profile && !mark {
+                cut_moves.push((cur, to, arc.then(|| ([cur[0] + i, cur[1] + j], g.ends_with('3'))), path.len() - 1));
+            }
+            if arc {
                 path.extend(arc_points(cur, to, [cur[0] + i, cur[1] + j], g.ends_with('3')));
             } else {
                 path.push(to);
             }
+            ends.push(to);
             cur = to;
         } else if let Some(a) = inside(l, "LASTLINE(") {
             let v = nums(&a);
+            let arc_of = |v: &[f64]| matches!(v.get(3), Some(&t) if (t == 2.0 || t == 3.0) && v.len() >= 10).then(|| ([v[4] + v[8], v[5] + v[9]], v[3] == 3.0));
+            // AL19: a LASTLINE straight after a cut contour's is the one move
+            // it left the contour on: its lead-out.
+            if let Some(k) = lead_out_of.filter(|_| path.is_empty() && v.len() >= 8) {
+                leads[k].out = Some(crate::dxf::ProgramLeadOut { from: [v[4], v[5]], to: [v[6], v[7]], arc: arc_of(&v) });
+                cur = [v[6], v[7]];
+                continue;
+            }
             if v.len() >= 8 {
                 let (from, to) = ([v[4], v[5]], [v[6], v[7]]);
                 if path.is_empty() {
                     path.push(from);
+                }
+                if profile && !mark {
+                    cut_moves.push((from, to, arc_of(&v), path.len() - 1));
                 }
                 // The 4th value is the move: 2 / 3 an arc (as G02 / G03) with
                 // the centre at from + (9th, 10th) — the original's posts end
@@ -210,17 +386,132 @@ pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
                     Some(&t) if (t == 2.0 || t == 3.0) && v.len() >= 10 => path.extend(arc_points(from, to, [from[0] + v[8], from[1] + v[9]], t == 3.0)),
                     _ => path.push(to),
                 }
+                ends.extend([from, to]);
                 cur = to;
             }
-            finish(&mut path, mark, pierce, &mut loops, &mut open, &mut marks);
+            if std::mem::take(&mut returned) && path.len() > 2 {
+                path.remove(0);
+            }
+            // AL19: a cut that ran on past where it started closes there; the
+            // rest was its overlap.
+            let over = if mark { None } else { ran_past(&cut_moves) };
+            if let Some((s, m, _)) = over {
+                let (a, _, arc, at) = cut_moves[m];
+                path.truncate(at + 1);
+                match arc {
+                    Some((c, ccw)) => path.extend(arc_points(a, s, c, ccw)),
+                    None => path.push(s),
+                }
+            }
+            let (n, nl) = (loops.len(), leads.len());
+            finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
+            cut_moves.clear();
+            // BL90: LASTLINE's first value 1, the automatic end micro-joint.
+            if v.first() == Some(&1.0) && loops.len() > n {
+                end_joints.push(loops[n][0]);
+            }
+            if !mark && leads.len() > nl {
+                if let Some(o) = over.filter(|o| leads[nl].at == o.0) {
+                    leads[nl].overlap = o.2;
+                }
+                after = Some(nl);
+            }
+            first_arc = None;
             profile = false;
+            back = mark;
         } else if l == "ENDGEO" {
-            finish(&mut path, mark, pierce, &mut loops, &mut open, &mut marks);
+            finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
+            cut_moves.clear();
+            first_arc = None;
             profile = false;
+            back = false;
+            returned = false;
         }
     }
-    finish(&mut path, mark, pierce, &mut loops, &mut open, &mut marks);
-    (loops, open, marks)
+    if mark && path.len() >= 2 {
+        plain.extend(path.last().copied());
+    }
+    finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
+    (loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain)
+}
+
+/// One move of a cut as written: from, to, its arc's centre and turn, and
+/// where `from` sits in the contour's points.
+type Cut1 = (P, P, Option<(P, bool)>, usize);
+
+/// How near a move must pass a contour's start to run on through it (the
+/// program rounds each point to 0.005 mm on its own).
+const PASS_TOL: f64 = 0.004;
+
+/// AL19: where a cut contour's moves pass the point it started at again with
+/// more still to cut (an overlap): that point, the move it lies on, and how
+/// far the moves run on past it. It started where its moves after PROFILE
+/// start, or where the first of them ends when that is an arc (the lead-in's).
+fn ran_past(moves: &[Cut1]) -> Option<(P, usize, f64)> {
+    let len = |m: &Cut1| match m.2 {
+        Some((c, ccw)) => sweep(m.0, m.1, c, ccw) * (m.0[0] - c[0]).hypot(m.0[1] - c[1]),
+        None => (m.1[0] - m.0[0]).hypot(m.1[1] - m.0[1]),
+    };
+    let total: f64 = moves.iter().map(len).sum();
+    let first = moves.first()?;
+    let starts = [Some((first.0, 0)), first.2.map(|_| (first.1, 1))];
+    for (s, skip) in starts.into_iter().flatten() {
+        for (m, mv) in moves.iter().enumerate().skip(skip) {
+            let (a, b) = (mv.0, mv.1);
+            // How far along this move it passes the start, 0..1.
+            let t = match mv.2 {
+                None => {
+                    let d = [b[0] - a[0], b[1] - a[1]];
+                    let l2 = d[0] * d[0] + d[1] * d[1];
+                    if l2 < 1e-12 {
+                        continue;
+                    }
+                    let q = [s[0] - a[0], s[1] - a[1]];
+                    let t = (q[0] * d[0] + q[1] * d[1]) / l2;
+                    if (q[0] * d[1] - q[1] * d[0]).abs() / l2.sqrt() > PASS_TOL || t <= 1e-9 || t > 1.0 + 1e-9 {
+                        continue;
+                    }
+                    t
+                }
+                Some((c, ccw)) => {
+                    let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                    if ((s[0] - c[0]).hypot(s[1] - c[1]) - r).abs() > PASS_TOL {
+                        continue;
+                    }
+                    let (whole, part) = (sweep(a, b, c, ccw), sweep(a, s, c, ccw));
+                    if part * r <= PASS_TOL || part > whole + 1e-9 {
+                        continue;
+                    }
+                    part / whole
+                }
+            };
+            let rest = (1.0 - t) * len(mv) + moves[m + 1..].iter().map(len).sum::<f64>();
+            // Back at the start with nothing more to cut: it closed there.
+            if rest <= 0.01 || rest >= total / 2.0 {
+                break;
+            }
+            return Some((s, m, rest));
+        }
+    }
+    None
+}
+
+/// The angle an arc from `a` to `b` round `c` turns through, 0 to a full turn
+/// (a whole one when they meet).
+fn sweep(a: P, b: P, c: P, ccw: bool) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let (a0, a1) = ((a[1] - c[1]).atan2(a[0] - c[0]), (b[1] - c[1]).atan2(b[0] - c[0]));
+    let s = if ccw { (a1 - a0).rem_euclid(tau) } else { (a0 - a1).rem_euclid(tau) };
+    if s < 1e-9 {
+        tau
+    } else {
+        s
+    }
+}
+
+/// Is `q` within the program's rounding of a straight of `path`?
+fn near_path(q: P, path: &[P]) -> bool {
+    path.windows(2).any(|w| crate::nest::seg_dist(q, w[0], w[1]) <= 0.0075)
 }
 
 fn signed_area(p: &[P]) -> f64 {
@@ -233,9 +524,77 @@ fn rotate(p: P, deg: f64) -> P {
     [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
 }
 
-/// A part from its contours; returns the geometry and the shift that moves
-/// it to start at (0, 0).
-fn part_geo(loops: &[Vec<P>], marks: &[Vec<P>]) -> Option<(CustomGeo, P)> {
+/// A part from its contours, open lines cut through it and marking lines,
+/// in the order `seq` the program made them; returns the geometry and the
+/// shift that moves it to start at (0, 0).
+/// A subprogram's contours split into the parts they make (BL92): every
+/// closed contour that lies inside no bigger one is a part's outline, and
+/// takes the contours, open lines and marks inside it (a mark outside every
+/// outline goes with the nearest). With one such outline, the whole
+/// subprogram is one part, as before. Each part's closed contours, open
+/// lines, marks and their order, in the order the program cut the parts.
+#[allow(clippy::type_complexity)]
+fn split_parts(loops: &[Vec<P>], open: &[Vec<P>], marks: &[Vec<P>], seq: &[Piece]) -> Vec<(Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<Piece>)> {
+    let area: Vec<f64> = loops.iter().map(|l| signed_area(l).abs()).collect();
+    let inside = |q: P, k: usize| crate::nest::point_in_poly(&loops[k], q);
+    let top: Vec<usize> = (0..loops.len()).filter(|&i| !loops[i].is_empty() && !(0..loops.len()).any(|j| j != i && area[j] > area[i] && inside(loops[i][0], j))).collect();
+    if top.len() < 2 {
+        return vec![(loops.to_vec(), open.to_vec(), marks.to_vec(), seq.to_vec())];
+    }
+    let boxes: Vec<[f64; 4]> = top.iter().map(|&t| crate::nest::bbox_of(&loops[t])).collect();
+    let gap = |q: P, b: &[f64; 4]| (b[0] - q[0]).max(q[0] - b[2]).max(0.0).hypot((b[1] - q[1]).max(q[1] - b[3]).max(0.0));
+    let owner = |q: P| top.iter().position(|&t| inside(q, t)).unwrap_or_else(|| (0..top.len()).min_by(|&a, &b| gap(q, &boxes[a]).total_cmp(&gap(q, &boxes[b]))).unwrap_or(0));
+    let of_loop: Vec<usize> = (0..loops.len()).map(|i| top.iter().position(|&t| t == i).unwrap_or_else(|| loops[i].first().map_or(0, |&q| owner(q)))).collect();
+    let of_open: Vec<usize> = open.iter().map(|p| p.first().map_or(0, |&q| owner(q))).collect();
+    let of_mark: Vec<usize> = marks.iter().map(|p| p.first().map_or(0, |&q| owner(q))).collect();
+    let mut out: Vec<(Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<Piece>)> = vec![Default::default(); top.len()];
+    let (mut at_loop, mut at_open, mut at_mark) = (vec![0; loops.len()], vec![0; open.len()], vec![0; marks.len()]);
+    for (i, l) in loops.iter().enumerate() {
+        at_loop[i] = out[of_loop[i]].0.len();
+        out[of_loop[i]].0.push(l.clone());
+    }
+    for (i, p) in open.iter().enumerate() {
+        at_open[i] = out[of_open[i]].1.len();
+        out[of_open[i]].1.push(p.clone());
+    }
+    for (i, p) in marks.iter().enumerate() {
+        at_mark[i] = out[of_mark[i]].2.len();
+        out[of_mark[i]].2.push(p.clone());
+    }
+    // Each part's order, and the parts in the order the program began them.
+    let mut first = vec![usize::MAX; top.len()];
+    for (n, p) in seq.iter().enumerate() {
+        let (g, piece) = match *p {
+            Piece::Loop(i) => (of_loop[i], Piece::Loop(at_loop[i])),
+            Piece::Open(i) => (of_open[i], Piece::Open(at_open[i])),
+            Piece::Mark(i) => (of_mark[i], Piece::Mark(at_mark[i])),
+        };
+        first[g] = first[g].min(n);
+        out[g].3.push(piece);
+    }
+    let mut order: Vec<usize> = (0..top.len()).collect();
+    order.sort_by_key(|&g| first[g]);
+    order.into_iter().map(|g| std::mem::take(&mut out[g])).collect()
+}
+
+/// Whether two parts read from one subprogram are the same part, copies in
+/// a block, alike to the thousandth once each sits at its own corner (BL92).
+fn same_part(a: &CustomGeo, b: &CustomGeo) -> bool {
+    fn round(v: serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Number(n) => n.as_f64().map_or(serde_json::Value::Number(n), |f| serde_json::json!((f * 1e3).round() / 1e3)),
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(round).collect()),
+            serde_json::Value::Object(o) => serde_json::Value::Object(o.into_iter().map(|(k, v)| (k, round(v))).collect()),
+            v => v,
+        }
+    }
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(x), Ok(y)) => round(x) == round(y),
+        _ => false,
+    }
+}
+
+fn part_geo(loops: &[Vec<P>], open: &[Vec<P>], marks: &[Vec<P>], seq: &[Piece]) -> Option<(CustomGeo, P)> {
     let oi = (0..loops.len()).max_by(|&a, &b| signed_area(&loops[a]).abs().total_cmp(&signed_area(&loops[b]).abs()))?;
     let o = &loops[oi];
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
@@ -249,7 +608,35 @@ fn part_geo(loops: &[Vec<P>], marks: &[Vec<P>]) -> Option<(CustomGeo, P)> {
     let fills = crate::dxf::triangulate(&outline);
     let hole_fills = holes.iter().flat_map(|h| crate::dxf::triangulate(h)).collect();
     let marks = marks.iter().map(sh).collect();
-    Some((CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: hi[0] - lo[0], h: hi[1] - lo[1], contours: vec![], hand_order: vec![] }, lo))
+    let mut g = CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: hi[0] - lo[0], h: hi[1] - lo[1], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+    // Contour numbers as the part lists them: holes first, then marks and the
+    // outline (CS1); open lines cut through after all of those.
+    let mark_no = g.mark_numbers();
+    let base = g.contour_list().len();
+    let hole_no = |i: usize| (i != oi).then(|| if i < oi { i } else { i - 1 });
+    if !open.is_empty() {
+        // CS9: an open line the program cut through the part (a slit)
+        // stays a line the part cuts.
+        let mut list = g.contour_list();
+        list.extend(open.iter().map(|p| Contour::new(sh(p), false, ContourState::Cut)));
+        g.contours = list;
+        g.apply_states();
+    }
+    // CO30: the part keeps the order the program cut it in, as its order set
+    // by hand: its marks, open lines and holes as the program has them (the
+    // outline is always last), so every copy cuts it the same way.
+    let order: Vec<usize> = seq
+        .iter()
+        .filter_map(|p| match *p {
+            Piece::Loop(i) => hole_no(i),
+            Piece::Open(i) => Some(base + i),
+            Piece::Mark(i) => mark_no.get(i).copied(),
+        })
+        .collect();
+    if order.len() > 1 {
+        g.hand_order = vec![order];
+    }
+    Some((g, lo))
 }
 
 /// Part names from the job sheet: CNCSub → PartRef.
@@ -311,8 +698,9 @@ pub fn parse_set(files: &[(String, String)], xml: Option<&str>) -> Result<Import
         }
     }
     let find = |sub: &str| files.iter().find(|f| f.0.to_uppercase().trim_end_matches(".SPF") == sub);
-    // (subprogram, angle) → part index, and the part's shift.
-    let mut known: Vec<(String, i64, usize, P)> = vec![];
+    // Subprogram → the parts it makes (part index, and the part's shift). A
+    // subprogram called turned is the same parts, placed turned (BL81).
+    let mut known: Vec<(String, Vec<(usize, P)>)> = vec![];
     let mut orig: (P, f64) = ([0.0, 0.0], 0.0);
     for l in main.1.lines() {
         let l = l.trim();
@@ -336,33 +724,103 @@ pub fn parse_set(files: &[(String, String)], xml: Option<&str>) -> Result<Import
                 im.notes.push(format!("{sub}: subprogram not in the files"));
                 continue;
             };
-            let akey = (orig.1 * 1000.0).round() as i64;
-            let (loops, open, marks) = parse_sub(&f.1);
+            let (loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain) = read_sub(&f.1);
             if loops.is_empty() {
-                // A cut-off / free cut: an open path on the sheet.
-                for p in open {
-                    im.cuts.push(p.iter().map(|q| { let r = rotate(*q, orig.1); [r[0] + orig.0[0], r[1] + orig.0[1]] }).collect());
+                // A cut-off / free cut: an open path on the sheet; marks in
+                // it are the sheet's own (BL87).
+                let on_sheet = |p: &Vec<P>| -> Vec<P> { p.iter().map(|q| { let r = rotate(*q, orig.1); [r[0] + orig.0[0], r[1] + orig.0[1]] }).collect() };
+                im.cuts.extend(open.iter().map(on_sheet));
+                im.marks.extend(marks.iter().map(on_sheet));
+                // BL91: and which part it was called after.
+                if im.cut_after.is_none() {
+                    im.cut_after = im.placed.len().checked_sub(1);
                 }
                 continue;
             }
-            let (pi, shift) = match known.iter().find(|k| k.0 == sub && k.1 == akey) {
-                Some(k) => (k.2, k.3),
+            let made = match known.iter().find(|k| k.0 == sub) {
+                Some(k) => k.1.clone(),
                 None => {
-                    let rl: Vec<Vec<P>> = loops.iter().map(|l| l.iter().map(|q| rotate(*q, orig.1)).collect()).collect();
-                    let rm: Vec<Vec<P>> = marks.iter().map(|l| l.iter().map(|q| rotate(*q, orig.1)).collect()).collect();
-                    let Some((g, sh)) = part_geo(&rl, &rm) else { continue };
-                    let base = names.iter().find(|n| n.0 == sub).map(|n| n.1.clone()).unwrap_or_else(|| sub.clone());
-                    let name = if akey != 0 { format!("{base} ({}°)", orig.1) } else { base };
-                    im.parts.push((name, sub.clone(), g));
-                    known.push((sub.clone(), akey, im.parts.len() - 1, sh));
-                    (im.parts.len() - 1, sh)
+                    // The XML's name for it; else the name the
+                    // subprogram itself gives on its first line after
+                    // INITPART (an XML can miss it: one for a nesting
+                    // whose name has a dot calls every subprogram "1").
+                    let name = names.iter().find(|n| n.0 == sub).map(|n| n.1.clone()).or_else(|| sub_title(&f.1)).unwrap_or_else(|| sub.clone());
+                    // BL92: a subprogram can make several parts (a block of
+                    // copies written as one): each is its own part, or the
+                    // same part again where it is a copy.
+                    let groups = split_parts(&loops, &open, &marks, &seq);
+                    let one = groups.len() == 1;
+                    let mut made: Vec<(usize, P)> = vec![];
+                    for (gl, go, gm, gs) in &groups {
+                        let Some((mut g, sh)) = part_geo(gl, go, gm, gs) else { continue };
+                        // What the program said about this part's own moves.
+                        let key = |q: &P| ((q[0] * 1e4).round() as i64, (q[1] * 1e4).round() as i64);
+                        let on: std::collections::HashSet<(i64, i64)> = gl.iter().chain(go).chain(gm).flatten().map(key).collect();
+                        let mine = |q: &P| one || on.contains(&key(q));
+                        // AL18: each cut keeps the lead-in the program gave it.
+                        let mv = |q: P| [q[0] - sh[0], q[1] - sh[1]];
+                        g.program_leads = leads
+                            .iter()
+                            .filter(|l| mine(&l.at))
+                            .map(|l| crate::dxf::ProgramLead { at: mv(l.at), pierce: mv(l.pierce), arc: l.arc.map(|(a, c, ccw)| (mv(a), mv(c), ccw)), overlap: l.overlap, out: l.out.map(|o| crate::dxf::ProgramLeadOut { from: mv(o.from), to: mv(o.to), arc: o.arc.map(|(c, ccw)| (mv(c), ccw)) }) })
+                            .collect();
+                        // BL83: and where its moves end, so its arcs come back as it had them.
+                        g.program_ends = ends.iter().filter(|q| mine(q)).map(|&q| mv(q)).collect();
+                        g.program_ends.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+                        g.program_ends.dedup();
+                        // BL28: and which of those ends it marked as sharp corners.
+                        g.program_corners = corners.iter().filter(|q| mine(q)).map(|&q| mv(q)).collect();
+                        g.program_corners.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+                        g.program_corners.dedup();
+                        // BL78: and where it switched compensation off inside its
+                        // marking strokes, as written.
+                        g.program_splits = splits.iter().filter(|q| one || gm.iter().any(|m| near_path(**q, m))).map(|&q| mv(q)).collect();
+                        g.program_plain_ends = plain.iter().filter(|q| one || gm.iter().any(|m| m.last() == Some(*q))).map(|&q| mv(q)).collect();
+                        // BL90: and which contours it gave the end micro-joint.
+                        g.program_end_joints = end_joints.iter().filter(|q| mine(q)).map(|&q| mv(q)).collect();
+                        // BL93: and where its subprogram's zero is, and where what
+                        // it cut starts, when it makes only this part.
+                        g.program_origin = one.then(|| {
+                            let low = crate::blm::program_low_left(&f.1).unwrap_or([0.0, 0.0]);
+                            [[-sh[0], -sh[1]], [low[0] - sh[0], low[1] - sh[1]]]
+                        });
+                        match made.iter().find(|m| same_part(&im.parts[m.0].2, &g)) {
+                            Some(&(pi, _)) => made.push((pi, sh)),
+                            None => {
+                                im.parts.push((name.clone(), sub.clone(), g));
+                                made.push((im.parts.len() - 1, sh));
+                            }
+                        }
+                    }
+                    if made.is_empty() {
+                        continue;
+                    }
+                    known.push((sub.clone(), made.clone()));
+                    made
                 }
             };
-            im.placed.push((pi, orig.0[0] + shift[0], orig.0[1] + shift[1]));
+            if made.len() > 1 {
+                let low = rotate(crate::blm::program_low_left(&f.1).unwrap_or([0.0, 0.0]), orig.1);
+                im.blocks.push((orig.0, [orig.0[0] + low[0], orig.0[1] + low[1]], (im.placed.len()..im.placed.len() + made.len()).collect()));
+            }
+            for (pi, shift) in made {
+                let at = rotate(shift, orig.1);
+                im.placed.push((pi, orig.0[0] + at[0], orig.0[1] + at[1], orig.1));
+            }
         }
     }
     if im.placed.is_empty() {
+        // The subprograms the sheet program calls, when none of them came
+        // with it (a set copied without them).
+        let missing: Vec<&str> = im.notes.iter().filter_map(|n| n.strip_suffix(": subprogram not in the files")).collect();
+        if !missing.is_empty() {
+            return Err(format!("none of the subprograms the sheet program calls are with it ({}): copy the whole set, every .SPF file, and open it again", missing.join(", ")));
+        }
         return Err("no parts found in the sheet program".into());
+    }
+    // Called after the last part: last, as every sheet's cut-offs (BL86).
+    if im.cut_after == Some(im.placed.len() - 1) {
+        im.cut_after = None;
     }
     Ok(im)
 }
@@ -511,7 +969,7 @@ mod progimport_tests {
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 10.0, material: 1, thickness: 6.35, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let plan = crate::cnc::plan(&parts, &sheet, &spec);
         let cut = crate::cutoff::CutLine { pts: vec![[200.0, 0.0], [200.0, 500.0]], kind: crate::cutoff::CutKind::Remnant };
-        let set = crate::blm::sheet_set(1, &parts, &sheet, &spec, &plan, &[cut], &crate::blm::BlmSettings::for_spec(&spec, "LC5", "J-1"), 1);
+        let set = crate::blm::sheet_set(1, &parts, &sheet, &spec, &plan, &[cut], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec, "LC5", "J-1"), 1);
         // Through the zip, like the real files.
         let files: Vec<(String, String)> = read_zip(&crate::blm::zip(&set.spf)).unwrap().into_iter().map(|(n, d)| (n, String::from_utf8(d).unwrap())).collect();
         let im = parse_set(&files, Some(&set.xml)).unwrap();
@@ -534,10 +992,10 @@ mod progimport_tests {
         let main = ";ADILAS\n;STEEL,1000,500,3\nINITNEST\nTRANS X20 Y30\nAROT Z90\nCALL\"/_n_wks_dir/_n_sheet_wpd/_n_A701_spf\"\nENDNEST\n";
         let sub = "INITPART(1)\nNEXT_L(0,0,0,0,3)\nPROFILE\nG01 X10. Y0.\nG01 X10. Y5.\nG01 X0. Y5.\nLASTLINE(0,0,0,1,0.,5.,0.,0.,0,0)\nENDGEO\n";
         let im = parse_set(&[("A.SPF".into(), main.into()), ("A701.SPF".into(), sub.into())], None).unwrap();
-        // A 10 x 5 part turned 90°: 5 x 10, placed from TRANS.
+        // A 10 x 5 part as written, called turned 90° from TRANS (BL81).
         let g = &im.parts[0].2;
-        assert!((g.w - 5.0).abs() < 1e-6 && (g.h - 10.0).abs() < 1e-6, "{} x {}", g.w, g.h);
-        assert!((im.placed[0].1 - 15.0).abs() < 1e-6 && (im.placed[0].2 - 30.0).abs() < 1e-6, "{:?}", im.placed[0]);
+        assert!((g.w - 10.0).abs() < 1e-6 && (g.h - 5.0).abs() < 1e-6, "{} x {}", g.w, g.h);
+        assert_eq!(im.placed[0], (0, 20.0, 30.0, 90.0));
     }
 
     #[test]
@@ -565,6 +1023,27 @@ mod progimport_tests {
     }
 
     #[test]
+    fn a_short_arc_read_from_a_program_is_written_back_as_an_arc() {
+        // 9° of a 3 mm radius (0.46 long) between two straights.
+        let t = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X45.725 Y0.\r\nG03 X46.185 Y0.02 I0.12 J3.\r\nG01 X46.185 Y20.\r\nLASTLINE(0,0,0,1,46.185,20.,0.,0.,0,0)\r\nENDGEO\r\n";
+        let (loops, _, _) = parse_sub(t);
+        let mut pts = loops[0].clone();
+        pts.push(pts[0]);
+        let moves = crate::blm::fit_moves(&pts);
+        let near_centre = |c: P| (c[0] - 45.845).abs() < 0.05 && (c[1] - 3.0).abs() < 0.05;
+        assert!(moves.iter().any(|m| matches!(*m, crate::blm::Move::Arc { center, .. } if near_centre(center))), "{moves:?}");
+    }
+
+    #[test]
+    fn a_sliver_cut_near_its_pierce_stays_open() {
+        // A 1° arc 0.03 long ends 0.03 from where it pierced: a cut left open,
+        // not a contour, so no hole for the part's checks to trip on.
+        let t = "INITPART(1)\r\nNEXT_L(181.565,122.745,1,2,3)\r\nPROFILE\r\nLASTLINE(0,0,0,3,181.565,122.745,181.535,122.755,-0.65,-1.675)\r\nENDGEO\r\n";
+        let (loops, open, _) = parse_sub(t);
+        assert_eq!((loops.len(), open.len()), (0, 1));
+    }
+
+    #[test]
     fn a_contour_ending_on_an_arc_or_without_a_lead_in_comes_back_whole() {
         // A slot whose round end is the LASTLINE (type 2, centre from + (0,-50)).
         let slot = "NEXT_L(100,0,0,2,3)\nPROFILE\nG01 X0 Y0\nG01 X0 Y100\nG01 X100 Y100\nLASTLINE(0,0,0,2,100,100,100,0,0,-50)\nENDGEO\n";
@@ -576,8 +1055,51 @@ mod progimport_tests {
         let bare = "NEXT_L(0,0,0,2,3)\nG01 G41 X4 Y0\nPROFILE\nG01 X100 Y0\nG01 X100 Y50\nG01 X0 Y50\nLASTLINE(0,0,0,1,0,50,0,0,0,0)\nNEXT_L(40,20,1,2,3)\nG01 G42 X44 Y20\nPROFILE\nG01 X50 Y20\nG01 X50 Y30\nG01 X40 Y30\nLASTLINE(0,0,0,1,40,30,40,20,0,0)\nENDGEO\n";
         let (loops, open, _) = parse_sub(bare);
         assert!(open.is_empty() && loops.len() == 2, "{loops:?} {open:?}");
-        let (g, _) = part_geo(&loops, &[]).unwrap();
+        let (g, _) = part_geo(&loops, &[], &[], &[]).unwrap();
         assert_eq!((g.w.round(), g.h.round(), g.holes.len()), (100.0, 50.0, 1));
+    }
+
+    #[test]
+    fn a_slit_cut_through_a_part_stays_a_line_it_cuts_in_the_programs_order() {
+        // CS9, CO30: the program cuts a slit (pierced at its start, one
+        // move, BL85), then a hole, then the outline. The part keeps the slit
+        // as an open line it cuts, and that order as its own.
+        let sub = ("A701.SPF".to_string(), "INITPART(1)\nNEXT_L(20,10,0,1,3)\nPROFILE\nLASTLINE(0,0,0,1,20,10,60,10,0,0)\nNEXT_L(70,25,1,2,3)\nG01 G41 X72 Y25\nPROFILE\nG01 X80 Y25\nG01 X80 Y35\nG01 X72 Y35\nLASTLINE(0,0,0,1,72,35,72,25,0,0)\nNEXT_L(0,0,1,2,3)\nG01 G41 X4 Y0\nPROFILE\nG01 X100 Y0\nG01 X100 Y50\nG01 X0 Y50\nLASTLINE(0,0,0,1,0,50,0,0,0,0)\nENDGEO\n".to_string());
+        let set = vec![("A.SPF".to_string(), ";ADILAS\r\n;STEEL,1000,500,3\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_A701_spf\"\r\nENDNEST\r\n".to_string()), sub];
+        let im = parse_set(&set, None).unwrap();
+        let g = &im.parts[0].2;
+        let list = g.contour_list();
+        let open = crate::dxf::open_cuts(&list);
+        assert_eq!(open.len(), 1, "{list:?}");
+        assert_eq!(list[open[0]].pts, vec![[20.0, 10.0], [60.0, 10.0]]);
+        assert_eq!(g.holes.len(), 1);
+        assert_eq!(g.hand_order, vec![vec![open[0], 0]]);
+        assert!(im.cuts.is_empty(), "the slit is the part's, not a free cut on the sheet");
+    }
+
+    #[test]
+    fn a_marking_stroke_keeps_its_moves_before_profile() {
+        // BL78: a mark switches compensation off on its first 4 mm, before
+        // PROFILE; that piece is part of the line, not a lead-in. A second
+        // stroke may run on from where the first ended, with no NEXT_L.
+        let sub = "NEXT_L(0,0,0,0,9)\nG01 G40 X4. Y0.\nPROFILE\nG01 X10. Y0.\nLASTLINE(0,0,0,1,10.,0.,10.,5.,0,0)\nG01 G40 X10. Y7.5\nPROFILE\nLASTLINE(0,0,0,1,10.,7.5,10.,10.,0,0)\nENDGEO\n";
+        let (_, _, marks) = parse_sub(sub);
+        assert_eq!(marks, vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]], vec![[10.0, 5.0], [10.0, 10.0]]]);
+    }
+
+    #[test]
+    fn a_stroke_run_on_from_where_the_last_started_starts_there() {
+        // BL89: a G01 with no G40 straight after a marking stroke's LASTLINE
+        // goes back to where that stroke started; the next stroke (no G40,
+        // no PROFILE) starts there and doesn't take that move in.
+        let sub = "NEXT_L(0,5,0,0,9)\nG01 G40 X0.5 Y5.5\nPROFILE\nG01 X1. Y6.\nG01 X4. Y6.\nLASTLINE(0,0,0,1,4.,6.,5.,5.,0,0)\nG01 X0. Y5.\nCORNER\nG01 X0. Y1.\nG01 X4. Y0.\nLASTLINE(0,0,0,1,4.,0.,5.,1.,0,0)\nENDGEO\n";
+        let (_, _, marks) = parse_sub(sub);
+        assert_eq!(marks, vec![vec![[0.0, 5.0], [1.0, 6.0], [4.0, 6.0], [5.0, 5.0]], vec![[0.0, 5.0], [0.0, 1.0], [4.0, 0.0], [5.0, 1.0]]]);
+        // After a closed stroke the head is already there: the move with no
+        // G40 is the next stroke's own first piece, split by PROFILE.
+        let sub = "NEXT_L(0,0,0,0,9)\nG01 G40 X2. Y0.\nPROFILE\nG01 X4. Y0.\nG01 X4. Y4.\nLASTLINE(0,0,0,1,4.,4.,0.,0.,0,0)\nG01 X0. Y-2.\nPROFILE\nG01 X0. Y-4.\nLASTLINE(0,0,0,1,0.,-4.,3.,-4.,0,0)\nENDGEO\n";
+        let (_, _, marks) = parse_sub(sub);
+        assert_eq!(marks, vec![vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 0.0]], vec![[0.0, 0.0], [0.0, -4.0], [3.0, -4.0]]]);
     }
 
     #[test]
@@ -594,6 +1116,30 @@ mod progimport_tests {
         assert_eq!((im.gas, im.xml_gas), (pair("", ""), None));
         let im = parse_set(&set(""), Some("<General></General>")).unwrap();
         assert_eq!((im.gas, im.xml_gas), (None, None));
+    }
+
+    #[test]
+    fn a_subprogram_of_several_parts_opens_as_those_parts() {
+        // BL92: one subprogram cutting two copies of a 50 x 50 square with a
+        // 10 x 10 hole and a mark, then a 20 x 20 square: the copies are one
+        // part placed twice, each where the program cut it, and the other
+        // square its own part; each copy keeps its own hole and mark.
+        let copy = |x: f64| format!(
+            "NEXT_L({a},30,1,0,9)\nPROFILE\nLASTLINE(0,0,0,1,{a},30,{b},30,0,0)\nNEXT_L({c},20,1,2,3)\nPROFILE\nG01 X{d} Y20\nG01 X{d} Y30\nG01 X{c} Y30\nLASTLINE(0,0,0,1,{c},30,{c},20,0,0)\nNEXT_L({x},0,1,2,3)\nPROFILE\nG01 X{e} Y0\nG01 X{e} Y50\nG01 X{x} Y50\nLASTLINE(0,0,0,1,{x},50,{x},0,0,0)\n",
+            a = x + 5.0, b = x + 15.0, c = x + 20.0, d = x + 30.0, e = x + 50.0
+        );
+        let sub = format!("INITPART(1)\n{}{}NEXT_L(200,0,1,2,3)\nPROFILE\nG01 X220 Y0\nG01 X220 Y20\nG01 X200 Y20\nLASTLINE(0,0,0,1,200,20,200,0,0,0)\nENDGEO\n", copy(0.0), copy(80.0));
+        let set = vec![("A.SPF".to_string(), ";ADILAS\r\n;STEEL,1000,500,3\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_A701_spf\"\r\nENDNEST\r\n".to_string()), ("A701.SPF".to_string(), sub)];
+        let im = parse_set(&set, None).unwrap();
+        assert_eq!(im.parts.len(), 2);
+        assert_eq!(im.placed.iter().map(|p| (p.0, p.1, p.2)).collect::<Vec<_>>(), vec![(0, 10.0, 10.0), (0, 90.0, 10.0), (1, 210.0, 10.0)]);
+        let g = &im.parts[0].2;
+        assert_eq!((g.w, g.h, g.holes.len(), g.marks.len()), (50.0, 50.0, 1, 1));
+        assert_eq!(im.parts[1].2.holes.len(), 0);
+        // A set copied without its subprograms says so.
+        let lone = vec![set[0].clone()];
+        let e = parse_set(&lone, None).unwrap_err();
+        assert!(e.contains("none of the subprograms") && e.contains("A701"), "{e}");
     }
 
     #[test]

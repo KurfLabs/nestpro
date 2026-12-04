@@ -211,6 +211,9 @@ pub(crate) fn drawn(p: &Part) -> CustomGeo {
         h,
         contours: vec![],
         hand_order: vec![],
+        program_leads: vec![],
+        program_ends: vec![],
+        program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![],
     }
 }
 

@@ -194,11 +194,16 @@ pub fn program_cut(c: &[P], w: f64, h: f64) -> Option<CutLine> {
     }
     let out = |p: P| p[0] <= 0.0 || p[1] <= 0.0 || p[0] >= w || p[1] >= h;
     // Points of one straight run with the end's piece (the way in, the cut's
-    // start 10 mm in, the run-on) collapse onto it.
+    // start 10 mm in, its stop before the edge, the run-on) collapse onto it;
+    // a run's points further in stay as the program had them (BL86).
     let straight = |a: P, b: P, c: P| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() < 1e-3 * (1.0 + (c[0] - a[0]).hypot(c[1] - a[1]));
+    let p = crate::blm::adi();
+    let reach = 2.0 * p.trim_pos.max(p.trim_neg) + crate::blm::TRIM_STOP_BEFORE_END + 0.1;
+    let (first, last) = (pts[0], pts[pts.len() - 1]);
+    let by_end = |q: P| (q[0] - first[0]).hypot(q[1] - first[1]) <= reach || (q[0] - last[0]).hypot(q[1] - last[1]) <= reach;
     let mut v: Vec<P> = vec![pts[0]];
     for i in 1..pts.len() {
-        if v.len() >= 2 && straight(v[v.len() - 2], v[v.len() - 1], pts[i]) {
+        if v.len() >= 2 && straight(v[v.len() - 2], v[v.len() - 1], pts[i]) && by_end(v[v.len() - 1]) {
             v.pop();
         }
         v.push(pts[i]);
@@ -220,9 +225,9 @@ pub fn program_cut(c: &[P], w: f64, h: f64) -> Option<CutLine> {
 }
 
 /// A cut-off that stops a hair off the one it meets (the original's programs
-/// round the two to a few hundredths apart) is ended on it, so the two are
-/// read as meeting.
-fn meet_up(cuts: &mut [CutLine], w: f64, h: f64) {
+/// round the two to a few hundredths apart, and run it 0.02 mm past, BL84)
+/// is ended on it, so the two are read as meeting.
+pub(crate) fn meet_up(cuts: &mut [CutLine], w: f64, h: f64) {
     let inside = |p: P| p[0] > 0.0 && p[1] > 0.0 && p[0] < w && p[1] < h;
     for i in 0..cuts.len() {
         if cuts[i].kind != CutKind::Remnant {
@@ -260,6 +265,13 @@ pub struct ProgramJob {
     pub parts: Vec<Part>,
     pub sheet: Vec<Placed>,
     pub cuts: Vec<CutLine>,
+    /// Marks on the sheet that belong to no part (BL87).
+    pub marks: Vec<Vec<P>>,
+    /// Where the part sits that the program called its cut-off subprogram
+    /// right after, when not last (BL91).
+    pub cut_off_after: Option<P>,
+    /// The parts one subprogram call made (BL92).
+    pub blocks: Vec<nest::ProgramBlock>,
     pub notes: Vec<String>,
 }
 
@@ -319,6 +331,9 @@ pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usi
         spec.thickness = im.thickness;
     }
     spec.material = program_material(&im.material);
+    // AL15: each contour starts where the program cut it, where the leads
+    // were put when its technology was applied; every copy keeps them.
+    let kept = nest::PartTech { corner_start: false, ..crate::cnc::auto_tech() };
     let parts: Vec<Part> = im
         .parts
         .iter()
@@ -331,7 +346,7 @@ pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usi
             qty: im.placed.iter().filter(|p| p.0 == k).count() as u32,
             rotate: true,
             color: color0 + k,
-            tech: None,
+            tech: Some(kept),
             texts: vec![],
             group: String::new(),
             erp: vec![],
@@ -339,21 +354,37 @@ pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usi
             rots: Default::default(),
         })
         .collect();
-    let sheet: Vec<Placed> = im.placed.iter().map(|&(k, x, y)| Placed { part: k, x, y, w: parts[k].w, h: parts[k].h, turns: 0, mirror: false, spin: Default::default() }).collect();
+    // Each call at its turn, the part's own origin where the call puts it.
+    let sheet: Vec<Placed> = im
+        .placed
+        .iter()
+        .map(|&(k, x, y, turn)| {
+            let mut pl = crate::nest::oriented(&parts[k], k, turn, false);
+            let at = pl.map([0.0, 0.0]);
+            pl.x += x - at[0];
+            pl.y += y - at[1];
+            pl
+        })
+        .collect();
     let mut cuts: Vec<CutLine> = im.cuts.iter().filter_map(|c| program_cut(c, spec.w, spec.h)).collect();
     meet_up(&mut cuts, spec.w, spec.h);
     let mut notes = im.notes;
     notes.extend(gas_notes);
-    Ok(ProgramJob { name: im.name, spec, parts, sheet, cuts, notes })
+    let cut_off_after = im.cut_after.and_then(|k| sheet.get(k)).map(|p| [p.x, p.y]);
+    // BL92: the parts one call made, where they sit.
+    let blocks = im.blocks.iter().map(|(o, low, ks)| nest::ProgramBlock { orig: *o, low: *low, parts: ks.iter().filter_map(|&k| sheet.get(k)).map(|p| [p.x, p.y]).collect() }).collect();
+    Ok(ProgramJob { name: im.name, spec, parts, sheet, cuts, marks: im.marks, cut_off_after, blocks, notes })
 }
 
 impl ProgramJob {
     /// As a job file (one sheet, the cut-offs on it).
     pub fn into_jobfile(self) -> JobFile {
+        let rect = nest::SheetFormat::rect(self.spec.w, self.spec.h);
         let mut j = JobFile::new_job(&self.name, self.spec);
         j.week = "Opened programs".into();
         j.parts = self.parts;
         j.sheets = vec![self.sheet];
+        j.formats = vec![nest::SheetFormat { marks: self.marks, cut_off_after: self.cut_off_after, blocks: self.blocks, ..rect }];
         j.cut_lines = vec![self.cuts];
         j.method = "opened from machine program".into();
         j
