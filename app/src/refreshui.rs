@@ -221,6 +221,7 @@ impl App {
         if self.libui.loaded {
             self.libui.entries.clear();
             self.libui.products.clear();
+            self.libui.products_dir = None;
             self.libui.status = e.clone();
             self.libui.error = Some(e.clone());
         }
@@ -288,6 +289,7 @@ impl App {
         *self.libui.view(Kind::Job).tree = tree;
         *self.libui.view(Kind::Product).tree = part_tree;
         self.libui.products = products;
+        self.libui.products_dir = Some(lib.dir.clone());
         if self.libui.error.take().is_some() {
             self.libui.status.clear();
         }
@@ -1122,9 +1124,9 @@ mod refreshui_tests {
         later(&clock, QUICK_S);
         pc2.refresh_tick(false);
         assert_eq!((pc2.parts[0].qty, pc2.cur_sheet), (61, 1), "{}", pc2.status);
-        let shown = pc2.program.clone();
+        let shown = pc2.program_text().to_string();
         pc2.refresh();
-        assert_eq!(pc2.program, shown, "the program shown is the second sheet's");
+        assert_eq!(pc2.program_text(), shown, "the program shown is the second sheet's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

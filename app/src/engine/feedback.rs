@@ -306,9 +306,31 @@ pub fn caught<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
 }
 
 /// FB8: whether a panic here closes the window: on the window's own thread,
-/// outside `caught`.
+/// outside `caught`, or on a helper thread doing a share of such work.
 pub fn closes_window() -> bool {
-    std::thread::current().name() == Some("main") && CAUGHT.with(Cell::get) == 0
+    (std::thread::current().name() == Some("main") || FOR_WINDOW.with(Cell::get)) && CAUGHT.with(Cell::get) == 0
+}
+
+thread_local! {
+    /// This helper thread does work for a thread where a panic closes the
+    /// window (`for_window`).
+    static FOR_WINDOW: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` on a helper thread as a share of the work of a thread where
+/// `closes_window()` was `window`: a panic in it counts as a crash exactly
+/// when it would have on that thread (FB7, FB8). The helper hands its panic
+/// back to that thread, which carries on unwinding without counting it again.
+pub fn for_window<R>(window: bool, f: impl FnOnce() -> R) -> R {
+    /// Puts the flag back however `f` ends.
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FOR_WINDOW.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(FOR_WINDOW.with(|c| c.replace(window)));
+    f()
 }
 
 /// The error's own words from a panic.
@@ -322,6 +344,9 @@ pub fn panic_message(info: &std::panic::PanicHookInfo) -> (String, String) {
 /// FB7: remember a crash in this PC's settings folder `pc_dir` (the last
 /// one only).
 pub fn record_crash(pc_dir: &Path, crash: &Crash) {
+    // Helper threads that fail together write one after the other.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::create_dir_all(pc_dir);
     if let Ok(t) = serde_json::to_string_pretty(crash) {
         let _ = std::fs::write(pc_dir.join(CRASH_FILE), t);
@@ -429,6 +454,17 @@ mod unit {
             .join()
             .unwrap();
         assert!(std::thread::spawn(closes_window).join().map(|b| !b).unwrap(), "a background thread's panic doesn't close the window");
+    }
+
+    #[test]
+    fn sheets_planned_on_helper_threads_count_as_the_callers_work() {
+        let sheets: Vec<usize> = (0..8).collect();
+        let on_helpers = |window: bool| for_window(window, || crate::engine::per_sheet(&sheets, |_| closes_window()));
+        assert!(on_helpers(true).into_iter().all(|b| b), "a panic in any sheet's plan would be recorded");
+        assert!(on_helpers(false).into_iter().all(|b| !b), "but not for a background thread's work");
+        // The mark is taken off again however the work ends.
+        assert!(std::panic::catch_unwind(|| for_window(true, || panic!("made-up failure"))).is_err());
+        assert!(!FOR_WINDOW.with(Cell::get));
     }
 
     #[test]

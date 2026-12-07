@@ -278,6 +278,12 @@ pub fn set_thread_active(t: Option<MachineTech>) {
     LOCAL.with(|l| *l.borrow_mut() = t);
 }
 
+/// Tests: the machine the calling thread uses of its own (`set_thread_active`).
+#[cfg(test)]
+pub fn thread_active() -> Option<MachineTech> {
+    LOCAL.with(|l| l.borrow().clone())
+}
+
 /// Another machine's technology in use for one agent call (AG4); the
 /// machine before comes back when this is dropped. Tests: on the calling
 /// thread only, as `set_thread_active`.

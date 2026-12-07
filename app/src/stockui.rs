@@ -82,10 +82,48 @@ impl App {
 
     /// The automatic marks on sheet `i`'s remnants (RF9–RF10).
     pub fn remnant_marks(&self, i: usize) -> Vec<Vec<nest::P>> {
-        if !self.cfg.stock.mark.on {
+        if !self.marks_wanted(i) {
             return vec![];
         }
         stockflow::remnant_marks(&Stock::load_cached(&self.library_dir()), &self.job_sheets(), &self.result.formats, i, &self.cfg.stock)
+    }
+
+    /// Can sheet `i` have remnant marks: marking on, not a punch, and a
+    /// remnant line on the sheet (as `stockflow::remnant_marks` asks first).
+    /// Without them the stock isn't read.
+    fn marks_wanted(&self, i: usize) -> bool {
+        self.cfg.stock.mark.on && self.spec.machine != crate::machine::MachineKind::Punch && self.cut_lines.get(i).is_some_and(|v| v.iter().any(|l| l.kind == crate::cutoff::CutKind::Remnant))
+    }
+
+    /// `remnant_marks` for drawing the sheet, every frame: the stock is
+    /// looked at again (the Library folder and the stock file) at most once
+    /// a second (a frame is asked for then, so the window never keeps an
+    /// old mark longer), and at once when the folder or the job's booked
+    /// sheets change. Programs take `remnant_marks`, which always looks.
+    pub fn remnant_marks_shown(&self, ctx: &egui::Context, i: usize) -> Vec<Vec<nest::P>> {
+        if !self.marks_wanted(i) {
+            return vec![];
+        }
+        type Key = (std::path::PathBuf, BTreeMap<String, i32>);
+        #[derive(Clone)]
+        struct Memo(Key, f64, std::sync::Arc<Stock>);
+        let key: Key = (self.library_dir(), self.held.clone());
+        let now = ctx.input(|i| i.time);
+        let id = egui::Id::unique("remnant_marks_stock");
+        let stock = match ctx.data(|d| d.get_temp::<Memo>(id)).filter(|m| m.0 == key && now - m.1 < 1.0) {
+            Some(m) => {
+                // A frame when it's due to be looked at again, so a change
+                // made meanwhile is drawn within the second, mouse moved or not.
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((1.0 - (now - m.1)).max(0.0)));
+                m.2
+            }
+            None => {
+                let s = std::sync::Arc::new(Stock::load_cached(&key.0));
+                ctx.data_mut(|d| d.insert_temp(id, Memo(key, now, s.clone())));
+                s
+            }
+        };
+        stockflow::remnant_marks(&stock, &self.job_sheets(), &self.result.formats, i, &self.cfg.stock)
     }
 
     fn job_sheets(&self) -> stockflow::JobSheets<'_> {
@@ -1784,6 +1822,88 @@ mod tests {
         a.cfg.stock.remnants_on_save = true;
         a.stock_on_save();
         assert_eq!(a.result.formats[0].made, vec!["R10-1".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The marks the window gives (`remnant_marks`, and `remnant_marks_shown`
+    /// for drawing) are the engine's for every sheet, with and without a
+    /// remnant line, marking on and off, and on a punch.
+    #[test]
+    fn remnant_marks_shown_and_given_are_the_engines() {
+        let (mut a, dir) = app_with_stock("marks_same");
+        a.cfg.stock.use_stock = false;
+        a.cfg.stock.auto_remnant_ref = true;
+        a.cfg.stock.remnant_ref_format = "R[THK]-[AUT]".into();
+        a.parts[0].qty = 9;
+        a.run_nesting();
+        let n = a.result.sheets.len();
+        assert!(n >= 1);
+        let ctx = egui::Context::default();
+        let mut found = 0;
+        for on in [true, false] {
+            a.cfg.stock.mark = crate::remmark::MarkSettings { on, text: "#300".into(), ..Default::default() };
+            for lines in 0..3 {
+                a.cut_lines = (0..n)
+                    .map(|k| match (lines + k) % 3 {
+                        0 => vec![],
+                        1 => vec![crate::cutoff::CutLine { pts: vec![[1500.0, 0.0], [1500.0, 1500.0]], kind: crate::cutoff::CutKind::Remnant }],
+                        _ => vec![crate::cutoff::CutLine { pts: vec![[1500.0, 0.0], [1500.0, 1500.0]], kind: crate::cutoff::CutKind::Free }],
+                    })
+                    .collect();
+                for machine in [crate::machine::MachineKind::default(), crate::machine::MachineKind::Punch] {
+                    a.spec.machine = machine;
+                    for i in 0..n + 1 {
+                        let want = stockflow::remnant_marks(&Stock::load_cached(&a.library_dir()), &a.job_sheets(), &a.result.formats, i, &a.cfg.stock);
+                        found += want.len();
+                        assert_eq!(a.remnant_marks(i), want);
+                        assert_eq!(a.remnant_marks_shown(&ctx, i), want);
+                    }
+                }
+            }
+        }
+        assert!(found > 0, "some sheet has marks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stock change the job's booked sheets don't show (the Sheet stock
+    /// window, another PC) is drawn within a second: the window asks for a
+    /// frame then itself, with no mouse or key moving.
+    #[test]
+    fn remnant_marks_shown_follow_a_stock_change_within_a_second() {
+        let (mut a, dir) = app_with_stock("marks_follow");
+        a.cfg.stock.use_stock = false;
+        a.cfg.stock.auto_remnant_ref = true;
+        a.cfg.stock.remnant_ref_format = "R[THK]-[AUT]".into();
+        a.cfg.stock.mark = crate::remmark::MarkSettings { on: true, text: "#300".into(), ..Default::default() };
+        a.parts[0].qty = 9;
+        a.run_nesting();
+        a.cut_lines = vec![vec![crate::cutoff::CutLine { pts: vec![[1500.0, 0.0], [1500.0, 1500.0]], kind: crate::cutoff::CutKind::Remnant }]];
+        let ctx = egui::Context::default();
+        let mut shown = vec![];
+        // One frame at `t` seconds; returns how soon the window asks for the next.
+        let frame = |a: &App, t: f64, shown: &mut Vec<Vec<nest::P>>| {
+            let mut out = ctx.run_pass(egui::RawInput { time: Some(t), ..Default::default() }, |c| *shown = a.remnant_marks_shown(c, 0));
+            out.textures_delta.clear();
+            out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap()
+        };
+        frame(&a, 10.0, &mut shown);
+        let before = shown.clone();
+        assert!(!before.is_empty());
+        assert_eq!(before, a.remnant_marks(0));
+        frame(&a, 10.2, &mut shown);
+        Stock::update(&a.library_at(), |s| {
+            s.sheet_counter += 40;
+            s.remnant_counter += 40;
+            Ok(())
+        })
+        .unwrap();
+        let now = a.remnant_marks(0);
+        assert_ne!(now, before, "the change moves the mark");
+        let wait = frame(&a, 10.4, &mut shown);
+        assert!(wait <= std::time::Duration::from_secs_f64(0.85), "a frame is asked for within the second: {wait:?}");
+        // The frame it asked for draws the stock as it is now.
+        frame(&a, 10.4 + wait.as_secs_f64() + 0.001, &mut shown);
+        assert_eq!(shown, now);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,12 +4,13 @@
 //! (JX18–JX20). Both have the original's folder menu (JX1): New ▸ Folder,
 //! Cut, Paste, Delete, Change name, Refresh.
 
-use crate::folders::{self, Refused, Tree, TOP};
+use crate::folders::{self, Folder, Refused, Tree, TOP};
 use crate::library::{auto_ref, Entry, Kind, Library};
 use crate::libui::LibItem;
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
+use std::collections::HashMap;
 
 /// What a tree's menus asked for, done after drawing.
 #[derive(Clone)]
@@ -44,11 +45,11 @@ pub(crate) struct TreeLook {
     pub salt: &'static str,
 }
 
-/// A tree as it is drawn: a copy of the view, the folders to open out this
-/// time, and every folder opened out (screenshots).
-struct Shown {
+/// A tree as it is drawn: the view, the folders to open out this time, and
+/// every folder opened out (screenshots).
+struct Shown<'a> {
     kind: Kind,
-    tree: Tree,
+    tree: &'a Tree,
     cut: Option<LibItem>,
     edit: Option<(u64, String)>,
     reveal: Vec<u64>,
@@ -57,8 +58,80 @@ struct Shown {
 
 /// What drawing one folder needs from the tree around it.
 struct FolderCtx<'a> {
-    shown: &'a Shown,
+    shown: &'a Shown<'a>,
+    index: &'a TreeIndex<'a>,
     act: Option<TreeAct>,
+}
+
+/// A tree's folders and records looked up once for one drawing, so each
+/// folder row doesn't go through every record: the same answers as the
+/// tree's own `folder_of`, `children`, `records_in`, `records_within` and
+/// `path`.
+struct TreeIndex<'a> {
+    tree: &'a Tree,
+    /// Each folder by its number (the first, as `Tree::get` finds it).
+    by_id: HashMap<u64, &'a Folder>,
+    /// The records directly in each folder, in the list's order.
+    direct: HashMap<u64, Vec<&'a Entry>>,
+    /// How many records are in each folder or a folder inside it.
+    within: HashMap<u64, usize>,
+    /// The folders in each folder, by name ignoring case, then number.
+    children: HashMap<u64, Vec<&'a Folder>>,
+}
+
+impl<'a> TreeIndex<'a> {
+    fn new(tree: &'a Tree, records: &[&'a Entry]) -> TreeIndex<'a> {
+        let mut by_id: HashMap<u64, &Folder> = HashMap::new();
+        let mut children: HashMap<u64, Vec<&Folder>> = HashMap::new();
+        for f in &tree.folders {
+            by_id.entry(f.id).or_insert(f);
+            children.entry(f.parent).or_default().push(f);
+        }
+        for c in children.values_mut() {
+            c.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        }
+        let mut ix = TreeIndex { tree, by_id, direct: HashMap::new(), within: HashMap::new(), children };
+        let mut seen: Vec<u64> = vec![];
+        for &e in records {
+            let at = ix.folder_of(e.id);
+            ix.direct.entry(at).or_default().push(e);
+            // Up through its folders, as `Tree::is_within` walks: at most
+            // one step per folder, so a damaged tree counts the same.
+            seen.clear();
+            let mut at = at;
+            for _ in 0..=tree.folders.len() {
+                if !seen.contains(&at) {
+                    seen.push(at);
+                    *ix.within.entry(at).or_default() += 1;
+                }
+                match ix.by_id.get(&at) {
+                    Some(f) => at = f.parent,
+                    None => break,
+                }
+            }
+        }
+        ix
+    }
+
+    /// `Tree::folder_of`.
+    fn folder_of(&self, record: u64) -> u64 {
+        self.tree.placed.get(&record).copied().filter(|f| self.by_id.contains_key(f)).unwrap_or(TOP)
+    }
+
+    /// `Tree::children`.
+    fn children(&self, parent: u64) -> &[&'a Folder] {
+        self.children.get(&parent).map_or(&[], |c| c.as_slice())
+    }
+
+    /// `Tree::records_in`.
+    fn records_in(&self, folder: u64) -> &[&'a Entry] {
+        self.direct.get(&folder).map_or(&[], |r| r.as_slice())
+    }
+
+    /// `Tree::records_within`.
+    fn records_within(&self, folder: u64) -> usize {
+        self.within.get(&folder).copied().unwrap_or(0)
+    }
 }
 
 impl App {
@@ -197,13 +270,18 @@ impl App {
     /// Draw the `kind` tree with `rows` as its records, then do what its
     /// folder menus asked for. Returns what a record's row asked for (Open,
     /// Remove), for the caller to do.
-    pub(crate) fn lib_tree(&mut self, ui: &mut egui::Ui, kind: Kind, records: &[Entry], needle: &str, look: &TreeLook, row: &Row) -> Option<TreeAct> {
-        let shown = {
-            let reveal_all = self.libui.reveal_all;
+    pub(crate) fn lib_tree(&mut self, ui: &mut egui::Ui, kind: Kind, needle: &str, look: &TreeLook, row: &Row) -> Option<TreeAct> {
+        let reveal_all = self.libui.reveal_all;
+        let (cut, edit, reveal) = {
             let v = self.libui.view(kind);
-            Shown { kind, tree: v.tree.clone(), cut: *v.cut, edit: v.edit.clone(), reveal: std::mem::take(v.reveal), reveal_all }
+            (*v.cut, v.edit.clone(), std::mem::take(v.reveal))
         };
-        let act = draw_tree(ui, &shown, records, needle, look, row);
+        let act = {
+            let shown = Shown { kind, tree: self.libui.tree_of(kind), cut, edit, reveal, reveal_all };
+            // The Library's records of this kind, in the list's order.
+            let records: Vec<&Entry> = self.libui.entries.iter().filter(|e| e.kind == kind).collect();
+            draw_tree(ui, &shown, &records, needle, look, row)
+        };
         self.lib_tree_act(kind, act)
     }
 
@@ -253,10 +331,11 @@ impl App {
     /// original's folder menu (JX1: New ▸ Folder, Cut, Paste, Delete, Change
     /// name, Refresh), each folder's sub-folders first, then its jobs. With a
     /// search, the matching jobs with their folders. Returns a job to open.
-    pub(crate) fn library_folder_tree(&mut self, ui: &mut egui::Ui, jobs: &[Entry], needle: &str) -> Option<u64> {
+    pub(crate) fn library_folder_tree(&mut self, ui: &mut egui::Ui, needle: &str) -> Option<u64> {
         let lib_tip = format!("Saved jobs: kept in the Library ({}), the same on every PC that shares it. Click one to open it (it joins Open jobs).", self.library_dir().display());
+        let jobs = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).count();
         let look = TreeLook {
-            title: format!("Saved jobs ({})", jobs.len()),
+            title: format!("Saved jobs ({jobs})"),
             tip: format!("{lib_tip}\nRight-click: New ▸ Folder, Paste, Refresh"),
             empty: "Saved jobs — none yet".into(),
             empty_tip: format!("Jobs saved in {}.\nRight-click an open job → Save to library (or Jobs → Save to library) to keep it here; right-click here for New ▸ Folder.", self.library_dir().display()),
@@ -302,7 +381,7 @@ impl App {
                 }
             });
         };
-        match self.lib_tree(ui, Kind::Job, jobs, needle, &look, &job_row) {
+        match self.lib_tree(ui, Kind::Job, needle, &look, &job_row) {
             Some(TreeAct::Open(id)) => Some(id),
             _ => None,
         }
@@ -324,8 +403,8 @@ impl App {
 /// Draw a tree: its root (right-click: New ▸ Folder, Paste, Refresh), in
 /// each folder its folders by name, then its records; with a search, the
 /// matching records with their folders. Returns what was asked for.
-fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[Entry], needle: &str, look: &TreeLook, row: &Row) -> Option<TreeAct> {
-    let (tree, cut, kind) = (&shown.tree, shown.cut, shown.kind);
+fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str, look: &TreeLook, row: &Row) -> Option<TreeAct> {
+    let (tree, cut, kind) = (shown.tree, shown.cut, shown.kind);
     let mut act: Option<TreeAct> = None;
     // A folder's menu, and the tree's own (`id` TOP): JX1.
     let menu = |ui: &mut egui::Ui, id: u64, act: &mut Option<TreeAct>| {
@@ -367,20 +446,40 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[Entry], needle: &str, 
     }
     let root = egui::CollapsingHeader::new(egui::RichText::new(&look.title).strong()).id_salt(look.salt).default_open(true).show(ui, |ui| {
         if !needle.is_empty() {
-            // Searching: the matching records, each with its folder.
-            let found: Vec<&Entry> = records.iter().filter(|e| e.name.to_lowercase().contains(needle) || tree.path(tree.folder_of(e.id)).to_lowercase().contains(needle)).collect();
+            // Searching: the matching records, each with its folder. Each
+            // folder's path is spelt out once.
+            let ids: std::collections::HashSet<u64> = tree.folders.iter().map(|f| f.id).collect();
+            let mut paths: HashMap<u64, (String, String)> = HashMap::new();
+            let mut path_of = |e: &Entry| {
+                let at = tree.placed.get(&e.id).copied().filter(|f| ids.contains(f)).unwrap_or(TOP);
+                paths
+                    .entry(at)
+                    .or_insert_with(|| {
+                        let p = tree.path(at);
+                        let low = p.to_lowercase();
+                        (p, low)
+                    })
+                    .clone()
+            };
+            let found: Vec<(&Entry, String)> = records
+                .iter()
+                .filter_map(|&e| {
+                    let (p, low) = path_of(e);
+                    (e.name.to_lowercase().contains(needle) || low.contains(needle)).then_some((e, p))
+                })
+                .collect();
             if found.is_empty() {
                 let what = if kind == Kind::Job { "No saved job matches." } else { "No library part matches." };
                 ui.label(egui::RichText::new(what).size(11.0).color(th().text_dim));
             }
-            for e in found {
-                row(ui, e, Some(&tree.path(tree.folder_of(e.id))), &mut act);
+            for (e, p) in found {
+                row(ui, e, Some(&p), &mut act);
             }
             return;
         }
-        fn folder(ui: &mut egui::Ui, id: u64, records: &[Entry], ctx: &mut FolderCtx, row: &Row, menu: &dyn Fn(&mut egui::Ui, u64, &mut Option<TreeAct>), salt: &str) {
-            let t = &ctx.shown.tree;
-            for f in t.children(id) {
+        fn folder(ui: &mut egui::Ui, id: u64, ctx: &mut FolderCtx, row: &Row, menu: &dyn Fn(&mut egui::Ui, u64, &mut Option<TreeAct>), salt: &str) {
+            let ix = ctx.index;
+            for &f in ix.children(id) {
                 // Its name being typed (New folder / Change name).
                 if let Some((eid, text)) = ctx.shown.edit.as_ref().filter(|(e, _)| *e == f.id) {
                     let mut txt = text.clone();
@@ -396,7 +495,7 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[Entry], needle: &str, 
                     }
                     continue;
                 }
-                let inside = t.records_within(f.id, records);
+                let inside = ix.records_within(f.id);
                 let mut title = egui::RichText::new(format!("📁 {}  ({inside})", f.name));
                 if ctx.shown.cut == Some(LibItem::Folder(f.id)) {
                     title = egui::RichText::new(format!("✂ 📁 {}  ({inside})", f.name)).color(th().text_dim);
@@ -407,8 +506,8 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[Entry], needle: &str, 
                 }
                 let mut a = None;
                 let resp = h.show(ui, |ui| {
-                    folder(ui, f.id, records, ctx, row, menu, salt);
-                    for e in t.records_in(f.id, records) {
+                    folder(ui, f.id, ctx, row, menu, salt);
+                    for &e in ix.records_in(f.id) {
                         row(ui, e, None, &mut a);
                     }
                 });
@@ -417,15 +516,16 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[Entry], needle: &str, 
                 }
                 let mut a = None;
                 let held = folders::noun(ctx.shown.kind, inside);
-                resp.header_response.on_hover_text(format!("{held} in it and its folders; {} folder(s) in it — right-click for New folder, Cut, Paste, Delete, Change name, Refresh", t.children(f.id).len())).context_menu(|ui| menu(ui, f.id, &mut a));
+                resp.header_response.on_hover_text(format!("{held} in it and its folders; {} folder(s) in it — right-click for New folder, Cut, Paste, Delete, Change name, Refresh", ix.children(f.id).len())).context_menu(|ui| menu(ui, f.id, &mut a));
                 if a.is_some() {
                     ctx.act = a;
                 }
             }
         }
-        let mut ctx = FolderCtx { shown, act: None };
-        folder(ui, TOP, records, &mut ctx, row, &menu, look.salt);
-        for e in tree.records_in(TOP, records) {
+        let index = TreeIndex::new(tree, records);
+        let mut ctx = FolderCtx { shown, index: &index, act: None };
+        folder(ui, TOP, &mut ctx, row, &menu, look.salt);
+        for &e in index.records_in(TOP) {
             row(ui, e, None, &mut ctx.act);
         }
         if ctx.act.is_some() {
@@ -1180,5 +1280,64 @@ mod libtree_tests {
         assert_eq!(part_saved(&prog2, id), ("kim on PROG-2".to_string(), prog2.parts[mine].qty));
         assert!(record.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tree_index_tests {
+    use super::TreeIndex;
+    use crate::cnc::testrand::Rng;
+    use crate::folders::{Folder, Tree, TOP};
+    use crate::library::{Entry, Kind};
+
+    fn record(id: u64) -> Entry {
+        Entry { kind: Kind::Job, id, name: format!("DEMO-{id}"), folder: String::new(), material: 0, material_name: String::new(), thickness: 3.0, w: 0.0, h: 0.0, count_a: 0, count_b: 0, updated: 0, tech: false, saved_by: None, gas: None }
+    }
+
+    /// The tree's answers, looked up once per drawing, are the tree's own,
+    /// on many made-up trees: damaged ones too (a folder inside itself, a
+    /// parent that's gone, two folders of one number, records filed in a
+    /// folder that's gone or not filed at all), and names that differ only
+    /// in capitals.
+    #[test]
+    fn looked_up_once_the_tree_answers_as_it_does_itself() {
+        let mut r = Rng(0x7ee1_dead_beef_0042);
+        let names = ["Acme", "acme", "2026-11", "B", "b", "Zeta", "week 3", "Week 3"];
+        for _ in 0..400 {
+            let nf = r.below(14);
+            let mut t = Tree::default();
+            for k in 0..nf {
+                let id = if r.below(12) == 0 && k > 0 { t.folders[r.below(k)].id } else { k as u64 + 1 };
+                let parent = match r.below(6) {
+                    0 => TOP,
+                    1 => 40 + r.below(3) as u64,
+                    2 => id,
+                    _ => r.below(nf + 1) as u64,
+                };
+                t.folders.push(Folder { id, name: names[r.below(names.len())].into(), parent });
+            }
+            let nr = r.below(40);
+            let entries: Vec<Entry> = (0..nr).map(|k| record(100 + k as u64 + if r.below(10) == 0 { 0 } else { k as u64 })).collect();
+            for e in &entries {
+                if r.below(4) != 0 {
+                    let f = if r.below(8) == 0 { 50 + r.below(3) as u64 } else { r.below(nf + 1) as u64 };
+                    t.placed.insert(e.id, f);
+                }
+            }
+            let refs: Vec<&Entry> = entries.iter().collect();
+            let ix = TreeIndex::new(&t, &refs);
+            let mut asked: Vec<u64> = vec![TOP, 40, 41, 42, 50, 99];
+            asked.extend(t.folders.iter().map(|f| f.id));
+            for &f in &asked {
+                let ids = |v: Vec<&Folder>| v.iter().map(|f| (f.id, f.name.clone(), f.parent)).collect::<Vec<_>>();
+                assert_eq!(ids(ix.children(f).to_vec()), ids(t.children(f)), "children of {f}");
+                let recs = |v: Vec<&Entry>| v.iter().map(|e| e.id).collect::<Vec<_>>();
+                assert_eq!(recs(ix.records_in(f).to_vec()), recs(t.records_in(f, &entries)), "records in {f}");
+                assert_eq!(ix.records_within(f), t.records_within(f, &entries), "records within {f}");
+            }
+            for e in &entries {
+                assert_eq!(ix.folder_of(e.id), t.folder_of(e.id));
+            }
+        }
     }
 }

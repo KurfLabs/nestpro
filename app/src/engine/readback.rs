@@ -140,14 +140,33 @@ pub fn written_paths(text: &str) -> Result<Vec<Cut>, String> {
 struct Near<'a> {
     pts: &'a [P],
     cell: f64,
-    cells: HashMap<(i64, i64), Vec<u32>>,
+    cells: Cells,
+}
+
+/// Which segments pass near each cell of the plane.
+enum Cells {
+    /// One list per cell of a grid over the path's box: cell (x, y) holds
+    /// `items[start[c]..start[c + 1]]`, c = (x - x0) * ny + (y - y0).
+    Grid { x0: i64, y0: i64, nx: i64, ny: i64, start: Vec<u32>, items: Vec<u32> },
+    /// The same lists by cell, for a path too spread out for a grid.
+    Map(HashMap<(i64, i64), Vec<u32>>),
 }
 
 impl<'a> Near<'a> {
     fn new(pts: &'a [P], tol: f64) -> Near<'a> {
+        let cell = Self::cell_size(pts, tol);
+        let cells = Self::grid(pts, cell).unwrap_or_else(|| Cells::Map(Self::map(pts, cell)));
+        Near { pts, cell, cells }
+    }
+
+    fn cell_size(pts: &[P], tol: f64) -> f64 {
         let len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
-        let cell = (len / pts.len().max(1) as f64).clamp(1.0, 50.0).max(tol * 2.0);
-        let mut cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        (len / pts.len().max(1) as f64).clamp(1.0, 50.0).max(tol * 2.0)
+    }
+
+    /// Every (cell, segment) a segment is filed under: the cells round points
+    /// half a cell apart along it. Stops early when `file` says no.
+    fn file_all(pts: &[P], cell: f64, mut file: impl FnMut(i64, i64, u32) -> bool) -> bool {
         for (k, w) in pts.windows(2).enumerate() {
             let n = (dist(w[0], w[1]) / (cell / 2.0)).ceil() as usize;
             for s in 0..=n.max(1) {
@@ -155,15 +174,99 @@ impl<'a> Near<'a> {
                 let (cx, cy) = (((w[0][0] + (w[1][0] - w[0][0]) * t) / cell).floor() as i64, ((w[0][1] + (w[1][1] - w[0][1]) * t) / cell).floor() as i64);
                 for dx in -1..=1 {
                     for dy in -1..=1 {
-                        let v = cells.entry((cx + dx, cy + dy)).or_default();
-                        if v.last() != Some(&(k as u32)) {
-                            v.push(k as u32);
+                        if !file(cx + dx, cy + dy, k as u32) {
+                            return false;
                         }
                     }
                 }
             }
         }
-        Near { pts, cell, cells }
+        true
+    }
+
+    fn map(pts: &[P], cell: f64) -> HashMap<(i64, i64), Vec<u32>> {
+        let mut cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        Self::file_all(pts, cell, |x, y, k| {
+            let v = cells.entry((x, y)).or_default();
+            if v.last() != Some(&k) {
+                v.push(k);
+            }
+            true
+        });
+        cells
+    }
+
+    /// The lists as a grid over the cells the path's points are in, with two
+    /// cells of room all round (one for the neighbouring cells a segment is
+    /// filed under, one for the rounding of a point worked out along it).
+    /// `None` when the path is too spread out for that, or a segment would be
+    /// filed outside the grid: the map then holds the lists.
+    fn grid(pts: &[P], cell: f64) -> Option<Cells> {
+        if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for p in pts {
+            let (cx, cy) = ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+            (x0, y0, x1, y1) = (x0.min(cx), y0.min(cy), x1.max(cx), y1.max(cy));
+        }
+        let segs = pts.len().saturating_sub(1) as i64;
+        let nx = x1.checked_sub(x0)?.checked_add(5)?;
+        let ny = y1.checked_sub(y0)?.checked_add(5)?;
+        let (x0, y0) = (x0.checked_sub(2)?, y0.checked_sub(2)?);
+        let n_cells = nx.checked_mul(ny).filter(|&c| c <= 64 * segs.max(16) && c <= 1 << 24)? as usize;
+        let at = |x: i64, y: i64| {
+            let (gx, gy) = (x.checked_sub(x0)?, y.checked_sub(y0)?);
+            (gx >= 0 && gy >= 0 && gx < nx && gy < ny).then(|| (gx * ny + gy) as usize)
+        };
+        // Count each cell's segments, then fill the lists in the same order.
+        // A segment's cells come together, so "already filed" is "the cell's
+        // last segment".
+        let mut start = vec![0u32; n_cells + 1];
+        let mut last = vec![u32::MAX; n_cells];
+        let counted = Self::file_all(pts, cell, |x, y, k| {
+            let Some(c) = at(x, y) else { return false };
+            if last[c] != k {
+                last[c] = k;
+                start[c + 1] += 1;
+            }
+            true
+        });
+        if !counted {
+            return None;
+        }
+        for c in 0..n_cells {
+            start[c + 1] += start[c];
+        }
+        let mut items = vec![0u32; start[n_cells] as usize];
+        let mut next = start.clone();
+        last.fill(u32::MAX);
+        Self::file_all(pts, cell, |x, y, k| {
+            let Some(c) = at(x, y) else { return false };
+            if last[c] != k {
+                last[c] = k;
+                items[next[c] as usize] = k;
+                next[c] += 1;
+            }
+            true
+        });
+        Some(Cells::Grid { x0, y0, nx, ny, start, items })
+    }
+
+    /// The segments filed under the cell `p` is in.
+    fn list(&self, p: P) -> &[u32] {
+        let (x, y) = ((p[0] / self.cell).floor() as i64, (p[1] / self.cell).floor() as i64);
+        match &self.cells {
+            Cells::Map(m) => m.get(&(x, y)).map_or(&[][..], |v| v.as_slice()),
+            Cells::Grid { x0, y0, nx, ny, start, items } => {
+                let (Some(gx), Some(gy)) = (x.checked_sub(*x0), y.checked_sub(*y0)) else { return &[] };
+                if gx < 0 || gy < 0 || gx >= *nx || gy >= *ny {
+                    return &[];
+                }
+                let c = (gx * ny + gy) as usize;
+                &items[start[c] as usize..start[c + 1] as usize]
+            }
+        }
     }
 
     fn seg(&self, p: P, k: usize) -> f64 {
@@ -175,15 +278,13 @@ impl<'a> Near<'a> {
     }
 
     fn within(&self, p: P, tol: f64) -> bool {
-        let key = ((p[0] / self.cell).floor() as i64, (p[1] / self.cell).floor() as i64);
-        self.cells.get(&key).is_some_and(|v| v.iter().any(|&k| self.seg(p, k as usize) <= tol))
+        self.list(p).iter().any(|&k| self.seg(p, k as usize) <= tol)
     }
 
     /// Is one segment of the path close to both a and b? Then all of a–b is:
     /// the distance to a segment can't rise and fall back along a straight line.
     fn covers(&self, a: P, b: P, tol: f64) -> bool {
-        let key = ((a[0] / self.cell).floor() as i64, (a[1] / self.cell).floor() as i64);
-        self.cells.get(&key).is_some_and(|v| v.iter().any(|&k| self.seg(a, k as usize) <= tol && self.seg(b, k as usize) <= tol))
+        self.list(a).iter().any(|&k| self.seg(a, k as usize) <= tol && self.seg(b, k as usize) <= tol)
     }
 
     /// The first point of a–b that isn't within `tol`, and how far it is.
@@ -385,6 +486,24 @@ fn stop_issue(written: &[Cut], line: &CutLine, (w, h): (f64, f64), tol: f64) -> 
     None
 }
 
+/// Which of the parts that start where a written call starts the call is:
+/// the first that `wrong` finds nothing against, else the first of them,
+/// with what is wrong with it. Each is asked once at most.
+fn pick_part(starts: &[usize], mut wrong: impl FnMut(usize) -> Option<String>) -> Option<(usize, Option<String>)> {
+    let mut found = None;
+    for &i in starts {
+        let w = wrong(i);
+        let matches = w.is_none();
+        if matches || found.is_none() {
+            found = Some((i, w));
+        }
+        if matches {
+            break;
+        }
+    }
+    found
+}
+
 /// Everything wrong with a written set, in shop terms. Empty = it cuts what
 /// was planned.
 pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPlan, cuts: &[CutLine]) -> Vec<String> {
@@ -442,8 +561,8 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
             written.iter().zip(want).enumerate().find_map(|(k, (w, e))| compare(w, e, tol).map(|m| format!("cut {}: {m}", k + 1)))
         };
         let starts: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].as_ref().is_some_and(|e| dist(e[0].pts[0], first) <= START_TOL)).collect();
-        if let Some(&i) = starts.iter().find(|&&i| fails(planned[i].as_deref().unwrap_or(&[])).is_none()).or(starts.first()) {
-            if let Some(m) = fails(planned[i].as_deref().unwrap_or(&[])) {
+        if let Some((i, wrong)) = pick_part(&starts, |i| fails(planned[i].as_deref().unwrap_or(&[]))) {
+            if let Some(m) = wrong {
                 issues.push(format!("part {} (sheet position {}): {m}", name_of(i), i + 1));
             }
             planned[i] = None;
@@ -713,6 +832,86 @@ mod tests {
             let xs = [l.pts[0][0], l.pts[1][0]];
             assert!(xs.iter().any(|x| x.abs() < 0.01) && xs.iter().any(|x| (x - 600.0).abs() < 0.01), "{:?}", l.pts);
             assert_eq!(l.kind, CutKind::Remnant);
+        }
+    }
+
+    /// A made-up path: a few straight moves, with dense arcs, long runs and
+    /// points given twice among them.
+    fn made_up_path(r: &mut crate::cnc::testrand::Rng) -> Vec<P> {
+        let scale = [0.01, 1.0, 20.0, 400.0][r.below(4)];
+        let mut p = vec![[r.range(-500.0, 3000.0), r.range(-500.0, 1500.0)]];
+        for _ in 0..1 + r.below(12) {
+            let q = p[p.len() - 1];
+            match r.below(4) {
+                0 => {
+                    let (c, rad, n) = ([q[0] + scale, q[1]], scale, 4 + r.below(200));
+                    p.extend((1..=n).map(|k| {
+                        let a = std::f64::consts::PI - k as f64 / n as f64 * 3.0;
+                        [c[0] + rad * a.cos(), c[1] + rad * a.sin()]
+                    }));
+                }
+                1 => p.push(q),
+                _ => p.push([q[0] + r.range(-scale, scale) * 3.0, q[1] + r.range(-scale, scale) * 3.0]),
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn the_grid_files_every_segment_where_the_map_files_it() {
+        let mut r = crate::cnc::testrand::Rng(0x5EED_0031);
+        let (mut grids, mut maps, mut strays) = (0, 0, 0);
+        for case in 0..600 {
+            let mut path = made_up_path(&mut r);
+            // Now and then a path too spread out for a grid.
+            if case % 25 == 3 {
+                path.push([1e7, -3e6]);
+            }
+            let tol = [0.02, 0.5, 3.0][r.below(3)];
+            let near = Near::new(&path, tol);
+            let plain = Near { pts: &path, cell: Near::cell_size(&path, tol), cells: Cells::Map(Near::map(&path, Near::cell_size(&path, tol))) };
+            match near.cells {
+                Cells::Grid { .. } => grids += 1,
+                Cells::Map(_) => maps += 1,
+            }
+            // The same list in every cell the map has, and round the path.
+            let Cells::Map(m) = &plain.cells else { unreachable!() };
+            for (&(x, y), list) in m.iter() {
+                let p = [(x as f64 + 0.5) * plain.cell, (y as f64 + 0.5) * plain.cell];
+                assert_eq!(near.list(p), list.as_slice(), "case {case} cell {x} {y}");
+            }
+            for _ in 0..200 {
+                let k = r.below(path.len());
+                let reach = [0.01, 1.0, 60.0, 5000.0][r.below(4)];
+                let (a, b) = ([path[k][0] + r.range(-reach, reach), path[k][1] + r.range(-reach, reach)], [path[k][0] + r.range(-reach, reach), path[k][1] + r.range(-reach, reach)]);
+                assert_eq!(near.list(a), plain.list(a), "case {case} at {a:?}");
+                assert_eq!(near.within(a, tol), plain.within(a, tol));
+                let bits = |s: Option<(P, f64)>| s.map(|(p, d)| (p[0].to_bits(), p[1].to_bits(), d.to_bits()));
+                let (quick, slow) = (near.stray(a, b, tol), plain.stray(a, b, tol));
+                assert_eq!(bits(quick), bits(slow), "case {case} from {a:?} to {b:?}");
+                strays += usize::from(quick.is_some());
+            }
+        }
+        assert!(grids > 400 && maps >= 20 && strays > 10_000, "{grids} grids, {maps} maps, {strays} strays");
+    }
+
+    #[test]
+    fn a_call_is_the_first_part_it_matches_or_else_the_first_that_starts_there() {
+        let mut r = crate::cnc::testrand::Rng(0x5EED_0032);
+        for _ in 0..2000 {
+            let n = r.below(6);
+            let wrong: Vec<Option<String>> = (0..n).map(|k| (r.below(3) > 0).then(|| format!("wrong {k}"))).collect();
+            let starts: Vec<usize> = (0..n).collect();
+            // As it was written before: look for a match, then ask the one
+            // found again.
+            let plain = starts.iter().find(|&&i| wrong[i].is_none()).or(starts.first()).map(|&i| (i, wrong[i].clone()));
+            let mut asked = vec![0; n];
+            let quick = pick_part(&starts, |i| {
+                asked[i] += 1;
+                wrong[i].clone()
+            });
+            assert_eq!(quick, plain);
+            assert!(asked.iter().all(|&a| a <= 1));
         }
     }
 }

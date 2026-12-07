@@ -27,6 +27,7 @@ pub mod materialops;
 pub mod measure;
 pub mod ops;
 pub mod pattern;
+pub mod planmemo;
 pub mod qualityguide;
 pub mod readback;
 pub mod refresh;
@@ -82,6 +83,9 @@ pub struct Ctx {
     /// builds with the installer, a made-up list for tests and screenshots
     /// (`NESTPRO_FAKE_RELEASES`), none on Linux. Tests never read GitHub.
     pub releases: crate::updates::Source,
+    /// Sheet plans kept from earlier calls, given back while nothing they
+    /// were made from has changed.
+    pub plans: planmemo::PlanMemo,
 }
 
 /// The post library of a machine: built-in values when it names none. One it
@@ -444,7 +448,7 @@ impl Ctx {
         let who = crate::shared::Who::this_pc().as_agent();
         let clock = crate::shared::Clock::pc();
         let _ = load_materials(&library_dir, &pc_dir, &cfg, true, Some(&|| crate::library::Library::at(&library_dir, &who, &clock).saved()));
-        Ctx { post: load_post(&m), blm: blm_base(&m), tech, library_dir, cfg, who, clock, watch: Default::default(), pc_dir, version: crate::updates::VERSION.to_string(), releases: crate::updates::source(std::env::var_os("NESTPRO_FAKE_RELEASES").map(PathBuf::from)) }
+        Ctx { post: load_post(&m), blm: blm_base(&m), tech, library_dir, cfg, who, clock, watch: Default::default(), pc_dir, version: crate::updates::VERSION.to_string(), releases: crate::updates::source(std::env::var_os("NESTPRO_FAKE_RELEASES").map(PathBuf::from)), plans: Default::default() }
     }
 
     /// Where the material list lives for this session (MA14).
@@ -820,11 +824,8 @@ pub fn nest_all(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Optio
         nest::nest_plan_opt(parts, spec, &plan, None, equal)
     });
     r.normalise(spec);
-    for (s, f) in r.sheets.iter_mut().zip(&r.formats) {
-        if f.outline.is_none() {
-            nest::compact_contours(parts, s, &spec.for_format(f));
-        }
-    }
+    let rect: Vec<_> = r.sheets.iter_mut().zip(&r.formats).filter(|(_, f)| f.outline.is_none()).map(|(s, f)| (s, spec.for_format(f))).collect();
+    nest::compact_sheets(parts, rect);
     r
 }
 
@@ -1044,7 +1045,14 @@ pub fn part_fits_format(parts: &[Part], spec: &SheetSpec, f: &SheetFormat, c: &P
 /// gap; `skip` is the part being moved.
 #[allow(clippy::too_many_arguments)]
 pub fn placement_ok(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat, skip: Option<usize>, cand: &Placed, collision: bool) -> bool {
-    if !part_fits_format(parts, spec, f, cand) {
+    placement_ok_with(&mut nest::ShapeMemo::new(parts), sheet, spec, f, skip, cand, collision)
+}
+
+/// `placement_ok` with the sheet's outlines kept in `memo` (for testing
+/// many places on the same sheet).
+#[allow(clippy::too_many_arguments)]
+fn placement_ok_with(memo: &mut nest::ShapeMemo, sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat, skip: Option<usize>, cand: &Placed, collision: bool) -> bool {
+    if !part_fits_format(memo.parts(), spec, f, cand) {
         return false;
     }
     if !collision {
@@ -1052,7 +1060,8 @@ pub fn placement_ok(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &Shee
     }
     let gap = spec.gap - 1e-6;
     // Round parts are tested with their real circle (C4).
-    sheet.iter().enumerate().all(|(j, o)| Some(j) == skip || !nest::clash_exact(parts, cand, o, gap))
+    let mut mv = memo.moving(*cand);
+    sheet.iter().enumerate().all(|(j, o)| Some(j) == skip || !memo.clash(&mut mv, j, o, gap))
 }
 
 /// The placed part turned to its next allowed quarter turn, or with `back` to
@@ -1100,6 +1109,55 @@ pub fn free_spot(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFo
         xs.push(o.x + o.w + gap);
         ys.push(o.y + o.h + gap);
     }
+    // Lowest, then leftmost: the places are tried in that order and the
+    // first that fits is the one. Places with the same X and Y are tried in
+    // the order they were listed (only 0 and -0 compare equal yet differ),
+    // and a place listed twice is tried once.
+    let groups = |mut v: Vec<f64>| -> Vec<Vec<f64>> {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out: Vec<Vec<f64>> = vec![];
+        for x in v {
+            match out.last_mut() {
+                Some(g) if g[0] == x => {
+                    if !g.iter().any(|q| q.to_bits() == x.to_bits()) {
+                        g.push(x);
+                    }
+                }
+                _ => out.push(vec![x]),
+            }
+        }
+        out
+    };
+    let (xs, ys) = (groups(xs), groups(ys));
+    let mut memo = nest::ShapeMemo::new(parts);
+    for gy in &ys {
+        for gx in &xs {
+            for &y in gy {
+                for &x in gx {
+                    let c = Placed { part, x, y, w: fw, h: fh, turns, mirror, spin: Default::default() };
+                    if placement_ok_with(&mut memo, sheet, spec, f, None, &c, collision) {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The first free spot found by trying every place and keeping the lowest,
+/// then leftmost (as it was before the places were tried in order).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn free_spot_reference(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat, part: usize, turns: u8, mirror: bool, collision: bool) -> Option<Placed> {
+    let (fw, fh) = footprint(&parts[part], turns);
+    let (gap, m) = (spec.gap, spec.margin);
+    let mut xs = vec![m];
+    let mut ys = vec![m];
+    for o in sheet {
+        xs.push(o.x + o.w + gap);
+        ys.push(o.y + o.h + gap);
+    }
     let mut best: Option<Placed> = None;
     for &y in &ys {
         for &x in &xs {
@@ -1119,11 +1177,71 @@ pub fn free_spot(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFo
 pub fn sheet_usage(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat) -> (f64, f64, f64) {
     let spec = spec.for_format(f);
     // A fold from 0.0, not sum(): an empty float sum is -0.0, shown as "-0.0 %".
+    // Each part's area is worked out once and added for every copy.
+    let mut net: Vec<Option<f64>> = vec![None; parts.len()];
+    let area = sheet.iter().fold(0.0, |a, p| a + *net[p.part].get_or_insert_with(|| parts[p.part].net_area()));
+    let used_x = sheet.iter().map(|p| p.x + p.w).fold(0.0, f64::max);
+    let cut_x = (used_x + spec.gap).min(spec.w);
+    let sheet_area = f.area_mm2().max(1.0);
+    ((area / sheet_area * 100.0).min(100.0), (area / (cut_x * spec.h).max(1.0) * 100.0).min(100.0), cut_x)
+}
+
+/// Tests: `sheet_usage` working out each copy's area on its own.
+#[cfg(test)]
+pub fn sheet_usage_each_copy(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, f: &SheetFormat) -> (f64, f64, f64) {
+    let spec = spec.for_format(f);
     let area = sheet.iter().fold(0.0, |a, p| a + parts[p.part].net_area());
     let used_x = sheet.iter().map(|p| p.x + p.w).fold(0.0, f64::max);
     let cut_x = (used_x + spec.gap).min(spec.w);
     let sheet_area = f.area_mm2().max(1.0);
     ((area / sheet_area * 100.0).min(100.0), (area / (cut_x * spec.h).max(1.0) * 100.0).min(100.0), cut_x)
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::nest::Shape;
+
+    /// Many made-up sheets of every built-in shape and a drawing, at random
+    /// sizes and places: the usage is the same to the bit as when each copy's
+    /// area is worked out on its own.
+    #[test]
+    fn usage_adds_each_parts_area_as_copy_by_copy() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (drawing, _) = crate::dxf::parse(crate::dxf::SAMPLE_DXF).unwrap();
+        let drawing = std::sync::Arc::new(drawing);
+        let spec = SheetSpec { w: 3000.0, h: 1500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        for round in 0..200 {
+            let n = 1 + (next() % 12) as usize;
+            let parts: Vec<Part> = (0..n)
+                .map(|k| {
+                    let custom = next() % 9 == 0;
+                    let shape = if custom { Shape::Custom } else { Shape::ALL[(next() % 8) as usize] };
+                    let w = 10.0 + (next() % 100_000) as f64 / 97.0;
+                    let h = 10.0 + (next() % 100_000) as f64 / 89.0;
+                    Part { name: format!("DEMO-{k}"), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+                })
+                .collect();
+            let copies = (next() % 400) as usize;
+            let sheet: Vec<Placed> = (0..copies)
+                .map(|_| {
+                    let part = (next() % n as u64) as usize;
+                    let (w, h) = parts[part].bbox();
+                    Placed { part, x: (next() % 3000) as f64 / 1.3, y: (next() % 1500) as f64 / 1.7, w, h, turns: (next() % 4) as u8, mirror: next() % 2 == 0, spin: Default::default() }
+                })
+                .collect();
+            let f = SheetFormat::rect(spec.w - (round % 7) as f64 * 100.0, spec.h);
+            let (a, b, c) = sheet_usage(&parts, &sheet, &spec, &f);
+            let (x, y, z) = sheet_usage_each_copy(&parts, &sheet, &spec, &f);
+            assert_eq!((a.to_bits(), b.to_bits(), c.to_bits()), (x.to_bits(), y.to_bits(), z.to_bits()), "round {round}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1964,7 +2082,63 @@ pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(
 /// Cutting plan of every sheet (manual picks first, the rest automatically),
 /// each with its own sheet size.
 pub fn plans(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], spec: &SheetSpec, manual: &[Vec<ManualCut>]) -> Vec<SheetPlan> {
-    sheets.iter().enumerate().map(|(k, s)| cnc::plan_manual(parts, s, &spec.for_format(&format_at(formats, spec, k)), manual.get(k).map_or(&[][..], |v| v.as_slice()))).collect()
+    let ks: Vec<usize> = (0..sheets.len()).collect();
+    per_sheet(&ks, |k| plan_at(parts, sheets, formats, spec, manual, k))
+}
+
+/// `f` of every sheet in `ks`, in that order. Sheets are planned each on
+/// their own, so several are worked on at once on several cores; each
+/// worker reads the machine technology and the material list the calling
+/// thread reads, and the answers are put back in sheet order. A panic in a
+/// worker counts as a crash exactly when it would have on the calling
+/// thread (FB7, FB8).
+pub fn per_sheet<T: Send>(ks: &[usize], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = if ks.len() <= 1 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(ks.len()) };
+    if workers <= 1 {
+        return ks.iter().map(|&k| f(k)).collect();
+    }
+    let list = material::current();
+    let window = feedback::closes_window();
+    #[cfg(test)]
+    let tech = crate::ct1::thread_active();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<T>>> = ks.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let list = list.clone();
+                #[cfg(test)]
+                let tech = tech.clone();
+                let (f, next, slots) = (&f, &next, &slots);
+                s.spawn(move || {
+                    #[cfg(test)]
+                    crate::ct1::set_thread_active(tech);
+                    feedback::for_window(window, || {
+                        material::reading_shared(list, || loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&k) = ks.get(i) else { break };
+                            let r = f(k);
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                        })
+                    })
+                })
+            })
+            .collect();
+        // A worker that failed fails the call with its own message.
+        for h in handles {
+            if let Err(p) = h.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("every sheet done")).collect()
+}
+
+/// Cutting plan of sheet `k` alone: the same plan `plans` gives for it, as
+/// each sheet is planned with its own parts, size and hand cuts only.
+pub fn plan_at(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], spec: &SheetSpec, manual: &[Vec<ManualCut>], k: usize) -> SheetPlan {
+    cnc::plan_manual(parts, &sheets[k], &spec.for_format(&format_at(formats, spec, k)), manual.get(k).map_or(&[][..], |v| v.as_slice()))
 }
 
 /// The ISO program of one sheet (sheet numbers from 1; `spec` with that
@@ -1972,9 +2146,15 @@ pub fn plans(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], sp
 /// `runs` how many times the sheet is cut (SR22).
 #[allow(clippy::too_many_arguments)]
 pub fn program(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64, runs: usize) -> String {
+    program_dated(sheet_no, parts, sheet, spec, plan, cuts, marks, post, bridge, runs, crate::omax::date_now())
+}
+
+/// `program` with the date an OMAX file carries given (`omax::date_now` form).
+#[allow(clippy::too_many_arguments)]
+pub fn program_dated(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64, runs: usize, date: f64) -> String {
     let blocks = program_blocks(cuts, marks, spec, bridge);
     if post.omax {
-        return crate::omax::program(sheet_no, sheet.len(), runs, spec, plan, &blocks, crate::omax::date_now());
+        return crate::omax::program(sheet_no, sheet.len(), runs, spec, plan, &blocks, date);
     }
     cnc::program_lines(sheet_no, parts, sheet, spec, plan, &blocks, post, runs)
 }
@@ -2262,7 +2442,7 @@ fn remove_programs_note(dir: &Path, job_name: &str, post: &crate::post::PostConf
 /// Write every sheet's machine program (G-code, or BLM LC5 sets) and the CSV
 /// parts report into `base\<job>`.
 #[allow(clippy::too_many_arguments)]
-pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[SheetPlan], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks: &[Vec<Vec<crate::nest::P>>], post: &crate::post::PostConfig, blm: Option<&crate::blm::BlmSettings>, bridge: f64) -> Result<Exported, String> {
+pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks: &[Vec<Vec<crate::nest::P>>], post: &crate::post::PostConfig, blm: Option<&crate::blm::BlmSettings>, bridge: f64) -> Result<Exported, String> {
     // EXP2: a post file that can't be read stops the export; the job's
     // earlier programs stay, as they were written with it.
     if let Some(why) = post.refusal() {
@@ -2298,7 +2478,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     // JOB-41, MAC-46, VP4: a part drawn so it would be cut wrong, a lead-in
     // that pierces off the sheet, or a cut line off the sheet or into a part
     // stops the export before anything is written.
-    for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
+    for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
         let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
         let issues = stop_issues(parts, s, spec, pl, cuts.get(k).map_or(&[][..], |v| v.as_slice()));
         if !issues.is_empty() {
@@ -2310,7 +2490,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     // programs go too, so they can't be run by mistake.
     let mut sets = vec![];
     if let Some(b) = blm.filter(|b| b.on) {
-        for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
+        for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
             let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
             let set = crate::blm::sheet_set(k + 1, parts, s, spec, pl, c, b, nest::runs_at(formats, k));
@@ -2323,7 +2503,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     }
     // OM1, OM3: an OMAX file is checked the same way before anything is written.
     if post.omax {
-        for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
+        for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
             let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
             if let Some(why) = omax_refusal(k + 1, s, spec, pl, c, marks.get(k).map_or(&[][..], |v| v.as_slice()), bridge) {
@@ -2336,7 +2516,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     let res = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(JOB_MARKER), format!("{job_name}\r\n"))?;
-        for (k, (s, pl)) in sheets.iter().zip(plans).enumerate() {
+        for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
             // JS9: no program for a sheet with nothing to cut; the others keep their numbers.
             if !has_work(sheets, cuts, k) {
                 continue;
@@ -2465,6 +2645,12 @@ impl JobFile {
 
     pub fn plans(&self) -> Vec<SheetPlan> {
         plans(&self.parts, &self.sheets, &self.formats, &self.spec, &self.manual_cuts)
+    }
+
+    /// Sheet `k`'s cutting plan alone (`plans()[k]`, without planning the
+    /// other sheets).
+    pub fn plan_of(&self, k: usize) -> SheetPlan {
+        plan_at(&self.parts, &self.sheets, &self.formats, &self.spec, &self.manual_cuts, k)
     }
 
     /// How many times sheet `k` is cut (SR1).

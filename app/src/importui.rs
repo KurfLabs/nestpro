@@ -71,6 +71,16 @@ impl Filter {
     }
 }
 
+/// What the list's rows are worked out from (`ImportUi::visible`).
+#[derive(Clone, PartialEq, Debug)]
+struct RowsKey {
+    listed: u64,
+    filter: Filter,
+    search: String,
+    sort: SortBy,
+    desc: bool,
+}
+
 /// One file or folder in the open folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -398,6 +408,12 @@ pub struct ImportUi {
     pub dir: PathBuf,
     path_text: String,
     entries: Vec<Entry>,
+    /// Counts the folder listings read, so the rows worked out from one are
+    /// known to belong to it.
+    listed: u64,
+    /// The rows last worked out (`visible`), with what they were worked out
+    /// from: the listing, filter, search, sort and its direction.
+    rows_memo: Option<(RowsKey, Arc<Vec<Entry>>)>,
     list_error: Option<String>,
     pub filter: Filter,
     search: String,
@@ -449,6 +465,8 @@ impl Default for ImportUi {
             dir: PathBuf::new(),
             path_text: String::new(),
             entries: vec![],
+            listed: 0,
+            rows_memo: None,
             list_error: None,
             filter: Filter::Drawings,
             search: String::new(),
@@ -505,6 +523,7 @@ impl ImportUi {
         match list_dir(&dir) {
             Ok(e) => {
                 self.entries = e;
+                self.listed += 1;
                 self.path_text = dir.display().to_string();
                 self.dir = dir;
                 self.list_error = None;
@@ -543,8 +562,18 @@ impl ImportUi {
         self.cache.clear();
     }
 
-    fn visible(&self) -> Vec<Entry> {
-        rows(&self.entries, self.filter, &self.search, self.sort, self.desc).into_iter().cloned().collect()
+    /// The rows the list shows (`rows`), worked out again only when the
+    /// folder was listed again or the filter, search or sort changed.
+    fn visible(&mut self) -> Arc<Vec<Entry>> {
+        let key = RowsKey { listed: self.listed, filter: self.filter, search: self.search.clone(), sort: self.sort, desc: self.desc };
+        if let Some((k, v)) = &self.rows_memo
+            && *k == key
+        {
+            return v.clone();
+        }
+        let v: Arc<Vec<Entry>> = Arc::new(rows(&self.entries, self.filter, &self.search, self.sort, self.desc).into_iter().cloned().collect());
+        self.rows_memo = Some((key, v.clone()));
+        v
     }
 
     /// Take in previews read in the background.
@@ -1726,6 +1755,56 @@ mod tests {
         assert_eq!(names(rows(&entries, Filter::Everything, "", SortBy::Size, true)), ["INCH", "A.DWG", "B.dxf", "notes.txt", "job.xml"]);
         assert_eq!(names(rows(&entries, Filter::Drawings, "b.D", SortBy::Name, false)), ["B.dxf"]);
         assert_eq!(names(rows(&entries, Filter::Drawings, "", SortBy::Date, true)), ["INCH", "job.xml", "B.dxf", "A.DWG"]);
+    }
+
+    /// The rows kept between frames are the rows worked out afresh, after
+    /// each change that must change them: another folder listed (or the
+    /// same one again, with a file added), the filter, the search, the sort
+    /// and its direction.
+    #[test]
+    fn rows_kept_between_frames_are_the_rows_worked_out_afresh() {
+        let d = crate::testdir::TestDir::new("importui_rows_kept");
+        let (a, b) = (d.join("A"), d.join("B"));
+        for (k, dir) in [&a, &b].into_iter().enumerate() {
+            std::fs::create_dir_all(dir.join("SUB")).unwrap();
+            for n in ["DEMO-2.dxf", "demo-10.DXF", "Demo-1.dwg", "notes.txt", "job.xml", "PART0100.dxf", "part11.dxf"].iter().skip(k) {
+                std::fs::write(dir.join(n), n.as_bytes()).unwrap();
+            }
+        }
+        let mut iu = ImportUi::default();
+        let fresh = |iu: &ImportUi| rows(&iu.entries, iu.filter, &iu.search, iu.sort, iu.desc).into_iter().cloned().collect::<Vec<_>>();
+        let same = |iu: &mut ImportUi, what: &str| {
+            let kept = iu.visible();
+            assert_eq!(*kept, fresh(iu), "{what}");
+            // Asked again with nothing changed: the same rows.
+            assert_eq!(*iu.visible(), fresh(iu), "{what}, asked again");
+        };
+        assert!(iu.go(a.clone()));
+        same(&mut iu, "folder A");
+        assert!(iu.go(b.clone()));
+        same(&mut iu, "folder B");
+        std::fs::write(b.join("DEMO-0.dxf"), "x").unwrap();
+        iu.refresh();
+        assert!(iu.visible().iter().any(|e| e.name == "DEMO-0.dxf"));
+        same(&mut iu, "folder B listed again");
+        for f in Filter::list() {
+            iu.filter = f;
+            same(&mut iu, "filter");
+        }
+        iu.filter = Filter::Everything;
+        for s in ["demo", "DEMO-1", "", "zzz", ".dxf"] {
+            iu.search = s.into();
+            same(&mut iu, "search");
+        }
+        for sort in [SortBy::Name, SortBy::Date, SortBy::Size] {
+            for desc in [false, true] {
+                iu.sort = sort;
+                iu.desc = desc;
+                same(&mut iu, "sort");
+            }
+        }
+        iu.up();
+        same(&mut iu, "up a folder");
     }
 
     #[test]

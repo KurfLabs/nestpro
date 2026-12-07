@@ -29,6 +29,10 @@ pub struct Session {
     /// server, which runs for a long time beside the window). Off for one
     /// command and in tests that give their own Library.
     pub follow: bool,
+    /// Give `render`'s picture back as PNG with the answer, also when it was
+    /// written as SVG (the MCP server shows it). Off for one command, which
+    /// prints only the answer.
+    pub image: bool,
 }
 
 /// What a call gave back: the JSON answer and, for render, the PNG.
@@ -48,6 +52,69 @@ fn mtime(p: &Path) -> Option<(SystemTime, u64)> {
     std::fs::metadata(p).and_then(|m| Ok((m.modified()?, m.len()))).ok()
 }
 
+/// Numbers written as JSON with 0 and -0 alike, as JSON values compare
+/// them (a job whose only change is the sign of a zero is unchanged).
+struct ZeroSignless;
+
+impl serde_json::ser::Formatter for ZeroSignless {
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, w: &mut W, v: f64) -> std::io::Result<()> {
+        serde_json::ser::CompactFormatter.write_f64(w, if v == 0.0 { 0.0 } else { v })
+    }
+
+    fn write_f32<W: ?Sized + std::io::Write>(&mut self, w: &mut W, v: f32) -> std::io::Result<()> {
+        serde_json::ser::CompactFormatter.write_f32(w, if v == 0.0 { 0.0 } else { v })
+    }
+}
+
+/// Takes written text while it matches `rest`, and stops the writing at
+/// the first byte that differs.
+struct SameAs<'a> {
+    rest: &'a [u8],
+    differs: bool,
+}
+
+impl std::io::Write for SameAs<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.rest.strip_prefix(buf) {
+            Some(r) => {
+                self.rest = r;
+                Ok(buf.len())
+            }
+            None => {
+                self.differs = true;
+                Err(std::io::Error::other("differs"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Do two jobs hold the same, as their JSON values compare (numbers by
+/// value, 0 and -0 alike)? Compared as written text: every map in a job is
+/// ordered, so equal values are equal text. Anything that can't be written
+/// is compared as JSON values.
+fn same_job(a: &JobFile, b: &JobFile) -> bool {
+    use serde::Serialize;
+    let mut text = Vec::new();
+    if a.serialize(&mut serde_json::Serializer::with_formatter(&mut text, ZeroSignless)).is_err() {
+        return same_job_by_value(a, b);
+    }
+    let mut cmp = SameAs { rest: &text, differs: false };
+    match b.serialize(&mut serde_json::Serializer::with_formatter(&mut cmp, ZeroSignless)) {
+        Ok(()) => cmp.rest.is_empty(),
+        Err(_) if cmp.differs => false,
+        Err(_) => same_job_by_value(a, b),
+    }
+}
+
+/// Two jobs compared as JSON values.
+fn same_job_by_value(a: &JobFile, b: &JobFile) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
 /// A job path as given, with the job extension added when it has none.
 pub fn job_path(s: &str) -> PathBuf {
     let p = PathBuf::from(s);
@@ -56,7 +123,7 @@ pub fn job_path(s: &str) -> PathBuf {
 
 impl Session {
     pub fn new(ctx: Ctx) -> Session {
-        Session { ctx, job: None, path: None, stamp: None, undo: vec![], seen: None, read_only: None, follow: false }
+        Session { ctx, job: None, path: None, stamp: None, undo: vec![], seen: None, read_only: None, follow: false, image: true }
     }
 
     /// Close the open job: its undo steps and what was read of it go too.
@@ -129,15 +196,24 @@ impl Session {
 
     /// Save the open job (under `lock`, from `lock_job_file`), keeping the
     /// file as it was beside it for undo. Checked first, so the undo copy
-    /// is never changed for a save that is refused (UP7).
-    fn save(&mut self, before: Option<JobFile>, lock: Option<&crate::shared::WriteLock>) -> Result<(), String> {
+    /// is never changed for a save that is refused (UP7). `checked`: the
+    /// caller made that check under this same hold of `lock`
+    /// (`lock_job_file`), so with the lock held it isn't made again.
+    fn save(&mut self, before: Option<JobFile>, lock: Option<&crate::shared::WriteLock>, checked: bool) -> Result<(), String> {
         let (Some(job), Some(path)) = (&self.job, &self.path) else { return Err("no job open".into()) };
         let versions = self.ctx.versions();
-        jobfile::may_save(path, &versions)?;
+        let held = checked && lock.is_some();
+        if !held {
+            jobfile::may_save(path, &versions)?;
+        }
         if path.exists() && before.is_some() {
             let _ = std::fs::copy(path, backup_path(path));
         }
-        jobfile::save_under(path, job, &versions, lock)?;
+        if held {
+            jobfile::save_checked(path, job, &versions, lock)?;
+        } else {
+            jobfile::save_under(path, job, &versions, lock)?;
+        }
         self.stamp = mtime(path);
         if let Some(b) = before {
             self.undo.push(b);
@@ -269,7 +345,7 @@ impl Session {
                 self.path = Some(p.clone());
                 self.read_only = None;
                 self.undo.clear();
-                self.save(None, lock.as_ref())?;
+                self.save(None, lock.as_ref(), false)?;
                 return Ok(done(Outcome {
                     message,
                     data: Value::Null,
@@ -338,10 +414,15 @@ impl Session {
                 return Err(e);
             }
         };
+        // Whether the job file was checked under the lock after the call ran.
+        let mut checked = false;
         let lock = match early {
             Some(l) => l,
             None if out.changed && op.kind == Kind::Write => match self.lock_job_file() {
-                Ok(l) => l,
+                Ok(l) => {
+                    checked = true;
+                    l
+                }
                 Err(e) => {
                     self.job = Some(before);
                     return Err(e);
@@ -371,11 +452,11 @@ impl Session {
         // A call that left the job as it was (sheets cleared on a job with
         // none, a booking that already matched) isn't saved: it would use up
         // the undo step of the last real change.
-        if out.changed && op.kind == Kind::Write && !into_library && serde_json::to_value(&*job).ok() == serde_json::to_value(&before).ok() {
+        if out.changed && op.kind == Kind::Write && !into_library && same_job(job, &before) {
             out.changed = false;
         }
         if out.changed && op.kind == Kind::Write {
-            self.save(Some(before), lock.as_ref())?;
+            self.save(Some(before), lock.as_ref(), checked)?;
         }
         drop(lock);
         if into_library {
@@ -478,14 +559,19 @@ impl Session {
                 return Err("sheets are numbered from 1".into());
             }
             let k = k as usize - 1;
-            (render::sheet_scene(job, k, width, path)?, format!("sheet {}", k + 1), dir.join(format!("{stem}-sheet{}.png", k + 1)))
+            (render::sheet_scene(job, k, width, path, &self.ctx.plans)?, format!("sheet {}", k + 1), dir.join(format!("{stem}-sheet{}.png", k + 1)))
         };
         let out = a.str("out").map(PathBuf::from).unwrap_or(default_out);
         ops::refuse_protected(&self.ctx, &out)?;
         let png = render::write(&scene, &out)?;
         let image = match png {
             Some(p) => Some(p),
-            None => Some(scene.png()?),
+            None if self.image => Some(scene.png()?),
+            None => {
+                // Refused as before when the picture couldn't be made.
+                scene.png_fits()?;
+                None
+            }
         };
         let o = Outcome {
             message: format!("Drew {what} to {}. Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements.", out.display()),
@@ -494,5 +580,65 @@ impl Session {
             files: vec![out],
         };
         Ok(Reply { json: o.to_json(), image })
+    }
+}
+
+#[cfg(test)]
+mod same_job_tests {
+    use super::*;
+    use crate::cnc::testrand::Rng;
+
+    /// The text comparison of two jobs gives the JSON values' answer, for
+    /// jobs that differ in all sorts of small ways (a zero's sign among them).
+    #[test]
+    fn jobs_compared_as_text_give_the_json_values_answer() {
+        let d = crate::testdir::TestDir::made("session_same_job");
+        let job = d.join("same.snjob");
+        let jp = job.to_str().unwrap();
+        let mut s = Session::new(Ctx::builtin());
+        for (op, args) in [
+            ("new", json!({"w": 1200, "h": 800, "material": "steel", "thickness": 3})),
+            ("add-shape", json!({"shape": "disc", "w": 140, "qty": 4, "name": "DEMO-A"})),
+            ("add-shape", json!({"shape": "rectangle", "w": 300, "h": 90, "qty": 5, "name": "DEMO-B"})),
+            ("nest", json!({})),
+        ] {
+            s.call(op, Some(jp), &args).unwrap_or_else(|e| panic!("{op}: {e}"));
+        }
+        let base = crate::jobfile::load(&job).unwrap();
+        let mut r = Rng(0x5eed_1234_abcd_0001);
+        let (mut equal, mut differ) = (0, 0);
+        for _ in 0..600 {
+            let mut a = base.clone();
+            let mut b = base.clone();
+            for j in [&mut a, &mut b] {
+                for _ in 0..r.below(3) {
+                    let s = r.below(j.sheets.len().max(1)).min(j.sheets.len().saturating_sub(1));
+                    match r.below(9) {
+                        0 if !j.sheets.is_empty() && !j.sheets[s].is_empty() => j.sheets[s][0].x = [0.0, -0.0, 1.0][r.below(3)],
+                        1 if !j.sheets.is_empty() && !j.sheets[s].is_empty() => j.sheets[s][0].spin.dy = [0.0, -0.0][r.below(2)],
+                        2 => j.spec.gap = [0.0, -0.0, 5.0][r.below(3)],
+                        3 => j.parts[0].name = ["DEMO-A", "DEMO-C"][r.below(2)].into(),
+                        4 => j.held.insert(["S1", "S2"][r.below(2)].into(), r.below(3) as i32 - 1).map_or((), drop),
+                        5 => j.stale = r.below(2) == 0,
+                        6 => j.parts[1].w = [300.0, 300.0000000000001, f64::NAN, f64::INFINITY][r.below(4)],
+                        7 if !j.sheets.is_empty() => {
+                            j.sheets.remove(s);
+                        }
+                        _ => j.method = ["", "x"][r.below(2)].into(),
+                    }
+                }
+            }
+            let got = same_job(&a, &b);
+            assert_eq!(got, same_job_by_value(&a, &b));
+            assert_eq!(got, same_job(&b, &a));
+            if got { equal += 1 } else { differ += 1 }
+        }
+        assert!(equal > 50 && differ > 50, "{equal} equal, {differ} different");
+        // A zero's sign alone is no change, as before.
+        let mut a = base.clone();
+        a.spec.gap = 0.0;
+        let mut b = a.clone();
+        b.spec.gap = -0.0;
+        assert!(same_job(&a, &b) && same_job_by_value(&a, &b));
     }
 }

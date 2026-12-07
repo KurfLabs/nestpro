@@ -691,6 +691,20 @@ pub fn reading_with<T>(list: &List, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `reading_with` a list already shared, without copying it: another
+/// thread working for this one reads the same list it does.
+pub fn reading_shared<T>(list: Arc<List>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Arc<List>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let b = self.0.take();
+            READING.with(|r| *r.borrow_mut() = b);
+        }
+    }
+    let _back = Back(READING.with(|r| r.borrow_mut().replace(list)));
+    f()
+}
+
 /// The list the answers come from now.
 pub fn current() -> Arc<List> {
     if let Some(l) = READING.with(|r| r.borrow().clone()) {

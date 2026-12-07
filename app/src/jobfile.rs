@@ -150,6 +150,13 @@ pub fn may_save(path: &std::path::Path, versions: &crate::shared::Versions) -> R
 /// version check and the write under one hold of it.
 pub fn save_under(path: &std::path::Path, job: &JobFile, versions: &crate::shared::Versions, lock: Option<&crate::shared::WriteLock>) -> Result<(), String> {
     may_save(path, versions)?;
+    save_checked(path, job, versions, lock)
+}
+
+/// `save_under` for a caller that has made its version check (`may_save`)
+/// under this same hold of `lock` already: nobody can have saved the file
+/// in between, so the write follows straight away.
+pub fn save_checked(path: &std::path::Path, job: &JobFile, versions: &crate::shared::Versions, lock: Option<&crate::shared::WriteLock>) -> Result<(), String> {
     let text = to_text_on(job, &versions.this)?;
     // Write next to it, then rename, so a crash never leaves half a file
     // (as Expert rewrites LANTEKIN.CNI through a temporary file, LK3); the

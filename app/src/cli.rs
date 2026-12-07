@@ -93,6 +93,9 @@ fn run_op(name: &str, rest: &[String]) -> i32 {
         }
     };
     let mut s = Session::new(Ctx::load());
+    // The command line shows no picture: a drawing written as SVG isn't
+    // turned into a PNG as well.
+    s.image = false;
     match s.call(name, job.as_deref(), &args) {
         Ok(r) => {
             if text {

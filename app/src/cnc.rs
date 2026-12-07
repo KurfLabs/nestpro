@@ -108,6 +108,50 @@ pub fn point_at(pts: &[P], d: f64) -> P {
     pts[0]
 }
 
+/// `point_at` for many distances along one contour, in any order: the
+/// lengths up to each point are added up once, and each point is then found
+/// by halving instead of walking from the start.
+pub struct Along<'a> {
+    pts: &'a [P],
+    /// `upto[i]`: the length from pts[0] to point i, summed edge by edge as
+    /// `point_at` sums it (one more entry for the way back to pts[0]). Empty
+    /// when a length isn't a number: `at` then walks like `point_at`.
+    upto: Vec<f64>,
+}
+
+impl<'a> Along<'a> {
+    pub fn new(pts: &'a [P]) -> Self {
+        let n = pts.len();
+        let mut upto = Vec::with_capacity(n + 1);
+        let mut acc = 0.0;
+        upto.push(acc);
+        for i in 0..n {
+            acc += dist(pts[i], pts[(i + 1) % n]);
+            upto.push(acc);
+        }
+        if upto.iter().any(|l| l.is_nan()) {
+            upto.clear();
+        }
+        Along { pts, upto }
+    }
+
+    /// The point at distance `d` along the contour: exactly `point_at(pts, d)`.
+    pub fn at(&self, d: f64) -> P {
+        let n = self.pts.len();
+        if n == 0 || self.upto.is_empty() {
+            return point_at(self.pts, d);
+        }
+        // The first edge whose end is at or past `d` (the sums never go
+        // down), else the last edge.
+        let i = self.upto[1..].partition_point(|&end| !(end >= d)).min(n - 1);
+        let a = self.pts[i];
+        let b = self.pts[(i + 1) % n];
+        let l = dist(a, b);
+        let t = if l > 0.0 { ((d - self.upto[i]) / l).clamp(0.0, 1.0) } else { 0.0 };
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+}
+
 /// Points along a closed polyline at distances that never go backwards: one
 /// pass over the edges for a whole walk (`point_at` starts from the
 /// beginning every time).
@@ -182,8 +226,19 @@ fn signed_area2(pts: &[P]) -> f64 {
     (0..n).map(|i| pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1]).sum()
 }
 
+/// Does the contour run anticlockwise (its signed area is not negative)?
+pub fn runs_ccw(pts: &[P]) -> bool {
+    signed_area2(pts) >= 0.0
+}
+
 /// Interior angle (degrees) at vertex i, and whether the vertex is convex.
 pub fn corner_at(pts: &[P], i: usize) -> (f64, bool) {
+    corner_at_dir(pts, i, runs_ccw(pts))
+}
+
+/// `corner_at` for a contour whose direction is already known (`ccw` =
+/// `runs_ccw(pts)`), for asking about many of its corners.
+pub fn corner_at_dir(pts: &[P], i: usize, ccw: bool) -> (f64, bool) {
     let n = pts.len();
     let (pa, v, pb) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
     let a = norm([v[0] - pa[0], v[1] - pa[1]]);
@@ -191,7 +246,6 @@ pub fn corner_at(pts: &[P], i: usize) -> (f64, bool) {
     let cross = a[0] * b[1] - a[1] * b[0];
     let dot = (a[0] * b[0] + a[1] * b[1]).clamp(-1.0, 1.0);
     let turn = dot.acos().to_degrees(); // 0 = straight on
-    let ccw = signed_area2(pts) >= 0.0;
     let convex = if ccw { cross > 0.0 } else { cross < 0.0 };
     let interior = if convex { 180.0 - turn } else { 180.0 + turn };
     (interior, convex)
@@ -319,8 +373,60 @@ fn bbox_of(pts: &[P]) -> [f64; 4] {
 /// Does a lead (anchored on contour `ci` of placed part `i` at `anchor`) cross a
 /// contour, or start inside material? `all` = test every part on the sheet
 /// (the original's lead overlap test, rule AL11); otherwise only its own part.
+/// `boxes`: the edge boxes of every contour in `obst`, so only the edges near
+/// the lead are looked at.
 #[allow(clippy::too_many_arguments)]
-fn lead_hits(path: &[P], anchor: P, i: usize, ci: usize, inner: bool, obst: &[([f64; 4], Vec<(Vec<P>, bool)>)], all: bool, tol: f64) -> bool {
+fn lead_hits(path: &[P], anchor: P, i: usize, ci: usize, inner: bool, obst: &[([f64; 4], Vec<(Vec<P>, bool)>)], boxes: &[Vec<crate::leads::EdgeBoxes>], all: bool, tol: f64) -> bool {
+    if path.len() < 2 {
+        return false;
+    }
+    let lb = bbox_of(path);
+    let free = if dist(path[0], anchor) > dist(path[path.len() - 1], anchor) { path[0] } else { path[path.len() - 1] };
+    let trim = (10.0 * tol).max(0.05);
+    for (j, (b, cs)) in obst.iter().enumerate() {
+        if j != i && (!all || b[0] > lb[2] + tol || lb[0] > b[2] + tol || b[1] > lb[3] + tol || lb[1] > b[3] + tol) {
+            continue;
+        }
+        let polys = cs.iter().zip(&boxes[j]).enumerate().filter(|(k, _)| j != i || *k != ci).map(|(_, (c, e))| (c.0.as_slice(), e));
+        if crate::leads::path_hits_boxed(path, anchor, polys, trim) {
+            return true;
+        }
+        if j == i {
+            // Its own contour: a polyline only approximates arcs, so a lead arriving
+            // tangentially may graze the chords next to its foot. Those first
+            // 2 segment lengths (at most half the lead) don't count (our tolerance).
+            let own = &cs[ci].0;
+            let n = own.len();
+            let seg = (0..n).map(|k| (own[k], own[(k + 1) % n])).map(|(a, b)| (dist(a, b), seg_dist(anchor, a, b))).min_by(|x, y| x.1.total_cmp(&y.1)).map_or(0.0, |x| x.0);
+            let own_trim = (2.0 * seg).min(crate::leads::path_len(path) / 2.0).max(trim);
+            if crate::leads::path_hits_boxed(path, anchor, [(own.as_slice(), &boxes[j][ci])], own_trim) {
+                return true;
+            }
+        }
+        // The free end must lie in scrap: outside every part's material; a hole's
+        // lead inside its own hole.
+        let outline = &cs[cs.len() - 1].0;
+        if j == i && inner {
+            if !crate::nest::point_in_poly(&cs[ci].0, free) {
+                return true;
+            }
+        } else if crate::nest::point_in_poly(outline, free) {
+            // In a hole of that part it is in scrap after all. A point above
+            // or below a hole's box is not in the hole.
+            let in_hole = cs[..cs.len() - 1].iter().zip(&boxes[j]).any(|(h, e)| !e.clear_in_y(free[1]) && crate::nest::point_in_poly(&h.0, free));
+            if !in_hole {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `lead_hits` as it was before the edge boxes: every edge of every contour
+/// near the lead, one by one. Kept to check the quick test against.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn lead_hits_plain(path: &[P], anchor: P, i: usize, ci: usize, inner: bool, obst: &[([f64; 4], Vec<(Vec<P>, bool)>)], all: bool, tol: f64) -> bool {
     if path.len() < 2 {
         return false;
     }
@@ -336,9 +442,6 @@ fn lead_hits(path: &[P], anchor: P, i: usize, ci: usize, inner: bool, obst: &[([
             return true;
         }
         if j == i {
-            // Its own contour: a polyline only approximates arcs, so a lead arriving
-            // tangentially may graze the chords next to its foot. Those first
-            // 2 segment lengths (at most half the lead) don't count (our tolerance).
             let own = &cs[ci].0;
             let n = own.len();
             let seg = (0..n).map(|k| (own[k], own[(k + 1) % n])).map(|(a, b)| (dist(a, b), seg_dist(anchor, a, b))).min_by(|x, y| x.1.total_cmp(&y.1)).map_or(0.0, |x| x.0);
@@ -347,8 +450,6 @@ fn lead_hits(path: &[P], anchor: P, i: usize, ci: usize, inner: bool, obst: &[([
                 return true;
             }
         }
-        // The free end must lie in scrap: outside every part's material; a hole's
-        // lead inside its own hole.
         let outline = &cs[cs.len() - 1].0;
         let in_hole = cs[..cs.len() - 1].iter().any(|h| crate::nest::point_in_poly(&h.0, free));
         if j == i && inner {
@@ -461,11 +562,14 @@ fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
     if n == 0 {
         return vec![];
     }
+    // Room for the whole contour, its overlap and lead-out in one go.
+    run.reserve(n + 2 + c.lead_out_path.len());
     if dist(*run.last().unwrap(), c.points[0]) > 1e-6 {
         run.push(c.points[0]);
     }
-    let mut events: Vec<f64> = vec![];
-    let mut vertex_at: Vec<f64> = vec![0.0];
+    let mut events: Vec<f64> = Vec::with_capacity(n + 2 * c.joints.len() + 1);
+    let mut vertex_at: Vec<f64> = Vec::with_capacity(n + 1);
+    vertex_at.push(0.0);
     let mut acc = 0.0;
     for k in 0..n {
         acc += dist(c.points[k], c.points[(k + 1) % n]);
@@ -675,18 +779,24 @@ impl Timing {
     /// micro-joints between runs (head kept down), and the head up at the end.
     /// Also returns the contour's pierce count (its beam runs).
     pub fn contour(&self, c: &Contour) -> (TimeSplit, usize) {
-        let s = &self.settings;
-        let mut t = TimeSplit::default();
         if let Some(p) = &c.punch {
+            let mut t = TimeSplit::default();
             t.cut = p.hits.len() as f64 * crate::machine::HIT_SECONDS;
             for w in p.hits.windows(2) {
                 t.rapid += self.rapid(w[0], w[1]);
             }
             return (t, 0);
         }
-        let runs = beam_runs(c);
+        self.cut_runs(c, &beam_runs(c))
+    }
+
+    /// `contour` for a cut contour whose beam runs (`beam_runs(c)`) are
+    /// already worked out.
+    fn cut_runs(&self, c: &Contour, runs: &[Vec<P>]) -> (TimeSplit, usize) {
+        let s = &self.settings;
+        let mut t = TimeSplit::default();
         let mut last: Option<P> = None;
-        for run in &runs {
+        for run in runs {
             if let Some(e) = last {
                 t.rapid += self.rapid(e, run[0]);
             }
@@ -1059,6 +1169,13 @@ pub fn sheet_order(placed: &[Placed], spec: &SheetSpec) -> Vec<usize> {
     auto_order(placed, spec, &crate::ct1::for_spec(spec))
 }
 
+/// How many other parts' boxes hold part `i`'s box (CO1): 0 for a part on
+/// open sheet, 1 for one in another part's hole, 2 for a ring in a ring.
+fn depth_in_others(placed: &[Placed], i: usize) -> usize {
+    let p = &placed[i];
+    placed.iter().enumerate().filter(|(j, o)| *j != i && o.contains([p.x, p.y]) && o.contains([p.x + p.w, p.y + p.h])).count()
+}
+
 fn auto_order(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech) -> Vec<usize> {
     let mut left: Vec<usize> = (0..placed.len()).collect();
     let mut order = Vec::new();
@@ -1066,10 +1183,10 @@ fn auto_order(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech)
     // A part nested inside another part's hole is cut before that part,
     // or it would drop with the scrap of the hole. With parts in holes of
     // parts in holes (rings in rings) the deepest goes first.
-    let depth = |i: usize| {
-        let p = &placed[i];
-        placed.iter().enumerate().filter(|(j, o)| *j != i && o.contains([p.x, p.y]) && o.contains([p.x + p.w, p.y + p.h])).count()
-    };
+    // Where the parts sit does not change while they are ordered, so each
+    // part's depth is counted once.
+    let depths: Vec<usize> = (0..placed.len()).map(|i| depth_in_others(placed, i)).collect();
+    let depth = |i: usize| depths[i];
     let inside_other = |i: usize| depth(i) > 0;
     // Zone by zone (rules CZ4, CZ5): the parts of each zone, nearest first,
     // with parts sitting in another part's hole before the rest.
@@ -1158,6 +1275,9 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     let mut kerf_issues: Vec<(usize, bool, String)> = vec![];
     // Every placed part's contours (holes first, outline last), for the leads' collision test.
     let obst: Vec<([f64; 4], Vec<(Vec<P>, bool)>)> = placed.iter().map(|pl| (pl.bbox4(), sheet_contours(&parts[pl.part], pl))).collect();
+    // The edge boxes of each of those contours, so a lead is tested against
+    // the edges near it only.
+    let edge_boxes: Vec<Vec<crate::leads::EdgeBoxes>> = obst.iter().map(|o| o.1.iter().map(|c| crate::leads::EdgeBoxes::new(&c.0)).collect()).collect();
     // Per placed part: which of its contours are cut and its marks made.
     let mut cut_done: Vec<Vec<bool>> = obst.iter().map(|o| vec![false; o.1.len()]).collect();
     let mut mark_done: Vec<Vec<bool>> = placed.iter().map(|pl| vec![false; parts[pl.part].custom.as_ref().map_or(0, |g| g.marks.len())]).collect();
@@ -1305,10 +1425,24 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             // VP3: a lead that leaves the sheet collides with its edge, so it
             // moves or shortens like one that hits a part (ours; MAC-46).
             let off_sheet = |path: &[P]| spec.w > 0.0 && spec.h > 0.0 && path.iter().any(|q| q[0] < -0.01 || q[1] < -0.01 || q[0] > spec.w + 0.01 || q[1] > spec.h + 0.01);
-            let hits = |path: &[P], anchor: P, all: bool| off_sheet(path) || lead_hits(path, anchor, i, ci, inner, &obst, all, tol);
+            let test = |path: &[P], anchor: P, all: bool| off_sheet(path) || lead_hits(path, anchor, i, ci, inner, &obst, &edge_boxes, all, tol);
+            // The answers for the leads tested where they were built: the
+            // same lead asked about again (shortening starts by testing it
+            // whole) gets the answer it got.
+            let tested: std::cell::RefCell<Vec<(Vec<P>, P, bool, bool)>> = Default::default();
+            let same = |a: P, b: P| a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits();
+            let hits = |path: &[P], anchor: P, all: bool| {
+                let known = tested.borrow().iter().find(|t| t.2 == all && same(t.1, anchor) && t.0.len() == path.len() && t.0.iter().zip(path).all(|(a, b)| same(*a, *b))).map(|t| t.3);
+                known.unwrap_or_else(|| test(path, anchor, all))
+            };
+            let built = |path: &[P], anchor: P, all: bool| {
+                let hit = test(path, anchor, all);
+                tested.borrow_mut().push((path.to_vec(), anchor, all, hit));
+                hit
+            };
             let floor = (2.0 * tol).max(lq.min_lead);
             let (mv, sh) = if full && auto { crate::leads::test_steps(mt.leads.test) } else { (false, true) };
-            let bad = |g: &crate::leads::LeadGeo, q: &[P]| hits(&g.lead_in, q[0], full) || (!g.lead_out.is_empty() && hits(&g.lead_out, g.lead_out[0], full));
+            let bad = |g: &crate::leads::LeadGeo, q: &[P]| built(&g.lead_in, q[0], full) || (!g.lead_out.is_empty() && built(&g.lead_out, g.lead_out[0], full));
             if mv && bad(&geo, &pts) {
                 let per0 = perimeter(&pts);
                 let tries = mt.leads.tries.max(1);
@@ -1492,8 +1626,9 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             if tech.loops && !inner {
                 let n = pts.len();
                 let own = i;
+                let ccw = runs_ccw(&pts);
                 for i in 1..n {
-                    let (ang, cvx) = corner_at(&pts, i);
+                    let (ang, cvx) = corner_at_dir(&pts, i, ccw);
                     // VP5: a loop that strayed once the paths were offset is
                     // not made at all, so its corner is offset as a plain one.
                     if cvx && ang <= LOOP_MAX_ANGLE_DEG && !skip.contains(&(own, ci, i)) {
@@ -1541,11 +1676,13 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             times.rapid += timing.rapid(pos, con.lead_in);
             rapid_len += dist(pos, con.lead_in);
             cut_len += len;
-            (con.time, con.pierces) = timing.contour(&con);
+            // The contour's beam runs, for its time and for where it ends.
+            let runs = beam_runs(&con);
+            (con.time, con.pierces) = timing.cut_runs(&con, &runs);
             times += con.time;
             // The next rapid starts where the beam stopped (after the
             // lead-out, the overlap, or the closing joint's lead-out).
-            pos = beam_end(&con);
+            pos = runs.last().and_then(|r| r.last().copied()).unwrap_or(con.lead_in);
             // Compensation keeps the loops in order; one it lost leaves the
             // rest untraced.
             made.push(if con.loops.len() == loop_at.len() { loop_at.iter().map(|&v| (i, ci, v)).collect() } else { vec![] });
@@ -1933,8 +2070,9 @@ pub fn corner_joint_spans(pts: &[P], n: u32, w: f64) -> Vec<(f64, f64)> {
     let count = pts.len();
     let mut corners = vec![];
     let mut acc = 0.0;
+    let ccw = runs_ccw(pts);
     for i in 0..count {
-        let (ang, cvx) = corner_at(pts, i);
+        let (ang, cvx) = corner_at_dir(pts, i, ccw);
         if cvx && ang < 180.0 - crate::nest::ELEMENT_CORNER_DEG {
             corners.push((acc, ang));
         }
@@ -2702,5 +2840,247 @@ mod hand_lead_tests {
         assert!(l < 5.0 && l > 0.0, "{l}");
         // On its own the part keeps the full 20 mm.
         assert!((crate::leads::path_len(&plan_part(&parts, 0, &spec()).contours[0].lead_path) - 20.0).abs() < 1e-6);
+    }
+}
+
+/// Made-up numbers for tests, the same on every run.
+#[cfg(test)]
+pub(crate) mod testrand {
+    pub struct Rng(pub u64);
+
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A number from 0 up to (not including) 1.
+        pub fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        pub fn range(&mut self, a: f64, b: f64) -> f64 {
+            a + (b - a) * self.unit()
+        }
+
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        /// A closed shape of `n` points round `c`, its radius wobbling.
+        pub fn blob(&mut self, c: [f64; 2], rad: f64, n: usize) -> Vec<[f64; 2]> {
+            let wobble = self.range(0.0, 0.3);
+            (0..n)
+                .map(|k| {
+                    let a = k as f64 / n as f64 * std::f64::consts::TAU;
+                    let q = rad * (1.0 + wobble * self.range(-1.0, 1.0));
+                    [c[0] + q * a.cos(), c[1] + q * a.sin()]
+                })
+                .collect()
+        }
+    }
+}
+
+/// The quicker ways of working out a plan give what the plain ways gave.
+#[cfg(test)]
+mod same_answer_tests {
+    use super::testrand::Rng;
+    use super::*;
+    use crate::leads::EdgeBoxes;
+    use crate::nest::{Part, Placed, Shape, SheetSpec};
+
+    fn spec(w: f64, h: f64) -> SheetSpec {
+        SheetSpec { w, h, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
+    }
+
+    /// The sheet order with every part's depth counted again at every pick.
+    fn auto_order_plain(placed: &[Placed], spec: &SheetSpec, mt: &crate::ct1::MachineTech) -> Vec<usize> {
+        let mut left: Vec<usize> = (0..placed.len()).collect();
+        let mut order = Vec::new();
+        let mut at: P = [0.0, 0.0];
+        let depth = |i: usize| {
+            let p = &placed[i];
+            placed.iter().enumerate().filter(|(j, o)| *j != i && o.contains([p.x, p.y]) && o.contains([p.x + p.w, p.y + p.h])).count()
+        };
+        let inside_other = |i: usize| depth(i) > 0;
+        let zones = crate::ct1::zones(spec.w, spec.h, &mt.sheet_order);
+        let mut zi = 0;
+        while !left.is_empty() {
+            while zi < zones.len() && !left.iter().any(|&i| crate::ct1::box_in_zone(placed[i].bbox4(), zones[zi])) {
+                zi += 1;
+            }
+            let in_zone = |i: usize| zi >= zones.len() || crate::ct1::box_in_zone(placed[i].bbox4(), zones[zi]);
+            let (k, _) = left
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| in_zone(i) || inside_other(i))
+                .map(|(k, &i)| {
+                    let p = &placed[i];
+                    let first = -(depth(i) as f64) * 1e9;
+                    (k, first + dist(at, [p.x, p.y]))
+                })
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .unwrap();
+            let i = left.remove(k);
+            at = [placed[i].x + placed[i].w, placed[i].y];
+            order.push(i);
+        }
+        order
+    }
+
+    #[test]
+    fn the_sheet_order_is_the_same_with_each_depth_counted_once() {
+        let mut r = Rng(0x5EED_0001);
+        let mut nested = 0;
+        for case in 0..400 {
+            let n = if case % 80 == 79 { 250 } else { 1 + r.below(60) };
+            let (w, h) = (r.range(500.0, 3000.0), r.range(300.0, 1500.0));
+            let mut placed: Vec<Placed> = vec![];
+            for _ in 0..n {
+                // On a 10 mm grid, so equal distances and shared corners turn
+                // up; one part in four sits inside a part placed before it.
+                let snap = |v: f64| (v / 10.0).round() * 10.0;
+                let pl = if !placed.is_empty() && r.below(4) == 0 {
+                    let o = placed[r.below(placed.len())];
+                    let (pw, ph) = (o.w * r.range(0.2, 0.9), o.h * r.range(0.2, 0.9));
+                    Placed { x: o.x + (o.w - pw) * r.unit(), y: o.y + (o.h - ph) * r.unit(), w: pw, h: ph, ..o }
+                } else {
+                    Placed { part: 0, x: snap(r.range(0.0, w)), y: snap(r.range(0.0, h)), w: snap(r.range(10.0, 300.0)), h: snap(r.range(10.0, 300.0)), turns: 0, mirror: false, spin: Default::default() }
+                };
+                placed.push(pl);
+            }
+            let mut mt = crate::ct1::MachineTech::default();
+            mt.sheet_order = crate::ct1::SheetOrder { zones_x: [0, 1, 4, 20][r.below(4)], zones_y: [0, 1, 2, 10][r.below(4)], start_left: r.below(2) == 0, start_bottom: r.below(2) == 0, horizontal: r.below(2) == 0, zigzag: r.below(2) == 0 };
+            let s = spec(w, h);
+            assert_eq!(auto_order(&placed, &s, &mt), auto_order_plain(&placed, &s, &mt), "case {case}");
+            nested += (0..n).filter(|&i| depth_in_others(&placed, i) > 0).count();
+        }
+        assert!(nested > 500, "{nested} parts inside others");
+    }
+
+    #[test]
+    fn a_lead_is_tested_the_same_against_the_edges_near_it_as_against_every_edge() {
+        let mut r = Rng(0x5EED_0002);
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..150 {
+            // A few parts side by side, each an outline with holes.
+            let mut obst: Vec<([f64; 4], Vec<(Vec<P>, bool)>)> = vec![];
+            for p in 0..1 + r.below(4) {
+                let c = [150.0 + 230.0 * p as f64 + r.range(-20.0, 20.0), 150.0 + r.range(-20.0, 20.0)];
+                let mut cs: Vec<(Vec<P>, bool)> = vec![];
+                for _ in 0..r.below(30) {
+                    let hc = [c[0] + r.range(-70.0, 70.0), c[1] + r.range(-70.0, 70.0)];
+                    let (rad, n) = (r.range(2.0, 15.0), [3, 4, 8, 12, 24, 100][r.below(6)]);
+                    let mut h = r.blob(hc, rad, n);
+                    // Now and then a hole point that isn't a number.
+                    if r.below(25) == 0 {
+                        let k = r.below(n);
+                        h[k][r.below(2)] = f64::NAN;
+                    }
+                    cs.push((h, true));
+                }
+                let n = [4, 7, 8, 9, 33, 64, 65, 300, 1500][r.below(9)];
+                cs.push((r.blob(c, 120.0, n), false));
+                obst.push((bbox_of(&cs[cs.len() - 1].0), cs));
+            }
+            let boxes: Vec<Vec<EdgeBoxes>> = obst.iter().map(|o| o.1.iter().map(|c| EdgeBoxes::new(&c.0)).collect()).collect();
+            for _ in 0..80 {
+                let i = r.below(obst.len());
+                let ci = r.below(obst[i].1.len());
+                let (con, inner) = (&obst[i].1[ci].0, obst[i].1[ci].1);
+                let k = r.below(con.len());
+                let (a, b) = (con[k], con[(k + 1) % con.len()]);
+                let t = [0.0, 0.5, r.unit()][r.below(3)];
+                let anchor = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                // A lead of a few moves from there, short or long, sometimes
+                // given from its free end.
+                let reach = [0.3, 2.0, 10.0, 60.0, 400.0][r.below(5)];
+                let mut path = vec![anchor];
+                for _ in 0..1 + r.below(5) {
+                    let q = path[path.len() - 1];
+                    path.push([q[0] + r.range(-reach, reach), q[1] + r.range(-reach, reach)]);
+                }
+                if r.below(3) == 0 {
+                    path.reverse();
+                }
+                let (all, tol) = (r.below(2) == 0, [0.001, 0.01, 0.5][r.below(3)]);
+                let quick = lead_hits(&path, anchor, i, ci, inner, &obst, &boxes, all, tol);
+                assert_eq!(quick, lead_hits_plain(&path, anchor, i, ci, inner, &obst, all, tol), "case {case}: {path:?} on part {i} contour {ci}");
+                if quick {
+                    yes += 1;
+                } else {
+                    no += 1;
+                }
+            }
+        }
+        assert!(yes > 1000 && no > 1000, "{yes} leads hit, {no} were clear");
+    }
+
+    #[test]
+    fn a_point_along_a_contour_is_the_same_found_by_halving() {
+        let same = |a: P, b: P| (0..2).all(|k| a[k].to_bits() == b[k].to_bits() || (a[k].is_nan() && b[k].is_nan()));
+        let mut r = Rng(0x5EED_0003);
+        for case in 0..400 {
+            let n = 1 + r.below(40);
+            let mut pts: Vec<P> = (0..n).map(|_| [r.range(-50.0, 50.0), r.range(-50.0, 50.0)]).collect();
+            // Some points twice in a row: edges with no length.
+            for k in 1..n {
+                if r.below(5) == 0 {
+                    pts[k] = pts[k - 1];
+                }
+            }
+            // Now and then a point that isn't a number.
+            if case % 40 == 7 {
+                pts[r.below(n)][0] = f64::NAN;
+            }
+            let along = Along::new(&pts);
+            let per = crate::nest::perimeter(&pts);
+            let mut ds = vec![0.0, -1.0, per, per * 2.0, per / 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+            let mut acc = 0.0;
+            for k in 0..n {
+                acc += dist(pts[k], pts[(k + 1) % n]);
+                ds.extend([acc, acc - 1e-9, acc + 1e-9]);
+            }
+            for _ in 0..50 {
+                ds.push(r.range(-0.1, 1.1) * per);
+            }
+            for d in ds {
+                assert!(same(along.at(d), point_at(&pts, d)), "case {case}: at {d} of {pts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_measures_the_same_with_the_direction_worked_out_once() {
+        let mut r = Rng(0x5EED_0004);
+        for case in 0..200 {
+            let (c, rad, n) = ([r.range(-100.0, 100.0), r.range(-100.0, 100.0)], r.range(1.0, 80.0), 3 + r.below(60));
+            let mut pts = r.blob(c, rad, n);
+            if case % 2 == 1 {
+                pts.reverse();
+            }
+            let ccw = runs_ccw(&pts);
+            for i in 0..pts.len() {
+                let (a, b) = (corner_at(&pts, i), corner_at_dir(&pts, i, ccw));
+                assert_eq!((a.0.to_bits(), a.1), (b.0.to_bits(), b.1), "case {case} corner {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_planned_contour_carries_the_time_and_pierces_of_its_beam_runs() {
+        let tech = crate::nest::PartTech { micro_joints: 3, joint_width: 1.0, ..crate::nest::PartTech::default() };
+        let parts: Vec<Part> = Shape::ALL.iter().enumerate().map(|(k, &shape)| Part { name: format!("DEMO-{k}"), shape, w: 120.0, h: 80.0, qty: 1, rotate: false, color: 0, tech: (k % 2 == 0).then_some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }).collect();
+        let placed: Vec<Placed> = (0..parts.len()).map(|k| Placed { part: k, x: 10.0 + 130.0 * k as f64, y: 10.0, w: 120.0, h: 80.0, turns: 0, mirror: false, spin: Default::default() }).collect();
+        let plan = plan(&parts, &placed, &spec(1500.0, 500.0));
+        assert!(plan.contours.len() > parts.len());
+        for c in &plan.contours {
+            assert_eq!(plan.timing.contour(c), (c.time, c.pierces), "part {}", c.part_no);
+        }
+        // The head goes on from where each contour's beam stopped.
+        let rapid: f64 = plan.contours.iter().scan([0.0, 0.0], |at, c| Some(dist(std::mem::replace(at, beam_end(c)), c.lead_in))).sum();
+        assert!((rapid - plan.rapid_len).abs() < 1e-6 * rapid.max(1.0), "{rapid} against {}", plan.rapid_len);
     }
 }

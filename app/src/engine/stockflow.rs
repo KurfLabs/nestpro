@@ -517,6 +517,9 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
     // its sheets were dropped for low efficiency (the ones kept).
     let mut caps: BTreeMap<String, usize> = BTreeMap::new();
     let mut res = None;
+    // One nester for every pass and every format tried: they all nest the
+    // same parts at the same gap and level.
+    let mut nester: Option<nest::Nester> = None;
     for _ in 0..8 {
         // SV6: nothing left in stock once the low sheets are dropped: the
         // last nesting is kept (never thrown away for none).
@@ -531,9 +534,10 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
             // left): keep the last nesting.
             break;
         }
-        let (mut r, mut n_list) = nest_list_first(parts, spec, &plan, lead, combo, st.equal_sheets);
+        let nester = nester.get_or_insert_with(|| nest::Nester::new(parts, spec));
+        let (mut r, mut n_list) = nest_list_first(nester, spec, &plan, lead, combo, st.equal_sheets);
         if st.best_format {
-            (r, n_list) = best_format(parts, spec, &plan, lead, combo, st.equal_sheets, (r, n_list), &out_of_time);
+            (r, n_list) = best_format(nester, spec, &plan, lead, combo, st.equal_sheets, (r, n_list), &out_of_time);
         }
         // The sheets from the job's own list are kept whatever their
         // efficiency (JS3); the stock's own after them may be dropped.
@@ -569,20 +573,18 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
 /// listed sheet for another; what is left goes on the rest of the plan.
 /// Returns the result and how many of its sheets are the list's. `equal`:
 /// Deal with equal sheets (SR13).
-fn nest_list_first(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], lead: usize, combo: Option<f64>, equal: bool) -> (NestResult, usize) {
+fn nest_list_first(nester: &mut nest::Nester, spec: &SheetSpec, plan: &[FormatSlot], lead: usize, combo: Option<f64>, equal: bool) -> (NestResult, usize) {
+    let qty: Vec<u32> = nester.parts().iter().map(|p| p.qty).collect();
     let lead = lead.min(plan.len());
     if lead == 0 {
-        return (nest::nest_plan_opt(parts, spec, plan, combo, equal), 0);
+        return (nester.plan(&qty, spec, plan, combo, equal), 0);
     }
-    let mut r = nest::nest_plan_opt(parts, spec, &plan[..lead], None, equal);
+    let mut r = nester.plan(&qty, spec, &plan[..lead], None, equal);
     let n = r.sheets.len();
-    let mut left = parts.to_vec();
-    for (i, p) in left.iter_mut().enumerate() {
-        // SR1: a listed sheet cut several times takes its parts each time.
-        p.qty = p.qty.saturating_sub(nest::placed_on(&r.sheets, &r.formats, i) as u32);
-    }
-    if lead < plan.len() && left.iter().any(|p| p.qty > 0) {
-        let rest = nest::nest_plan_opt(&left, spec, &plan[lead..], combo, equal);
+    // SR1: a listed sheet cut several times takes its parts each time.
+    let left: Vec<u32> = qty.iter().enumerate().map(|(i, &q)| q.saturating_sub(nest::placed_on(&r.sheets, &r.formats, i) as u32)).collect();
+    if lead < plan.len() && left.iter().any(|&q| q > 0) {
+        let rest = nester.plan(&left, spec, &plan[lead..], combo, equal);
         r.sheets.extend(rest.sheets);
         r.formats.extend(rest.formats);
         if r.method.is_empty() {
@@ -617,7 +619,8 @@ fn format_better(a: &(bool, f64, f64), b: &(bool, f64, f64)) -> bool {
 /// own sheet list: every try starts with them (JS3), and a stock size the
 /// list took all of isn't tried. `equal`: Deal with equal sheets (SR13).
 #[allow(clippy::too_many_arguments)]
-fn best_format(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], lead: usize, combo: Option<f64>, equal: bool, first: (NestResult, usize), out_of_time: &dyn Fn() -> bool) -> (NestResult, usize) {
+fn best_format(nester: &mut nest::Nester, spec: &SheetSpec, plan: &[FormatSlot], lead: usize, combo: Option<f64>, equal: bool, first: (NestResult, usize), out_of_time: &dyn Fn() -> bool) -> (NestResult, usize) {
+    let parts = nester.parts();
     let key = |f: &SheetFormat| (f.w, f.h, f.remnant);
     let (listed, plan) = plan.split_at(lead.min(plan.len()));
     let fallback = plan.last().filter(|s| s.format.stock_ref.is_empty()).cloned();
@@ -633,7 +636,7 @@ fn best_format(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], lead: usiz
         let mut only: Vec<FormatSlot> = listed.to_vec();
         only.extend(plan.iter().filter(|s| !s.format.stock_ref.is_empty() && key(&s.format) == k).cloned());
         only.extend(fallback.clone());
-        let t = nest_list_first(parts, spec, &only, listed.len(), combo, equal);
+        let t = nest_list_first(nester, spec, &only, listed.len(), combo, equal);
         let s = format_score(parts, &t.0);
         if format_better(&s, &best_s) {
             best_s = s;

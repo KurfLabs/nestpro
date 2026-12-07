@@ -1290,7 +1290,7 @@ impl App {
                     _ => "Nest a job to see its program.".into(),
                 }
             } else {
-                self.program.clone()
+                self.program_text().to_string()
             };
             let name = self.cnc_name(sheet_no);
             card(ui, &format!("Preview — {name}"), "", |ui| {

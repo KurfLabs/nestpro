@@ -223,15 +223,55 @@ impl Default for SheetSim {
     }
 }
 
+/// The shown sheet's simulation steps and their time added up, kept while
+/// the sheet's plan (the very same plan) and its parts' names stay the same:
+/// the steps are made from nothing else.
+#[derive(Default)]
+pub struct KeptOps(std::cell::RefCell<Option<KeptSheetOps>>);
+
+pub struct KeptSheetOps {
+    plan: std::sync::Arc<SheetPlan>,
+    names: Vec<String>,
+    ops: std::rc::Rc<Vec<Op>>,
+    total: f64,
+}
+
 impl App {
-    fn sheet_ops(&self) -> Vec<Op> {
-        let Some(plan) = self.plans.get(self.cur_sheet) else { return vec![] };
-        let names: Vec<String> = self.result.sheets.get(self.cur_sheet).map_or(vec![], |s| s.iter().map(|p| self.parts[p.part].name.clone()).collect());
-        ops(plan, &names)
+    /// The shown sheet's steps (`ops`) and their time added up.
+    fn sheet_ops_total(&self) -> (std::rc::Rc<Vec<Op>>, f64) {
+        let sheet = self.result.sheets.get(self.cur_sheet).map_or(&[][..], |s| s.as_slice());
+        let Some(plan) = self.plans.get(self.cur_sheet) else {
+            let none: Vec<Op> = vec![];
+            let total: f64 = none.iter().map(|o| o.secs).sum();
+            return (std::rc::Rc::new(none), total);
+        };
+        let kept = self.sheet_sim_ops.0.borrow();
+        if let Some(k) = kept.as_ref().filter(|k| std::sync::Arc::ptr_eq(&k.plan, plan) && k.names.len() == sheet.len() && k.names.iter().zip(sheet).all(|(n, p)| *n == self.parts[p.part].name)) {
+            return (k.ops.clone(), k.total);
+        }
+        drop(kept);
+        let names: Vec<String> = sheet.iter().map(|p| self.parts[p.part].name.clone()).collect();
+        let list = ops(plan, &names);
+        let total: f64 = list.iter().map(|o| o.secs).sum();
+        let list = std::rc::Rc::new(list);
+        *self.sheet_sim_ops.0.borrow_mut() = Some(KeptSheetOps { plan: plan.clone(), names, ops: list.clone(), total });
+        (list, total)
+    }
+
+    fn sheet_ops(&self) -> std::rc::Rc<Vec<Op>> {
+        self.sheet_ops_total().0
     }
 
     fn sim_total(&self) -> f64 {
-        self.sheet_ops().iter().map(|o| o.secs).sum()
+        self.sheet_ops_total().1
+    }
+
+    /// Tests: the shown sheet's steps made afresh.
+    #[cfg(test)]
+    fn sheet_ops_fresh(&self) -> Vec<Op> {
+        let Some(plan) = self.plans.get(self.cur_sheet) else { return vec![] };
+        let names: Vec<String> = self.result.sheets.get(self.cur_sheet).map_or(vec![], |s| s.iter().map(|p| self.parts[p.part].name.clone()).collect());
+        ops(plan, &names)
     }
 
     /// Step to the start of the previous / next pierce, marking or hit.
@@ -352,11 +392,10 @@ impl App {
     /// Draw the simulation on the sheet canvas and its window.
     pub fn sheet_sim_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, to_s: &dyn Fn(P) -> Pos2) {
         let Some(mut sim) = self.ssim.clone() else { return };
-        let ops = self.sheet_ops();
+        let (ops, total) = self.sheet_ops_total();
         if ops.is_empty() {
             return;
         }
-        let total: f64 = ops.iter().map(|o| o.secs).sum();
         let now = ui.input(|i| i.time);
         if sim.running {
             sim.t = (sim.t + (now - sim.last).clamp(0.0, 0.25) * sim.speed).min(total);
@@ -493,6 +532,52 @@ pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op
 #[cfg(test)]
 mod sim_tests {
     use super::*;
+
+    /// The kept steps and time are those made afresh from the job as it is.
+    fn same_as_fresh(a: &App, what: &str) {
+        let fresh = a.sheet_ops_fresh();
+        let total: f64 = fresh.iter().map(|o| o.secs).sum();
+        assert_eq!(format!("{:?}", *a.sheet_ops()), format!("{fresh:?}"), "{what}: steps");
+        assert_eq!(a.sim_total().to_bits(), total.to_bits(), "{what}: time");
+    }
+
+    #[test]
+    fn the_kept_simulation_steps_are_made_afresh_after_every_kind_of_change() {
+        let mut a = App::new(None);
+        a.spec.w = 700.0;
+        a.spec.h = 500.0;
+        a.run_nesting();
+        assert!(a.result.sheets.len() >= 3);
+        same_as_fresh(&a, "nested");
+        let kept = a.sheet_ops();
+        assert!(std::rc::Rc::ptr_eq(&kept, &a.sheet_ops()), "kept while nothing changes");
+        // Another sheet shown, by the button or set straight.
+        a.select_sheet(1);
+        same_as_fresh(&a, "sheet 2");
+        a.cur_sheet = 2;
+        same_as_fresh(&a, "sheet 3 set straight");
+        a.cur_sheet = 0;
+        same_as_fresh(&a, "sheet 1 again");
+        // A part renamed: the steps name it, the plan is the same.
+        let k = a.result.sheets[0][0].part;
+        a.parts[k].name = "DEMO-RENAMED".into();
+        same_as_fresh(&a, "renamed");
+        // A change the sheet is planned again for.
+        let mut t = a.parts[k].tech.unwrap_or_else(crate::cnc::auto_tech);
+        t.lead_in += 1.0;
+        a.parts[k].tech = Some(t);
+        a.refresh();
+        same_as_fresh(&a, "technology");
+        a.sel_placed = Some(0);
+        a.nudge(crate::engine::arrange::Dir::Right, false, 1.0);
+        same_as_fresh(&a, "nudged");
+        a.undo();
+        same_as_fresh(&a, "undone");
+        // No sheet at all.
+        a.result.sheets.clear();
+        a.refresh();
+        same_as_fresh(&a, "no sheets");
+    }
 
     #[test]
     fn the_head_walks_the_program_in_order() {

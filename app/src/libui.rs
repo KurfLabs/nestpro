@@ -21,6 +21,9 @@ pub struct LibUi {
     pub status: String,
     /// Library products with their parts, for the Add product menu.
     pub products: Vec<(Entry, crate::nest::Part)>,
+    /// The Library folder `products` were read from: only parts read from
+    /// the Library in use now are kept after an own save.
+    pub products_dir: Option<std::path::PathBuf>,
     /// Search text in the Add product menu.
     pub part_search: String,
     /// Show library parts of every material and thickness, not only the job's.
@@ -49,6 +52,65 @@ pub struct LibUi {
     /// reached or holds no Library. The lists say this instead of looking
     /// empty.
     pub error: Option<String>,
+    /// Which recent job files are still there, as last looked at.
+    pub recent: RecentLook,
+}
+
+/// Which of the recent job files are still where they were saved, for the
+/// Job Explorer's Recent job files. A new list is looked at at once; the
+/// same list is looked at again about once a second, in the background, so a
+/// shared drive that is slow or down never holds the window up.
+#[derive(Default)]
+pub struct RecentLook {
+    paths: Vec<String>,
+    there: Vec<bool>,
+    at: Option<std::time::Instant>,
+    looking: Option<(Vec<String>, std::thread::JoinHandle<Vec<bool>>)>,
+}
+
+/// How long a look at the recent job files is kept before the next.
+const RECENT_LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn recent_there(paths: &[String]) -> Vec<bool> {
+    paths.iter().map(|r| std::path::Path::new(r).exists()).collect()
+}
+
+impl RecentLook {
+    /// Is each of `paths` there? A look in the background asks `wake` for
+    /// a new frame when it's done, so what it found is shown at once.
+    pub fn there(&mut self, paths: &[String], wake: Option<&egui::Context>) -> Vec<bool> {
+        if self.looking.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            let (asked, h) = self.looking.take().unwrap();
+            if let Ok(there) = h.join()
+                && asked == paths
+                && self.paths == paths
+            {
+                self.there = there;
+            }
+        }
+        if self.paths != paths || self.at.is_none() {
+            self.paths = paths.to_vec();
+            self.there = recent_there(paths);
+            self.at = Some(std::time::Instant::now());
+            self.looking = None;
+        } else if self.looking.is_none() && self.at.is_some_and(|t| t.elapsed() >= RECENT_LOOK_AGAIN) {
+            let asked = paths.to_vec();
+            let p = asked.clone();
+            let wake = wake.cloned();
+            self.looking = Some((
+                asked,
+                std::thread::spawn(move || {
+                    let there = recent_there(&p);
+                    if let Some(ctx) = wake {
+                        ctx.request_repaint();
+                    }
+                    there
+                }),
+            ));
+            self.at = Some(std::time::Instant::now());
+        }
+        self.there.clone()
+    }
 }
 
 /// What an open job read from the Library (LB7): the revision of its
@@ -261,12 +323,41 @@ impl App {
     }
 
     pub fn lib_refresh(&mut self) {
+        self.lib_refresh_with(false, &[]);
+    }
+
+    /// `lib_refresh` after this window's own save or delete: a library part
+    /// whose list line is the same as when it was last read is kept as read,
+    /// the others are read again (as the timed refresh's quick check does).
+    /// The parts this save wrote (`written`) are always read again: a part
+    /// saved twice in one second can keep its list line with a new shape or
+    /// technology. Refresh, Rescan and Try again read them all
+    /// (`lib_refresh`): a file replaced by hand or a restored backup keeps
+    /// its list line.
+    pub fn lib_refresh_kept(&mut self, written: &[u64]) {
+        self.lib_refresh_with(true, written);
+    }
+
+    fn lib_refresh_with(&mut self, keep: bool, written: &[u64]) {
         match self.library() {
             Ok(l) => {
                 self.libui.entries = l.entries();
                 self.lib_reload_tree(&l);
-                self.libui.products = self.libui.entries.iter().filter(|e| e.kind == Kind::Product).filter_map(|e| l.load_product(e.id).ok().map(|pf| (e.clone(), pf.part))).collect();
+                let keep = keep && self.libui.products_dir.as_ref() == Some(&l.dir);
+                let mut old: std::collections::HashMap<u64, (Entry, crate::nest::Part)> = if keep { std::mem::take(&mut self.libui.products).into_iter().map(|p| (p.0.id, p)).collect() } else { Default::default() };
+                self.libui.products = self
+                    .libui
+                    .entries
+                    .iter()
+                    .filter(|e| e.kind == Kind::Product)
+                    .filter_map(|e| match old.remove(&e.id) {
+                        Some(p) if p.0 == *e && !written.contains(&e.id) => Some(p),
+                        // A part whose file can't be read is left out.
+                        _ => l.load_product(e.id).ok().map(|pf| (e.clone(), pf.part)),
+                    })
+                    .collect();
                 self.libui.products.sort_by(|a, b| b.0.updated.cmp(&a.0.updated));
+                self.libui.products_dir = Some(l.dir.clone());
                 self.libui.error = None;
                 // Which jobs other PCs have in use, for the lists (CU10).
                 self.look_at_holds();
@@ -277,6 +368,7 @@ impl App {
             Err(e) => {
                 self.libui.entries.clear();
                 self.libui.products.clear();
+                self.libui.products_dir = None;
                 self.libui.status = e.clone();
                 self.libui.error = Some(e);
             }
@@ -597,7 +689,7 @@ impl App {
                 self.lib_read.revision = rec.revision;
                 self.lib_read.restore = rec.restore;
                 self.mark_job_saved(self.cur_job);
-                self.lib_refresh();
+                self.lib_refresh_kept(&[]);
                 let f = self.libui.tree.folder_of(rec.id);
                 if let Some(j) = self.jobs.get_mut(self.cur_job) {
                     j.lib_folder = Some(f);
@@ -755,6 +847,7 @@ impl App {
         }
         let known: Vec<String> = lib.entries().iter().filter(|e| e.kind == Kind::Product).map(|e| e.name.clone()).collect();
         let (mut added, mut skipped, mut last, mut refused) = (0, 0, None, None);
+        let mut written = Vec::new();
         for p in &self.parts {
             // A reference already stored is the same product (as in Lantek,
             // PK1): keep the stored one, where it is.
@@ -768,6 +861,7 @@ impl App {
                     self.lib_read.parts.insert(p.name.clone(), rec);
                     added += 1;
                     last = Some(rec.id);
+                    written.push(rec.id);
                 }
                 // Why one wasn't added (a list a newer version wrote, UP7;
                 // the share): said, never left out silently.
@@ -776,7 +870,7 @@ impl App {
                 }
             }
         }
-        self.lib_refresh();
+        self.lib_refresh_kept(&written);
         let place = last.map_or_else(String::new, |id| format!(" {}", self.part_place_words(id)));
         self.status = format!("Library: {added} product(s) added{place}{}.", if skipped > 0 { format!(", {skipped} already there") } else { String::new() });
         if let Some((name, why)) = refused {
@@ -818,7 +912,7 @@ impl App {
         match lib.save_product_in(&p, &folder, (self.spec.material, &crate::engine::material::read_name(self.spec.material, &self.job_material_names)), self.spec.thickness, to, &into) {
             Ok(rec) => {
                 self.lib_read.parts.insert(p.name.clone(), rec);
-                self.lib_refresh();
+                self.lib_refresh_kept(&[rec.id]);
                 let new = to == SaveTo::New;
                 self.status = format!(
                     "{} {} as {}{}, {}{}.",
@@ -928,7 +1022,7 @@ impl App {
         let place = self.lib_place(id);
         self.jobs.push(job_from_library(id, name, j, place, newer));
         let i = self.jobs.len() - 1;
-        self.open_job(i);
+        self.open_job_then(i, false);
         self.refresh();
         self.mark_job_saved(self.cur_job);
         self.status = format!("Opened library job {id}: {}.", self.job_name);
@@ -1083,20 +1177,20 @@ impl App {
                 // The Library's part folders (JX18, JX20): in each folder its
                 // folders, then its parts; a search lists the matching parts
                 // with their folders.
-                let parts = self.lib_records(Kind::Product);
+                let parts = self.libui.entries.iter().filter(|e| e.kind == Kind::Product).count();
                 let (cut, clock, base) = (self.libui.parts.cut, self.clock.clone(), self.blm.clone());
                 let row = move |ui: &mut egui::Ui, e: &Entry, path: Option<&str>, act: &mut Option<TreeAct>| {
                     lib_row(ui, e, path, None, None, &record_info(e, un, &base), &e.saved_note(&clock), cut == Some(LibItem::Part(e.id)), act);
                 };
                 let look = TreeLook {
-                    title: format!("📦 Library parts ({})", parts.len()),
+                    title: format!("📦 Library parts ({parts})"),
                     tip: "Library parts, filed in the Library's part folders: the same on every PC that shares it. Right-click: New ▸ Folder, Paste, Refresh".into(),
                     empty: "📦 Part folders — none yet".into(),
                     empty_tip: "Library parts go into the part folder named like their job's folder. Right-click here for New ▸ Folder.".into(),
                     salt: "lib_parts_root",
                 };
                 egui::ScrollArea::vertical().id_salt("lib_parts").auto_shrink([false, false]).show(ui, |ui| {
-                    if let Some(a) = self.lib_tree(ui, Kind::Product, &parts, &needle, &look, &row) {
+                    if let Some(a) = self.lib_tree(ui, Kind::Product, &needle, &look, &row) {
                         acted = Some((Kind::Product, a));
                     }
                 });
@@ -1200,7 +1294,7 @@ impl App {
                 true
             }
         };
-        self.lib_refresh();
+        self.lib_refresh_kept(&[]);
         done
     }
 
@@ -1309,7 +1403,6 @@ impl App {
         if !self.libui.loaded {
             self.lib_refresh();
         }
-        let jobs: Vec<Entry> = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).cloned().collect();
         let needle = self.job_search.to_lowercase();
         let mut open: Option<u64> = None;
         ui.add_space(6.0);
@@ -1319,11 +1412,12 @@ impl App {
         let mut open_file: Option<std::path::PathBuf> = None;
         // None yet: no row at all, so an empty list adds nothing to read.
         if !recent.is_empty() {
+            let look = &mut self.libui.recent;
             egui::CollapsingHeader::new(RichText::new(format!("Recent job files ({})", recent.len())).strong()).id_salt("recent_files_root").default_open(true).show(ui, |ui| {
-                for r in &recent {
+                let there = look.there(&recent, Some(ui.ctx()));
+                for (r, &ok) in recent.iter().zip(&there) {
                     let p = std::path::PathBuf::from(r);
                     let name = p.file_stem().map_or(r.clone(), |n| n.to_string_lossy().to_string());
-                    let ok = p.exists();
                     if ui.add_enabled(ok, egui::Button::new(name).frame(false)).on_hover_text(if ok { r.clone() } else { format!("{r}\n(moved or deleted)") }).clicked() {
                         open_file = Some(p);
                     }
@@ -1349,7 +1443,7 @@ impl App {
             }
             return;
         }
-        if let Some(id) = self.library_folder_tree(ui, &jobs, &needle) {
+        if let Some(id) = self.library_folder_tree(ui, &needle) {
             open = Some(id);
         }
         if let Some(id) = open {
@@ -1962,6 +2056,147 @@ pub(crate) mod libui_tests {
         prog2.overwrite_part();
         prog1.lib_refresh();
         assert!(listed(&prog1, Kind::Product).contains(&(first, "Saved by kim on PROG-2, 9 Nov 09:31".to_string())), "{:?}", listed(&prog1, Kind::Product));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recent job files: a new list is looked at at once; the same list is
+    /// looked at again in the background, so a file deleted since shows as
+    /// gone within a second or so, and one put back as there.
+    #[test]
+    fn recent_job_files_are_looked_at_again_in_the_background() {
+        let d = crate::testdir::TestDir::made("libui_recent_look");
+        let (a, b) = (d.join("DEMO-1.snjob"), d.join("DEMO-2.snjob"));
+        std::fs::write(&a, "x").unwrap();
+        let list = vec![a.display().to_string(), b.display().to_string()];
+        let mut look = super::RecentLook::default();
+        assert_eq!(look.there(&list, None), [true, false]);
+        let wait_for = |look: &mut super::RecentLook, want: [bool; 2]| {
+            let t = std::time::Instant::now();
+            while look.there(&list, None) != want {
+                assert!(t.elapsed() < Duration::from_secs(20), "never saw {want:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        std::fs::write(&b, "x").unwrap();
+        std::fs::remove_file(&a).unwrap();
+        wait_for(&mut look, [false, true]);
+        // Another list: looked at at once.
+        let other = vec![b.display().to_string()];
+        assert_eq!(look.there(&other, None), [true]);
+        assert_eq!(look.there(&list, None), [false, true]);
+        std::fs::write(&a, "x").unwrap();
+        wait_for(&mut look, [true, true]);
+    }
+
+    /// Add product's library parts as a window holds them: each list line
+    /// with its part as written to a job.
+    fn held_parts(a: &App) -> Vec<(library::Entry, String)> {
+        a.libui.products.iter().map(|(e, p)| (e.clone(), serde_json::to_string(p).unwrap())).collect()
+    }
+
+    /// After this window's own saves and deletes, the library parts it keeps
+    /// from before are what a full read of the Library gives: after adding
+    /// a job's products, saving one over (here and on another PC), saving a
+    /// new one, saving a job, deleting a part, and a part whose file can no
+    /// longer be read.
+    #[test]
+    fn library_parts_kept_after_own_saves_match_a_full_read() {
+        let dir = new_library("kept_parts");
+        let clock = Clock::at(NOV_9_0920);
+        let mut prog1 = window(&dir, "sam", "PROG-1", &clock);
+        let mut prog2 = window(&dir, "kim", "PROG-2", &clock);
+        let same_as_full = |a: &App, what: &str| {
+            let mut fresh = window(&dir, "sam", "PROG-1", &clock);
+            fresh.lib_refresh();
+            assert_eq!(held_parts(a), held_parts(&fresh), "{what}");
+        };
+        prog1.open_job(0);
+        prog1.lib_refresh();
+        prog1.add_products_to_library();
+        assert!(prog1.libui.products.len() >= 2, "{}", prog1.status);
+        same_as_full(&prog1, "products added");
+        clock.advance(Duration::from_secs(60));
+        prog1.parts[0].w += 7.0;
+        prog1.save_part_to_library(0);
+        same_as_full(&prog1, "one saved over");
+        // Saved over again in the same second with a change its list line
+        // doesn't show: the part as saved now, not as first saved.
+        prog1.parts[0].rotate = !prog1.parts[0].rotate;
+        prog1.save_part_to_library(0);
+        same_as_full(&prog1, "saved over twice in one second");
+        // Another PC saves a part over: this window's next own save reads it.
+        clock.advance(Duration::from_secs(60));
+        prog2.open_job(0);
+        prog2.lib_refresh();
+        prog2.parts[1].w += 11.0;
+        prog2.save_part_to_library(1);
+        if prog2.libui.question.is_some() {
+            prog2.overwrite_part();
+        }
+        clock.advance(Duration::from_secs(60));
+        prog1.parts[0].name = "DEMO-NEW".into();
+        prog1.save_part_to_library(0);
+        same_as_full(&prog1, "a new one saved after another PC's save");
+        prog1.save_job_to_library();
+        same_as_full(&prog1, "a job saved");
+        let id = prog1.libui.products.last().unwrap().0.id;
+        assert!(prog1.delete_from_library(Kind::Product, id), "{}", prog1.status);
+        same_as_full(&prog1, "a part deleted");
+        // A part saved by another PC whose file can't be read: left out.
+        clock.advance(Duration::from_secs(60));
+        prog2.parts[0].name = "DEMO-BROKEN".into();
+        prog2.save_part_to_library(0);
+        let broken = prog2.library().unwrap().entries().into_iter().find(|e| e.name == "DEMO-BROKEN").unwrap();
+        std::fs::write(prog2.library().unwrap().path(Kind::Product, broken.id), "not a part").unwrap();
+        prog1.save_job_to_library();
+        assert!(!prog1.libui.products.iter().any(|p| p.0.id == broken.id));
+        same_as_full(&prog1, "a part that can't be read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another Library folder holding a copy of this one, where the same
+    /// person on this PC saved one part over in the same second (its list
+    /// line is the same, the part isn't): after picking that folder, the
+    /// first own save holds that Library's parts, not the first one's.
+    #[test]
+    fn library_parts_kept_are_the_library_folders_in_use() {
+        let dir = new_library("kept_parts_folder");
+        let clock = Clock::at(NOV_9_0920);
+        let mut prog1 = window(&dir, "sam", "PROG-1", &clock);
+        prog1.open_job(0);
+        prog1.lib_refresh();
+        prog1.add_products_to_library();
+        assert!(!prog1.libui.products.is_empty(), "{}", prog1.status);
+        let copy = new_library("kept_parts_folder_copy");
+        fn copy_all(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for f in std::fs::read_dir(from).unwrap().flatten() {
+                let t = to.join(f.file_name());
+                if f.file_type().unwrap().is_dir() { copy_all(&f.path(), &t) } else { std::fs::copy(f.path(), &t).map(|_| ()).unwrap() }
+            }
+        }
+        copy_all(&dir, &copy);
+        let mut there = window(&copy, "sam", "PROG-1", &clock);
+        there.open_job(0);
+        let name = there.parts[0].name.clone();
+        let line = |a: &App| a.library().unwrap().entries().into_iter().find(|e| e.kind == Kind::Product && e.name == name).unwrap();
+        let before = line(&there);
+        there.parts[0].rotate = !there.parts[0].rotate;
+        there.save_part_to_library(0);
+        if there.libui.question.is_some() {
+            there.overwrite_part();
+        }
+        assert_eq!(line(&there), before, "the same line: {}", there.status);
+        prog1.cfg.library_dir = copy.display().to_string();
+        prog1.library_folder_changed();
+        // Saved there as a new job: job names are unique in a Library.
+        prog1.job_name = "DEMO-OTHER-LIBRARY".into();
+        prog1.save_job_to_library();
+        assert_eq!(prog1.libui.products_dir.as_deref(), Some(prog1.library_dir().as_path()), "{}", prog1.status);
+        let mut fresh = window(&copy, "sam", "PROG-1", &clock);
+        fresh.lib_refresh();
+        assert_eq!(held_parts(&prog1), held_parts(&fresh));
+        let _ = std::fs::remove_dir_all(&copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

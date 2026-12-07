@@ -110,6 +110,137 @@ pub fn view_extent(plan: &cnc::SheetPlan, w: f64, h: f64) -> [f64; 4] {
     e
 }
 
+/// The shown part's machining (`cnc::plan_part`) and its elements, kept
+/// between frames. The plan is made again only when something it is made
+/// from has changed: the job's parts (a drawing as the very same drawing,
+/// everything else as its full text), the sheet settings, the machine's
+/// technology for them and the material list. Whatever can't be shown to be
+/// the same counts as changed.
+#[derive(Default)]
+pub struct PartPlans {
+    plan: std::cell::RefCell<Option<std::rc::Rc<PartPlan>>>,
+    elems: std::cell::RefCell<Option<KeptElements>>,
+}
+
+/// A part's elements and the part they were found on.
+struct KeptElements {
+    part: crate::nest::Part,
+    text: String,
+    elems: std::rc::Rc<Vec<crate::nest::Element>>,
+}
+
+/// One part's plan and what it was made from.
+pub struct PartPlan {
+    idx: usize,
+    /// The parts then; their drawings are held, so the same drawing is the
+    /// same allocation.
+    parts: Vec<crate::nest::Part>,
+    text: Vec<String>,
+    spec: crate::nest::SheetSpec,
+    spec_text: String,
+    mt: crate::ct1::MachineTech,
+    mt_text: String,
+    list: std::sync::Arc<crate::engine::material::List>,
+    plan: cnc::SheetPlan,
+    /// The program as simulation steps, and their time added up.
+    sim: std::cell::OnceCell<(std::rc::Rc<Vec<crate::sheetsim::Op>>, f64)>,
+    /// Each contour's micro-joints: where each gap starts and ends.
+    joints: std::cell::OnceCell<Vec<Vec<(P, P)>>>,
+}
+
+impl std::ops::Deref for PartPlan {
+    type Target = cnc::SheetPlan;
+    fn deref(&self) -> &cnc::SheetPlan {
+        &self.plan
+    }
+}
+
+/// Both the very same drawing, or both none.
+fn same_drawing(a: &crate::nest::Part, b: &crate::nest::Part) -> bool {
+    match (&a.custom, &b.custom) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+impl PartPlan {
+    /// Made from these very inputs?
+    fn made_from(&self, parts: &[crate::nest::Part], idx: usize, spec: &crate::nest::SheetSpec, mt: &crate::ct1::MachineTech, mt_text: &str, list: &std::sync::Arc<crate::engine::material::List>) -> bool {
+        self.idx == idx
+            && self.parts.len() == parts.len()
+            && self.parts.iter().zip(parts).all(|(a, b)| same_drawing(a, b))
+            && self.text.iter().zip(parts).all(|(t, p)| *t == crate::engine::planmemo::part_text(p))
+            && self.spec_text == format!("{spec:?}")
+            && self.spec == *spec
+            && crate::engine::planmemo::same_tech(&self.mt, &self.mt_text, mt, mt_text)
+            && (std::sync::Arc::ptr_eq(&self.list, list) || format!("{:?}", self.list) == format!("{list:?}"))
+    }
+
+    /// The part's program as simulation steps (`sheetsim::ops`).
+    pub fn sim_ops(&self) -> std::rc::Rc<Vec<crate::sheetsim::Op>> {
+        self.sim_kept().0.clone()
+    }
+
+    /// The simulation steps' times added up, one after another.
+    pub fn sim_total(&self) -> f64 {
+        self.sim_kept().1
+    }
+
+    fn sim_kept(&self) -> &(std::rc::Rc<Vec<crate::sheetsim::Op>>, f64) {
+        self.sim.get_or_init(|| {
+            let ops = crate::sheetsim::ops(&self.plan, std::slice::from_ref(&self.parts[self.idx].name));
+            let total: f64 = ops.iter().map(|o| o.secs).sum();
+            (std::rc::Rc::new(ops), total)
+        })
+    }
+
+    /// Contour `k`'s micro-joints: where each gap starts and ends.
+    pub fn joint_ends(&self, k: usize) -> &[(P, P)] {
+        &self.joints.get_or_init(|| self.plan.contours.iter().map(|c| c.joints.iter().map(|&(a, b)| (cnc::point_at(&c.points, a), cnc::point_at(&c.points, b))).collect()).collect())[k]
+    }
+}
+
+impl PartPlans {
+    /// Part `idx`'s machining on its own (`cnc::plan_part`).
+    pub fn plan(&self, parts: &[crate::nest::Part], idx: usize, spec: &crate::nest::SheetSpec) -> std::rc::Rc<PartPlan> {
+        let mt = crate::ct1::for_spec(spec);
+        let mt_text = format!("{mt:?}");
+        let list = crate::engine::material::current();
+        if let Some(k) = self.plan.borrow().as_ref().filter(|k| k.made_from(parts, idx, spec, &mt, &mt_text, &list)) {
+            return k.clone();
+        }
+        let plan = cnc::plan_part(parts, idx, spec);
+        let kept = std::rc::Rc::new(PartPlan {
+            idx,
+            parts: parts.to_vec(),
+            text: parts.iter().map(crate::engine::planmemo::part_text).collect(),
+            spec: spec.clone(),
+            spec_text: format!("{spec:?}"),
+            mt,
+            mt_text,
+            list,
+            plan,
+            sim: Default::default(),
+            joints: Default::default(),
+        });
+        *self.plan.borrow_mut() = Some(kept.clone());
+        kept
+    }
+
+    /// `part`'s elements (`nest::elements_of`), found again only when the
+    /// part has changed.
+    pub fn elements(&self, part: &crate::nest::Part) -> std::rc::Rc<Vec<crate::nest::Element>> {
+        let text = crate::engine::planmemo::part_text(part);
+        if let Some(k) = self.elems.borrow().as_ref().filter(|k| same_drawing(&k.part, part) && k.text == text) {
+            return k.elems.clone();
+        }
+        let elems = std::rc::Rc::new(crate::nest::elements_of(&part.geometry()));
+        *self.elems.borrow_mut() = Some(KeptElements { part: part.clone(), text, elems: elems.clone() });
+        elems
+    }
+}
+
 fn seg_dist(p: P, a: P, b: P) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let l2 = ab[0] * ab[0] + ab[1] * ab[1];
@@ -331,16 +462,21 @@ impl App {
     }
 
     /// The part's machining on its own, at the drawing's origin.
-    fn part_plan(&self, idx: usize) -> cnc::SheetPlan {
-        cnc::plan_part(&self.parts, idx, &self.spec)
+    fn part_plan(&self, idx: usize) -> std::rc::Rc<PartPlan> {
+        self.part_plans.plan(&self.parts, idx, &self.spec)
     }
 
     /// The shown part's program as simulation steps (the sheet's, for this
     /// part alone), and its number of contours.
-    pub fn part_sim_ops(&self) -> (Vec<crate::sheetsim::Op>, usize) {
-        let Some(idx) = self.shown_part() else { return (vec![], 0) };
+    pub fn part_sim_ops(&self) -> (std::rc::Rc<Vec<crate::sheetsim::Op>>, usize) {
+        let Some(idx) = self.shown_part() else { return (Default::default(), 0) };
         let plan = self.part_plan(idx);
-        (crate::sheetsim::ops(&plan, std::slice::from_ref(&self.parts[idx].name)), plan.contours.len())
+        (plan.sim_ops(), plan.contours.len())
+    }
+
+    /// The elements (lines, arcs, circles) of part `idx` as it is now.
+    fn part_elements(&self, idx: usize) -> std::rc::Rc<Vec<crate::nest::Element>> {
+        self.part_plans.elements(&self.parts[idx])
     }
 
     /// The opened part, large, with everything its technology does.
@@ -474,8 +610,8 @@ impl App {
             self.dv.sim = None;
             self.dv.sim_run = false;
         }
-        let sim_ops = if self.dv.sim.is_some() { crate::sheetsim::ops(&plan, std::slice::from_ref(&self.parts[idx].name)) } else { vec![] };
-        let sim_total: f64 = sim_ops.iter().map(|o| o.secs).sum();
+        let sim_ops = if self.dv.sim.is_some() { plan.sim_ops() } else { Default::default() };
+        let sim_total: f64 = if self.dv.sim.is_some() { plan.sim_total() } else { 0.0 };
         self.sim_tick(now_t, sim_total, ui.ctx());
 
         // Part.
@@ -558,7 +694,8 @@ impl App {
             self.sel_texts.clear();
             self.elem_part = Some(idx);
         }
-        let elems = crate::nest::elements_of(&part.geometry());
+        let elems_now = self.part_elements(idx);
+        let elems: &[crate::nest::Element] = &elems_now;
         let ap = (APERTURE_PX / s) as f64; // capture square half-size in mm
         // With a Break elements tool in hand, clicks pick its elements instead.
         let modifying = self.dv.modify.is_some();
@@ -827,9 +964,9 @@ impl App {
                 pts.push(pts[0]);
                 painter.add(EShape::line(pts, Stroke::new(1.2, KERF_PATH)));
             }
-            for (jk, &(a, b)) in c.joints.iter().enumerate() {
-                let pa = to_s(cnc::point_at(&c.points, a));
-                let pb = to_s(cnc::point_at(&c.points, b));
+            for (jk, &(a, _)) in c.joints.iter().enumerate() {
+                let (pa, pb) = plan.joint_ends(k)[jk];
+                let (pa, pb) = (to_s(pa), to_s(pb));
                 painter.line_segment([pa, pb], Stroke::new(4.0, bg));
                 painter.circle_filled(pa + (pb - pa) * 0.5, 3.0, jcol);
                 // Joint leads: lead-out (blue) into the scrap, lead-in (white) back.
@@ -1025,7 +1162,7 @@ impl App {
 
         // View Geometry: every element's points and direction.
         if self.dv.vertices {
-            for e in &elems {
+            for e in elems {
                 for &q in &e.pts {
                     painter.rect_stroke(Rect::from_center_size(to_s(q), Vec2::splat(3.0)), CornerRadius::ZERO, Stroke::new(1.0, Color32::from_rgb(56, 220, 230)), egui::StrokeKind::Middle);
                 }
@@ -1117,7 +1254,7 @@ impl App {
                 Ok(m) => format!("{m} Double-click its end to put it back."),
                 Err(e) => e,
             };
-            self.refresh();
+            self.refresh_after_drag();
         }
         // A lead's foot dragged: the lead starts there (LE10), snapping to a
         // corner within the capture distance.
@@ -1128,7 +1265,7 @@ impl App {
                 Ok(m) => format!("{m} Double-click its end to put it back."),
                 Err(e) => e,
             };
-            self.refresh();
+            self.refresh_after_drag();
         }
         // A lead let go on one hole alone: offer it to the holes of its shape (LE8).
         if let Some(ci) = lead_drop.filter(|_| !self.lead_same) {
@@ -1172,7 +1309,7 @@ impl App {
             t.joint_lead = (len * ang.to_radians().sin() * 10.0).round() / 10.0;
             t.joint_angle = ang.round().max(1.0);
             self.parts[idx].tech = Some(t);
-            self.refresh();
+            self.refresh_after_drag();
             let reach = self.spec.gap * crate::nest::JOINT_LEAD_REACH;
             let u = self.cfg.nesting.units;
             let clamp = if t.joint_lead > reach && crate::ct1::active().joint_test <= 0 { format!(" (cut short to stay {} out, inside the part gap)", u.len(reach, 1)) } else { String::new() };
@@ -1790,6 +1927,122 @@ mod curved_text_tests {
 
     fn part(shape: Shape, w: f64, h: f64) -> Part {
         Part { name: "P".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+    }
+
+    /// Everything the Part screen shows of a plan, numbers to the bit.
+    fn plan_text(p: &cnc::SheetPlan) -> String {
+        let contours: Vec<String> = p
+            .contours
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {} {} {} {:?}",
+                    c.lead_in, c.lead_path, c.lead_out, c.lead_out_path, c.loops, c.points, c.inner, c.part_no, c.joints, c.joint_leads, c.manual, c.feed.to_bits(), c.overlap.to_bits(), c.closing, c.quality, c.time, c.pierces, c.contour, c.lead_rec, c.lead_hand, c.punch
+                )
+            })
+            .collect();
+        format!("{}\n{:?} {:?} {:?} {} {} {} {} {} {:?}\n{:?}", contours.join("\n"), p.kerf_issues, p.marks, p.mark_before, p.mark_len.to_bits(), p.cut_len.to_bits(), p.rapid_len.to_bits(), p.pierces, p.seconds.to_bits(), p.times, p.timing)
+    }
+
+    /// The shown part's kept plan, steps, joints and elements are what they
+    /// are when made afresh from the job as it is now.
+    fn same_as_fresh(a: &App, what: &str) {
+        let idx = a.shown_part().expect("a part shown");
+        let kept = a.part_plan(idx);
+        let fresh = cnc::plan_part(&a.parts, idx, &a.spec);
+        assert_eq!(plan_text(&kept), plan_text(&fresh), "{what}: plan");
+        let ops = crate::sheetsim::ops(&fresh, std::slice::from_ref(&a.parts[idx].name));
+        let total: f64 = ops.iter().map(|o| o.secs).sum();
+        let (kept_ops, n) = a.part_sim_ops();
+        assert_eq!(format!("{:?}", *kept_ops), format!("{ops:?}"), "{what}: simulation steps");
+        assert_eq!(n, fresh.contours.len());
+        assert_eq!(kept.sim_total().to_bits(), total.to_bits(), "{what}: simulation time");
+        for (k, c) in fresh.contours.iter().enumerate() {
+            let ends: Vec<(P, P)> = c.joints.iter().map(|&(x, y)| (cnc::point_at(&c.points, x), cnc::point_at(&c.points, y))).collect();
+            assert_eq!(format!("{:?}", kept.joint_ends(k)), format!("{ends:?}"), "{what}: joints of contour {}", k + 1);
+        }
+        let elems = crate::nest::elements_of(&a.parts[idx].geometry());
+        assert_eq!(format!("{:?}", *a.part_elements(idx)), format!("{elems:?}"), "{what}: elements");
+    }
+
+    #[test]
+    fn the_part_screens_kept_plan_is_the_plan_made_afresh_after_every_kind_of_change() {
+        let mut a = App::new(None);
+        let i = a.parts.iter().position(|p| p.name == "Square hole").expect("demo part");
+        a.open_part(i);
+        same_as_fresh(&a, "opened");
+        let first = a.part_plan(i);
+        assert!(std::rc::Rc::ptr_eq(&first, &a.part_plan(i)), "kept while nothing changes");
+        let elems = a.part_elements(i);
+        assert!(std::rc::Rc::ptr_eq(&elems, &a.part_elements(i)), "elements kept while nothing changes");
+        // The part's technology, as the lead and joint drags change it.
+        let mut t = a.parts[i].tech.unwrap_or_else(cnc::auto_tech);
+        t.lead_in += 1.5;
+        a.parts[i].tech = Some(t);
+        same_as_fresh(&a, "lead-in");
+        t.micro_joints = 2;
+        t.joint_lead = 1.25;
+        a.parts[i].tech = Some(t);
+        same_as_fresh(&a, "joints");
+        // A zero's sign alone counts as a change.
+        t.joint_lead = 0.0;
+        a.parts[i].tech = Some(t);
+        same_as_fresh(&a, "zero");
+        t.joint_lead = -0.0;
+        a.parts[i].tech = Some(t);
+        same_as_fresh(&a, "minus zero");
+        // Its size, name and texts.
+        a.parts[i].w += 10.0;
+        same_as_fresh(&a, "size");
+        a.parts[i].name = "DEMO-RENAMED".into();
+        same_as_fresh(&a, "renamed");
+        a.parts[i].texts.push(crate::nest::PartText { text: "DEMO".into(), at: [40.0, 40.0], height: 8.0, angle: 0.0, curve: 0.0, kind: TextKind::Mark });
+        same_as_fresh(&a, "text");
+        // Another part of the job, and a part removed before it.
+        let other = (i + 1) % a.parts.len();
+        a.parts[other].qty += 1;
+        same_as_fresh(&a, "another part");
+        // The sheet settings.
+        a.spec.thickness = 5.0;
+        same_as_fresh(&a, "thickness");
+        a.spec.gap += 0.5;
+        same_as_fresh(&a, "gap");
+        a.spec.kerf.system = Some(true);
+        same_as_fresh(&a, "system compensation");
+        // The machine's technology.
+        crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B244 7.5\nB245 2.0\nB156 1.5\n")));
+        same_as_fresh(&a, "machine technology");
+        crate::ct1::set_thread_active(None);
+        same_as_fresh(&a, "machine technology back");
+        // The material list: the job's material renamed.
+        let old = crate::engine::material::current();
+        let mut list = (*old).clone();
+        if let Some(m) = list.materials.iter_mut().find(|m| m.id == a.spec.material) {
+            m.name = format!("{} DEMO", m.name);
+        }
+        crate::engine::material::install(list);
+        same_as_fresh(&a, "material renamed");
+        crate::engine::material::install((*old).clone());
+        same_as_fresh(&a, "material back");
+        // A drawing: the same drawing as a new copy, then a changed one.
+        let (g, _) = crate::dxf::parse(crate::dxf::SAMPLE_DXF).unwrap();
+        a.parts[i].shape = Shape::Custom;
+        a.parts[i].custom = Some(std::sync::Arc::new(g.clone()));
+        same_as_fresh(&a, "drawing");
+        a.parts[i].custom = Some(std::sync::Arc::new(g.clone()));
+        same_as_fresh(&a, "drawing copied");
+        let mut g2 = g;
+        for q in g2.outline.iter_mut() {
+            q[0] += 1e-9;
+        }
+        a.parts[i].custom = Some(std::sync::Arc::new(g2));
+        same_as_fresh(&a, "drawing changed");
+        // Another part shown.
+        a.open_part(other);
+        same_as_fresh(&a, "another part shown");
+        a.parts.remove(0);
+        a.open_part(0);
+        same_as_fresh(&a, "a part removed");
     }
 
     #[test]

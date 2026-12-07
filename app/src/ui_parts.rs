@@ -231,7 +231,13 @@ pub fn paint_part(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2,
 
 /// A placed part on the sheet: its texts stay readable (see `PartText::sheet_strokes`).
 pub fn paint_part_placed(painter: &egui::Painter, part: &Part, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
-    paint_part_ex(painter, part, |q| to_s(pl.map(q)), fill, edge, hole, false);
+    paint_part_placed_geo(painter, part, &part.geometry(), pl, to_s, fill, edge, hole);
+}
+
+/// `paint_part_placed` with the part's geometry `g` (`Part::geometry`) given.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_part_placed_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
+    paint_part_geo(painter, part, g, |q| to_s(pl.map(q)), fill, edge, hole, false);
     for t in &part.texts {
         let st = match t.kind {
             crate::nest::TextKind::Mark => Stroke::new(1.2, darker(fill, 0.55)),
@@ -254,8 +260,9 @@ const HALO_RINGS: [(f32, u8); 2] = [(12.0, 24), (7.0, 40)];
 /// its bounding box, which would wash over the parts beside it. Paint it under
 /// every part: each part's fill then hides the inner half of the rings, and a
 /// neighbour closer than the glow covers it rather than being lightened by it.
-pub fn selection_halo(part: &Part, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2) -> Vec<EShape> {
-    let ring: Vec<Pos2> = part.geometry().outline.iter().map(|&q| to_s(pl.map(q))).collect();
+/// `g` is the part's geometry (`Part::geometry`).
+pub fn selection_halo_geo(g: &crate::nest::Geo, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2) -> Vec<EShape> {
+    let ring: Vec<Pos2> = g.outline.iter().map(|&q| to_s(pl.map(q))).collect();
     if ring.len() < 3 {
         return vec![];
     }
@@ -263,7 +270,12 @@ pub fn selection_halo(part: &Part, pl: &crate::nest::Placed, to_s: impl Fn(P) ->
 }
 
 fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
-    let g = part.geometry();
+    paint_part_geo(painter, part, &part.geometry(), map, fill, edge, hole, with_texts);
+}
+
+/// `paint_part_ex` with the part's geometry `g` (`Part::geometry`) given.
+#[allow(clippy::too_many_arguments)]
+fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
     // Imported drawings are filled from triangles; paint them as one seamless mesh
     // (separate anti-aliased triangles leave hairline seams).
     if let (Shape::Custom, Some(c)) = (part.shape, &part.custom) {
@@ -280,7 +292,7 @@ fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, 
         };
         painter.add(EShape::mesh(mesh_of(&c.fills, fill)));
         painter.add(EShape::mesh(mesh_of(&c.hole_fills, hole)));
-        paint_round_edges(painter, &g, &map, fill, edge, hole);
+        paint_round_edges(painter, g, &map, fill, edge, hole);
         // CS7: No cut contours thin, Bend lines dashed, marks solid, each in
         // its state's colour, as the cut technology panel shows them; neither
         // No cut nor Bend line is machined.
@@ -307,7 +319,7 @@ fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, 
     for h in &g.holes {
         painter.add(EShape::convex_polygon(h.iter().map(|&p| map(p)).collect(), hole, Stroke::NONE));
     }
-    paint_round_edges(painter, &g, &map, fill, edge, hole);
+    paint_round_edges(painter, g, &map, fill, edge, hole);
     if with_texts {
         paint_texts(painter, part, &map, fill);
     }
@@ -324,7 +336,10 @@ fn paint_round_edges(painter: &egui::Painter, g: &crate::nest::Geo, map: &impl F
     let round = arcview::writes_arcs() && crate::blm::ARC_SPAN_TOL * ppm >= arcview::SKIP_BELOW_PX;
     for (ring, is_hole) in g.holes.iter().map(|h| (h, true)).chain(std::iter::once((&g.outline, false))) {
         if !round || ring.len() < 4 {
-            painter.add(EShape::closed_line(ring.iter().map(|&p| map(p)).collect(), edge));
+            // An edge of no width or no colour draws nothing.
+            if edge.width != 0.0 && edge.color != Color32::TRANSPARENT {
+                painter.add(EShape::closed_line(ring.iter().map(|&p| map(p)).collect(), edge));
+            }
             continue;
         }
         let f = arcview::fitted(ring, true);
@@ -3070,7 +3085,7 @@ impl App {
             // Rapid edits (dragging a number) collapse into one undo step.
             self.push_undo_coalesced(before, now);
             self.stale = true;
-            self.refresh();
+            self.refresh_after_drag();
         }
         if remove {
             self.remove_part(i);
@@ -3427,13 +3442,13 @@ impl App {
         pane_header(ui, &format!("Machine Program — sheet {}", self.cur_sheet + 1));
         ui.horizontal(|ui| {
             if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(self.program.clone());
+                ui.ctx().copy_text(self.program_text().to_string());
                 self.status = "Program copied to the clipboard.".into();
             }
-            ui.label(RichText::new(format!("{} lines", self.program.lines().count())).weak());
+            ui.label(RichText::new(format!("{} lines", self.program_text().lines().count())).weak());
         });
         egui::ScrollArea::vertical().id_salt("prog").auto_shrink([false, false]).show(ui, |ui| {
-            let text: String = self.program.lines().take(2000).collect::<Vec<_>>().join("\n");
+            let text: String = self.program_text().lines().take(2000).collect::<Vec<_>>().join("\n");
             ui.label(RichText::new(text).monospace().size(11.5));
         });
     }
@@ -3613,7 +3628,7 @@ mod tile_label_tests {
 
 #[cfg(test)]
 mod selection_halo_tests {
-    use super::selection_halo;
+    use super::selection_halo_geo;
     use crate::nest::{Part, Placed, Shape};
     use eframe::egui::{Pos2, Shape as EShape};
 
@@ -3623,7 +3638,7 @@ mod selection_halo_tests {
 
     /// Every ring of the glow, as screen points (1 px per mm).
     fn rings(part: &Part, pl: &Placed) -> Vec<Vec<Pos2>> {
-        let shapes = selection_halo(part, pl, |q| Pos2::new(q[0] as f32, q[1] as f32));
+        let shapes = selection_halo_geo(&part.geometry(), pl, |q| Pos2::new(q[0] as f32, q[1] as f32));
         assert!(!shapes.is_empty(), "a selected part has a glow");
         shapes
             .into_iter()
