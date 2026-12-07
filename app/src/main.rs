@@ -1047,7 +1047,7 @@ impl App {
             name: name.clone(),
             parts: pj.parts,
             spec: spec.clone(),
-            result: nest::NestResult { sheets: vec![pj.sheet], formats: vec![nest::SheetFormat::rect(spec.w, spec.h)], method: "opened from machine program".into(), tried: 0 },
+            result: nest::NestResult { sheets: vec![pj.sheet], formats: vec![nest::SheetFormat { marks: pj.marks, cut_off_after: pj.cut_off_after, blocks: pj.blocks, ..nest::SheetFormat::rect(spec.w, spec.h) }], method: "opened from machine program".into(), tried: 0 },
             stale: false,
             lib_id: None,
             lib_read: Default::default(),
@@ -5066,8 +5066,8 @@ fn plan_print(a: &App, k: usize, p: &cnc::SheetPlan) -> String {
         "{text}\n{}\n{:?}\n{:?}\n{:?}\n{} {} {} {} {} {:?}\n{:?}",
         contours.join("\n"),
         p.kerf_issues,
-        p.marks,
-        p.mark_before,
+        p.paths,
+        p.path_before,
         p.mark_len.to_bits(),
         p.cut_len.to_bits(),
         p.rapid_len.to_bits(),
@@ -6153,10 +6153,10 @@ mod text_tests {
         let mk = |kind| nest::PartText { text: "AB1".into(), at: [10.0, 10.0], height: 10.0, angle: 0.0, curve: 0.0, kind };
         a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![mk(nest::TextKind::Note)], group: String::new(), erp: vec![] }];
         a.run_nesting();
-        assert!(a.plans[0].marks.is_empty(), "notes are not machined");
+        assert!(a.plans[0].paths.is_empty(), "notes are not machined");
         a.parts[0].texts = vec![mk(nest::TextKind::Mark)];
         a.refresh();
-        assert!(!a.plans[0].marks.is_empty());
+        assert!(!a.plans[0].paths.is_empty());
         assert!(a.plans[0].mark_len > 0.0);
         assert!(a.program_text().contains("M10"));
         // Text added from the ribbon lands inside the part.

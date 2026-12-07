@@ -1190,7 +1190,8 @@ impl App {
         // Technology summary card.
         let t = part.tech;
         let lines = [
-            format!("{}  ·  {} contour(s)", part.name, plan.contours.len()),
+            // CS9: open lines cut through count with the closed contours.
+            format!("{}  ·  {} contour(s)", part.name, plan.contours.len() + plan.paths.iter().filter(|p| p.cut.is_some()).count()),
             match t {
                 Some(t) if t.lead_type == crate::nest::LeadType::Machine => format!("Leads from the machine's tables by contour class{}", if t.corner_start { format!(" · automatic, pos {}", t.position) } else { String::new() }),
                 Some(t) => format!(
@@ -1941,7 +1942,7 @@ mod curved_text_tests {
                 )
             })
             .collect();
-        format!("{}\n{:?} {:?} {:?} {} {} {} {} {} {:?}\n{:?}", contours.join("\n"), p.kerf_issues, p.marks, p.mark_before, p.mark_len.to_bits(), p.cut_len.to_bits(), p.rapid_len.to_bits(), p.pierces, p.seconds.to_bits(), p.times, p.timing)
+        format!("{}\n{:?} {:?} {:?} {} {} {} {} {} {:?}\n{:?}", contours.join("\n"), p.kerf_issues, p.paths, p.path_before, p.mark_len.to_bits(), p.cut_len.to_bits(), p.rapid_len.to_bits(), p.pierces, p.seconds.to_bits(), p.times, p.timing)
     }
 
     /// The shown part's kept plan, steps, joints and elements are what they

@@ -792,22 +792,27 @@ pub fn remnant_refs(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], i: us
     pieces.iter().map(|o| next_ref(&mut s, j, f, i, parent.as_ref(), o, st)).collect()
 }
 
-/// The automatic marks on sheet `i`'s remnants, in sheet coordinates (RF9–RF10;
-/// cutting machines only). Engraved before the remnant line.
+/// The marks on sheet `i` that belong to no part, in sheet coordinates
+/// (cutting machines only), all engraved before the remnant line: the texts
+/// an opened program marked on the sheet (BL87), then the automatic marks on
+/// its remnants (RF9–RF10).
 pub fn remnant_marks(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], i: usize, st: &StockSettings) -> Vec<Vec<crate::nest::P>> {
-    let ms = &st.mark;
-    if !ms.on || j.spec.machine == crate::machine::MachineKind::Punch {
+    if j.spec.machine == crate::machine::MachineKind::Punch {
         return vec![];
+    }
+    let mut out: Vec<Vec<crate::nest::P>> = formats.get(i).map_or_else(Vec::new, |f| f.marks.clone());
+    let ms = &st.mark;
+    if !ms.on {
+        return out;
     }
     let lines = j.cut_lines.get(i).map_or(&[][..], |v| v.as_slice());
     if !lines.iter().any(|l| l.kind == CutKind::Remnant) {
-        return vec![];
+        return out;
     }
-    let Some(sheet) = j.sheets.get(i) else { return vec![] };
+    let Some(sheet) = j.sheets.get(i) else { return out };
     let f = formats.get(i).cloned().unwrap_or_else(|| SheetFormat::rect(j.spec.w, j.spec.h));
     let pieces = crate::remnant::sheet_remnants_cached(j.parts, sheet, &f, lines, crate::kerf::kerf_mm(&j.spec));
     let refs = remnant_refs(stock, j, formats, i, &pieces, st);
-    let mut out = vec![];
     for (k, o) in pieces.iter().enumerate() {
         let (l, w) = o.size();
         let v = crate::remmark::MarkValues {
@@ -831,9 +836,10 @@ pub fn remnant_marks(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], i: u
     out
 }
 
-/// Every sheet's remnant marks (for exporting all programs).
+/// Every sheet's remnant marks, its own marks first (for exporting all
+/// programs).
 pub fn all_remnant_marks(dir: &Path, j: &JobSheets, formats: &[SheetFormat], st: &StockSettings) -> Vec<Vec<Vec<crate::nest::P>>> {
-    if !st.mark.on {
+    if !st.mark.on && formats.iter().all(|f| f.marks.is_empty()) {
         return vec![];
     }
     let stock = Stock::load_cached(dir);

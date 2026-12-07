@@ -2510,15 +2510,71 @@ fn contour_tech_marks_a_bend_line_leaves_out_a_hole_and_sets_every_equal_hole() 
     assert_eq!(states(&mut s), ["cut", "cut", "cut", "cut", "mark", "no-cut"]);
     assert_eq!(program(&mut s).matches("M07").count(), 4);
 
-    // The outline is always cut, and an open line can't be cut yet: refused,
-    // saying why, and nothing changes.
+    // The outline is always cut, and an open line from edge to edge would
+    // split the part if cut (CS9): refused, saying why, and nothing changes.
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "4", "state": "mark"}));
     assert!(e.contains("outline") && e.contains("no part"), "{e}");
-    let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "6", "state": "cut"}));
+    let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "5", "state": "cut"}));
     assert!(e.contains("open line") && e.contains("split"), "{e}");
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "7", "state": "mark"}));
     assert!(e.contains("6 contours") && e.contains("part-info"), "{e}");
     assert_eq!(states(&mut s), ["cut", "cut", "cut", "cut", "mark", "no-cut"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_open_line_inside_a_part_set_to_cut_is_cut_through_and_kept_when_the_program_is_opened() {
+    let d = dir("open_cut");
+    let job = d.join("plate.snjob");
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let iso = |s: &mut Session| {
+        s.ctx.blm.on = false;
+        let code = call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+        s.ctx.blm.on = true;
+        code
+    };
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+
+    // CS9: the 50 mm line (contour 6) lies inside the plate, so it can be cut;
+    // it takes the outline's quality.
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "6", "state": "cut"}));
+    let rows = contour_rows(&mut s, 1);
+    assert_eq!((rows[5].1.as_str(), rows[5].2.as_str()), ("open", "cut"), "{rows:?}");
+    let pi = call(&mut s, "part-info", None, json!({"part": 1}));
+    let c6 = &pi["data"]["contours"][5];
+    assert_eq!(c6["quality"], pi["data"]["contours"][3]["quality"], "{pi}");
+
+    // CO32: pierced at one end and cut to the other, after the marks and
+    // before the holes and the outline; five pierces now.
+    let code = iso(&mut s);
+    assert_eq!(code.matches("M07").count(), 5, "{code}");
+    let open = code.find("PIERCE OPEN LINE").unwrap_or_else(|| panic!("{code}"));
+    let run = &code[open..open + code[open..].find("M08").unwrap()];
+    assert!(run.contains("X70.00 Y135.00") || run.contains("X120.00 Y135.00"), "{run}");
+    assert_eq!(code[..open].matches("M07").count(), 1, "the line is the part's first cut: {code}");
+
+    // BL85: the LC5 cuts it the same way — its own NEXT_L, PROFILE, then its
+    // one move as LASTLINE, with no lead and no compensation.
+    let lc5 = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let sub = lc5.split("INITPART").nth(1).unwrap();
+    let lines: Vec<&str> = sub.lines().map(str::trim).collect();
+    let at = lines.iter().position(|l| l.starts_with("NEXT_L(")).unwrap();
+    assert_eq!((lines[at + 1], lines[at + 2].starts_with("LASTLINE(0,0,0,1,")), ("PROFILE", true), "{sub}");
+
+    // Opened again from its LC5 set, the part still cuts the line, first.
+    let e = call(&mut s, "export", None, json!({"dir": d.join("cnc").to_str().unwrap()}));
+    let zip = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.ends_with(".zip")).unwrap().to_string();
+    let back = d.join("back.snjob");
+    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": zip}));
+    let rows = contour_rows(&mut s, 1);
+    assert_eq!(rows.iter().filter(|r| r.1 == "open" && r.2 == "cut").count(), 1, "{rows:?}");
+    let again = iso(&mut s);
+    assert_eq!(again.matches("M07").count(), 5, "{again}");
+    assert_eq!(again[..again.find("PIERCE OPEN LINE").unwrap()].matches("M07").count(), 1, "{again}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2888,7 +2944,7 @@ fn a_mark_or_a_quality_the_machine_doesnt_have_is_refused_with_what_to_do_instea
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "1", "quality": 2}));
     assert!(e.contains("Contour 1 is a mark") && e.contains("marking quality") && e.contains("state=cut quality=2"), "{e}");
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "4", "quality": 2}));
-    assert!(e.contains("Contour 4 is a mark") && e.contains("marking quality") && e.contains("open lines can't be cut yet"), "{e}");
+    assert!(e.contains("Contour 4 is a mark") && e.contains("marking quality") && e.contains("state=cut quality=2") && e.contains("open line"), "{e}");
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "3", "state": "mark", "quality": 1}));
     assert!(e.contains("marking quality") && e.contains("state=cut"), "{e}");
     // A contour that isn't cut takes no quality; cutting it with one is the way.
@@ -4998,8 +5054,9 @@ fn programs(s: &mut Session) -> Vec<String> {
 /// saved before contour states whose marks are listed open line first.
 fn no_order_jobs(d: &Path, blm: bool) -> Vec<(String, Vec<String>)> {
     // Order mode of the holes None: the part's own order, as before the
-    // setting (CO14).
-    let drawn = holes_as_drawn();
+    // setting (CO14); the sheet zone by zone, as before the parts were cut in
+    // their order on the sheet (CO31 off).
+    let drawn = on_machine("B565 0\nB444 1\n");
     let mut out = vec![];
     let ctx = || {
         let mut c = Ctx::builtin();
@@ -5054,7 +5111,7 @@ fn no_order_jobs(d: &Path, blm: bool) -> Vec<(String, Vec<String>)> {
 
     // A 25 mm kerf with system compensation: both holes of a marked plate
     // can't be cut, so the outline is its first cut (KC18).
-    crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B565 0\nB116 ON\nB117 OFF\nB002 12.5\n")));
+    crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B565 0\nB444 1\nB116 ON\nB117 OFF\nB002 12.5\n")));
     let job = d.join("kerf.snjob");
     let mut s = Session::new(ctx());
     call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3, "force": true}));
@@ -5260,10 +5317,12 @@ fn the_lc5_set_writes_each_copy_in_its_hand_set_order() {
     let d = dir("sheet_order_lc5");
     let mut s = ordered_plate_job(&d, true, "3, 1, 2", &TURNED);
     let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
-    // One subprogram per copy (each turned or mirrored its own way, BL37),
-    // each writing the contours in the part's cut order (CO8, CO9).
+    // The plain copies share one subprogram, the mirrored ones another, each
+    // called turned for its second copy (BL37, BL81), each writing the
+    // contours in the part's cut order (CO8, CO9).
     let subs = lc5_paths(&text);
-    assert_eq!(subs.len(), 4, "{text}");
+    assert_eq!(subs.len(), 2, "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("ORIG(") && !l.ends_with(",0)")).count(), 2, "{text}");
     for paths in &subs {
         assert_eq!(five_holes_numbers(paths), vec![3, 1, 2, 7, 4, 5, 6], "{text}");
     }
@@ -5480,7 +5539,8 @@ fn parts_taken_whole_are_cut_first_in_that_order_each_in_its_own_order() {
     let d = dir("sheet_parts_items");
     let mut s = ordered_plate_job(&d, false, "3, 1, 2", &TURNED);
     let want = vec![3, 1, 2, 7, 4, 5, 6];
-    assert_eq!(iso_parts(&mut s, 1), vec![1, 3, 2, 4], "the automatic order");
+    // The automatic order: their order on the sheet (CO31).
+    assert_eq!(iso_parts(&mut s, 1), vec![1, 2, 3, 4], "the automatic order");
     // MM8: #4, #2 and #1, as a sweep would take them; #3 follows on its own.
     let r = call(&mut s, "cut-order", None, json!({"mode": "parts", "items": "4, 2, 1"}));
     assert_eq!(r["data"]["added"], json!([4, 2, 1]), "{r}");
@@ -5543,7 +5603,7 @@ fn a_sweep_and_a_box_take_parts_and_undo_takes_back_one_command() {
     assert_eq!(iso_parts(&mut s, 1), vec![2, 1, 3, 4]);
     let r = call(&mut s, "cut-order", None, json!({"mode": "undo"}));
     assert_eq!(r["message"], "Last sweep or box taken back: #2, #1 and #3 back to the automatic order.");
-    assert_eq!(iso_parts(&mut s, 1), vec![1, 3, 2, 4]);
+    assert_eq!(iso_parts(&mut s, 1), vec![1, 2, 3, 4]);
     assert!(err(&mut s, "cut-order", json!({"mode": "undo"})).contains("No manual picks"));
     // A box round #1 and #2, and half of #4: #1 and #2, in the automatic order.
     let r = call(&mut s, "cut-order", None, json!({"mode": "parts", "box": "720,0; 0,420"}));
@@ -5568,8 +5628,8 @@ fn a_box_with_touching_takes_every_part_it_touches() {
     assert_eq!(r["data"]["added"], json!([1, 2]), "{r}");
     call(&mut s, "cut-order", None, json!({"mode": "undo"}));
     let r = call(&mut s, "cut-order", None, json!({"mode": "parts", "box": "0,0; 720,550", "touching": true}));
-    assert_eq!(r["data"]["added"], json!([1, 3, 2, 4]), "{r}");
-    assert_eq!(iso_parts(&mut s, 1), vec![1, 3, 2, 4]);
+    assert_eq!(r["data"]["added"], json!([1, 2, 3, 4]), "{r}");
+    assert_eq!(iso_parts(&mut s, 1), vec![1, 2, 3, 4]);
     verify_clean(&mut s);
     // Over open sheet it touches nothing: refused, nothing changes.
     call(&mut s, "cut-order", None, json!({"mode": "clear"}));
@@ -5648,9 +5708,10 @@ fn the_lc5_set_calls_parts_taken_whole_in_that_order_each_in_its_own_order() {
     let mut s = ordered_plate_job(&d, true, "3, 1, 2", &TURNED);
     let corners = |s: &mut Session| -> Vec<usize> {
         let text = call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
-        lc5_calls(&text).iter().map(|o| (1..=4).find(|&k| (turned_copy(k).x - o[0]).abs() < 1.0 && (turned_copy(k).y - o[1]).abs() < 1.0).unwrap_or(0)).collect()
+        lc5_call_boxes(&text).iter().map(|b| nearest_corner([b[0], b[1]], &(1..=4).map(|k| [turned_copy(k).x, turned_copy(k).y]).collect::<Vec<_>>()).map_or(0, |k| k + 1)).collect()
     };
-    assert_eq!(corners(&mut s), vec![1, 3, 2, 4], "the automatic order");
+    // The automatic order: their order on the sheet (CO31).
+    assert_eq!(corners(&mut s), vec![1, 2, 3, 4], "the automatic order");
     call(&mut s, "cut-order", None, json!({"mode": "parts", "items": "4, 2, 1"}));
     // `program` reads the set back before showing it (BL39).
     let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
@@ -5771,11 +5832,11 @@ fn scattered_job(d: &Path, blm: bool, copies: &[(f64, f64, i64, bool, &str)]) ->
 
 /// The contours of DEMO-HOLES that `paths` cut, by part-info's numbers: the
 /// biggest is the outline (7), each hole is known by where `pl` puts it.
-/// `local`: the paths are read from the copy's corner, as an LC5
-/// subprogram writes them, else from the sheet's origin.
-fn scattered_numbers(paths: &[ReadPath], pl: Placed, local: bool) -> Vec<u64> {
+/// `origin`: where the paths are read from (an LC5 subprogram's ORIG), else
+/// the sheet's origin.
+fn scattered_numbers(paths: &[ReadPath], pl: Placed, origin: Option<[f64; 2]>) -> Vec<u64> {
     let outline = paths.iter().max_by(|a, b| a.size().total_cmp(&b.size())).unwrap();
-    let off = if local { [pl.x, pl.y] } else { [0.0, 0.0] };
+    let off = origin.unwrap_or([0.0, 0.0]);
     paths
         .iter()
         .map(|p| {
@@ -5802,10 +5863,11 @@ fn scattered_program(s: &mut Session, sheet: usize, copies: &[Placed]) -> Vec<(u
     if text.contains("INITPART") {
         // One subprogram per copy (BL37), here one copy per sheet.
         let subs = lc5_paths(&text);
+        let origins = lc5_calls(&text);
         assert_eq!(subs.len(), copies.len(), "{text}");
-        return subs.iter().zip(copies).enumerate().map(|(k, (p, pl))| (k + 1, scattered_numbers(p, *pl, true))).collect();
+        return subs.iter().zip(copies).zip(origins).enumerate().map(|(k, ((p, pl), o))| (k + 1, scattered_numbers(p, *pl, Some(o)))).collect();
     }
-    iso_paths(&text).iter().map(|(part, paths)| (*part, scattered_numbers(paths, copies[*part - 1], false))).collect()
+    iso_paths(&text).iter().map(|(part, paths)| (*part, scattered_numbers(paths, copies[*part - 1], None))).collect()
 }
 
 /// A copy turned 0°, 90°, 180°, 270° and mirrored, each on its own sheet at
@@ -6234,6 +6296,40 @@ fn apply_machine(s: &mut Session) -> OnMachine {
 
 /// Four 100 × 100 squares near the corners of a 1500 × 1000 sheet: #1 lower
 /// left, #2 upper left, #3 lower right, #4 upper right.
+/// Where each call of an LC5 sheet program puts its subprogram, in call
+/// order: the box of its outline (its biggest path) on the sheet, the
+/// subprogram placed by the call's ORIG point and turn (BL81).
+fn lc5_call_boxes(text: &str) -> Vec<[f64; 4]> {
+    let files: Vec<&str> = text.split("; ==== ").skip(1).collect();
+    let main = files[0];
+    let mut orig = [0.0, 0.0, 0.0];
+    let mut out = vec![];
+    for l in main.lines().map(str::trim) {
+        if let Some(a) = l.strip_prefix("ORIG(").and_then(|a| a.strip_suffix(')')) {
+            let v: Vec<f64> = a.split(',').map(|v| v.parse().unwrap()).collect();
+            orig = [v[0], v[1], v[2]];
+        } else if let Some(q) = l.find("_n_").filter(|_| l.contains("CALL")) {
+            let sub = l[q..].rsplit("_n_").next().unwrap().trim_end_matches('"').trim_end_matches("_spf");
+            let file = files.iter().find(|f| f.starts_with(&format!("{sub}.SPF"))).unwrap_or_else(|| panic!("{sub}: {text}"));
+            let paths = &lc5_paths(&format!("; ==== {file}"))[0];
+            let o = paths.iter().filter(|p| !p.mark).max_by(|a, b| a.size().total_cmp(&b.size())).unwrap();
+            let (s, c) = orig[2].to_radians().sin_cos();
+            let corners = [[o.lo[0], o.lo[1]], [o.hi[0], o.lo[1]], [o.hi[0], o.hi[1]], [o.lo[0], o.hi[1]]].map(|p| [orig[0] + p[0] * c - p[1] * s, orig[1] + p[0] * s + p[1] * c]);
+            let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
+            out.push([xs.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max), ys.iter().copied().fold(f64::MIN, f64::max)]);
+        }
+    }
+    out
+}
+
+/// Which of `corners` an LC5 call's ORIG point belongs to: the nearest, as
+/// the subprogram starts at the lowest-left point it writes, lead-ins
+/// included (BL77), a few mm off the copy's corner.
+fn nearest_corner(o: [f64; 2], corners: &[[f64; 2]]) -> Option<usize> {
+    let d = |k: usize| (corners[k][0] - o[0]).hypot(corners[k][1] - o[1]);
+    (0..corners.len()).min_by(|&a, &b| d(a).total_cmp(&d(b))).filter(|&k| d(k) < 25.0)
+}
+
 const SQUARES: [[f64; 2]; 4] = [[50.0, 50.0], [50.0, 850.0], [1350.0, 50.0], [1350.0, 850.0]];
 
 fn squares_job(d: &Path, cfg: crate::settings::AppSettings) -> Session {
@@ -6255,7 +6351,7 @@ fn squares_cut(s: &mut Session) -> Vec<usize> {
     if !text.contains("INITPART") {
         return iso_parts(s, 1);
     }
-    lc5_calls(&text).iter().map(|o| 1 + (0..4).find(|&k| (SQUARES[k][0] - o[0]).abs() < 1.0 && (SQUARES[k][1] - o[1]).abs() < 1.0).unwrap_or_else(|| panic!("{o:?}: {text}"))).collect()
+    lc5_calls(&text).iter().map(|&o| 1 + nearest_corner(o, &SQUARES).unwrap_or_else(|| panic!("{o:?}: {text}"))).collect()
 }
 
 #[test]
@@ -6266,8 +6362,9 @@ fn a_sheet_order_changed_in_settings_changes_the_order_the_program_cuts_the_part
         // A made-up machine file with start bottom off (not followed, CZ6).
         let cfg = shop_settings(&d.join("Lantek"), "# Demo laser\nB110 ON\nB111 OFF\nB114 OFF\nB115 OFF\nB122 20\nB123 10\nB565 0\n", vec![demo_machine_with("Demo laser", blm, OrderChanges::default())]);
         let mut s = squares_job(&d, cfg);
+        // Zone by zone (CO31 off): the zone settings below then apply.
         let cut = |s: &mut Session, c: OrderChanges| {
-            s.ctx.cfg.machines[0].order = c;
+            s.ctx.cfg.machines[0].order = OrderChanges { as_placed: Some(false), ..c };
             let _m = apply_machine(s);
             squares_cut(s)
         };
@@ -6293,6 +6390,49 @@ fn a_sheet_order_changed_in_settings_changes_the_order_the_program_cuts_the_part
         assert_eq!(cut(&mut s, OrderChanges { zones_x: Some(500), zones_y: Some(500), ..Default::default() }), vec![1, 2, 3, 4], "lc5 {blm}");
         // A change equal to the file's value cuts as the file does.
         assert_eq!(cut(&mut s, OrderChanges { zones_x: Some(20), start_left: Some(true), ..Default::default() }), vec![1, 2, 3, 4], "lc5 {blm}");
+        verify_clean(&mut s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn the_parts_are_cut_in_their_order_on_the_sheet_unless_set_zone_by_zone() {
+    use crate::ct1::OrderChanges;
+    let file = |criterion: &str| format!("# Demo laser\nB110 ON\nB111 OFF\nB114 OFF\nB115 OFF\nB122 20\nB123 10\n{criterion}");
+    for blm in [false, true] {
+        let d = dir(&format!("sheet_order_as_placed_{blm}"));
+        let mut s = Session::new(Ctx::builtin());
+        s.ctx.cfg = shop_settings(&d.join("Lantek"), &file("B444 0\n"), vec![demo_machine_with("Demo laser", blm, OrderChanges::default())]);
+        call(&mut s, "new", Some(d.join("placed.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3, "force": true}));
+        call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 4, "name": "DEMO-SQUARE"}));
+        // Placed by hand: upper right, lower left, lower right, upper left.
+        for k in [3, 0, 2, 1] {
+            call(&mut s, "place", None, json!({"part": 1, "x": SQUARES[k][0], "y": SQUARES[k][1]}));
+        }
+        let cut = |s: &mut Session, c: OrderChanges| {
+            s.ctx.cfg.machines[0].order = c;
+            let _m = apply_machine(s);
+            squares_cut(s)
+        };
+        // The squares by corner: the G-code program numbers them in their
+        // order on the sheet, the LC5 set's calls are matched by where they sit.
+        let cut = |s: &mut Session, c: OrderChanges| -> Vec<usize> { cut(s, c).into_iter().map(|k| if blm { k } else { [4, 1, 3, 2][k - 1] }).collect() };
+        let placed = vec![4, 1, 3, 2];
+        // CO31: the machine file's criterion 0 cuts them as placed.
+        assert_eq!(cut(&mut s, OrderChanges::default()), placed, "lc5 {blm}");
+        // Ticked off in Settings → Machines: zone by zone, columns from the
+        // left, each bottom up (CO1, CZ6).
+        assert_eq!(cut(&mut s, OrderChanges { as_placed: Some(false), ..Default::default() }), vec![1, 2, 3, 4], "lc5 {blm}");
+        // A machine file with another criterion: zone by zone, unless ticked on.
+        s.ctx.cfg = shop_settings(&d.join("Other"), &file("B444 1\n"), vec![demo_machine_with("Demo laser", blm, OrderChanges::default())]);
+        assert_eq!(cut(&mut s, OrderChanges::default()), vec![1, 2, 3, 4], "lc5 {blm}");
+        let r = call(&mut s, "machines", None, json!({}))["data"].clone();
+        let sheet = &r["technology"]["sheet_order"];
+        assert_eq!((sheet["parts"].clone(), sheet["from"]["parts"].clone()), (json!("zone by zone"), json!("machine file")), "{sheet}");
+        assert_eq!(cut(&mut s, OrderChanges { as_placed: Some(true), ..Default::default() }), placed, "lc5 {blm}");
+        let r = call(&mut s, "machines", None, json!({}))["data"].clone();
+        let sheet = &r["technology"]["sheet_order"];
+        assert_eq!((sheet["parts"].clone(), sheet["from"]["parts"].clone(), sheet["machine_file"]["parts"].clone()), (json!("as placed"), json!("Settings → Machines"), json!("zone by zone")), "{sheet}");
         verify_clean(&mut s);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -6334,7 +6474,7 @@ fn a_hole_order_changed_in_settings_changes_the_order_the_program_cuts_a_parts_h
 fn the_machines_report_shows_each_order_setting_in_use_and_where_it_comes_from() {
     use crate::ct1::OrderChanges;
     let d = dir("settings_order_report");
-    let changed = OrderChanges { start_bottom: Some(false), zones_x: Some(4), zones_y: Some(0), hole_mode: Some(2), hole_columns: Some(true), small_holes_first: Some(true), big_hole_min_length: Some(40.0), ..Default::default() };
+    let changed = OrderChanges { as_placed: Some(false), start_bottom: Some(false), zones_x: Some(4), zones_y: Some(0), hole_mode: Some(2), hole_columns: Some(true), small_holes_first: Some(true), big_hole_min_length: Some(40.0), ..Default::default() };
     let cfg = shop_settings(&d.join("Lantek"), "# Demo laser\nB110 OFF\nB111 OFF\nB114 ON\nB565 1\n", vec![demo_machine_with("Demo laser", false, changed), demo_machine_with("Demo plasma", false, OrderChanges::default())]);
     let mut s = Session::new(Ctx::builtin());
     s.ctx.cfg = cfg;
@@ -6346,8 +6486,9 @@ fn the_machines_report_shows_each_order_setting_in_use_and_where_it_comes_from()
     let (sheet, holes) = (&r["technology"]["sheet_order"], &r["technology"]["hole_order"]);
     // In use: the file's right-hand start and rows, the top row and zones changed.
     assert_eq!((sheet["start_corner"].clone(), sheet["direction"].clone(), sheet["zigzag"].clone(), sheet["zones"].clone()), (json!("upper right"), json!("rows"), json!(false), json!([4, 0])), "{sheet}");
-    assert_eq!(sheet["from"], json!({"start_corner": "Settings → Machines", "direction": "machine file", "zigzag": "default", "zones": "Settings → Machines"}), "{sheet}");
-    assert_eq!(sheet["machine_file"], json!({"start_corner": "lower right", "direction": "rows", "zigzag": false, "zones": [20, 10]}), "{sheet}");
+    assert_eq!(sheet["parts"], json!("zone by zone"), "{sheet}");
+    assert_eq!(sheet["from"], json!({"parts": "Settings → Machines", "start_corner": "Settings → Machines", "direction": "machine file", "zigzag": "default", "zones": "Settings → Machines"}), "{sheet}");
+    assert_eq!(sheet["machine_file"], json!({"parts": "as placed", "start_corner": "lower right", "direction": "rows", "zigzag": false, "zones": [20, 10]}), "{sheet}");
     // The file's start bottom is off: shown as what the sheet does (CZ6).
     assert!(sheet["note"].as_str().unwrap_or_else(|| panic!("{sheet}")).contains("bottom"), "{sheet}");
     assert_eq!((holes["mode"].clone(), holes["direction"].clone(), holes["small_holes_first"].clone(), holes["big_hole_min_length_mm"].clone()), (json!("by direction"), json!("columns"), json!(true), json!(40.0)), "{holes}");
@@ -6363,6 +6504,11 @@ fn the_machines_report_shows_each_order_setting_in_use_and_where_it_comes_from()
     let sheet = &r["technology"]["sheet_order"];
     assert_eq!((sheet["start_corner"].clone(), sheet["zones"].clone(), r["technology"]["hole_order"]["mode"].clone()), (json!("lower right"), json!([20, 10]), json!("by proximity")), "{r}");
     assert_eq!((sheet["from"]["start_corner"].clone(), sheet["from"]["zones"].clone()), (json!("machine file"), json!("default")), "{sheet}");
+    // It cuts the parts in their order on the sheet (CO31), so the file's
+    // zones and its start bottom don't matter and no note says so.
+    assert_eq!((sheet["parts"].clone(), sheet["from"]["parts"].clone()), (json!("as placed"), json!("default")), "{sheet}");
+    assert!(sheet["cuts"].as_str().unwrap_or_default().contains("order they are on the sheet"), "{sheet}");
+    assert!(sheet["note"].is_null(), "{sheet}");
     // A machine file that sets nothing: the defaults, said so.
     let mut s = Session::new(Ctx::builtin());
     s.ctx.cfg = shop_settings(&d.join("Empty"), "", vec![demo_machine_with("Demo laser", false, OrderChanges { rows: Some(true), ..Default::default() })]);
@@ -7634,6 +7780,249 @@ fn lc5_set_of(d: &Path, name: &str, material: &str, gas: Option<(&str, &str)>, x
     );
     std::fs::write(d.join(format!("{name}.XML")), xml).unwrap();
     zip
+}
+
+#[test]
+fn a_subprogram_called_turned_opens_as_the_same_part_turned_and_writes_back_the_same_way() {
+    // BL81: the second call turns the plate's subprogram 90° about ORIG.
+    let d = dir("lc5_turned_call");
+    let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOTURN701_spf\"\r\nORIG(400,10,90)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOTURN701_spf\"\r\n";
+    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
+    let part = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
+    let set = d.join("DEMOTURN.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOTURN.SPF".into(), sheet), ("DEMOTURN701.SPF".into(), part.into())])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-TURN.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let j = jobfile::load(&job).unwrap();
+    assert_eq!((j.parts.len(), j.parts[0].qty, j.parts[0].w, j.parts[0].h), (1, 2, 100.0, 50.0), "one part, placed twice");
+    let turned = j.sheets[0][1];
+    assert_eq!(turned.angle(), 90.0);
+    let box_ = [turned.x, turned.y, turned.w, turned.h].map(|v| (v * 1000.0).round() / 1000.0);
+    assert_eq!(box_, [350.0, 10.0, 50.0, 100.0], "turned about ORIG");
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    assert_eq!(text.matches("INITPART").count(), 1, "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("ORIG(") && l.ends_with(",90)")).count(), 1, "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_opened_from_a_program_keeps_its_leads_where_the_program_put_them() {
+    // AL15: the plate's program starts its outline on the top edge, not on
+    // the corner the automatic leads would take. Opened, the part starts
+    // there, and written again every copy (one turned 180°) starts there.
+    let d = dir("lc5_kept_starts");
+    let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOKEEP701_spf\"\r\nORIG(400,200,180)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOKEEP701_spf\"\r\n";
+    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
+    let part = "INITPART(1)\r\nNEXT_L(60,55,0,1,3)\r\nG01 G41 X60. Y50.\r\nPROFILE\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nLASTLINE(0,0,0,1,100.,50.,60.,50.,0,0)\r\nENDGEO\r\n";
+    let set = d.join("DEMOKEEP.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOKEEP.SPF".into(), sheet), ("DEMOKEEP701.SPF".into(), part.into())])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-KEEP.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let info = call(&mut s, "part-info", None, json!({"part": 1}));
+    let outline = info["data"]["contours"].as_array().unwrap().iter().find(|c| c["kind"] == "outside").unwrap().clone();
+    assert_eq!(outline["lead_start"], json!([60.0, 50.0]), "{info}");
+    assert_eq!(info["data"]["technology"]["corner_start"], json!(false), "{info}");
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let sub = text.split("INITPART").nth(1).unwrap();
+    assert_eq!(text.matches("INITPART").count(), 1, "{text}");
+    assert!(sub.contains(" X60. Y50.\r\nPROFILE"), "starts on the top edge: {sub}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_opened_from_a_program_cuts_its_holes_in_the_programs_order() {
+    // CO30: the program cuts the plate's right hole first, then the left,
+    // then the middle one, which no automatic order would. Opened and
+    // written again, both copies cut them in that order and so share one
+    // subprogram.
+    let d = dir("lc5_kept_order");
+    let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOORDER701_spf\"\r\nORIG(10,300,0)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOORDER701_spf\"\r\n";
+    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
+    let hole = |x: f64, first: u8| format!("NEXT_L({x},50,{first},2,1)\r\nG01 G41 X{}. Y50.\r\nPROFILE\r\nG03 X{}. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,{}.,50.,{}.,50.,5.,0.)\r\n", x + 5.0, x - 5.0, x - 5.0, x + 5.0);
+    let outline = "NEXT_L(100,105,1,1,3)\r\nG01 G41 X100. Y100.\r\nPROFILE\r\nG01 X0. Y100.\r\nG01 X0. Y0.\r\nG01 X200. Y0.\r\nG01 X200. Y100.\r\nLASTLINE(0,0,0,1,200.,100.,100.,100.,0,0)\r\n";
+    let part = format!("INITPART(1)\r\n{}{}{}{outline}ENDGEO\r\n", hole(170.0, 0), hole(30.0, 1), hole(100.0, 1));
+    let set = d.join("DEMOORDER.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOORDER.SPF".into(), sheet), ("DEMOORDER701.SPF".into(), part)])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-ORDER.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    assert_eq!(text.matches("INITPART").count(), 1, "both copies call one subprogram: {text}");
+    let sub = text.split("INITPART").nth(1).unwrap();
+    let xs: Vec<f64> = sub.match_indices("NEXT_L(").map(|(i, _)| sub[i + 7..].split(',').next().unwrap().parse().unwrap()).collect();
+    let near = |x: f64, want: f64| (x - want).abs() < 10.0;
+    assert!(xs.len() == 4 && near(xs[0], 170.0) && near(xs[1], 30.0) && near(xs[2], 100.0), "holes in the program's order: {xs:?}\n{sub}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_opened_from_a_program_keeps_each_cuts_lead_and_its_arcs() {
+    // AL18: each cut keeps the lead-in the program gave it, whatever the
+    // tables say now: the left hole a 2.5 mm straight, the middle hole a
+    // 2 mm straight and an R1 arc into it, the outline a 7 mm straight.
+    // BL83: the right hole was cut as three arcs, where its drawing's arcs
+    // met, and is written back as three, not as two halves.
+    let d = dir("lc5_kept_leads");
+    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOLEADS701_spf\"\r\nENDNEST\r\nRET\r\n";
+    let left = "NEXT_L(32.5,50.,0,2,1)\r\nG01 G41 X35. Y50.\r\nPROFILE\r\nG03 X25. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,25.,50.,35.,50.,5.,0.)\r\n";
+    let middle = "NEXT_L(102.,49.,1,2,1)\r\nG01 G41 X104. Y49.\r\nPROFILE\r\nG03 X105. Y50. I0. J1.\r\nG03 X95. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,95.,50.,105.,50.,5.,0.)\r\n";
+    let right = "NEXT_L(172.5,50.,1,2,1)\r\nG01 G41 X175. Y50.\r\nPROFILE\r\nG03 X170. Y55. I-5. J0.\r\nG03 X165. Y50. I0. J-5.\r\nLASTLINE(0,0,0,3,165.,50.,175.,50.,5.,0.)\r\n";
+    let outline = "NEXT_L(100.,107.,1,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG01 X200. Y100.\r\nG01 X200. Y0.\r\nG01 X0. Y0.\r\nG01 X0. Y100.\r\nLASTLINE(0,0,0,1,0.,100.,100.,100.,0,0)\r\n";
+    let part = format!("INITPART(1)\r\n{left}{middle}{right}{outline}ENDGEO\r\n");
+    let set = d.join("DEMOLEADS.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOLEADS.SPF".into(), sheet.into()), ("DEMOLEADS701.SPF".into(), part)])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-LEADS.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let sub = text.split("INITPART").nth(1).unwrap();
+    for want in [
+        "NEXT_L(32.5,50.,",
+        "X35. Y50.\r\nPROFILE\r\n",
+        "NEXT_L(102.,49.,",
+        "X104. Y49.\r\nPROFILE\r\nG03 X105. Y50. I0. J1.\r\n",
+        "NEXT_L(172.5,50.,",
+        // BL28: no CORNER where the program wrote none.
+        "X175. Y50.\r\nPROFILE\r\nG03 X170. Y55. I-5. J0.\r\nG03 X165. Y50. I0. J-5.\r\nLASTLINE(",
+        "NEXT_L(100.,107.,",
+        "X100. Y100.\r\nPROFILE\r\n",
+    ] {
+        assert!(sub.contains(want), "the program's own lead or arcs: {want:?} in\n{sub}");
+    }
+    // The job file keeps them, so agents see them too.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    let geo = &v["parts"][0]["custom"];
+    assert_eq!(geo["program_leads"].as_array().map(Vec::len), Some(4), "{geo}");
+    assert!(geo["program_ends"].as_array().is_some_and(|e| e.len() >= 6), "{geo}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_opened_from_a_program_keeps_its_end_micro_joints() {
+    // BL90: the hole the program ended with LASTLINE(1,…) keeps its
+    // automatic end micro-joint and the outline it wrote with 0 keeps none,
+    // whatever the size classes say now (the machine here has it off).
+    let d = dir("lc5_kept_end_joints");
+    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOJOINT701_spf\"\r\nENDNEST\r\nRET\r\n";
+    let hole = "NEXT_L(32.5,50.,0,2,1)\r\nG01 G41 X35. Y50.\r\nPROFILE\r\nG03 X25. Y50. I-5. J0.\r\nLASTLINE(1,0,0,3,25.,50.,35.,50.,5.,0.)\r\n";
+    let outline = "NEXT_L(100.,107.,1,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG01 X200. Y100.\r\nG01 X200. Y0.\r\nG01 X0. Y0.\r\nG01 X0. Y100.\r\nLASTLINE(0,0,0,1,0.,100.,100.,100.,0,0)\r\n";
+    let set = d.join("DEMOJOINT.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOJOINT.SPF".into(), sheet.into()), ("DEMOJOINT701.SPF".into(), format!("INITPART(1)\r\n{hole}{outline}ENDGEO\r\n"))])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-JOINT.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let sub = text.split("INITPART").nth(1).unwrap();
+    assert!(sub.contains("LASTLINE(1,0.,0,3,25.,50.,35.,50.,"), "{sub}");
+    assert!(sub.contains("LASTLINE(0,0,0,1,0.,100.,100.,100.,"), "{sub}");
+    // The job file keeps it, so agents see it too.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    assert_eq!(v["parts"][0]["custom"]["program_end_joints"].as_array().map(Vec::len), Some(1), "{v}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_opened_program_writes_back_what_it_kept() {
+    // A made-up program set with no XML, its subprogram's zero 5 mm off
+    // the low-left corner of what it cuts. Opened and written again, the
+    // subprogram comes back as it was:
+    let d = dir("lc5_written_back");
+    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOPLATE701_spf\"\r\nENDNEST\r\nRET\r\n";
+    // BL95: a stroke ended on a plain move, its one move split too.
+    let plain = "NEXT_L(20.,80.,0,0,9)\r\nG01 G40 X24. Y80.\r\nPROFILE\r\nG01 X30. Y80.\r\n";
+    // BL89: a closed square, then one move run back on from its start: no PROFILE.
+    let square = "NEXT_L(20.,40.,1,0,9)\r\nG01 G40 X24. Y40.\r\nPROFILE\r\nG01 X30. Y40.\r\nCORNER\r\nG01 X30. Y50.\r\nCORNER\r\nG01 X20. Y50.\r\nCORNER\r\nLASTLINE(0,0,0,1,20.,50.,20.,40.,0,0)\r\nLASTLINE(0,0,0,1,20.,40.,15.,35.,0,0)\r\n";
+    // BL28: a stroke through (140, 70) twice, sharp only the second time.
+    let retrace = "NEXT_L(130.,70.,1,0,9)\r\nG01 G40 X134. Y70.\r\nPROFILE\r\nG01 X140. Y70.\r\nG01 X150. Y70.\r\nCORNER\r\nG01 X150. Y80.\r\nCORNER\r\nG01 X140. Y70.\r\nCORNER\r\nLASTLINE(0,0,0,1,140.,70.,150.,62.,0,0)\r\n";
+    // BL78: a split the program worked out before rounding, 0.003 mm off.
+    let split = "NEXT_L(170.,70.,1,0,9)\r\nG01 G40 X170.003 Y70.025\r\nPROFILE\r\nG01 X170. Y70.05\r\nLASTLINE(0,0,0,1,170.,70.05,175.,70.05,0,0)\r\n";
+    // AL19, BL94: a square hole run 1 mm past its start, then a lead-out.
+    let hole = "NEXT_L(65.,50.,1,2,1)\r\nG01 G41 X60. Y50.\r\nPROFILE\r\nG01 X60. Y40.\r\nG01 X80. Y40.\r\nG01 X80. Y60.\r\nG01 X60. Y60.\r\nG01 X60. Y50.\r\nLASTLINE(0,0,0,1,60.,50.,60.,49.,0,0)\r\nLASTLINE(0,0,0,1,60.,49.,63.,47.,0,0)\r\n";
+    // BL76, BL90: an end micro-joint after a lead arc whose rounded centre
+    // is 1.005 from its start and 1.000 from its end: R is the end's.
+    let round = "NEXT_L(102.,29.,1,2,1)\r\nG01 G41 X104. Y29.\r\nPROFILE\r\nG03 X105. Y30. I0. J1.005\r\nG03 X95. Y30. I-5. J0.\r\nLASTLINE(1,1.,0,3,95.,30.,105.,30.,5.,0.)\r\n";
+    let outline = "NEXT_L(105.,112.,1,2,3)\r\nG01 G41 X105. Y105.\r\nPROFILE\r\nG01 X205. Y105.\r\nG01 X205. Y5.\r\nG01 X5. Y5.\r\nG01 X5. Y105.\r\nLASTLINE(0,0,0,1,5.,105.,105.,105.,0,0)\r\n";
+    let part = format!(";M01\r\nR16=chk_pret\r\nCICLA:\r\nINITPART(1)\r\n;DEMO-PLATE\r\n{plain}{square}{retrace}{split}{hole}{round}{outline}ENDGEO\r\n");
+    let set = d.join("DEMOPLATE.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOPLATE.SPF".into(), sheet.into()), ("DEMOPLATE701.SPF".into(), part)])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-PLATE.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let (main, sub) = text.split_once("INITPART").unwrap();
+    // BL93: called from the program's own zero, not the low-left corner.
+    assert!(main.contains("ORIG(10,10,0)\r\n"), "{main}");
+    // The part is named as its subprogram names it.
+    assert!(sub.starts_with("(1)\r\n;DEMO-PLATE\r\n"), "{sub}");
+    for (rule, want) in [
+        ("BL95", "NEXT_L(20.,80.,0,0,9)\r\nG01 G40 X24. Y80.\r\nPROFILE\r\nG01 X30. Y80.\r\nNEXT_L("),
+        ("BL89", "LASTLINE(0,0,0,1,20.,50.,20.,40.,0,0)\r\nLASTLINE(0,0,0,1,20.,40.,15.,35.,0,0)\r\n"),
+        ("BL28", "PROFILE\r\nG01 X140. Y70.\r\nG01 X150. Y70.\r\nCORNER\r\nG01 X150. Y80.\r\nCORNER\r\nG01 X140. Y70.\r\nCORNER\r\nLASTLINE("),
+        ("BL78", "G01 G40 X170.003 Y70.025\r\nPROFILE\r\n"),
+        ("AL19", "G01 X60. Y50.\r\nLASTLINE(0,0,0,1,60.,50.,60.,49.,0,0)\r\nLASTLINE(0,0,0,1,60.,49.,63.,47.,0,0)\r\n"),
+        ("BL76", "LASTLINE(1,1.,0,3,95.,30.,105.,30.,5.,0.)\r\n"),
+        ("AL18", "NEXT_L(105.,112.,1,2,3)\r\nG01 G41 X105. Y105.\r\nPROFILE\r\nG01 X205. Y105.\r\n"),
+    ] {
+        assert!(sub.contains(want), "{rule}: {want:?} in\n{sub}");
+    }
+    // The job file keeps it all, so agents see it too.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    let geo = &v["parts"][0]["custom"];
+    assert_eq!(v["parts"][0]["name"], "DEMO-PLATE", "{v}");
+    assert_eq!(geo["program_plain_ends"].as_array().map(Vec::len), Some(1), "{geo}");
+    assert!(geo["program_origin"].is_array(), "{geo}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_sheet_opened_from_a_program_keeps_where_it_called_its_cut_off() {
+    // BL91: the program called its cut-off subprogram between its two parts
+    // (as the original does once parts are added to a sheet opened from a
+    // program); written again, it is called there, right after that part.
+    let d = dir("lc5_cut_off_kept");
+    let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+    let plan = crate::cnc::plan(&[], &[], &spec);
+    let line = crate::cutoff::CutLine { pts: vec![[600.0, 0.0], [600.0, 500.0]], kind: crate::cutoff::CutKind::Remnant };
+    let made = crate::blm::sheet_set(1, &[], &[], &spec, &plan, &[line], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec, "LC5", "J-1"), 1);
+    let cut = made.spf.iter().find(|f| f.0.ends_with("701.SPF")).unwrap().1.clone();
+    let called = |n: usize, at: &str, sub: &str| format!("ORIG({at},0)\r\nN{n} CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOCUT{sub}_spf\"\r\n");
+    let sheet = format!(
+        ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{}{}{}ENDNEST\r\nRET\r\n",
+        called(1, "10,10", "701"),
+        called(2, "600,-0.02", "702"),
+        called(3, "200,10", "701")
+    );
+    let part = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
+    let set = d.join("DEMOCUT.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOCUT.SPF".into(), sheet), ("DEMOCUT701.SPF".into(), part.into()), ("DEMOCUT702.SPF".into(), cut)])).unwrap();
+    let mut ctx = Ctx::builtin();
+    ctx.blm.on = true;
+    let mut s = Session::new(ctx);
+    let job = d.join("DEMO-CUT.snjob");
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let main = text.split("ENDNEST").next().unwrap();
+    let calls: Vec<&str> = main.lines().filter(|l| l.contains(" CALL")).collect();
+    assert_eq!(calls.len(), 3, "{main}");
+    assert!(calls[0].contains("701_spf") && calls[1].contains("702_spf") && calls[2].contains("701_spf"), "{main}");
+    // The job file keeps it, so agents see it too.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    assert!(v["formats"][0]["cut_off_after"].is_array(), "{}", v["formats"]);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

@@ -80,19 +80,25 @@ impl App {
         stockflow::nest_from_stock(&self.parts, &self.spec, &self.stock_use())
     }
 
-    /// The automatic marks on sheet `i`'s remnants (RF9–RF10).
+    /// The marks on sheet `i` that belong to no part: its own (BL87), then
+    /// the automatic marks on its remnants (RF9–RF10).
     pub fn remnant_marks(&self, i: usize) -> Vec<Vec<nest::P>> {
-        if !self.marks_wanted(i) {
-            return vec![];
+        if let Some(marks) = self.marks_without_stock(i) {
+            return marks;
         }
         stockflow::remnant_marks(&Stock::load_cached(&self.library_dir()), &self.job_sheets(), &self.result.formats, i, &self.cfg.stock)
     }
 
-    /// Can sheet `i` have remnant marks: marking on, not a punch, and a
-    /// remnant line on the sheet (as `stockflow::remnant_marks` asks first).
-    /// Without them the stock isn't read.
-    fn marks_wanted(&self, i: usize) -> bool {
-        self.cfg.stock.mark.on && self.spec.machine != crate::machine::MachineKind::Punch && self.cut_lines.get(i).is_some_and(|v| v.iter().any(|l| l.kind == crate::cutoff::CutKind::Remnant))
+    /// Sheet `i`'s marks where they are known without the stock: none on a
+    /// punch, and the sheet's own (BL87) with marking off or no remnant line
+    /// on the sheet (as `stockflow::remnant_marks` asks first). None when the
+    /// stock has to be read.
+    fn marks_without_stock(&self, i: usize) -> Option<Vec<Vec<nest::P>>> {
+        if self.spec.machine == crate::machine::MachineKind::Punch {
+            return Some(vec![]);
+        }
+        let on_remnants = self.cfg.stock.mark.on && self.cut_lines.get(i).is_some_and(|v| v.iter().any(|l| l.kind == crate::cutoff::CutKind::Remnant));
+        (!on_remnants).then(|| self.result.formats.get(i).map_or_else(Vec::new, |f| f.marks.clone()))
     }
 
     /// `remnant_marks` for drawing the sheet, every frame: the stock is
@@ -101,8 +107,8 @@ impl App {
     /// old mark longer), and at once when the folder or the job's booked
     /// sheets change. Programs take `remnant_marks`, which always looks.
     pub fn remnant_marks_shown(&self, ctx: &egui::Context, i: usize) -> Vec<Vec<nest::P>> {
-        if !self.marks_wanted(i) {
-            return vec![];
+        if let Some(marks) = self.marks_without_stock(i) {
+            return marks;
         }
         type Key = (std::path::PathBuf, BTreeMap<String, i32>);
         #[derive(Clone)]
@@ -1862,6 +1868,28 @@ mod tests {
             }
         }
         assert!(found > 0, "some sheet has marks");
+        // BL87: a sheet's own marks (from an opened program) are given with
+        // marking off and with no remnant line, and never on a punch.
+        a.result.normalise(&a.spec);
+        let own = vec![vec![[10.0, 10.0], [60.0, 10.0]], vec![[10.0, 20.0], [60.0, 20.0]]];
+        a.result.formats[0].marks = own.clone();
+        for on in [true, false] {
+            a.cfg.stock.mark.on = on;
+            for line in [None, Some(crate::cutoff::CutKind::Remnant), Some(crate::cutoff::CutKind::Free)] {
+                a.cut_lines = vec![line.map(|kind| crate::cutoff::CutLine { pts: vec![[1500.0, 0.0], [1500.0, 1500.0]], kind }).into_iter().collect()];
+                for machine in [crate::machine::MachineKind::default(), crate::machine::MachineKind::Punch] {
+                    a.spec.machine = machine;
+                    let want = stockflow::remnant_marks(&Stock::load_cached(&a.library_dir()), &a.job_sheets(), &a.result.formats, 0, &a.cfg.stock);
+                    let punch = machine == crate::machine::MachineKind::Punch;
+                    assert_eq!(want.starts_with(&own), !punch, "the sheet's own marks come first, off a punch");
+                    if !punch && !(on && line == Some(crate::cutoff::CutKind::Remnant)) {
+                        assert_eq!(want, own, "its own marks alone");
+                    }
+                    assert_eq!(a.remnant_marks(0), want);
+                    assert_eq!(a.remnant_marks_shown(&ctx, 0), want);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -308,6 +308,11 @@ fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, ma
         for m in &c.marks {
             painter.add(EShape::line(m.iter().map(|&p| map(p)).collect(), Stroke::new(1.2, crate::cutpanel::MARK)));
         }
+        // CS9: an open line cut through is drawn like the part's other cut edges.
+        for k in crate::dxf::open_cuts(&c.contours) {
+            let pts: Vec<Pos2> = crate::engine::arcview::display_path(&c.contours[k].pts, false, ppm).into_iter().map(&map).collect();
+            painter.add(EShape::line(pts, edge));
+        }
         if with_texts {
             paint_texts(painter, part, &map, fill);
         }

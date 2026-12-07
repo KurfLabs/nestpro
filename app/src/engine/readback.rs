@@ -376,18 +376,41 @@ fn compare(w: &Cut, e: &Cut, tol: f64) -> Option<String> {
 /// leave out (no length) isn't expected.
 fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
     let same = |a: &P, b: &P| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
-    let mut out = vec![];
+    let mut out: Vec<Cut> = vec![];
+    // Where the last path started when it is a marking stroke another can
+    // run on from (BL79, BL89).
+    let mut on_mark: Option<P> = None;
     for made in plan.part_order(part_no) {
         let c = match made {
-            Made::Mark(j) => {
-                let mut p = plan.marks[j].1.clone();
+            // CS9: an open line cut through is its own path, pierced at its start.
+            Made::Path(j) if plan.paths[j].cut.is_some() => {
+                let mut p = plan.paths[j].pts.clone();
                 p.dedup_by(|a, b| same(a, b));
                 if p.len() >= 2 {
                     out.push(Cut { pts: p, comp: None });
                 }
+                on_mark = None;
                 continue;
             }
-            Made::Contour(k) if plan.contours[k].punch.is_none() => &plan.contours[k],
+            Made::Path(j) => {
+                let mut p = plan.paths[j].pts.clone();
+                p.dedup_by(|a, b| same(a, b));
+                if p.len() >= 2 {
+                    let start = p[0];
+                    match out.last_mut().filter(|_| on_mark.is_some()) {
+                        Some(w) if crate::blm::runs_on(*w.pts.last().unwrap_or(&start), start) => w.pts.extend_from_slice(&p[1..]),
+                        // BL89: back to where the stroke before started, then on.
+                        Some(w) if on_mark.is_some_and(|b| crate::blm::runs_on(b, start)) => w.pts.extend_from_slice(&p),
+                        _ => out.push(Cut { pts: p, comp: None }),
+                    }
+                    on_mark = Some(start);
+                }
+                continue;
+            }
+            Made::Contour(k) if plan.contours[k].punch.is_none() => {
+                on_mark = None;
+                &plan.contours[k]
+            }
             Made::Contour(_) => continue,
         };
         let comp = c.comp.word().map(|(side, _)| side.word());
@@ -412,6 +435,10 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
         }
         let mut p = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![] };
         p.extend(body);
+        // BL94: on past its start (its overlap) and out along its lead-out.
+        let (past, lead_out) = crate::blm::cut_tail(c);
+        p.extend(past);
+        p.extend(lead_out.into_iter().skip(1));
         p.dedup_by(|a, b| same(a, b));
         out.push(Cut { pts: p, comp });
     }
@@ -443,13 +470,36 @@ fn written_cut_lines(cuts: &[CutLine]) -> Vec<&CutLine> {
 
 /// How far a written cut-off strays from its line (MAC-42: its ends run past the
 /// sheet edge, so only the line it runs on is compared, not where it stops).
-fn cut_line_stray(w: &[P], line: &CutLine, tol: f64) -> Option<f64> {
+fn cut_line_stray(w: &[P], line: &CutLine, (sw, sh): (f64, f64), tol: f64) -> Option<f64> {
     if let [a, b] = line.pts[..] {
         let l = dist(a, b);
         let off = |p: &P| ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs() / l;
         return w.iter().map(off).find(|d| *d > tol);
     }
-    first_stray(w, &line.pts, tol).map(|h| h.1)
+    // A stepped cut-off written as a trim (BL86) starts and runs out past
+    // the sheet edge along its end pieces, as a straight one does.
+    let mut p = line.pts.clone();
+    let n = p.len();
+    if n >= 2 {
+        let reach = adi_reach();
+        let out = |q: P, from: P| {
+            let l = dist(q, from).max(1e-9);
+            [q[0] + (q[0] - from[0]) / l * reach, q[1] + (q[1] - from[1]) / l * reach]
+        };
+        if crate::blm::trim_side(p[0], sw, sh).is_some() {
+            p[0] = out(p[0], p[1]);
+        }
+        if crate::blm::trim_side(p[n - 1], sw, sh).is_some() {
+            p[n - 1] = out(p[n - 1], p[n - 2]);
+        }
+    }
+    first_stray(w, &p, tol).map(|h| h.1)
+}
+
+/// How far past a sheet edge a trim's way in or run-out reaches (BL12, BL84).
+fn adi_reach() -> f64 {
+    let p = crate::blm::adi();
+    p.trim_pos.max(p.trim_neg) + crate::blm::CUT_OFF_PAST
 }
 
 /// The sheet's size as the set's sheet program states it (`R21`, `R22`).
@@ -505,8 +555,8 @@ fn pick_part(starts: &[usize], mut wrong: impl FnMut(usize) -> Option<String>) -
 }
 
 /// Everything wrong with a written set, in shop terms. Empty = it cuts what
-/// was planned.
-pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPlan, cuts: &[CutLine]) -> Vec<String> {
+/// was planned. `marks`: the sheet's marks that belong to no part (BL87).
+pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<P>]) -> Vec<String> {
     let mut issues = unsupported(parts, sheet, plan);
     let tol = tolerance();
     let name_of = |i: usize| sheet.get(i).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
@@ -517,6 +567,7 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
     };
     let mut planned: Vec<Option<Vec<Cut>>> = (0..sheet.len()).map(|i| Some(planned_paths(plan, i + 1)).filter(|p| !p.is_empty())).collect();
     let mut lines: Vec<Option<&CutLine>> = written_cut_lines(cuts).into_iter().map(Some).collect();
+    let mut sheet_marks: Vec<Option<&Vec<P>>> = marks.iter().filter(|m| m.len() >= 2).map(Some).collect();
     let mut memo: HashMap<String, Vec<Cut>> = HashMap::new();
     let mut orig = ([0.0, 0.0], 0.0f64);
     for raw in main.lines() {
@@ -560,6 +611,23 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
             }
             written.iter().zip(want).enumerate().find_map(|(k, (w, e))| compare(w, e, tol).map(|m| format!("cut {}: {m}", k + 1)))
         };
+        // BL92: a call can make several parts, one after another, each
+        // with its planned cuts.
+        let fits = |want: &[Cut], got: &[Cut]| want.len() <= got.len() && got.iter().zip(want).all(|(w, e)| compare(w, e, tol).is_none());
+        let (mut at, mut made) = (0, vec![]);
+        while at < written.len() {
+            let w0 = written[at].pts.first().copied().unwrap_or(first);
+            let next = (0..planned.len()).find(|i| !made.contains(i) && planned[*i].as_ref().is_some_and(|e| dist(e[0].pts[0], w0) <= START_TOL && fits(e, &written[at..])));
+            let Some(i) = next else { break };
+            at += planned[i].as_ref().map_or(0, |e| e.len());
+            made.push(i);
+        }
+        if made.len() > 1 && at == written.len() {
+            for i in made {
+                planned[i] = None;
+            }
+            continue;
+        }
         let starts: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].as_ref().is_some_and(|e| dist(e[0].pts[0], first) <= START_TOL)).collect();
         if let Some((i, wrong)) = pick_part(&starts, |i| fails(planned[i].as_deref().unwrap_or(&[]))) {
             if let Some(m) = wrong {
@@ -568,28 +636,51 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
             planned[i] = None;
             continue;
         }
-        // Not a part: it must be a planned cut-off, placed at that line's
-        // start — or at its other end, for a cut-off that stops on another and
-        // is written from its sheet-edge end (BL40).
-        let line = lines.iter().position(|e| e.is_some_and(|e| dist(e.pts[0], orig.0) <= START_TOL || (e.pts.len() == 2 && dist(e.pts[1], orig.0) <= START_TOL)));
-        let Some(k) = line else {
+        // Not a part: it must be the sheet's cut-off subprogram (BL86),
+        // placed at its first line's start — or at that line's other end, for
+        // a cut-off that stops on another and is written from its sheet-edge
+        // end (BL40) — or as far before it as a straight cut-off runs past the
+        // sheet edge (BL84). Each cut written in it is one planned line.
+        let near = START_TOL + crate::blm::CUT_OFF_PAST;
+        let size = sheet_size(set);
+        let placed = |e: &CutLine| dist(e.pts[0], orig.0) <= near || (e.pts.len() == 2 && dist(e.pts[1], orig.0) <= near);
+        // BL87: or at the start of the sheet's first own mark, written first.
+        let at_mark = sheet_marks.first().copied().flatten().is_some_and(|m| dist(m[0], orig.0) <= START_TOL);
+        if !at_mark && !lines.iter().any(|e| e.is_some_and(placed)) {
             issues.push(format!("the sheet program calls {stem} at X{:.1} Y{:.1}, which is no planned part or cut-off line", orig.0[0], orig.0[1]));
             continue;
-        };
-        if let Some(line) = lines[k].take() {
-            let d = written.iter().find_map(|w| cut_line_stray(&w.pts, line, tol));
-            if let Some(d) = d {
-                issues.push(format!("the cut-off line from X{:.1} Y{:.1} is written {d:.2} mm off its planned line", orig.0[0], orig.0[1]));
+        }
+        for w in &written {
+            let Some(w0) = w.pts.first().copied() else { continue };
+            // One of the sheet's own marks (BL87), stroke for stroke.
+            let same = |m: &Vec<P>| first_stray(&w.pts, m, tol).is_none() && first_stray(m, &w.pts, tol).is_none();
+            if let Some(k) = sheet_marks.iter().position(|m| m.is_some_and(same)) {
+                sheet_marks[k] = None;
+                continue;
+            }
+            // The planned line it runs along, else the one it starts nearest.
+            let on = lines.iter().position(|e| e.is_some_and(|e| cut_line_stray(&w.pts, e, size, tol).is_none()));
+            let nearest = || {
+                let gap = |e: &CutLine| e.pts.iter().map(|&q| dist(q, w0)).fold(f64::MAX, f64::min);
+                lines.iter().enumerate().filter_map(|(k, e)| e.map(|e| (k, gap(e)))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
+            };
+            let Some(line) = on.or_else(nearest).and_then(|k| lines[k].take()) else {
+                issues.push(format!("{stem} cuts a line from X{:.1} Y{:.1} that isn't a planned cut-off line", orig.0[0] + w0[0], orig.0[1] + w0[1]));
+                continue;
+            };
+            let at = line.pts[0];
+            if let Some(d) = cut_line_stray(&w.pts, line, size, tol) {
+                issues.push(format!("the cut-off line from X{:.1} Y{:.1} is written {d:.2} mm off its planned line", at[0], at[1]));
             }
             // BL40: an end inside the sheet is where it meets another cut-off:
             // the cut must reach it and go no further, or it would cut into the
             // remnant on the other side.
-            if let Some(m) = stop_issue(&written, line, sheet_size(set), tol) {
-                issues.push(format!("the cut-off line from X{:.1} Y{:.1} {m}", orig.0[0], orig.0[1]));
+            if let Some(m) = stop_issue(std::slice::from_ref(w), line, size, tol) {
+                issues.push(format!("the cut-off line from X{:.1} Y{:.1} {m}", at[0], at[1]));
             }
             // Compensation would move it off the line the numbers show.
-            if written.iter().any(|w| w.comp.is_some()) {
-                issues.push(format!("the cut-off line from X{:.1} Y{:.1} is written with compensation on", orig.0[0], orig.0[1]));
+            if w.comp.is_some() {
+                issues.push(format!("the cut-off line from X{:.1} Y{:.1} is written with compensation on", at[0], at[1]));
             }
         }
     }
@@ -600,6 +691,9 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
     }
     for line in lines.iter().flatten() {
         issues.push(format!("the cut-off line from X{:.1} Y{:.1} isn't in the sheet program", line.pts[0][0], line.pts[0][1]));
+    }
+    for m in sheet_marks.iter().flatten() {
+        issues.push(format!("the mark on the sheet from X{:.1} Y{:.1} isn't in the sheet program", m[0][0], m[0][1]));
     }
     issues
 }
@@ -625,7 +719,7 @@ mod tests {
         let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Disc, w: 200.0, h: 200.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
         let placed = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() }, Placed { part: 0, x: 300.0, y: 10.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() }];
         let plan = crate::cnc::plan(&parts, &placed, &spec());
-        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
         (parts, placed, plan, set)
     }
 
@@ -637,7 +731,7 @@ mod tests {
     #[test]
     fn a_set_that_cuts_the_plan_passes() {
         let (parts, placed, plan, set) = job();
-        assert_eq!(check_set(&set, &parts, &placed, &plan, &[]), Vec::<String>::new());
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
     }
 
     #[test]
@@ -645,19 +739,19 @@ mod tests {
         let (parts, placed, plan, mut bad) = job();
         // BL39: an arc swapped the other way round bulges off the part.
         edit(&mut bad, true, |t| if t.contains("G03") { t.replacen("G03", "G02", 1) } else { t.replacen("G02", "G03", 1) });
-        let out = check_set(&bad, &parts, &placed, &plan, &[]);
+        let out = check_set(&bad, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains(" mm from ")), "{out:?}");
 
         // A placement shifted 1 mm is no longer that part.
         let (_, _, _, mut moved) = job();
         edit(&mut moved, false, |t| t.replacen("ORIG(", "ORIG(1", 1));
-        let out = check_set(&moved, &parts, &placed, &plan, &[]);
+        let out = check_set(&moved, &parts, &placed, &plan, &[], &[]);
         assert!(!out.is_empty(), "a moved part must not pass");
 
         // A sheet program that lost a part's call.
         let (_, _, _, mut lost) = job();
         edit(&mut lost, false, |t| t.lines().filter(|l| !l.starts_with("N2 CALL")).collect::<Vec<_>>().join("\r\n"));
-        let out = check_set(&lost, &parts, &placed, &plan, &[]);
+        let out = check_set(&lost, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("isn't in the sheet program")), "{out:?}");
     }
 
@@ -709,14 +803,14 @@ mod tests {
         let (parts, placed, plan, _) = job();
         let line = CutLine { pts: vec![[0.0, 300.0], [1000.0, 300.0]], kind: CutKind::Remnant };
         let cuts = vec![line.clone()];
-        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
-        assert_eq!(check_set(&set, &parts, &placed, &plan, &cuts), Vec::<String>::new());
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &cuts, &[]), Vec::<String>::new());
         let mut bad = set;
         let main = bad.spf.iter_mut().find(|f| !f.0.contains("70") && !f.0.contains("LIS")).unwrap();
         let part_call = main.1.lines().find(|l| l.contains("CALL")).unwrap().to_string();
         let last_call = main.1.lines().filter(|l| l.contains("CALL")).last().unwrap().to_string();
         main.1 = main.1.replace(&last_call, &part_call);
-        let out = check_set(&bad, &parts, &placed, &plan, &cuts);
+        let out = check_set(&bad, &parts, &placed, &plan, &cuts, &[]);
         assert!(out.iter().any(|m| m.contains("cut-off")), "{out:?}");
     }
 
@@ -739,10 +833,10 @@ mod tests {
     fn a_cut_off_line_written_with_compensation_is_found() {
         let (parts, placed, plan, _) = job();
         let cuts = vec![CutLine { pts: vec![[0.0, 300.0], [1000.0, 300.0]], kind: CutKind::Remnant }];
-        let mut set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        let mut set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
         let file = set.spf.iter_mut().find(|f| f.1.contains("HD_DWN_OFF")).unwrap();
         file.1 = file.1.replace("G01 G40", "G01 G41");
-        let out = check_set(&set, &parts, &placed, &plan, &cuts);
+        let out = check_set(&set, &parts, &placed, &plan, &cuts, &[]);
         assert!(out.iter().any(|m| m.contains("compensation on")), "{out:?}");
     }
 
@@ -750,15 +844,15 @@ mod tests {
     fn a_cut_line_with_no_length_is_not_expected() {
         let (parts, placed, plan, _) = job();
         let cuts = vec![CutLine { pts: vec![[900.0, 400.0], [900.0, 400.0]], kind: CutKind::Free }];
-        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
-        assert_eq!(check_set(&set, &parts, &placed, &plan, &cuts), Vec::<String>::new());
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &cuts, &[]), Vec::<String>::new());
     }
 
     #[test]
     fn punched_holes_are_refused() {
         let (parts, placed, mut plan, set) = job();
         plan.contours[0].punch = Some(crate::machine::Punch { tool: None, hits: vec![] });
-        let out = check_set(&set, &parts, &placed, &plan, &[]);
+        let out = check_set(&set, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("punched holes")), "{out:?}");
     }
 
@@ -768,7 +862,7 @@ mod tests {
         let (parts, placed, mut plan, set) = job();
         plan.contours[0].joints.push((10.0, 10.5));
         plan.contours[0].joint_leads.push((vec![[0.0, 0.0], [1.0, 1.0]], vec![[2.0, 2.0], [3.0, 3.0]]));
-        let out = check_set(&set, &parts, &placed, &plan, &[]);
+        let out = check_set(&set, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints with leads")), "{out:?}");
     }
 
@@ -779,9 +873,9 @@ mod tests {
         let (parts, placed, mut plan, before) = job();
         let per: f64 = { let p = &plan.contours[0].points; (0..p.len()).map(|i| dist(p[i], p[(i + 1) % p.len()])).sum() };
         plan.contours[0].joints = vec![(per * 0.3, per * 0.3 + 0.8), (per * 0.7, per * 0.7 + 0.8)];
-        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
-        assert_eq!(check_set(&set, &parts, &placed, &plan, &[]), Vec::<String>::new());
-        let out = check_set(&before, &parts, &placed, &plan, &[]);
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
+        let out = check_set(&before, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("cuts")), "{out:?}");
     }
 
@@ -802,31 +896,35 @@ mod tests {
     /// is written from its sheet edge to the meeting point and no further, and
     /// cut before the line it stops on; the read-back passes it, finds a leg
     /// run on into the next remnant, and opening the set keeps the leg's end.
+    /// Each runs 0.02 mm past the edges and the cut it meets (BL84).
     #[test]
     fn a_cut_off_that_stops_on_another_is_written_cut_first_and_read_back() {
         let (parts, placed, plan, _) = job();
-        let full = CutLine { pts: vec![[600.0, -0.02], [600.0, 500.02]], kind: CutKind::Remnant };
-        for leg in [vec![[-0.02, 300.0], [600.0, 300.0]], vec![[600.0, 300.0], [-0.02, 300.0]]] {
+        let full = CutLine { pts: vec![[600.0, 0.0], [600.0, 500.0]], kind: CutKind::Remnant };
+        for leg in [vec![[0.0, 300.0], [600.0, 300.0]], vec![[600.0, 300.0], [0.0, 300.0]]] {
             let cuts = vec![full.clone(), CutLine { pts: leg, kind: CutKind::Remnant }];
-            let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
-            assert!(check_set(&set, &parts, &placed, &plan, &cuts).is_empty(), "{:?}", check_set(&set, &parts, &placed, &plan, &cuts));
+            let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &cuts, &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+            assert!(check_set(&set, &parts, &placed, &plan, &cuts, &[]).is_empty(), "{:?}", check_set(&set, &parts, &placed, &plan, &cuts, &[]));
             let main = &set.spf[0].1;
-            // The leg is called first, placed at its edge end.
-            let leg_at = main.find("ORIG(-0.02,300,0)").expect(main);
-            assert!(leg_at < main.find("ORIG(600,-0.02,0)").unwrap(), "{main}");
+            // BL86: both lines in one subprogram, called once at the leg's
+            // edge end; the leg first, the full line after it.
+            assert!(main.contains("ORIG(-0.02,300,0)"), "{main}");
+            assert!(!main.contains("ORIG(600,-0.02,0)"), "{main}");
             let leg = set.spf.iter().find(|f| f.1.contains("NEXT_L(10,0,0,0,3,1,20,0,-10,0)")).expect("the leg's trim start").1.clone();
-            assert!(leg.contains("G01 G40 X10. Y0.\r\nPROFILE\r\nG01 X600.02 Y0.\r\nENDGEO"), "{leg}");
-            assert!(!leg.contains("HD_DWN_OFF"));
+            assert_eq!(leg.matches("NEXT_L(").count(), 2, "{leg}");
+            assert!(leg.contains("G01 G40 X10. Y0.\r\nPROFILE\r\nG01 X600.04 Y0.\r\n;\r\nNEXT_L(600.02,-290.02,"), "{leg}");
+            assert_eq!(leg.matches("HD_DWN_OFF").count(), 1, "{leg}");
             // Run on 50 mm into the remnant past the full line: found.
             let mut bad = set.clone();
             for f in bad.spf.iter_mut().filter(|f| f.1 == leg) {
-                f.1 = f.1.replace("G01 X600.02 Y0.", "G01 X650.02 Y0.");
+                f.1 = f.1.replace("G01 X600.04 Y0.", "G01 X650.04 Y0.");
             }
-            let issues = check_set(&bad, &parts, &placed, &plan, &cuts);
-            assert!(issues.iter().any(|i| i.contains("runs 50.00 mm past")), "{issues:?}");
+            let issues = check_set(&bad, &parts, &placed, &plan, &cuts, &[]);
+            assert!(issues.iter().any(|i| i.contains("runs 50.02 mm past")), "{issues:?}");
             // Opened again: the leg still stops on the full line.
             let im = crate::progimport::parse_set(&set.spf, Some(&set.xml)).unwrap();
-            let back: Vec<CutLine> = im.cuts.iter().filter_map(|c| crate::engine::imports::program_cut(c, 1000.0, 500.0)).collect();
+            let mut back: Vec<CutLine> = im.cuts.iter().filter_map(|c| crate::engine::imports::program_cut(c, 1000.0, 500.0)).collect();
+            crate::engine::imports::meet_up(&mut back, 1000.0, 500.0);
             assert_eq!(back.len(), 2, "{back:?}");
             let l = back.iter().find(|c| (c.pts[0][1] - 300.0).abs() < 0.01).expect("the leg");
             let xs = [l.pts[0][0], l.pts[1][0]];

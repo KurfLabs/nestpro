@@ -19,13 +19,13 @@ fn in_order(c: &Contour) -> bool {
     matches!(c.state, ContourState::Cut | ContourState::Mark)
 }
 
-/// The automatic order of a part's contours (CO5): the marks first, while
-/// the part is still held by the sheet, then the cut holes, then the
-/// outline, each in number order. No Cut, Bend line and Leave out contours
-/// have no place.
+/// The automatic order of a part's contours (CO5, CO32): the marks first,
+/// while the part is still held by the sheet, then the open lines cut
+/// through, then the cut holes, then the outline, each in number order. No
+/// Cut, Bend line and Leave out contours have no place.
 pub fn automatic(list: &[Contour]) -> Vec<usize> {
     let marks = (0..list.len()).filter(|&k| list[k].state == ContourState::Mark);
-    marks.chain(dxf::cut_order(list)).collect()
+    marks.chain(dxf::open_cuts(list)).chain(dxf::cut_order(list)).collect()
 }
 
 /// The order set by hand, as one list (CO3, CO4): each command's contours
@@ -90,6 +90,8 @@ pub fn order_with(part: &Part, holes: &HoleOrder) -> Vec<(usize, bool)> {
     let o = dxf::outline_index(&list);
     let by_hand = hand.iter().filter(|&&k| Some(k) != o).map(|&k| (k, true));
     let (marks, cuts): (Vec<usize>, Vec<usize>) = automatic(&list).into_iter().filter(|k| !hand.contains(k) && Some(*k) != o).partition(|&k| list[k].state == ContourState::Mark);
+    // CO32: the open lines cut through follow the marks, as numbered.
+    let (open, cuts): (Vec<usize>, Vec<usize>) = cuts.into_iter().partition(|&k| !list[k].closed);
     // Each hole where the part's drawing has it, from where its cut starts
     // when that is set by hand (CO21).
     let cut = dxf::cut_order(&list);
@@ -99,7 +101,7 @@ pub fn order_with(part: &Part, holes: &HoleOrder) -> Vec<(usize, bool)> {
     let outline = o.map_or([0.0, 0.0, w, h], |k| bbox(&list[k].pts));
     let found: Vec<HoleAt> = cuts.iter().map(|&k| at(k)).collect();
     let cuts = hole_order(&found, outline, from, holes).into_iter().map(|j| cuts[j]);
-    let auto = marks.into_iter().chain(cuts).map(|k| (k, false));
+    let auto = marks.into_iter().chain(open).chain(cuts).map(|k| (k, false));
     let outline = o.filter(|&k| in_order(&list[k])).map(|k| (k, hand.contains(&k)));
     by_hand.chain(auto).chain(outline).collect()
 }
@@ -293,12 +295,14 @@ impl Run {
 
 /// One step of a part's machining on a sheet, numbered as the sheet plan
 /// numbers it: a cut contour of the part's geometry (its cut holes, then the
-/// outline, as `cnc::sheet_contours` lists them) or a marking line of its
-/// drawing (`dxf::CustomGeo::marks`).
+/// outline, as `cnc::sheet_contours` lists them), a marking line of its
+/// drawing (`dxf::CustomGeo::marks`) or an open line it cuts through
+/// (`dxf::CustomGeo::open_cut_paths`, CS9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Cut(usize),
     Mark(usize),
+    Open(usize),
 }
 
 /// The order a sheet cuts and marks part `part` in (CO8, CO9): its cut
@@ -317,13 +321,22 @@ pub fn sheet_steps(part: &Part) -> Vec<Step> {
         Some(geo) if !hand(part).is_empty() => geo,
         _ => {
             let cuts = part.geometry().holes.len() + 1;
-            return (0..marks).map(Step::Mark).chain((0..cuts).map(Step::Cut)).collect();
+            // CO32: the open lines cut through after the marks.
+            let open = custom(part).map_or(0, |g| dxf::open_cuts(&g.contours).len());
+            return (0..marks).map(Step::Mark).chain((0..open).map(Step::Open)).chain((0..cuts).map(Step::Cut)).collect();
         }
     };
     let list = geo.contour_list();
     let cut = dxf::cut_order(&list);
     let mark = geo.mark_numbers();
-    let step = |k: usize| cut.iter().position(|&c| c == k).map(Step::Cut).or_else(|| mark.iter().position(|&m| m == k).map(Step::Mark));
+    let open = dxf::open_cuts(&list);
+    let step = |k: usize| {
+        cut.iter()
+            .position(|&c| c == k)
+            .map(Step::Cut)
+            .or_else(|| mark.iter().position(|&m| m == k).map(Step::Mark))
+            .or_else(|| open.iter().position(|&m| m == k).map(Step::Open))
+    };
     order_with(part, &HoleOrder::NONE).into_iter().filter_map(|(k, _)| step(k)).collect()
 }
 

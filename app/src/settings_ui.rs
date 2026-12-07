@@ -1284,7 +1284,8 @@ impl App {
             let text = if self.blm.on {
                 match (self.result.sheets.get(self.cur_sheet), self.plans.get(self.cur_sheet)) {
                     (Some(s), Some(pl)) => {
-                        let set = crate::blm::sheet_set(sheet_no, &self.parts, s, &self.sheet_spec(sheet_no - 1), pl, self.cut_list(), &self.blm_now(), self.runs(sheet_no - 1));
+                        let layout = self.result.formats.get(self.cur_sheet).map(|f| f.layout_in(s)).unwrap_or_default();
+                        let set = crate::blm::sheet_set(sheet_no, &self.parts, s, &self.sheet_spec(sheet_no - 1), pl, self.cut_list(), &self.remnant_marks(sheet_no - 1), &layout, &self.blm_now(), self.runs(sheet_no - 1));
                         format!("{}  +  {}.XML\n\n{}", set.spf.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", "), set.nest, set.spf[0].1.replace("\r\n", "\n"))
                     }
                     _ => "Nest a job to see its program.".into(),
@@ -1482,41 +1483,56 @@ impl App {
             // The sheet's order (CZ1–CZ6, CO27 (c)).
             ui.label(RichText::new("Sheet order").size(13.0).strong().color(th().text_strong));
             let (s, f) = (&mut now.sheet, &file.sheet);
-            row(ui, "Start corner", |ui| {
-                egui::ComboBox::from_id_salt("sheet_start_corner").width(150.0).selected_text(cap(s.corner_label())).show_ui(ui, |ui| {
-                    for (l, b) in [(true, true), (false, true), (true, false), (false, false)] {
-                        let o = SheetOrder { start_left: l, start_bottom: b, ..*s };
-                        if ui.selectable_label(s.start_left == l && s.start_bottom == b, cap(o.corner_label())).clicked() {
-                            (s.start_left, s.start_bottom) = (l, b);
-                            edited = true;
+            // CO31: the parts in their order on the sheet, else zone by zone.
+            row(ui, "Parts", |ui| {
+                edited |= ui
+                    .checkbox(&mut s.as_placed, "in the order they are on the sheet")
+                    .on_hover_text("As nested, as the program opened had them, or as placed by hand. Off: zone by zone, as set below")
+                    .changed();
+                changed_tag(ui, s.as_placed != f.as_placed, if f.as_placed { "on" } else { "off" });
+            });
+            let by_zones = !s.as_placed;
+            ui.add_enabled_ui(by_zones, |ui| {
+                row(ui, "Start corner", |ui| {
+                    egui::ComboBox::from_id_salt("sheet_start_corner").width(150.0).selected_text(cap(s.corner_label())).show_ui(ui, |ui| {
+                        for (l, b) in [(true, true), (false, true), (true, false), (false, false)] {
+                            let o = SheetOrder { start_left: l, start_bottom: b, ..*s };
+                            if ui.selectable_label(s.start_left == l && s.start_bottom == b, cap(o.corner_label())).clicked() {
+                                (s.start_left, s.start_bottom) = (l, b);
+                                edited = true;
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("The corner of the sheet the first zone is in");
-                changed_tag(ui, (s.start_left, s.start_bottom) != (f.start_left, f.start_bottom), &cap(f.corner_label()));
+                    })
+                    .response
+                    .on_hover_text("The corner of the sheet the first zone is in");
+                    changed_tag(ui, (s.start_left, s.start_bottom) != (f.start_left, f.start_bottom), &cap(f.corner_label()));
+                });
+                if says_top && s.start_bottom {
+                    dim(ui, "The machine file's start bottom is off, but sheets are cut from the bottom up, as programs from the machine are. Pick an upper corner to start at the top.");
+                }
+                row(ui, "Run", |ui| {
+                    edited |= ui.radio_value(&mut s.horizontal, false, "Columns").on_hover_text("Up or down the sheet, then the next column").changed();
+                    edited |= ui.radio_value(&mut s.horizontal, true, "Rows").on_hover_text("Across the sheet, then the next row").changed();
+                    changed_tag(ui, s.horizontal != f.horizontal, if f.horizontal { "Rows" } else { "Columns" });
+                });
+                row(ui, "Zig-zag", |ui| {
+                    edited |= ui.checkbox(&mut s.zigzag, "every other column or row runs back").changed();
+                    changed_tag(ui, s.zigzag != f.zigzag, if f.zigzag { "on" } else { "off" });
+                });
+                row(ui, "Cutting zones", |ui| {
+                    let max = crate::ct1::MAX_ZONES;
+                    edited |= ui.add(egui::DragValue::new(&mut s.zones_x).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones across the sheet (0 or 1 = one)").changed();
+                    ui.label("across  ×");
+                    edited |= ui.add(egui::DragValue::new(&mut s.zones_y).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones up the sheet (0 or 1 = one)").changed();
+                    ui.label("up");
+                    changed_tag(ui, (s.zones_x, s.zones_y) != (f.zones_x, f.zones_y), &format!("{} across × {} up", f.zones_x, f.zones_y));
+                });
             });
-            if says_top && s.start_bottom {
-                dim(ui, "The machine file's start bottom is off, but sheets are cut from the bottom up, as programs from the machine are. Pick an upper corner to start at the top.");
+            if by_zones {
+                dim(ui, "The sheet is cut zone by zone in that order, the nearest part next inside a zone; parts sitting in a hole still go before it.");
+            } else {
+                dim(ui, "Each part is cut in its place in the sheet's list, as nested, opened or placed; a part sitting in another part's hole still goes before that hole.");
             }
-            row(ui, "Run", |ui| {
-                edited |= ui.radio_value(&mut s.horizontal, false, "Columns").on_hover_text("Up or down the sheet, then the next column").changed();
-                edited |= ui.radio_value(&mut s.horizontal, true, "Rows").on_hover_text("Across the sheet, then the next row").changed();
-                changed_tag(ui, s.horizontal != f.horizontal, if f.horizontal { "Rows" } else { "Columns" });
-            });
-            row(ui, "Zig-zag", |ui| {
-                edited |= ui.checkbox(&mut s.zigzag, "every other column or row runs back").changed();
-                changed_tag(ui, s.zigzag != f.zigzag, if f.zigzag { "on" } else { "off" });
-            });
-            row(ui, "Cutting zones", |ui| {
-                let max = crate::ct1::MAX_ZONES;
-                edited |= ui.add(egui::DragValue::new(&mut s.zones_x).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones across the sheet (0 or 1 = one)").changed();
-                ui.label("across  ×");
-                edited |= ui.add(egui::DragValue::new(&mut s.zones_y).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones up the sheet (0 or 1 = one)").changed();
-                ui.label("up");
-                changed_tag(ui, (s.zones_x, s.zones_y) != (f.zones_x, f.zones_y), &format!("{} across × {} up", f.zones_x, f.zones_y));
-            });
-            dim(ui, "The sheet is cut zone by zone in that order, the nearest part next inside a zone; parts sitting in a hole still go before it.");
             ui.add_space(8.0);
             // A part's holes nobody has ordered by hand (CO14, CO15, CO20).
             ui.label(RichText::new("Hole order").size(13.0).strong().color(th().text_strong));

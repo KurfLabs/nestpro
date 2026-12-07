@@ -43,9 +43,12 @@ const NO_CUT: Rgba = [148, 163, 184, 255];
 const BEND: Rgba = [147, 51, 234, 255];
 
 /// A part's No cut contours (thin) and Bend lines (dashed), each point taken
-/// through `map` (CS3).
+/// through `map` (CS3), and its open lines cut through as its edges (CS9).
 fn draw_shown_only(sc: &mut Scene, part: &nest::Part, map: impl Fn(P) -> P) {
     let Some(c) = &part.custom else { return };
+    for k in crate::dxf::open_cuts(&c.contours) {
+        sc.line(c.contours[k].pts.iter().map(|&q| map(q)).collect(), false, EDGE, 1.0);
+    }
     for shown in c.shown_only() {
         let pts: Vec<P> = shown.path().into_iter().map(&map).collect();
         if shown.state == crate::dxf::ContourState::BendLine {
@@ -246,8 +249,9 @@ fn draw_plan(sc: &mut Scene, plan: &SheetPlan, numbers: bool) {
         }
         at = Some(if c.punch.is_some() { c.punch.as_ref().and_then(|p| p.hits.last().copied()).unwrap_or(c.lead_in) } else { cnc::beam_end(c) });
     }
-    for (_, m) in &plan.marks {
-        sc.line(m.clone(), false, MARK, 1.2);
+    // Marks in their own colour; an open line cut through (CS9) as a cut.
+    for m in &plan.paths {
+        sc.line(m.pts.clone(), false, if m.cut.is_some() { CUT } else { MARK }, 1.2);
     }
 }
 

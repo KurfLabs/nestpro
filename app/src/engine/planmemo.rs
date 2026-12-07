@@ -224,8 +224,8 @@ mod tests {
             p.seconds.to_bits(),
             p.times.total().to_bits(),
             p.pierces,
-            p.mark_before,
-            p.marks,
+            p.path_before,
+            p.paths,
             issues.iter().map(|i| format!("{} {}", i.code, i.text)).collect::<Vec<_>>().join("\n")
         )
     }
