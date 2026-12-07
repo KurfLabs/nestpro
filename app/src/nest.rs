@@ -1321,11 +1321,16 @@ pub fn part_circle(p: &Part) -> Option<(P, f64)> {
             Some(([m / 2.0, m / 2.0], m / 2.0))
         }
         Shape::Custom => {
-            let o = p.geometry().outline;
+            // Read the imported outline where it is stored (a part without
+            // geometry has a 4-point box, never a circle).
+            let o: &[P] = match &p.custom {
+                Some(c) => &c.outline,
+                None => return None,
+            };
             if o.len() < CIRCLE_MIN_POINTS {
                 return None;
             }
-            let c = centroid(&o);
+            let c = centroid(o);
             let ds: Vec<f64> = o.iter().map(|q| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt()).collect();
             let r = ds.iter().sum::<f64>() / ds.len() as f64;
             (r > 0.0 && ds.iter().all(|d| (d - r).abs() <= r * CIRCLE_TOL)).then_some((c, r))
@@ -1357,8 +1362,126 @@ pub fn placed_contains(parts: &[Part], pl: &Placed, w: P) -> bool {
 
 /// A placed part's outline and holes, on the sheet.
 pub fn placed_shape(parts: &[Part], pl: &Placed) -> (Vec<P>, Vec<Vec<P>>) {
-    let g = parts[pl.part].geometry();
+    let p = &parts[pl.part];
+    // An imported part's outline and holes are read where they are stored.
+    if let (Shape::Custom, Some(c)) = (p.shape, &p.custom) {
+        return (c.outline.iter().map(|&q| pl.map(q)).collect(), c.holes.iter().map(|h| h.iter().map(|&q| pl.map(q)).collect()).collect());
+    }
+    let g = p.geometry();
     (g.outline.iter().map(|&q| pl.map(q)).collect(), g.holes.iter().map(|h| h.iter().map(|&q| pl.map(q)).collect()).collect())
+}
+
+/// A placed part's outline alone, on the sheet (`placed_shape(..).0`).
+fn placed_outline(parts: &[Part], pl: &Placed) -> Vec<P> {
+    let p = &parts[pl.part];
+    if let (Shape::Custom, Some(c)) = (p.shape, &p.custom) {
+        return c.outline.iter().map(|&q| pl.map(q)).collect();
+    }
+    p.geometry().outline.iter().map(|&q| pl.map(q)).collect()
+}
+
+/// A placed part's outline and holes on the sheet.
+pub type PlacedShape = (Vec<P>, Vec<Vec<P>>);
+
+/// The same place, to the last bit (a part at -0.0 is not the part at 0.0:
+/// its outline adds up differently).
+fn same_place(a: &Placed, b: &Placed) -> bool {
+    a.part == b.part
+        && a.turns == b.turns
+        && a.mirror == b.mirror
+        && [a.x, a.y, a.w, a.h, a.spin.deg, a.spin.dx, a.spin.dy].map(f64::to_bits) == [b.x, b.y, b.w, b.h, b.spin.deg, b.spin.dx, b.spin.dy].map(f64::to_bits)
+}
+
+/// The round test and the sheet outlines of the parts on a sheet, worked out
+/// once for one whole operation (a slide, a compaction, a search for a free
+/// spot) instead of again for every clash test. A sheet outline is kept with
+/// the place it was worked out for and is worked out again when the part has
+/// moved since, so the answers are always those of `placed_circle` and
+/// `placed_shape`.
+pub struct ShapeMemo<'a> {
+    parts: &'a [Part],
+    circles: Vec<Option<Option<(P, f64)>>>,
+    shapes: Vec<Option<Kept>>,
+}
+
+/// A sheet outline kept for a part at `at`, with its rings' edges filed for
+/// moves along X (`filed[1]`) and along Y (`filed[0]`) once asked for.
+struct Kept {
+    at: Placed,
+    shape: PlacedShape,
+    filed: [Option<Vec<AcrossIx>>; 2],
+}
+
+impl<'a> ShapeMemo<'a> {
+    pub fn new(parts: &'a [Part]) -> Self {
+        ShapeMemo { parts, circles: vec![None; parts.len()], shapes: vec![] }
+    }
+
+    pub fn parts(&self) -> &'a [Part] {
+        self.parts
+    }
+
+    /// `placed_circle(parts, pl)`.
+    pub fn circle(&mut self, pl: &Placed) -> Option<(P, f64)> {
+        let part = self.parts.get(pl.part)?;
+        let (c, r) = (*self.circles[pl.part].get_or_insert_with(|| part_circle(part)))?;
+        Some((pl.map(c), r))
+    }
+
+    /// `placed_shape(parts, pl)` of the part at index `k` on the sheet.
+    pub fn shape(&mut self, k: usize, pl: &Placed) -> &PlacedShape {
+        &self.kept(k, pl).shape
+    }
+
+    fn kept(&mut self, k: usize, pl: &Placed) -> &mut Kept {
+        if self.shapes.len() <= k {
+            self.shapes.resize_with(k + 1, || None);
+        }
+        if !self.shapes[k].as_ref().is_some_and(|e| same_place(&e.at, pl)) {
+            self.shapes[k] = Some(Kept { at: *pl, shape: placed_shape(self.parts, pl), filed: [None, None] });
+        }
+        self.shapes[k].as_mut().expect("just filled")
+    }
+
+    /// `shape(k, pl)` with each ring's edges filed for a move along `u` (an
+    /// axis): the outline's first, then each hole's, as `AcrossIx::for_move`
+    /// files them. None when `u` is not an axis.
+    pub fn filed(&mut self, k: usize, pl: &Placed, u: P) -> Option<(&PlacedShape, &[AcrossIx])> {
+        let ax = across(u)?;
+        let e = self.kept(k, pl);
+        if e.filed[ax].is_none() {
+            e.filed[ax] = Some(std::iter::once(&e.shape.0).chain(e.shape.1.iter()).map(|r| AcrossIx::new(r, ax)).collect());
+        }
+        Some((&e.shape, e.filed[ax].as_deref().expect("just filled")))
+    }
+
+    /// A part being tried at a new place, for `clash`.
+    pub fn moving(&mut self, pl: Placed) -> Moving {
+        Moving { pl, circle: self.circle(&pl), shape: None }
+    }
+
+    /// `clash_exact(parts, &mv.pl, o, gap)` where `o` is the part at index `k`
+    /// on the sheet.
+    pub fn clash(&mut self, mv: &mut Moving, k: usize, o: &Placed, gap: f64) -> bool {
+        if !mv.pl.clashes(o, gap) {
+            return false;
+        }
+        let cb = self.circle(o);
+        if let Some(r) = circles_clash(mv.circle, cb, gap) {
+            return r;
+        }
+        let parts = self.parts;
+        let sa = mv.shape.get_or_insert_with(|| placed_shape(parts, &mv.pl));
+        shapes_clash(sa, self.shape(k, o), gap)
+    }
+}
+
+/// A part being tried at one place: its circle and (once needed) its sheet
+/// outline, worked out once for all the parts it is tested against.
+pub struct Moving {
+    pub pl: Placed,
+    circle: Option<(P, f64)>,
+    shape: Option<PlacedShape>,
 }
 
 pub(crate) fn seg_point_dist(p: P, a: P, b: P) -> f64 {
@@ -1393,6 +1516,123 @@ pub fn real_box(outline: &[P], pl: &Placed) -> [f64; 4] {
 /// pair first tested by its box (like the original does before its exact
 /// segment/arc/circle tests, rule T-S2).
 pub fn contours_within(a: &[P], b: &[P], gap: f64) -> bool {
+    if a.len().saturating_mul(b.len()) <= 1024 {
+        return contours_within_all(a, b, gap);
+    }
+    // The same pair tests on the same numbers, but each edge of `a` looks only
+    // at the edges of `b` whose height, grown by the gap, meets its own: every
+    // other pair is one the box test below skips anyway. `b`'s edges are filed
+    // by that grown height range, in cells of equal height.
+    let bb = bbox_of(b);
+    let nb = b.len();
+    let grown: Vec<[f64; 2]> = (0..nb)
+        .map(|j| {
+            let (r, s) = (b[j], b[(j + 1) % nb]);
+            let (lo, hi) = (r[1].min(s[1]) - gap, r[1].max(s[1]) + gap);
+            [lo.min(hi), lo.max(hi)]
+        })
+        .collect();
+    let cells = Cells::new(&grown, nb / 2);
+    let first: Vec<usize> = grown.iter().map(|g| cells.cell(g[0])).collect();
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[(i + 1) % a.len()]);
+        if p[0].max(q[0]) < bb[0] - gap || p[0].min(q[0]) > bb[2] + gap || p[1].max(q[1]) < bb[1] - gap || p[1].min(q[1]) > bb[3] + gap {
+            continue;
+        }
+        let (c0, c1) = (cells.cell(p[1].min(q[1])), cells.cell(p[1].max(q[1])));
+        for c in c0..=c1 {
+            for &j in cells.at(c) {
+                let j = j as usize;
+                // Each pair once: in the first cell both ranges share.
+                if first[j].max(c0) != c {
+                    continue;
+                }
+                let (r, s) = (b[j], b[(j + 1) % nb]);
+                if p[0].max(q[0]) < r[0].min(s[0]) - gap || p[0].min(q[0]) > r[0].max(s[0]) + gap || p[1].max(q[1]) < r[1].min(s[1]) - gap || p[1].min(q[1]) > r[1].max(s[1]) + gap {
+                    continue;
+                }
+                if seg_seg_dist(p, q, r, s) < gap {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Items filed by a range of one coordinate into cells of equal size, for
+/// looking up the items whose range holds a value. A value's cell never
+/// goes down as the value goes up, so an item whose range holds a value
+/// is filed in that value's cell.
+pub(crate) struct Cells {
+    lo: f64,
+    scale: f64,
+    n: usize,
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Cells {
+    /// `ranges` as [low, high] with low <= high; about `n` cells.
+    pub(crate) fn new(ranges: &[[f64; 2]], n: usize) -> Cells {
+        let lo = ranges.iter().fold(f64::INFINITY, |m, r| m.min(r[0]));
+        let hi = ranges.iter().fold(f64::NEG_INFINITY, |m, r| m.max(r[1]));
+        let mut n = n.clamp(1, 1 << 14);
+        let mut scale = n as f64 / (hi - lo);
+        if !(scale.is_finite() && scale > 0.0) {
+            n = 1;
+            scale = 0.0;
+        }
+        let mut c = Cells { lo, scale, n, start: vec![0; n + 1], items: vec![] };
+        // Long items lie in many cells: fewer, bigger cells when the filing
+        // would grow far beyond the number of items.
+        let mut total: usize = ranges.iter().map(|r| c.cell(r[1]) - c.cell(r[0]) + 1).sum();
+        while c.n > 1 && total > 16 * ranges.len() + c.n {
+            c.n = (c.n / 4).max(1);
+            c.scale = if c.n == 1 { 0.0 } else { c.n as f64 / (hi - lo) };
+            total = ranges.iter().map(|r| c.cell(r[1]) - c.cell(r[0]) + 1).sum();
+        }
+        let n = c.n;
+        c.start = vec![0; n + 1];
+        for r in ranges {
+            for k in c.cell(r[0])..=c.cell(r[1]) {
+                c.start[k + 1] += 1;
+            }
+        }
+        for k in 0..n {
+            c.start[k + 1] += c.start[k];
+        }
+        let mut fill = c.start.clone();
+        c.items = vec![0; c.start[n] as usize];
+        for (i, r) in ranges.iter().enumerate() {
+            for k in c.cell(r[0])..=c.cell(r[1]) {
+                c.items[fill[k] as usize] = i as u32;
+                fill[k] += 1;
+            }
+        }
+        c
+    }
+
+    pub(crate) fn cell(&self, v: f64) -> usize {
+        let k = ((v - self.lo) * self.scale).floor();
+        if !(k > 0.0) {
+            0
+        } else if k >= self.n as f64 {
+            self.n - 1
+        } else {
+            k as usize
+        }
+    }
+
+    /// The items filed in cell `k`, in the order given.
+    pub(crate) fn at(&self, k: usize) -> &[u32] {
+        &self.items[self.start[k] as usize..self.start[k + 1] as usize]
+    }
+}
+
+/// `contours_within` testing every pair of edges (the plain search; small
+/// contours use it as it is).
+fn contours_within_all(a: &[P], b: &[P], gap: f64) -> bool {
     let bb = bbox_of(b);
     for i in 0..a.len() {
         let (p, q) = (a[i], a[(i + 1) % a.len()]);
@@ -1435,31 +1675,153 @@ pub fn clash_exact(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
 
 /// `clash_exact` without the quick test of the stored boxes.
 pub fn clash_contours(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
-    if let (Some((ca, ra)), Some((cb, rb))) = (placed_circle(parts, a), placed_circle(parts, b)) {
+    if let Some(r) = circles_clash(placed_circle(parts, a), placed_circle(parts, b), gap) {
+        return r;
+    }
+    let (sa, sb) = (placed_shape(parts, a), placed_shape(parts, b));
+    shapes_clash(&sa, &sb, gap)
+}
+
+/// Two round parts (their circles on the sheet): closer than `gap` or not;
+/// None when one isn't round or one circle lies wholly inside the other.
+fn circles_clash(a: Option<(P, f64)>, b: Option<(P, f64)>, gap: f64) -> Option<bool> {
+    if let (Some((ca, ra)), Some((cb, rb))) = (a, b) {
         let d = dist(ca, cb);
         // One circle wholly inside the other may sit in its hole: the contours decide.
         if d + ra.min(rb) > ra.max(rb) {
-            return d < ra + rb + gap;
+            return Some(d < ra + rb + gap);
         }
     }
-    let (sa, sb) = (placed_shape(parts, a), placed_shape(parts, b));
-    contours_within(&sa.0, &sb.0, gap) || inside_clash(&sa.0, &sb, gap) || inside_clash(&sb.0, &sa, gap)
+    None
+}
+
+/// Two placed parts' contours closer than `gap`, one inside the other
+/// counting unless it sits in a hole with the gap all round.
+fn shapes_clash(sa: &PlacedShape, sb: &PlacedShape, gap: f64) -> bool {
+    contours_within(&sa.0, &sb.0, gap) || inside_clash(&sa.0, sb, gap) || inside_clash(&sb.0, sa, gap)
 }
 
 /// How far contour `a` can travel along unit direction `u` before it touches
 /// contour `b` (rays from each one's corners to the other's edges); None if never.
 pub fn contact_along(a: &[P], b: &[P], u: P) -> Option<f64> {
-    fn ray(p: P, u: P, c: P, d: P) -> Option<f64> {
-        let e = [d[0] - c[0], d[1] - c[1]];
-        let den = u[0] * e[1] - u[1] * e[0];
-        if den.abs() < 1e-12 {
-            return None;
-        }
-        let w = [c[0] - p[0], c[1] - p[1]];
-        let t = (w[0] * e[1] - w[1] * e[0]) / den;
-        let s = (w[0] * u[1] - w[1] * u[0]) / den;
-        (t >= -1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s)).then_some(t.max(0.0))
+    // Along an axis (every slide, drag and compaction moves along one) a ray
+    // from a corner can only meet an edge whose extent across the move holds
+    // that corner: the edges are looked up by it instead of all tried.
+    match across(u) {
+        Some(k) if a.len().saturating_mul(b.len()) > 64 => contact_along_axis(a, b, u, k),
+        _ => contact_along_all(a, b, u),
     }
+}
+
+/// For a move along an axis (`u` exactly ±X or ±Y), the coordinate across
+/// the move: 1 (Y) for ±X, 0 (X) for ±Y.
+fn across(u: P) -> Option<usize> {
+    if u[1] == 0.0 && u[0].abs() == 1.0 {
+        Some(1)
+    } else if u[0] == 0.0 && u[1].abs() == 1.0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Where a ray from `p` along `u` meets the edge `c`–`d` (distance along the
+/// ray), if it does.
+fn contact_ray(p: P, u: P, c: P, d: P) -> Option<f64> {
+    let e = [d[0] - c[0], d[1] - c[1]];
+    let den = u[0] * e[1] - u[1] * e[0];
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let w = [c[0] - p[0], c[1] - p[1]];
+    let t = (w[0] * e[1] - w[1] * e[0]) / den;
+    let s = (w[0] * u[1] - w[1] * u[0]) / den;
+    (t >= -1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s)).then_some(t.max(0.0))
+}
+
+/// A ring's edges filed by their extent across an axis move (coordinate `k`),
+/// each extent grown by far more than the ray test's own slack on where along
+/// the edge it may land, so an edge not filed under a corner's coordinate is
+/// one the ray test would miss.
+pub struct AcrossIx {
+    k: usize,
+    span: Vec<[f64; 2]>,
+    lo: f64,
+    hi: f64,
+    cells: Cells,
+}
+
+impl AcrossIx {
+    /// The ring's edges filed for a move along `u`; None unless `u` is an axis.
+    pub fn for_move(r: &[P], u: P) -> Option<AcrossIx> {
+        across(u).map(|k| AcrossIx::new(r, k))
+    }
+
+    fn new(r: &[P], k: usize) -> AcrossIx {
+        let n = r.len();
+        let span: Vec<[f64; 2]> = (0..n)
+            .map(|j| {
+                let (c, d) = (r[j][k], r[(j + 1) % n][k]);
+                let (lo, hi) = (c.min(d), c.max(d));
+                let pad = 1e-6 * (1.0 + (hi - lo) + lo.abs().max(hi.abs()));
+                [lo - pad, hi + pad]
+            })
+            .collect();
+        let lo = span.iter().fold(f64::INFINITY, |m, s| m.min(s[0]));
+        let hi = span.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s[1]));
+        let cells = Cells::new(&span, n / 2);
+        AcrossIx { k, span, lo, hi, cells }
+    }
+
+    /// The edges whose grown extent holds the point's coordinate, in ring order.
+    fn edges_at(&self, p: P) -> impl Iterator<Item = usize> + '_ {
+        let v = p[self.k];
+        let cell: &[u32] = if v < self.lo || v > self.hi { &[] } else { self.cells.at(self.cells.cell(v)) };
+        cell.iter().map(|&j| j as usize).filter(move |&j| self.span[j][0] <= v && v <= self.span[j][1])
+    }
+}
+
+/// `contact_along` for a move along an axis (`u` = ±X with `k` = 1, ±Y with
+/// `k` = 0). The rays left out are ones that miss, so the same hits come in
+/// the same order and the answer is the same to the last bit.
+fn contact_along_axis(a: &[P], b: &[P], u: P, k: usize) -> Option<f64> {
+    contact_along_filed(a, &AcrossIx::new(a, k), b, &AcrossIx::new(b, k), u)
+}
+
+/// `contact_along` with both rings' edges already filed for this move (`ia`
+/// for `a`, `ib` for `b`, both made by `AcrossIx::for_move` with this `u`).
+pub fn contact_along_filed(a: &[P], ia: &AcrossIx, b: &[P], ib: &AcrossIx, u: P) -> Option<f64> {
+    debug_assert!(across(u) == Some(ia.k) && ia.k == ib.k && ia.span.len() == a.len() && ib.span.len() == b.len());
+    if ia.hi < ib.lo || ib.hi < ia.lo {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    let mut take = |t: Option<f64>| {
+        if let Some(t) = t {
+            if best.is_none_or(|b| t < b) {
+                best = Some(t);
+            }
+        }
+    };
+    let (na, nb) = (a.len(), b.len());
+    for &p in a {
+        for j in ib.edges_at(p) {
+            take(contact_ray(p, u, b[j], b[(j + 1) % nb]));
+        }
+    }
+    let back = [-u[0], -u[1]];
+    for &p in b {
+        for j in ia.edges_at(p) {
+            take(contact_ray(p, back, a[j], a[(j + 1) % na]));
+        }
+    }
+    best
+}
+
+/// `contact_along` trying every corner against every edge (the plain search;
+/// small contours and slanted moves use it as it is).
+pub(crate) fn contact_along_all(a: &[P], b: &[P], u: P) -> Option<f64> {
+    let ray = contact_ray;
     let mut best: Option<f64> = None;
     let mut take = |t: Option<f64>| {
         if let Some(t) = t {
@@ -1482,10 +1844,18 @@ pub fn contact_along(a: &[P], b: &[P], u: P) -> Option<f64> {
     best
 }
 
+/// `free_slide_with` for one slide on its own.
+#[cfg(test)]
+pub fn free_slide(parts: &[Part], sheet: &[Placed], i: usize, cand: Placed, u: P, spec: &SheetSpec, limit: f64) -> f64 {
+    free_slide_with(&mut ShapeMemo::new(parts), sheet, i, cand, u, spec, limit)
+}
+
 /// How far placed part `i` can slide along `u` (an axis direction) and still keep
 /// the gap from every other part and the sheet margin, following the real
-/// contours. Capped at `limit`.
-pub fn free_slide(parts: &[Part], sheet: &[Placed], i: usize, cand: Placed, u: P, spec: &SheetSpec, limit: f64) -> f64 {
+/// contours. Capped at `limit`. The other parts' outlines and round tests are
+/// kept in `memo` (for several slides on the same sheet).
+pub fn free_slide_with(memo: &mut ShapeMemo, sheet: &[Placed], i: usize, cand: Placed, u: P, spec: &SheetSpec, limit: f64) -> f64 {
+    let parts = memo.parts();
     let gap = spec.gap;
     // The sheet margin (the box is the contour's extent).
     let mut t = limit.min(match (u[0] as i32, u[1] as i32) {
@@ -1497,7 +1867,8 @@ pub fn free_slide(parts: &[Part], sheet: &[Placed], i: usize, cand: Placed, u: P
     if t <= 0.0 {
         return 0.0;
     }
-    let me = placed_shape(parts, &cand).0;
+    let me = placed_outline(parts, &cand);
+    let me_filed = AcrossIx::for_move(&me, u);
     let horizontal = u[1] == 0.0;
     for (j, o) in sheet.iter().enumerate() {
         if j == i {
@@ -1514,15 +1885,22 @@ pub fn free_slide(parts: &[Part], sheet: &[Placed], i: usize, cand: Placed, u: P
         if !in_band || !ahead {
             continue;
         }
-        if let Some(c) = contact_along(&me, &placed_shape(parts, o).0, u) {
+        let c = match &me_filed {
+            Some(ia) => {
+                let (s, ib) = memo.filed(j, o, u).expect("an axis move");
+                contact_along_filed(&me, ia, &s.0, &ib[0], u)
+            }
+            None => contact_along(&me, &memo.shape(j, o).0, u),
+        };
+        if let Some(c) = c {
             t = t.min((c - gap).max(0.0));
         }
     }
     // Slanted edges need a little more room than the gap along the move: back
     // off until the real clearance holds.
-    let ok = |t: f64| {
-        let c = Placed { x: cand.x + u[0] * t, y: cand.y + u[1] * t, ..cand };
-        sheet.iter().enumerate().all(|(j, o)| j == i || !clash_exact(parts, &c, o, gap - 1e-6))
+    let mut ok = |t: f64| {
+        let mut c = memo.moving(Placed { x: cand.x + u[0] * t, y: cand.y + u[1] * t, ..cand });
+        sheet.iter().enumerate().all(|(j, o)| j == i || !memo.clash(&mut c, j, o, gap - 1e-6))
     };
     if t <= 0.0 || ok(t) {
         return t.max(0.0);
@@ -1548,6 +1926,8 @@ pub const COMPACT_PASSES: usize = 3;
 /// contour (or the margin) at the part gap — parts tuck into each other's
 /// notches instead of stopping at their boxes. Returns how far parts moved.
 pub fn compact_contours(parts: &[Part], sheet: &mut [Placed], spec: &SheetSpec) -> f64 {
+    // The parts that haven't moved keep their sheet outlines between slides.
+    let mut memo = ShapeMemo::new(parts);
     let mut moved = 0.0;
     for _ in 0..COMPACT_PASSES {
         let mut pass = 0.0;
@@ -1556,7 +1936,7 @@ pub fn compact_contours(parts: &[Part], sheet: &mut [Placed], spec: &SheetSpec) 
             order.sort_by(|&a, &b| if u[0] != 0.0 { sheet[a].x.total_cmp(&sheet[b].x) } else { sheet[a].y.total_cmp(&sheet[b].y) });
             for &i in &order {
                 let c = sheet[i];
-                let t = free_slide(parts, sheet, i, c, u, spec, f64::MAX);
+                let t = free_slide_with(&mut memo, sheet, i, c, u, spec, f64::MAX);
                 if t > 0.01 {
                     sheet[i].x += u[0] * t;
                     sheet[i].y += u[1] * t;
@@ -1570,6 +1950,145 @@ pub fn compact_contours(parts: &[Part], sheet: &mut [Placed], spec: &SheetSpec) 
         }
     }
     moved
+}
+
+/// The slide and compaction as they were before the sheet outlines were
+/// kept for a whole operation: the quicker ones must give the same answers.
+#[cfg(test)]
+fn free_slide_reference(parts: &[Part], sheet: &[Placed], i: usize, cand: Placed, u: P, spec: &SheetSpec, limit: f64) -> f64 {
+    let gap = spec.gap;
+    // The sheet margin (the box is the contour's extent).
+    let mut t = limit.min(match (u[0] as i32, u[1] as i32) {
+        (-1, _) => cand.x - spec.margin,
+        (1, _) => spec.w - spec.margin - (cand.x + cand.w),
+        (_, -1) => cand.y - spec.margin,
+        _ => spec.h - spec.margin - (cand.y + cand.h),
+    });
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let me = placed_shape_reference(parts, &cand).0;
+    let horizontal = u[1] == 0.0;
+    for (j, o) in sheet.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        // Only parts in the band swept by the move can be hit.
+        let in_band = if horizontal { o.y < cand.y + cand.h + gap && cand.y < o.y + o.h + gap } else { o.x < cand.x + cand.w + gap && cand.x < o.x + o.w + gap };
+        let ahead = match (u[0] as i32, u[1] as i32) {
+            (-1, _) => o.x < cand.x + 1e-9,
+            (1, _) => o.x + o.w > cand.x + cand.w - 1e-9,
+            (_, -1) => o.y < cand.y + 1e-9,
+            _ => o.y + o.h > cand.y + cand.h - 1e-9,
+        };
+        if !in_band || !ahead {
+            continue;
+        }
+        if let Some(c) = contact_along_all(&me, &placed_shape_reference(parts, o).0, u) {
+            t = t.min((c - gap).max(0.0));
+        }
+    }
+    // Slanted edges need a little more room than the gap along the move: back
+    // off until the real clearance holds.
+    let ok = |t: f64| {
+        let c = Placed { x: cand.x + u[0] * t, y: cand.y + u[1] * t, ..cand };
+        sheet.iter().enumerate().all(|(j, o)| j == i || !clash_exact_reference(parts, &c, o, gap - 1e-6))
+    };
+    if t <= 0.0 || ok(t) {
+        return t.max(0.0);
+    }
+    let (mut lo, mut hi) = (0.0, t);
+    for _ in 0..CONTACT_STEPS {
+        let mid = (lo + hi) / 2.0;
+        if ok(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[cfg(test)]
+fn compact_contours_reference(parts: &[Part], sheet: &mut [Placed], spec: &SheetSpec) -> f64 {
+    let mut moved = 0.0;
+    for _ in 0..COMPACT_PASSES {
+        let mut pass = 0.0;
+        for u in [[-1.0, 0.0], [0.0, -1.0]] {
+            let mut order: Vec<usize> = (0..sheet.len()).collect();
+            order.sort_by(|&a, &b| if u[0] != 0.0 { sheet[a].x.total_cmp(&sheet[b].x) } else { sheet[a].y.total_cmp(&sheet[b].y) });
+            for &i in &order {
+                let c = sheet[i];
+                let t = free_slide_reference(parts, sheet, i, c, u, spec, f64::MAX);
+                if t > 0.01 {
+                    sheet[i].x += u[0] * t;
+                    sheet[i].y += u[1] * t;
+                    pass += t;
+                }
+            }
+        }
+        moved += pass;
+        if pass < 0.5 {
+            break;
+        }
+    }
+    moved
+}
+
+#[cfg(test)]
+fn part_circle_reference(p: &Part) -> Option<(P, f64)> {
+    match p.shape {
+        Shape::Disc => {
+            let m = p.w.min(p.h);
+            Some(([m / 2.0, m / 2.0], m / 2.0))
+        }
+        Shape::Custom => {
+            let o = p.geometry().outline;
+            if o.len() < CIRCLE_MIN_POINTS {
+                return None;
+            }
+            let c = centroid(&o);
+            let ds: Vec<f64> = o.iter().map(|q| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt()).collect();
+            let r = ds.iter().sum::<f64>() / ds.len() as f64;
+            (r > 0.0 && ds.iter().all(|d| (d - r).abs() <= r * CIRCLE_TOL)).then_some((c, r))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn placed_shape_reference(parts: &[Part], pl: &Placed) -> (Vec<P>, Vec<Vec<P>>) {
+    let g = parts[pl.part].geometry();
+    (g.outline.iter().map(|&q| pl.map(q)).collect(), g.holes.iter().map(|h| h.iter().map(|&q| pl.map(q)).collect()).collect())
+}
+
+#[cfg(test)]
+pub(crate) fn clash_exact_reference(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
+    if !a.clashes(b, gap) {
+        return false;
+    }
+    let circle = |pl: &Placed| -> Option<(P, f64)> {
+        let (c, r) = part_circle_reference(parts.get(pl.part)?)?;
+        Some((pl.map(c), r))
+    };
+    if let (Some((ca, ra)), Some((cb, rb))) = (circle(a), circle(b)) {
+        let d = dist(ca, cb);
+        if d + ra.min(rb) > ra.max(rb) {
+            return d < ra + rb + gap;
+        }
+    }
+    let (sa, sb) = (placed_shape_reference(parts, a), placed_shape_reference(parts, b));
+    let inside = |inner: &[P], outer: &(Vec<P>, Vec<Vec<P>>)| -> bool {
+        let Some(&p0) = inner.first() else { return false };
+        if !point_in_poly(&outer.0, p0) {
+            return false;
+        }
+        match outer.1.iter().find(|h| point_in_poly(h, p0)) {
+            Some(h) => !inner.iter().all(|&q| point_in_poly(h, q)) || contours_within_all(inner, h, gap),
+            None => true,
+        }
+    };
+    contours_within_all(&sa.0, &sb.0, gap) || inside(&sa.0, &sb) || inside(&sb.0, &sa)
 }
 
 /// Where a circle of radius `r` touches two circles (centre, radius) at `gap`:
@@ -2097,6 +2616,54 @@ pub fn point_in_poly(poly: &[P], p: P) -> bool {
 /// Do two outlines come closer than `gap` (or overlap)?
 fn too_close(a: &[P], b: &[P], gap: f64) -> bool {
     let (na, nb) = (a.len(), b.len());
+    if na.saturating_mul(nb) <= 64 {
+        return too_close_all(a, b, gap);
+    }
+    // The same tests on the same numbers, left out only where they cannot
+    // come out true. Crossing: two edges can only test as crossing when
+    // neither edge's line has the other outline's whole box on one side by
+    // more than the rounding of the side test (then all four corners, and so
+    // both ends of every edge in that box, test on the same side). Distance:
+    // only edges whose boxes are within the gap (plus a margin far above
+    // rounding) can test closer than the gap.
+    let g = gap + 1e-6;
+    let (ba, bb) = (bbox_of(a), bbox_of(b));
+    let one_side = |p: P, q: P, o: [f64; 4]| -> bool {
+        let (ex, ey) = (q[0] - p[0], q[1] - p[1]);
+        let l = (o[0] - p[0]).abs().max((o[2] - p[0]).abs()).max((o[1] - p[1]).abs()).max((o[3] - p[1]).abs());
+        let tol = 1e-9 * (ex.abs() + ey.abs()) * l;
+        let d = [ex * (o[1] - p[1]) - ey * (o[0] - p[0]), ex * (o[1] - p[1]) - ey * (o[2] - p[0]), ex * (o[3] - p[1]) - ey * (o[2] - p[0]), ex * (o[3] - p[1]) - ey * (o[0] - p[0])];
+        d.iter().all(|&v| v > tol) || d.iter().all(|&v| v < -tol)
+    };
+    let near = |p: P, q: P, o: [f64; 4]| !(p[0].max(q[0]) < o[0] - g || p[0].min(q[0]) > o[2] + g || p[1].max(q[1]) < o[1] - g || p[1].min(q[1]) > o[3] + g);
+    let cross_b: Vec<usize> = (0..nb).filter(|&j| !one_side(b[j], b[(j + 1) % nb], ba)).collect();
+    let near_b: Vec<usize> = (0..nb).filter(|&j| near(b[j], b[(j + 1) % nb], ba)).collect();
+    for i in 0..na {
+        let (p, q) = (a[i], a[(i + 1) % na]);
+        if !cross_b.is_empty() && !one_side(p, q, bb) {
+            for &j in &cross_b {
+                if segs_cross(p, q, b[j], b[(j + 1) % nb]) {
+                    return true;
+                }
+            }
+        }
+        if !near_b.is_empty() && near(p, q, bb) {
+            for &j in &near_b {
+                let (r, s) = (b[j], b[(j + 1) % nb]);
+                let far = p[0].max(q[0]) < r[0].min(s[0]) - g || p[0].min(q[0]) > r[0].max(s[0]) + g || p[1].max(q[1]) < r[1].min(s[1]) - g || p[1].min(q[1]) > r[1].max(s[1]) + g;
+                if !far && (seg_dist(p, r, s) < gap || seg_dist(r, p, q) < gap) {
+                    return true;
+                }
+            }
+        }
+    }
+    point_in_poly(a, b[0]) || point_in_poly(b, a[0])
+}
+
+/// `too_close` testing every pair of edges (the plain search; small outlines
+/// use it as it is).
+fn too_close_all(a: &[P], b: &[P], gap: f64) -> bool {
+    let (na, nb) = (a.len(), b.len());
     for i in 0..na {
         let (p, q) = (a[i], a[(i + 1) % na]);
         for j in 0..nb {
@@ -2274,6 +2841,9 @@ pub const SPOT_TIE: f64 = 2.0;
 /// Methods that try every strip instead of taking the first fit.
 pub const FULL_SCAN: std::ops::RangeInclusive<u8> = 8..=11;
 pub const MAX_SHEETS: usize = 60;
+/// Blocks of at least this many parts have their turns' profiles worked out
+/// side by side (smaller ones are quicker on one thread).
+const BLOCK_SIDE_BY_SIDE: usize = 3;
 
 /// The strip width (mm) the nester uses: the level's A003 only when its A020 is 1
 /// (never, in the system levels), else the machine's B057, else `BAND_DEFAULT`.
@@ -2382,17 +2952,19 @@ fn spot_cost(code: u8, x: f64, y: f64, cg: (f64, f64), size: (f64, f64), l: f64,
     if (12..=15).contains(&code) { (c / l + x, k2) } else { (c, k2) }
 }
 
-type Orients = std::rc::Rc<Vec<(Item, std::rc::Rc<crate::bands::Profile>)>>;
+type Orients = std::sync::Arc<Vec<(Item, std::sync::Arc<crate::bands::Profile>)>>;
 
 /// One orientation of a kind of item, with its strip profile and where its next
 /// search starts (as in the original: the sheet only fills up, so strips that
 /// failed before fail again).
 struct Orient {
     item: Item,
-    prof: std::rc::Rc<crate::bands::Profile>,
+    prof: std::sync::Arc<crate::bands::Profile>,
     mirror: bool,
     from_x: i32,
     memo: crate::bands::Memo,
+    #[cfg(test)]
+    memo_plain: crate::bands::MemoReference,
 }
 
 /// A kind of item still to nest: how many are left and its order value (B594 = 1:
@@ -2459,10 +3031,36 @@ struct Engine<'a> {
     round: Vec<bool>,
     singles: std::collections::HashMap<(usize, bool), Orients>,
     pairs: std::collections::HashMap<(usize, bool), Option<Orients>>,
+    /// The turned profiles of every module and block met so far, by the
+    /// direction and the exact item (`item_key`). All methods of a sheet, and
+    /// the sheets after it while enough parts are left, offer the same blocks.
+    modules: std::collections::HashMap<(bool, Vec<u64>), Orients>,
+    /// Work everything out the plain way: no kept blocks, the plain search and
+    /// profile (to check the quicker ways against).
+    #[cfg(test)]
+    plain: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Engines made on this thread work the plain way (`Engine::plain`).
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An item and a direction as a map key: the exact bits of its size and of
+/// every member (part, place, size, turn, mirror), so two keys are equal only
+/// for items the profile builder cannot tell apart.
+fn item_key(it: &Item, swap: bool) -> (bool, Vec<u64>) {
+    let mut k = Vec::with_capacity(2 + 6 * it.members.len());
+    k.extend([it.w.to_bits(), it.h.to_bits()]);
+    for m in &it.members {
+        k.extend([m.part as u64, m.dx.to_bits(), m.dy.to_bits(), m.w.to_bits(), m.h.to_bits(), (m.turns as u64) << 1 | m.mirror as u64]);
+    }
+    (swap, k)
 }
 
 impl<'a> Engine<'a> {
-    fn new(parts: &'a [Part], spec: &'a SheetSpec, level: &'a NestLevel) -> Self {
+    fn new(parts: &'a [Part], spec: &SheetSpec, level: &'a NestLevel) -> Self {
         let mt = crate::ct1::active();
         let band_mm = band_width(level);
         let band = ((band_mm * crate::bands::UNITS).round() as i32).max(crate::bands::MIN_STRIP);
@@ -2490,11 +3088,25 @@ impl<'a> Engine<'a> {
             round: parts.iter().map(is_round).collect(),
             singles: Default::default(),
             pairs: Default::default(),
+            modules: Default::default(),
+            #[cfg(test)]
+            plain: PLAIN.get(),
         }
     }
 
+    /// Is this engine working the plain way (tests only)?
+    #[cfg(test)]
+    fn plain(&self) -> bool {
+        self.plain
+    }
+    #[cfg(not(test))]
+    fn plain(&self) -> bool {
+        false
+    }
+
     /// Fill the next sheets at this format's size and, for a remnant, inside its
-    /// real shape (RE26). The orientation caches stay: they depend on the gap only.
+    /// real shape (RE26). The orientation, pair and block caches stay: they
+    /// depend on the parts, the gap, the level and the strip values only.
     fn set_format(&mut self, f: &SheetFormat, base: &SheetSpec) {
         self.spec = base.for_format(f);
         let sp = &self.spec;
@@ -2532,6 +3144,12 @@ impl<'a> Engine<'a> {
             }
             std::mem::swap(&mut w, &mut h);
         }
+        #[cfg(test)]
+        {
+            if self.plain {
+                return crate::bands::profile_reference(&polys, w, h, grow, self.band);
+            }
+        }
         crate::bands::profile(&polys, w, h, grow, self.band)
     }
 
@@ -2542,7 +3160,7 @@ impl<'a> Engine<'a> {
             return v.clone();
         }
         let (w, h) = self.parts[i].bbox();
-        let mut v: Vec<(Item, std::rc::Rc<crate::bands::Profile>)> = vec![];
+        let mut v: Vec<(Item, std::sync::Arc<crate::bands::Profile>)> = vec![];
         for mirror in [false, true] {
             for k in 0..4u8 {
                 if !turn_allowed(&self.parts[i], k, mirror) {
@@ -2552,28 +3170,53 @@ impl<'a> Engine<'a> {
                 let it = Item { w: fw, h: fh, members: vec![Member { part: i, dx: 0.0, dy: 0.0, w: fw, h: fh, turns: k, mirror }] };
                 let pr = self.profile(&it, swap);
                 if !v.iter().any(|(_, q)| q.same(&pr)) {
-                    v.push((it, std::rc::Rc::new(pr)));
+                    v.push((it, std::sync::Arc::new(pr)));
                 }
             }
         }
-        let v = std::rc::Rc::new(v);
+        let v = std::sync::Arc::new(v);
         self.singles.insert((i, swap), v.clone());
         v
     }
 
-    /// A module turned by quarters, as long as every member may turn.
-    fn module_orients(&self, it: &Item, swap: bool) -> Orients {
-        let mut v: Vec<(Item, std::rc::Rc<crate::bands::Profile>)> = vec![];
-        let mut cur = Some(it.clone());
-        for _ in 0..4 {
-            let Some(c) = cur else { break };
-            let pr = self.profile(&c, swap);
-            if !v.iter().any(|(_, q)| q.same(&pr)) {
-                v.push((c.clone(), std::rc::Rc::new(pr)));
+    /// A module turned by quarters, as long as every member may turn. Worked
+    /// out once per item and direction: the profiles depend on nothing else
+    /// that changes while this engine lives.
+    fn module_orients(&mut self, it: &Item, swap: bool) -> Orients {
+        let key = item_key(it, swap);
+        if !self.plain() {
+            if let Some(v) = self.modules.get(&key) {
+                return v.clone();
             }
-            cur = c.turned(self.parts);
         }
-        std::rc::Rc::new(v)
+        // Its quarter turns, then their profiles: a block's turns are worked
+        // out side by side when it has a few members (each profile is the
+        // one worked out alone), and a turn giving the same strips as an
+        // earlier one is left out.
+        let mut turns = vec![it.clone()];
+        while turns.len() < 4 {
+            let Some(t) = turns[turns.len() - 1].turned(self.parts) else { break };
+            turns.push(t);
+        }
+        let workers = if it.members.len() >= BLOCK_SIDE_BY_SIDE { workers(turns.len()) } else { 1 };
+        let profiles: Vec<crate::bands::Profile> = if workers > 1 {
+            let order: Vec<usize> = (0..turns.len()).collect();
+            let eng: &Engine = self;
+            side_by_side(turns.iter().collect(), &order, workers, |_, c: &Item| eng.profile(c, swap))
+        } else {
+            turns.iter().map(|c| self.profile(c, swap)).collect()
+        };
+        let mut v: Vec<(Item, std::sync::Arc<crate::bands::Profile>)> = vec![];
+        for (c, pr) in turns.into_iter().zip(profiles) {
+            if !v.iter().any(|(_, q)| q.same(&pr)) {
+                v.push((c, std::sync::Arc::new(pr)));
+            }
+        }
+        let v = std::sync::Arc::new(v);
+        if !self.plain() {
+            self.modules.insert(key, v.clone());
+        }
+        v
     }
 
     fn pair_orients(&mut self, i: usize, swap: bool) -> Option<Orients> {
@@ -2595,7 +3238,7 @@ impl<'a> Engine<'a> {
 
     fn kind(&self, o: &Orients, qty: usize) -> Kind {
         let value = o[0].0.members.iter().map(|m| self.outline_area[m.part]).sum();
-        let orients = o.iter().map(|(it, pr)| Orient { item: it.clone(), prof: pr.clone(), mirror: it.members.iter().any(|m| m.mirror), from_x: i32::MIN, memo: Default::default() }).collect();
+        let orients = o.iter().map(|(it, pr)| Orient { item: it.clone(), prof: pr.clone(), mirror: it.members.iter().any(|m| m.mirror), from_x: i32::MIN, memo: Default::default(), #[cfg(test)] memo_plain: Default::default() }).collect();
         Kind { orients, qty, value, done: false }
     }
 
@@ -2649,9 +3292,15 @@ impl<'a> Engine<'a> {
     /// width go to the lower second key, else to the unmirrored one), place it and
     /// repeat. Items that no longer fit drop out; then the next smaller tier.
     fn fill(&mut self, m: &Method, left: &[u32]) -> Fill {
-        use crate::bands::UNITS;
+        let (sheet, kinds) = self.prepare(m, left);
+        self.place_all(m, left, sheet, kinds)
+    }
+
+    /// The empty sheet and the items one method starts from. Any turned shape,
+    /// pair or block met for the first time is worked out here and kept.
+    fn prepare(&mut self, m: &Method, left: &[u32]) -> (crate::bands::Sheet, Vec<Kind>) {
         let swap = m.dir == NestDir::Horizontal;
-        let sp = self.spec.clone();
+        let sp = &self.spec;
         let (l, w) = if swap { (sp.h, sp.w) } else { (sp.w, sp.h) };
         // The usable area grows by the grow when parts may reach the border (B078).
         let a = if self.fit_border { sp.gap.max(0.0) / 2.0 + BAND_GUARD } else { 0.0 };
@@ -2661,10 +3310,23 @@ impl<'a> Engine<'a> {
             let reg: Vec<Vec<P>> = if swap { reg.iter().map(|p| p.iter().map(|q| [q[1], q[0]]).collect()).collect() } else { reg.clone() };
             sheet.keep_inside(&reg);
         }
+        let kinds = self.kinds(m, left);
+        (sheet, kinds)
+    }
+
+    /// The placing part of `fill`, from what `prepare` gave. It changes
+    /// nothing the engine keeps, so the methods of one sheet can run side by
+    /// side.
+    fn place_all(&self, m: &Method, left: &[u32], mut sheet: crate::bands::Sheet, mut kinds: Vec<Kind>) -> Fill {
+        use crate::bands::UNITS;
+        let swap = m.dir == NestDir::Horizontal;
+        let sp = &self.spec;
+        let (l, w) = if swap { (sp.h, sp.w) } else { (sp.w, sp.h) };
         let (fx0, fy0) = (sheet.x0, sheet.y0);
-        let mut kinds = self.kinds(m, left);
         let full = FULL_SCAN.contains(&m.code);
         let (stie, ctie) = (SPOT_TIE * self.band_mm, COST_TIE * self.band_mm);
+        #[cfg(test)]
+        let plain = self.plain;
         let mut placed: Vec<Placed> = vec![];
         loop {
             let t = kinds.iter().filter(|k| k.qty > 0 && !k.done).map(|k| k.value).fold(0.0, f64::max);
@@ -2683,7 +3345,11 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     let (cg, size) = (o.prof.cg, (o.prof.sx as f64 / UNITS, o.prof.sy as f64 / UNITS));
-                    let found = sheet.search(&o.prof, o.from_x, full, stie, &mut o.memo, |px, py| spot_cost(m.code, (px - fx0) as f64 / UNITS, (py - fy0) as f64 / UNITS, cg, size, l, w));
+                    let cost = |px: i32, py: i32| spot_cost(m.code, (px - fx0) as f64 / UNITS, (py - fy0) as f64 / UNITS, cg, size, l, w);
+                    #[cfg(not(test))]
+                    let found = sheet.search(&o.prof, o.from_x, full, stie, &mut o.memo, cost);
+                    #[cfg(test)]
+                    let found = if plain { sheet.search_reference(&o.prof, o.from_x, full, stie, &mut o.memo_plain, cost) } else { sheet.search(&o.prof, o.from_x, full, stie, &mut o.memo, cost) };
                     let Some(s) = found else {
                         o.from_x = i32::MAX;
                         continue;
@@ -2746,13 +3412,126 @@ fn fill_sheet(eng: &mut Engine, methods: &[Method], fmt: &SheetFormat, base: &Sh
     }
     eng.set_format(fmt, base);
     let mut best: Option<(Fill, usize)> = None;
-    for (mi, m) in methods.iter().enumerate() {
-        let f = eng.fill(m, left);
+    let mut keep = |f: Fill, mi: usize| {
         if best.as_ref().is_none_or(|b| f.better_than(&b.0)) {
             best = Some((f, mi));
         }
+    };
+    let workers = workers(methods.len());
+    if workers <= 1 {
+        for (mi, m) in methods.iter().enumerate() {
+            keep(eng.fill(m, left), mi);
+        }
+    } else {
+        // Each method fills its own copy of the sheet, so they run side by
+        // side; the best is still picked in method order, as above.
+        let ready: Vec<_> = methods.iter().map(|m| eng.prepare(m, left)).collect();
+        for (mi, f) in fill_side_by_side(eng, methods, left, ready, workers).into_iter().enumerate() {
+            keep(f, mi);
+        }
     }
     best.filter(|(f, _)| !f.placed.is_empty()).map(|(f, mi)| (f.placed, f.area, mi))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of threads the methods of a sheet (and the sheets to
+    /// compact) run on, for work started on this thread (tests only;
+    /// otherwise the processor's cores decide).
+    static THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many threads share `pieces` pieces of work (the methods of a sheet,
+/// the sheets to compact): one per core, no more than there are pieces; one
+/// means no helper threads at all.
+fn workers(pieces: usize) -> usize {
+    #[cfg(test)]
+    if let Some(n) = THREADS.get() {
+        return n.min(pieces).max(1);
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(pieces).max(1)
+}
+
+/// The placing part of every method (`Engine::place_all`) on `workers`
+/// threads, from the sheets and items prepared for them; the fills come back
+/// in method order. The every-strip methods take longest, so they are handed
+/// out first.
+fn fill_side_by_side(eng: &Engine, methods: &[Method], left: &[u32], ready: Vec<(crate::bands::Sheet, Vec<Kind>)>, workers: usize) -> Vec<Fill> {
+    let mut order: Vec<usize> = (0..methods.len()).filter(|&i| FULL_SCAN.contains(&methods[i].code)).collect();
+    order.extend((0..methods.len()).filter(|&i| !FULL_SCAN.contains(&methods[i].code)));
+    side_by_side(ready, &order, workers, |mi, (sheet, kinds)| eng.place_all(&methods[mi], left, sheet, kinds))
+}
+
+/// `f` on every piece of `work` (with its index), on `workers` threads that
+/// take the pieces in the order `order` gives; the results come back in the
+/// order of `work`. Each piece is worked by one thread from start to end, so
+/// its result is the one it would have on its own. A panic in a piece is
+/// raised again here, as if the pieces had run one after another: the first
+/// such piece's. It counts as a crash exactly when it would have on the
+/// calling thread (FB7, FB8).
+fn side_by_side<T: Send, R: Send>(work: Vec<T>, order: &[usize], workers: usize, f: impl Fn(usize, T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let n = work.len();
+    let work: Vec<Mutex<Option<T>>> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let window = crate::engine::feedback::closes_window();
+    let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    let mut panics: Vec<(usize, Box<dyn std::any::Any + Send>)> = vec![];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers.min(n))
+            .map(|_| {
+                s.spawn(|| {
+                    crate::engine::feedback::for_window(window, || {
+                        let mut done = vec![];
+                        while !failed.load(Ordering::Relaxed) {
+                            let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            let Some(w) = work[i].lock().ok().and_then(|mut w| w.take()) else { continue };
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i, w))) {
+                                Ok(r) => done.push((i, Ok(r))),
+                                Err(p) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    done.push((i, Err(p)));
+                                }
+                            }
+                        }
+                        done
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            // A piece's panic is caught above, by its index.
+            for (i, r) in h.join().unwrap_or_default() {
+                match r {
+                    Ok(r) => out[i] = Some(r),
+                    Err(p) => panics.push((i, p)),
+                }
+            }
+        }
+    });
+    if let Some((_, p)) = panics.into_iter().min_by_key(|(i, _)| *i) {
+        std::panic::resume_unwind(p);
+    }
+    out.into_iter().map(|r| r.expect("every piece worked")).collect()
+}
+
+/// `compact_contours` on every sheet given, each with its own settings. The
+/// sheets don't affect each other, so they are compacted side by side, one
+/// per core, the fullest sheets first.
+pub fn compact_sheets(parts: &[Part], sheets: Vec<(&mut Vec<Placed>, SheetSpec)>) {
+    let workers = workers(sheets.len());
+    if workers <= 1 {
+        for (s, sp) in sheets {
+            compact_contours(parts, s, &sp);
+        }
+        return;
+    }
+    let mut order: Vec<usize> = (0..sheets.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sheets[i].0.len()));
+    side_by_side(sheets, &order, workers, |_, (s, sp)| {
+        compact_contours(parts, s, &sp);
+    });
 }
 
 /// `nest_plan` with Do All's "Search for the best sheet combination"
@@ -2766,11 +3545,53 @@ fn fill_sheet(eng: &mut Engine, methods: &[Method], fmt: &SheetFormat, base: &Sh
 /// same layout and that format has sheets left (SR3, SR4), and the next sheet
 /// starts from what is left after those.
 pub fn nest_plan_opt(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
-    let level = spec.nest_level();
-    let methods = methods_for(level);
+    let qty: Vec<u32> = parts.iter().map(|p| p.qty).collect();
+    Nester::new(parts, spec).plan(&qty, spec, plan, combo_min, equal)
+}
+
+/// One run of the nester over a job's parts. The turned shapes, pairs and
+/// blocks it works out depend only on the parts' drawings and turns, the part
+/// gap, the level and the machine's strip values — not on how many of each part
+/// are left, nor on the sheet. So one `Nester` serves every sheet, format and
+/// repeat nest of a run (the groups of a grouped nest, the tries of the stock
+/// searches) instead of working them out again for each.
+pub struct Nester<'a> {
+    eng: Engine<'a>,
+    methods: Vec<Method>,
+    /// The part gap and the level the engine's shapes were worked out for.
+    gap: f64,
+    level: u8,
+}
+
+impl<'a> Nester<'a> {
+    /// A nester for these parts at `spec`'s part gap and level, with the active
+    /// machine's strip values.
+    pub fn new(parts: &'a [Part], spec: &SheetSpec) -> Self {
+        let level = spec.nest_level();
+        Nester { eng: Engine::new(parts, spec, level), methods: methods_for(level), gap: spec.gap, level: spec.level.clamp(1, 5) }
+    }
+
+    /// The parts this nester was made for.
+    pub fn parts(&self) -> &'a [Part] {
+        self.eng.parts
+    }
+
+    /// `nest_plan_opt` for `qty[i]` of part `i` (the parts' own quantities are
+    /// not read). A `spec` with another part gap or level than the nester was
+    /// made for is nested from scratch: nothing kept holds for it.
+    pub fn plan(&mut self, qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
+        if spec.gap.to_bits() != self.gap.to_bits() || spec.level.clamp(1, 5) != self.level {
+            return Nester::new(self.eng.parts, spec).plan(qty, spec, plan, combo_min, equal);
+        }
+        nest_plan_with(&mut self.eng, &self.methods, qty, spec, plan, combo_min, equal)
+    }
+}
+
+/// `nest_plan_opt` on an engine made for `spec`'s gap and level, for `qty[i]`
+/// of part `i`.
+fn nest_plan_with(eng: &mut Engine, methods: &[Method], qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
     let mut out = NestResult { tried: methods.len(), ..Default::default() };
-    let mut eng = Engine::new(parts, spec, level);
-    let mut left: Vec<u32> = parts.iter().map(|p| p.qty).collect();
+    let mut left: Vec<u32> = (0..eng.parts.len()).map(|i| qty.get(i).copied().unwrap_or(0)).collect();
     let mut slots: Vec<Option<usize>> = plan.iter().map(|f| f.qty).collect();
     let mut names: Vec<String> = vec![];
     let mut si = 0;
@@ -2780,7 +3601,7 @@ pub fn nest_plan_opt(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], comb
             continue;
         }
         let mut pick = si;
-        let mut best = fill_sheet(&mut eng, &methods, &plan[si].format, spec, &left);
+        let mut best = fill_sheet(eng, methods, &plan[si].format, spec, &left);
         if let (Some(min), Some(b)) = (combo_min, best.as_ref()) {
             if b.1 / plan[si].format.area_mm2().max(1.0) < min {
                 // The other formats with sheets left: the first reaching the
@@ -2790,7 +3611,7 @@ pub fn nest_plan_opt(parts: &[Part], spec: &SheetSpec, plan: &[FormatSlot], comb
                     if k == si || slots[k] == Some(0) || sl.format == plan[si].format {
                         continue;
                     }
-                    if let Some(c) = fill_sheet(&mut eng, &methods, &sl.format, spec, &left) {
+                    if let Some(c) = fill_sheet(eng, methods, &sl.format, spec, &left) {
                         let reaches = c.1 / sl.format.area_mm2().max(1.0) >= min;
                         let more = alt.as_ref().is_none_or(|a| c.1 > a.1 .1 + 1e-6);
                         if reaches {
@@ -2875,6 +3696,56 @@ pub fn part_groups(parts: &[Part]) -> Vec<String> {
 /// already nested there (when any are, rule GZ2) plus
 /// the part gap and the zone gap (CT1 A788); what doesn't fit goes on new sheets.
 pub fn nest_grouped(parts: &[Part], spec: &SheetSpec, zone_gap: f64) -> NestResult {
+    let groups = part_groups(parts);
+    if groups.len() < 2 {
+        return nest(parts, spec);
+    }
+    let mut out = NestResult::default();
+    let mut methods: Vec<String> = vec![];
+    // One nester for every group and zone: the groups differ only in how many
+    // of each part they ask for.
+    let mut nester = Nester::new(parts, spec);
+    for g in groups {
+        let mut sub: Vec<u32> = parts.iter().map(|p| if p.group == g { p.qty } else { 0 }).collect();
+        if let Some(last) = out.sheets.last_mut() {
+            if any_part_in_zone(last, spec) {
+                let used = last.iter().map(|p| p.x + p.w).fold(spec.margin, f64::max);
+                let x0 = used + spec.gap + zone_gap.max(0.0);
+                if spec.w - spec.margin - x0 > spec.gap {
+                    let zspec = SheetSpec { w: spec.w - x0 + spec.margin, ..spec.clone() };
+                    // Only the zone itself is filled: one sheet of its size
+                    // (what doesn't fit is nested on whole sheets below).
+                    let r = nester.plan(&sub, &zspec, &[FormatSlot { format: SheetFormat::rect(zspec.w, zspec.h), qty: Some(1) }], None, false);
+                    out.tried += r.tried;
+                    if let Some(first) = r.sheets.into_iter().next() {
+                        for mut p in first {
+                            p.x += x0 - spec.margin;
+                            sub[p.part] = sub[p.part].saturating_sub(1);
+                            last.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if sub.iter().any(|&q| q > 0) {
+            let r = nester.plan(&sub, spec, &[FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None }], None, false);
+            out.tried += r.tried;
+            if !r.method.is_empty() {
+                methods.push(r.method.clone());
+            }
+            out.sheets.extend(r.sheets);
+        }
+    }
+    methods.dedup();
+    out.method = format!("grouped by attribute ({})", methods.join(", "));
+    out
+}
+
+/// `nest_grouped` the plain way (kept to check the quicker one against): each
+/// group is nested on its own from scratch, and a zone is nested onto as many
+/// zone-sized sheets as the group needs, of which only the first is used.
+#[cfg(test)]
+fn nest_grouped_reference(parts: &[Part], spec: &SheetSpec, zone_gap: f64) -> NestResult {
     let groups = part_groups(parts);
     if groups.len() < 2 {
         return nest(parts, spec);
@@ -3482,5 +4353,835 @@ mod readable_text_tests {
             }
             assert!(((x0 + x1) / 2.0 - m[0]).abs() < 1e-6 && ((y0 + y1) / 2.0 - m[1]).abs() < 1e-6);
         }
+    }
+}
+
+/// The quicker ways of the nesting engine against the plain ones: the same
+/// parts must land in the same places, to the last bit.
+#[cfg(test)]
+mod same_nest_tests {
+    use super::*;
+
+    /// Made-up numbers, the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 33) as usize % n.max(1)
+        }
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len())]
+        }
+        fn mm(&mut self, lo: f64, hi: f64) -> f64 {
+            (lo + (hi - lo) * (self.next() >> 11) as f64 / (1u64 << 53) as f64).round()
+        }
+    }
+
+    /// Run `f` with engines working the plain way.
+    fn plainly<T>(f: impl FnOnce() -> T) -> T {
+        PLAIN.set(true);
+        let r = f();
+        PLAIN.set(false);
+        r
+    }
+
+    /// A result with every number as its exact bits.
+    #[allow(clippy::type_complexity)]
+    fn exact(r: &NestResult) -> (Vec<Vec<(usize, [u64; 4], u8, bool, Spin)>>, Vec<SheetFormat>, String, usize) {
+        let sheets = r.sheets.iter().map(|s| s.iter().map(|p| (p.part, [p.x.to_bits(), p.y.to_bits(), p.w.to_bits(), p.h.to_bits()], p.turns, p.mirror, p.spin)).collect()).collect();
+        (sheets, r.formats.clone(), r.method.clone(), r.tried)
+    }
+
+    /// A made-up job: a handful of DEMO parts of the built-in shapes, some
+    /// that may not turn or may be mirrored, on a small sheet.
+    fn job(r: &mut Rng, level: u8) -> (Vec<Part>, SheetSpec) {
+        let shapes = [Shape::Rectangle, Shape::LBracket, Shape::Disc, Shape::Flange, Shape::Triangle, Shape::Strip, Shape::PlateHole, Shape::SlottedPlate, Shape::Rectangle, Shape::Triangle];
+        let n = 2 + r.below(5);
+        let parts = (0..n)
+            .map(|i| {
+                let shape = r.pick(&shapes);
+                let (w, h) = if shape == Shape::Strip { (r.mm(150.0, 420.0), r.mm(25.0, 60.0)) } else { (r.mm(30.0, 240.0), r.mm(30.0, 200.0)) };
+                let most = if r.below(4) == 0 { 60 } else { 14 };
+                let mut p = Part { name: format!("DEMO-{i}"), shape, w, h, qty: 1 + r.below(most) as u32, rotate: r.below(5) > 0, color: i, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+                match r.below(6) {
+                    0 => p.rots.mirrored = [true; 4],
+                    1 => p.rots.plain = [true, false, false, false],
+                    2 => p.rots.grain = true,
+                    _ => {}
+                }
+                p
+            })
+            .collect();
+        let spec = SheetSpec { w: r.mm(500.0, 1300.0), h: r.mm(350.0, 800.0), margin: r.pick(&[0.0, 5.0, 10.0, 12.5]), gap: r.pick(&[0.0, 2.0, 5.0, 5.0, 8.5]), material: 0, thickness: 3.0, level, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        (parts, spec)
+    }
+
+    /// A made-up machine: its strip width, the smallest hole left open and
+    /// whether parts may reach the sheet's edge.
+    fn machine(r: &mut Rng) -> crate::ct1::ForNow {
+        let mut t = crate::ct1::active();
+        t.band_width = r.pick(&[0.0, 0.0, 14.0, 8.0, 21.5]);
+        t.min_hole_area = r.pick(&[0.0, 0.0, 1500.0]);
+        t.fit_border = r.below(4) > 0;
+        crate::ct1::use_for_now(t)
+    }
+
+    /// The sheets to nest on: the job's size, or a remnant and stock sizes
+    /// before it.
+    fn formats(r: &mut Rng, sp: &SheetSpec) -> Vec<FormatSlot> {
+        let own = FormatSlot { format: SheetFormat::rect(sp.w, sp.h), qty: None };
+        match r.below(4) {
+            0 => {
+                // An L-shaped remnant, then a smaller stock size, two of it.
+                let (w, h) = (sp.w * 0.8, sp.h);
+                let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [w, 0.0], [w, h], [w * 0.55, h], [w * 0.55, h * 0.45], [0.0, h * 0.45]], holes: vec![] };
+                let rem = SheetFormat { w, h, outline: Some(l), stock_ref: "DEMO-REM".into(), remnant: true, ..Default::default() };
+                vec![FormatSlot { format: rem, qty: Some(1) }, FormatSlot { format: SheetFormat::rect(sp.w * 0.7, sp.h * 0.8), qty: Some(2) }, own]
+            }
+            1 => vec![FormatSlot { format: SheetFormat::rect(sp.h, sp.w * 0.6), qty: Some(1) }, own],
+            _ => vec![own],
+        }
+    }
+
+    #[test]
+    fn full_scan_costs_never_fall_as_a_spot_moves_right_or_up() {
+        // The search gives a spot up as soon as its cost can't replace the
+        // best: that needs every full-scan rule to rise (or stay) with X and
+        // with Y, in the computer's rounded arithmetic too, and to give a
+        // second key always or never.
+        let mut r = Rng(0x5eed_0010);
+        for code in FULL_SCAN {
+            for _ in 0..40 {
+                let (l, w) = (r.mm(100.0, 6000.0), r.mm(100.0, 3000.0));
+                let (cg, size) = ((r.mm(0.0, 4000.0) / 7.0, r.mm(0.0, 3000.0) / 7.0), (r.mm(1.0, 900.0) / 3.0, r.mm(1.0, 700.0) / 3.0));
+                let (x0, y0) = (r.below(60_000) as i32, r.below(30_000) as i32);
+                let at = |px: i32, py: i32| spot_cost(code, px as f64 / crate::bands::UNITS, py as f64 / crate::bands::UNITS, cg, size, l, w);
+                let two_keys = at(0, 0).1.is_some();
+                for a in 0..300 {
+                    let b = r.below(60_000) as i32;
+                    // One strip unit on, and a made-up jump on, along X and along Y.
+                    for (px, py, qx, qy) in [(x0 + a, b, x0 + a + 1, b), (b, y0 + a, b, y0 + a + 1), (x0 + a, b, x0 + a + 1 + r.below(5000) as i32, b), (b, y0 + a, b, y0 + a + 1 + r.below(5000) as i32)] {
+                        let (lo, hi) = (at(px, py), at(qx, qy));
+                        assert!(lo.0 <= hi.0, "rule {code}: {lo:?} at ({px}, {py}) but {hi:?} at ({qx}, {qy})");
+                        assert_eq!(hi.1.is_some(), two_keys, "rule {code}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_nester_places_every_part_where_the_plain_one_does() {
+        let mut r = Rng(0x5eed_0011);
+        let (mut placed, mut sheets, mut modules) = (0, 0, 0);
+        for n in 0..40 {
+            let level = 1 + (n % 5) as u8;
+            let _machine = machine(&mut r);
+            let (parts, sp) = job(&mut r, level);
+            let plan = formats(&mut r, &sp);
+            let combo = (r.below(4) == 0).then_some(0.6);
+            let equal = r.below(4) == 0;
+            let quick = nest_plan_opt(&parts, &sp, &plan, combo, equal);
+            let plain = plainly(|| nest_plan_opt(&parts, &sp, &plan, combo, equal));
+            assert_eq!(exact(&quick), exact(&plain), "job {n}, level {level}: {parts:?} {sp:?}");
+            placed += quick.sheets.iter().map(|s| s.len()).sum::<usize>();
+            sheets += quick.sheets.len();
+            modules += quick.method.matches("modules").count() + quick.method.matches("regular").count();
+        }
+        assert!(placed > 1500 && sheets > 80 && modules > 20, "{placed} parts on {sheets} sheets, {modules} block methods won");
+    }
+
+    #[test]
+    fn a_kept_block_is_the_block_built_afresh() {
+        // The blocks of one engine over several sheets, formats and both
+        // directions: each kept profile equals the one built from scratch.
+        let mut r = Rng(0x5eed_0012);
+        let mut seen = 0;
+        for n in 0..12 {
+            let _machine = machine(&mut r);
+            let (parts, sp) = job(&mut r, 4);
+            let mut eng = Engine::new(&parts, &sp, sp.nest_level());
+            let mut left: Vec<u32> = parts.iter().map(|p| p.qty * 3).collect();
+            for round in 0..4 {
+                // Another sheet size, fewer parts left: other blocks.
+                let f = SheetFormat::rect(sp.w * (1.0 - 0.15 * round as f64), sp.h * (0.6 + 0.1 * round as f64));
+                eng.set_format(&f, &sp);
+                for m in [Method { code: 0, dir: NestDir::Vertical, modules: true, regular: true }, Method { code: 0, dir: NestDir::Horizontal, modules: true, regular: false }, Method { code: 0, dir: NestDir::Horizontal, modules: false, regular: true }] {
+                    eng.kinds(&m, &left);
+                }
+                for q in left.iter_mut() {
+                    *q = q.saturating_sub(1 + r.below(4) as u32);
+                }
+            }
+            let kept: Vec<((bool, Vec<u64>), Orients)> = eng.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            eng.plain = true;
+            for ((swap, key), orients) in kept {
+                let fresh = eng.module_orients(&orients[0].0, swap);
+                assert_eq!(item_key(&orients[0].0, swap), (swap, key), "job {n}: a block is kept under its own item");
+                assert_eq!(fresh.len(), orients.len(), "job {n}");
+                for ((fi, fp), (ki, kp)) in fresh.iter().zip(orients.iter()) {
+                    assert_eq!(item_key(fi, swap), item_key(ki, swap), "job {n}");
+                    assert!(fp.strips == kp.strips && fp.sx == kp.sx && fp.sy == kp.sy && fp.cg.0.to_bits() == kp.cg.0.to_bits() && fp.cg.1.to_bits() == kp.cg.1.to_bits() && fp.grow.to_bits() == kp.grow.to_bits(), "job {n}");
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 60, "{seen} blocks kept");
+    }
+
+    #[test]
+    fn one_nester_gives_the_same_sheets_as_a_new_one_for_every_nest() {
+        let mut r = Rng(0x5eed_0013);
+        let mut nests = 0;
+        for n in 0..10 {
+            let level = 2 + (n % 4) as u8;
+            let _machine = machine(&mut r);
+            let (parts, sp) = job(&mut r, level);
+            let mut nester = Nester::new(&parts, &sp);
+            for round in 0..5 {
+                // Other quantities, another sheet size; now and then another
+                // gap or level, which nothing kept holds for.
+                let qty: Vec<u32> = parts.iter().map(|p| r.below(p.qty as usize + 2) as u32).collect();
+                let mut sp2 = SheetSpec { w: sp.w * r.pick(&[1.0, 0.8, 0.55]), ..sp.clone() };
+                match r.below(6) {
+                    0 => sp2.gap += 1.5,
+                    1 => sp2.level = 1 + (level % 5),
+                    _ => {}
+                }
+                let plan = formats(&mut r, &sp2);
+                let combo = (r.below(3) == 0).then_some(0.6);
+                let got = nester.plan(&qty, &sp2, &plan, combo, round % 2 == 1);
+                let mut asked = parts.clone();
+                for (p, &q) in asked.iter_mut().zip(&qty) {
+                    p.qty = q;
+                }
+                let want = plainly(|| nest_plan_opt(&asked, &sp2, &plan, combo, round % 2 == 1));
+                assert_eq!(exact(&got), exact(&want), "job {n}, nest {round}: {asked:?} {sp2:?}");
+                nests += 1;
+            }
+        }
+        assert_eq!(nests, 50);
+    }
+
+    #[test]
+    fn grouped_nesting_is_the_same_with_one_nester_and_one_zone_sheet() {
+        let mut r = Rng(0x5eed_0014);
+        let mut shared = 0;
+        for n in 0..14 {
+            let level = 1 + (n % 5) as u8;
+            let _machine = machine(&mut r);
+            let (mut parts, sp) = job(&mut r, level);
+            let groups = 2 + r.below(3);
+            for (i, p) in parts.iter_mut().enumerate() {
+                p.group = format!("Order {}", if i < groups { i } else { r.below(groups) });
+            }
+            let zone_gap = r.pick(&[0.0, 20.0, 45.0]);
+            let got = nest_grouped(&parts, &sp, zone_gap);
+            let want = plainly(|| nest_grouped_reference(&parts, &sp, zone_gap));
+            assert_eq!(exact(&got), exact(&want), "job {n}, level {level}: {parts:?} {sp:?}");
+            // A sheet holding parts of more than one group was filled zone by zone.
+            shared += got.sheets.iter().filter(|s| s.iter().any(|p| parts[p.part].group != parts[s[0].part].group)).count();
+        }
+        assert!(shared > 6, "{shared} sheets shared by groups");
+    }
+
+    /// Run `f` with the methods of each sheet on `n` threads.
+    fn on_threads<T>(n: usize, f: impl FnOnce() -> T) -> T {
+        THREADS.set(Some(n));
+        let r = f();
+        THREADS.set(None);
+        r
+    }
+
+    #[test]
+    fn methods_side_by_side_give_the_same_sheets_as_one_after_another() {
+        // The test's own machine is set on this thread only, so a helper
+        // thread reading it would nest with other strips and fail here.
+        let mut r = Rng(0x5eed_0015);
+        let (mut placed, mut won_late) = (0, 0);
+        for n in 0..48 {
+            let level = 1 + (n % 5) as u8;
+            let _machine = machine(&mut r);
+            let (parts, sp) = job(&mut r, level);
+            let plan = formats(&mut r, &sp);
+            let combo = (r.below(4) == 0).then_some(0.6);
+            let equal = r.below(4) == 0;
+            let one = on_threads(1, || nest_plan_opt(&parts, &sp, &plan, combo, equal));
+            for threads in [2, 3, 8] {
+                let many = on_threads(threads, || nest_plan_opt(&parts, &sp, &plan, combo, equal));
+                assert_eq!(exact(&many), exact(&one), "job {n}, level {level}, {threads} threads: {parts:?} {sp:?}");
+            }
+            if n % 6 == 0 {
+                let plain = plainly(|| on_threads(4, || nest_plan_opt(&parts, &sp, &plan, combo, equal)));
+                assert_eq!(exact(&plain), exact(&one), "job {n}, the plain way on 4 threads");
+            }
+            placed += one.sheets.iter().map(|s| s.len()).sum::<usize>();
+            // A method other than the first won a sheet.
+            won_late += usize::from(one.method.split("; ").any(|m| !m.contains("method 1 (")));
+        }
+        assert!(placed > 1500 && won_late > 20, "{placed} parts placed, {won_late} nests won by a later method");
+    }
+
+    #[test]
+    fn one_nester_and_grouped_nests_are_the_same_on_several_threads() {
+        let mut r = Rng(0x5eed_0016);
+        for n in 0..10 {
+            let level = 2 + (n % 4) as u8;
+            let _machine = machine(&mut r);
+            let (mut parts, sp) = job(&mut r, level);
+            let qtys: Vec<Vec<u32>> = (0..4).map(|_| parts.iter().map(|p| r.below(p.qty as usize + 2) as u32).collect()).collect();
+            let plan = formats(&mut r, &sp);
+            let run = |threads: usize| {
+                on_threads(threads, || {
+                    let mut nester = Nester::new(&parts, &sp);
+                    qtys.iter().enumerate().map(|(k, q)| exact(&nester.plan(q, &sp, &plan, (k == 1).then_some(0.6), k == 2))).collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(run(4), run(1), "job {n}: {parts:?} {sp:?}");
+            for (i, p) in parts.iter_mut().enumerate() {
+                p.group = format!("Order {}", i % 2);
+            }
+            let zone_gap = r.pick(&[0.0, 20.0]);
+            let one = on_threads(1, || nest_grouped(&parts, &sp, zone_gap));
+            let many = on_threads(3, || nest_grouped(&parts, &sp, zone_gap));
+            assert_eq!(exact(&many), exact(&one), "job {n}, grouped");
+        }
+    }
+
+    #[test]
+    fn block_turns_worked_out_side_by_side_are_the_same_as_one_by_one() {
+        let mut r = Rng(0x5eed_0018);
+        let mut big_blocks = 0;
+        for n in 0..12 {
+            let _machine = machine(&mut r);
+            let (parts, sp) = job(&mut r, 3 + (n % 3) as u8);
+            let left: Vec<u32> = parts.iter().map(|p| p.qty * 3).collect();
+            let blocks = |threads: usize| {
+                on_threads(threads, || {
+                    let mut eng = Engine::new(&parts, &sp, sp.nest_level());
+                    eng.set_format(&SheetFormat::rect(sp.w, sp.h), &sp);
+                    for m in methods_for(sp.nest_level()) {
+                        eng.kinds(&m, &left);
+                    }
+                    let mut all: Vec<_> = eng.modules.iter().map(|(k, v)| (k.clone(), v.iter().map(|(it, p)| (item_key(it, k.0), p.strips.clone(), p.sx, p.sy, p.cg.0.to_bits(), p.cg.1.to_bits(), p.grow.to_bits())).collect::<Vec<_>>())).collect();
+                    all.sort_by(|a, b| a.0.cmp(&b.0));
+                    all
+                })
+            };
+            let one = blocks(1);
+            assert_eq!(blocks(4), one, "job {n}");
+            big_blocks += one.iter().filter(|(k, _)| (k.1.len() - 2) / 6 >= BLOCK_SIDE_BY_SIDE).count();
+        }
+        assert!(big_blocks > 20, "{big_blocks} blocks of several parts");
+    }
+
+    #[test]
+    fn sheets_compacted_side_by_side_are_the_sheets_compacted_one_by_one() {
+        let mut r = Rng(0x5eed_0017);
+        let mut sheets_seen = 0;
+        for n in 0..16 {
+            let level = 1 + (n % 5) as u8;
+            let (parts, sp) = job(&mut r, level);
+            let mut nested = on_threads(1, || nest(&parts, &sp)).sheets;
+            // Now and then a sheet of another size, and a part spun by a free angle.
+            if let Some(p) = nested.last_mut().and_then(|s| s.first_mut()) {
+                if r.below(3) == 0 {
+                    p.spin = Spin { deg: 7.5, dx: 1.25, dy: -0.5 };
+                }
+            }
+            let specs: Vec<SheetSpec> = nested.iter().map(|_| SheetSpec { w: sp.w * r.pick(&[1.0, 1.0, 0.9]), ..sp.clone() }).collect();
+            let mut one = nested.clone();
+            for (s, spec) in one.iter_mut().zip(&specs) {
+                compact_contours(&parts, s, spec);
+            }
+            for threads in [1, 3, 8] {
+                let mut many = nested.clone();
+                on_threads(threads, || compact_sheets(&parts, many.iter_mut().zip(&specs).map(|(s, spec)| (s, spec.clone())).collect()));
+                let bits = |v: &Vec<Vec<Placed>>| v.iter().map(|s| s.iter().map(|p| (p.part, [p.x.to_bits(), p.y.to_bits(), p.w.to_bits(), p.h.to_bits()], p.turns, p.mirror, p.spin)).collect::<Vec<_>>()).collect::<Vec<_>>();
+                assert_eq!(bits(&many), bits(&one), "job {n}, {threads} threads");
+            }
+            sheets_seen += one.len();
+        }
+        assert!(sheets_seen > 30, "{sheets_seen} sheets compacted");
+    }
+
+    #[test]
+    fn the_thread_count_is_the_cores_but_never_more_than_the_methods() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(workers(11), cores.min(11));
+        assert_eq!(workers(1), 1);
+        assert_eq!(on_threads(1, || workers(18)), 1);
+        assert_eq!(on_threads(8, || workers(5)), 5);
+    }
+}
+
+/// Made-up sheets of parts with many outline points, holes, round parts and
+/// parts turned, mirrored and at free angles, for the tests that hold the
+/// quicker geometry to the plain one.
+#[cfg(test)]
+pub(crate) mod geo_demo {
+    use super::*;
+
+    /// Made-up numbers, the same on every run.
+    pub struct Rng(pub u64);
+
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 33) as usize % n.max(1)
+        }
+        pub fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len())]
+        }
+        /// Any number in [lo, hi).
+        pub fn f(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// A closed ring of `n` points round (cx, cy): a circle, a toothed wheel
+    /// or a jagged blob; sometimes on a 0.5 mm grid, so many corners share a
+    /// coordinate with other corners and edges run along the axes.
+    pub fn ring(r: &mut Rng, n: usize, cx: f64, cy: f64, rad: f64) -> Vec<P> {
+        let kind = r.below(4);
+        let teeth = 3.0 + r.below(20) as f64;
+        let grid = r.below(3) == 0;
+        let mut v: Vec<P> = (0..n)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / n as f64;
+                let m = match kind {
+                    0 => 1.0,
+                    1 => 1.0 + 0.15 * (a * teeth).sin(),
+                    2 => r.f(0.55, 1.0),
+                    _ => if k % 2 == 0 { 1.0 } else { 0.6 },
+                };
+                let p = [cx + rad * m * a.cos(), cy + rad * m * a.sin()];
+                if grid { [(p[0] * 2.0).round() / 2.0, (p[1] * 2.0).round() / 2.0] } else { p }
+            })
+            .collect();
+        if n > 4 && r.below(5) == 0 {
+            // A corner given twice.
+            let k = r.below(n);
+            v.insert(k, v[k]);
+        }
+        v
+    }
+
+    pub fn part(name: &str, shape: Shape, w: f64, h: f64, custom: Option<crate::dxf::CustomGeo>) -> Part {
+        Part { name: name.into(), shape, w, h, qty: 9, rotate: true, color: 0, tech: None, custom: custom.map(std::sync::Arc::new), rots: Rotations { plain: [true; 4], mirrored: [true; 4], grain: false }, texts: vec![], group: String::new(), erp: vec![] }
+    }
+
+    /// An imported part from an outline and holes, moved so its box starts at 0, 0.
+    pub fn custom(name: &str, outline: Vec<P>, holes: Vec<Vec<P>>) -> Part {
+        let b = bbox_of(&outline);
+        let m = |v: &Vec<P>| v.iter().map(|q| [q[0] - b[0], q[1] - b[1]]).collect::<Vec<P>>();
+        let (w, h) = (b[2] - b[0], b[3] - b[1]);
+        let g = crate::dxf::CustomGeo { outline: m(&outline), holes: holes.iter().map(m).collect(), fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w, h, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+        part(name, Shape::Custom, w, h, Some(g))
+    }
+
+    /// Parts of every kind: many-point wheels with holes, a many-point round
+    /// part, a ring with a big hole (parts sit in it), built-in shapes.
+    pub fn parts(r: &mut Rng) -> Vec<Part> {
+        let mut v = vec![];
+        for k in 0..3 {
+            let n = r.pick(&[60, 200, 480, 1000]);
+            let rad = r.f(30.0, 120.0);
+            let holes = (0..r.below(4)).map(|h| ring(r, 12 + 8 * h, rad * 1.2 + rad * 0.3 * (h as f64 - 1.5), rad * 1.2, rad * 0.08)).collect();
+            v.push(custom(&format!("W{k}"), ring(r, n, rad * 1.2, rad * 1.2, rad), holes));
+        }
+        let rad = r.f(20.0, 60.0);
+        let n = r.pick(&[64, 128, 400]);
+        v.push(custom("ROUND", (0..n).map(|k| { let a = std::f64::consts::TAU * k as f64 / n as f64; [rad + rad * a.cos(), rad + rad * a.sin()] }).collect(), vec![]));
+        let big = r.f(120.0, 200.0);
+        let circ = |n: usize, c: f64, rr: f64| (0..n).map(|k| { let a = std::f64::consts::TAU * k as f64 / n as f64; [c + rr * a.cos(), c + rr * a.sin()] }).collect::<Vec<P>>();
+        v.push(custom("RING", circ(300, big, big), vec![circ(200, big, big * 0.7)]));
+        v.push(part("FL", Shape::Flange, r.f(40.0, 160.0), r.f(40.0, 160.0), None));
+        v.push(part("PH", Shape::PlateHole, r.f(60.0, 200.0), r.f(60.0, 200.0), None));
+        v.push(part("LB", Shape::LBracket, r.f(40.0, 160.0), r.f(40.0, 160.0), None));
+        v.push(part("DI", Shape::Disc, r.f(20.0, 90.0), r.f(20.0, 90.0), None));
+        v.push(part("TR", Shape::Triangle, r.f(30.0, 150.0), r.f(30.0, 150.0), None));
+        v.push(part("SQ", Shape::Rectangle, r.f(8.0, 30.0), r.f(8.0, 30.0), None));
+        v.push(part("NONE", Shape::Custom, 40.0, 30.0, None));
+        v
+    }
+
+    pub fn spec(r: &mut Rng) -> SheetSpec {
+        SheetSpec { w: 3000.0, h: 1500.0, margin: r.pick(&[0.0, 5.0, 10.0]), gap: r.pick(&[0.0, 2.0, 5.0, 6.35, 12.5]), material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
+    }
+
+    /// Part `k` at (x, y): plain, turned, mirrored or at a free angle.
+    pub fn placed(r: &mut Rng, parts: &[Part], k: usize, x: f64, y: f64) -> Placed {
+        let angle = match r.below(6) {
+            0 => r.f(1.0, 359.0),
+            n => (n % 4) as f64 * 90.0,
+        };
+        let o = oriented(&parts[k], k, angle, r.below(3) == 0);
+        Placed { x, y, ..o }
+    }
+
+    /// A sheet of parts on a loose grid: some touch or sit closer than the
+    /// gap, small parts sometimes sit in the ring's hole.
+    pub fn sheet(r: &mut Rng, parts: &[Part], sp: &SheetSpec, n: usize) -> Vec<Placed> {
+        let mut v: Vec<Placed> = vec![];
+        let mut x = sp.margin;
+        let mut y = sp.margin;
+        let mut row = 0.0f64;
+        for _ in 0..n {
+            let k = r.below(parts.len());
+            let mut p = placed(r, parts, k, x, y);
+            if x + p.w > sp.w - sp.margin {
+                x = sp.margin;
+                y += row + r.pick(&[0.0, sp.gap, sp.gap + 3.0, 20.0]);
+                row = 0.0;
+                p.x = x;
+            }
+            p.y = y;
+            if p.y + p.h > sp.h - sp.margin {
+                break;
+            }
+            let ring_part = parts[p.part].name == "RING";
+            v.push(p);
+            if ring_part && r.below(2) == 0 {
+                // A small part in the ring's hole.
+                let sq = parts.iter().position(|q| q.name == "SQ").expect("square");
+                let c = placed_pivot(&parts[p.part], &p);
+                v.push(Placed { x: c[0] + r.f(-20.0, 20.0), y: c[1] + r.f(-20.0, 20.0), ..placed(r, parts, sq, 0.0, 0.0) });
+            }
+            x += p.w + r.pick(&[0.0, sp.gap, sp.gap * 0.5, sp.gap + 4.0, 30.0]);
+            row = row.max(p.h);
+        }
+        v
+    }
+}
+
+/// The quicker geometry (edges looked up by where they lie, outlines kept for
+/// an operation, edge pairs left out where they cannot count) against the
+/// plain searches: the same answers to the last bit.
+#[cfg(test)]
+mod same_geometry_tests {
+    use super::geo_demo::*;
+    use super::*;
+
+    fn bits(o: Option<f64>) -> Option<u64> {
+        o.map(f64::to_bits)
+    }
+
+    const AXES: [P; 6] = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0], [1.0, -0.0], [-0.0, -1.0]];
+
+    /// Two rings, the second somewhere near the first: overlapping, touching,
+    /// level with it, in its hole or far off.
+    fn ring_pair(r: &mut Rng) -> (Vec<P>, Vec<P>) {
+        let sizes = [1, 3, 4, 8, 17, 40, 120, 300, 700];
+        let (na, nb) = (r.pick(&sizes), r.pick(&sizes));
+        let ra = r.pick(&[5.0, 50.0, 400.0, 3000.0]);
+        let rb = r.pick(&[5.0, 50.0, 400.0, 3000.0]);
+        let a = ring(r, na, 0.0, 0.0, ra);
+        let (dx, dy) = match r.below(5) {
+            0 => (r.f(-1.0, 1.0) * (ra + rb), r.f(-1.0, 1.0) * (ra + rb)),
+            1 => (ra + rb + r.f(-1.0, 1.0), 0.0),
+            2 => (0.0, ra + rb + r.pick(&[0.0, 0.5, 5.0])),
+            3 => (r.f(-0.3, 0.3) * ra, r.f(-0.3, 0.3) * ra),
+            _ => ((r.f(-3.0, 3.0) * (ra + rb)).round(), (r.f(-3.0, 3.0) * (ra + rb)).round()),
+        };
+        (a, ring(r, nb, dx, dy, rb))
+    }
+
+    #[test]
+    fn contact_along_an_axis_is_the_plain_search_to_the_bit() {
+        let mut r = Rng(0x5eed_c0de);
+        let mut hits = 0;
+        for _ in 0..1500 {
+            let (a, b) = ring_pair(&mut r);
+            for u in AXES {
+                let want = bits(contact_along_all(&a, &b, u));
+                assert_eq!(bits(contact_along(&a, &b, u)), want, "{u:?} {} {}", a.len(), b.len());
+                let k = if u[1] == 0.0 { 1 } else { 0 };
+                assert_eq!(bits(contact_along_axis(&a, &b, u, k)), want);
+                hits += want.is_some() as usize;
+            }
+        }
+        assert!(hits > 1200, "{hits}");
+        // Long edges (well over 1000 mm) meeting a corner near their ends.
+        for k in 0..2000 {
+            let len = r.pick(&[1500.0, 3000.0, 12000.0]);
+            let a = vec![[0.0, 0.0], [len, r.f(-1.0, 1.0)], [len, 40.0], [0.0, 40.0 + r.f(-1.0, 1.0)]];
+            let y = if k % 2 == 0 { r.pick(&[-1e-7, 0.0, 1e-9, 40.0, 40.0 + 1e-8]) } else { r.f(-0.01, 0.01) };
+            let b = vec![[len + 5.0, y], [len + 50.0, y], [len + 50.0, y + 10.0], [len + 5.0, y + 10.0], [len + 2.0, y + 5.0], [len + 7.0, y + 3.0], [len + 4.0, y + 1.0], [len + 9.0, y + 6.0], [len + 3.0, y + 7.0]];
+            for u in AXES {
+                let k = if u[1] == 0.0 { 1 } else { 0 };
+                assert_eq!(bits(contact_along_axis(&a, &b, u, k)), bits(contact_along_all(&a, &b, u)));
+                assert_eq!(bits(contact_along_axis(&b, &a, u, k)), bits(contact_along_all(&b, &a, u)));
+            }
+        }
+    }
+
+    #[test]
+    fn contours_within_is_the_plain_search() {
+        let mut r = Rng(0xbead_5eed);
+        let mut yes = 0;
+        for _ in 0..1500 {
+            let (a, b) = ring_pair(&mut r);
+            for gap in [-1.0, 0.0, 1e-6, 0.5, 5.0, 12.5, 200.0] {
+                let want = contours_within_all(&a, &b, gap);
+                assert_eq!(contours_within(&a, &b, gap), want, "{gap} {} {}", a.len(), b.len());
+                assert_eq!(contours_within(&b, &a, gap), contours_within_all(&b, &a, gap));
+                yes += want as usize;
+            }
+        }
+        assert!(yes > 900, "{yes}");
+        // One point (a lead-in) against a long contour.
+        for _ in 0..500 {
+            let b = ring(&mut r, 2000, 0.0, 0.0, 100.0);
+            let p = [r.f(-110.0, 110.0), r.f(-110.0, 110.0)];
+            let p = if r.below(2) == 0 { b[r.below(b.len())] } else { p };
+            assert_eq!(contours_within(&[p], &b, 1e-6), contours_within_all(&[p], &b, 1e-6));
+        }
+    }
+
+    #[test]
+    fn the_pair_search_test_is_the_plain_one() {
+        let mut r = Rng(0x0a11_0ff5);
+        let mut yes = 0;
+        let mut cases = 0;
+        for _ in 0..50 {
+            let n = r.pick(&[3, 8, 30, 72, 240, 500]);
+            let rad = r.f(10.0, 300.0);
+            let a = ring(&mut r, n, rad, rad, rad);
+            let bx = bbox_of(&a);
+            let (w, h) = (bx[2] - bx[0], bx[3] - bx[1]);
+            for gap in [0.0, 5.0, 12.5] {
+                for k in [-8, -3, 0, 2, 8] {
+                    let dy = k as f64 * h / 8.0;
+                    // The copy turned a half turn, slid in from the right step by step.
+                    let step = (w.max(h) / 160.0).max(0.5);
+                    let mut dx = w + gap;
+                    while dx >= -w {
+                        let b: Vec<P> = a.iter().map(|q| [dx + w - (q[0] - bx[0]) + bx[0], dy + h - (q[1] - bx[1]) + bx[1]]).collect();
+                        let want = too_close_all(&a, &b, gap);
+                        assert_eq!(too_close(&a, &b, gap), want, "{n} {gap} {dx} {dy}");
+                        yes += want as usize;
+                        cases += 1;
+                        if want && r.below(3) != 0 {
+                            break;
+                        }
+                        dx -= step * r.pick(&[1.0, 3.0, 7.0]);
+                    }
+                }
+            }
+        }
+        assert!(yes > 300 && cases > 5000, "{yes} {cases}");
+        for _ in 0..1000 {
+            let (a, b) = ring_pair(&mut r);
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            for gap in [0.0, 5.0] {
+                assert_eq!(too_close(&a, &b, gap), too_close_all(&a, &b, gap));
+            }
+        }
+        // Far-apart edges on one slanted line.
+        for k in 0..400 {
+            let s = r.f(0.1, 3.0);
+            let line = |t: f64| [t, t * s + 0.1 * k as f64];
+            let a: Vec<P> = (0..40).map(|i| if i < 20 { line(i as f64) } else { [39.0 - i as f64, -50.0 - i as f64] }).collect();
+            let b: Vec<P> = (0..40).map(|i| if i < 20 { line(500.0 + i as f64) } else { [539.0 - i as f64, 900.0 + i as f64] }).collect();
+            assert_eq!(too_close(&a, &b, 5.0), too_close_all(&a, &b, 5.0));
+        }
+    }
+
+    #[test]
+    fn a_pair_module_is_the_one_the_plain_test_finds() {
+        let mut r = Rng(0x9a17_0001);
+        let mut found = 0;
+        for _ in 0..3 {
+            let parts = geo_demo::parts(&mut r);
+            for i in 0..parts.len() {
+                if parts[i].geometry().outline.len() > 240 {
+                    continue;
+                }
+                for (gap, mirrored) in [(0.0, false), (5.0, true), (12.5, false)] {
+                    let quick = pair_module(&parts, i, gap, mirrored, 0.0);
+                    let plain = pair_module_reference(&parts, i, gap, mirrored, 0.0);
+                    assert_eq!(format!("{quick:?}"), format!("{plain:?}"), "{}", parts[i].name);
+                    found += quick.is_some() as usize;
+                }
+            }
+        }
+        assert!(found > 5, "{found}");
+    }
+
+    /// `pair_module` with the plain edge test.
+    fn pair_module_reference(parts: &[Part], i: usize, gap: f64, mirrored: bool, min_eff: f64) -> Option<Item> {
+        let p = &parts[i];
+        if !turn_allowed(p, 0, false) || !turn_allowed(p, 2, mirrored) {
+            return None;
+        }
+        let (w, h) = p.bbox();
+        let net = p.net_area();
+        let single_eff = net / (w * h).max(1e-9);
+        let outline = p.geometry().outline;
+        if outline.len() < 3 {
+            return None;
+        }
+        let a_pl = Placed { part: i, x: 0.0, y: 0.0, w, h, turns: 0, mirror: false, spin: Default::default() };
+        let a: Vec<P> = outline.iter().map(|&q| a_pl.map(q)).collect();
+        let mut best: Option<(f64, f64, f64)> = None;
+        let step = (w.max(h) / 160.0).max(0.5);
+        for k in -8i32..=8 {
+            let dy = k as f64 * h / 8.0;
+            let mut dx = w + gap;
+            let mut last_ok = None;
+            while dx >= -w {
+                let b_pl = Placed { part: i, x: dx, y: dy, w, h, turns: 2, mirror: mirrored, spin: Default::default() };
+                let b: Vec<P> = outline.iter().map(|&q| b_pl.map(q)).collect();
+                if too_close_all(&a, &b, gap) {
+                    break;
+                }
+                last_ok = Some(dx);
+                dx -= step;
+            }
+            if let Some(dx) = last_ok {
+                let (x0, x1) = (dx.min(0.0), (dx + w).max(w));
+                let (y0, y1) = (dy.min(0.0), (dy + h).max(h));
+                let eff = 2.0 * net / ((x1 - x0) * (y1 - y0));
+                if best.is_none_or(|b| eff > b.0 + 1e-9) {
+                    best = Some((eff, dx, dy));
+                }
+            }
+        }
+        let (eff, dx, dy) = best?;
+        if eff < min_eff || eff <= single_eff + 0.02 {
+            return None;
+        }
+        let (ox, oy) = (dx.min(0.0), dy.min(0.0));
+        let (x1, y1) = ((dx + w).max(w), (dy + h).max(h));
+        Some(Item {
+            w: x1 - ox,
+            h: y1 - oy,
+            members: vec![
+                Member { part: i, dx: -ox, dy: -oy, w, h, turns: 0, mirror: false },
+                Member { part: i, dx: dx - ox, dy: dy - oy, w, h, turns: 2, mirror: mirrored },
+            ],
+        })
+    }
+
+    #[test]
+    fn round_tests_and_sheet_outlines_read_in_place_are_the_same() {
+        let mut r = Rng(0xc1c1_e5e5);
+        let mut round = 0;
+        for _ in 0..40 {
+            let mut parts = geo_demo::parts(&mut r);
+            // Near-circles either side of the tolerance.
+            for n in [8, 15, 16, 17, 64, 300] {
+                let j = r.pick(&[0.0, 0.001, 0.004, 0.006, 0.02]);
+                let pts: Vec<P> = (0..n).map(|k| { let a = std::f64::consts::TAU * k as f64 / n as f64; let m = 1.0 + if k % 2 == 0 { j } else { -j }; [50.0 + 50.0 * m * a.cos(), 50.0 + 50.0 * m * a.sin()] }).collect();
+                parts.push(custom("C", pts, vec![]));
+            }
+            for (k, p) in parts.iter().enumerate() {
+                let want = part_circle_reference(p).map(|(c, rr)| (c.map(f64::to_bits), rr.to_bits()));
+                assert_eq!(part_circle(p).map(|(c, rr)| (c.map(f64::to_bits), rr.to_bits())), want, "{}", p.name);
+                round += want.is_some() as usize;
+                for _ in 0..4 {
+                    let (x, y) = (r.f(0.0, 2000.0), r.f(0.0, 1000.0));
+                    let pl = placed(&mut r, &parts, k, x, y);
+                    let (o, h) = placed_shape(&parts, &pl);
+                    let (o2, h2) = placed_shape_reference(&parts, &pl);
+                    let flat = |v: &[P]| v.iter().flat_map(|q| q.map(f64::to_bits)).collect::<Vec<u64>>();
+                    assert_eq!(flat(&o), flat(&o2));
+                    assert_eq!(flat(&placed_outline(&parts, &pl)), flat(&o2));
+                    assert_eq!(h.len(), h2.len());
+                    for (a, b) in h.iter().zip(&h2) {
+                        assert_eq!(flat(a), flat(b));
+                    }
+                }
+            }
+        }
+        assert!(round > 80, "{round}");
+    }
+
+    #[test]
+    fn kept_outlines_follow_a_part_that_moves() {
+        let mut r = Rng(0x00de_c0de);
+        let flat = |s: &PlacedShape| s.0.iter().chain(s.1.iter().flatten()).flat_map(|q| q.map(f64::to_bits)).collect::<Vec<u64>>();
+        for _ in 0..20 {
+            let parts = geo_demo::parts(&mut r);
+            let sp = geo_demo::spec(&mut r);
+            let mut sheet = geo_demo::sheet(&mut r, &parts, &sp, 60);
+            let mut memo = ShapeMemo::new(&parts);
+            for step in 0..400 {
+                let k = r.below(sheet.len());
+                let o = sheet[k];
+                assert_eq!(flat(memo.shape(k, &o)), flat(&placed_shape_reference(&parts, &o)));
+                // Every kind of change: moved, moved by nothing (to -0.0),
+                // turned, mirrored, another part, another angle.
+                let n = &mut sheet[k];
+                match step % 6 {
+                    0 => n.x += r.f(-5.0, 5.0),
+                    1 => {
+                        n.x = if n.x == 0.0 { -0.0 } else { n.x };
+                        n.y -= 1e-9;
+                    }
+                    2 => n.turns = (n.turns + 1) % 4,
+                    3 => n.mirror = !n.mirror,
+                    4 => n.part = r.below(parts.len()),
+                    _ => n.spin.deg += 0.5,
+                }
+                let o = sheet[k];
+                assert_eq!(flat(memo.shape(k, &o)), flat(&placed_shape_reference(&parts, &o)));
+                let j = r.below(sheet.len());
+                let gap = sp.gap - 1e-6;
+                let mut mv = memo.moving(o);
+                let (a, b) = (sheet[k], sheet[j]);
+                assert_eq!(memo.clash(&mut mv, j, &b, gap), clash_exact_reference(&parts, &a, &b, gap));
+                assert_eq!(clash_exact(&parts, &a, &b, gap), clash_exact_reference(&parts, &a, &b, gap));
+            }
+        }
+    }
+
+    #[test]
+    fn slides_and_compaction_are_the_plain_ones_to_the_bit() {
+        let mut r = Rng(0x51_1de5);
+        let mut moved = 0;
+        for round in 0..6 {
+            let parts = geo_demo::parts(&mut r);
+            let sp = geo_demo::spec(&mut r);
+            let sheet = geo_demo::sheet(&mut r, &parts, &sp, if round < 1 { 120 } else { 40 });
+            for i in 0..sheet.len() {
+                if r.below(3) != 0 {
+                    continue;
+                }
+                for u in [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]] {
+                    for limit in [f64::MAX, 3.0, 25.0] {
+                        let a = free_slide(&parts, &sheet, i, sheet[i], u, &sp, limit);
+                        let b = free_slide_reference(&parts, &sheet, i, sheet[i], u, &sp, limit);
+                        assert_eq!(a.to_bits(), b.to_bits(), "{i} {u:?} {limit}");
+                        moved += (a > 0.0) as usize;
+                    }
+                }
+                // A part being dropped, not on the sheet yet.
+                let (k, x, y) = (r.below(parts.len()), r.f(0.0, 2500.0), r.f(0.0, 1200.0));
+                let c = placed(&mut r, &parts, k, x, y);
+                let a = free_slide(&parts, &sheet, usize::MAX, c, [-1.0, 0.0], &sp, 40.0);
+                assert_eq!(a.to_bits(), free_slide_reference(&parts, &sheet, usize::MAX, c, [-1.0, 0.0], &sp, 40.0).to_bits());
+            }
+            let (mut s1, mut s2) = (sheet.clone(), sheet.clone());
+            let m1 = compact_contours(&parts, &mut s1, &sp);
+            let m2 = compact_contours_reference(&parts, &mut s2, &sp);
+            assert_eq!(m1.to_bits(), m2.to_bits());
+            assert_eq!(format!("{s1:?}"), format!("{s2:?}"));
+        }
+        assert!(moved > 100, "{moved}");
     }
 }

@@ -80,6 +80,7 @@ fn merge<T: Copy + PartialOrd>(mut v: Vec<(T, T)>) -> Vec<(T, T)> {
 }
 
 /// Even-odd point test over a set of edges.
+#[cfg(test)]
 fn inside(edges: &[(P, P)], p: P) -> bool {
     let mut c = false;
     for &(a, b) in edges {
@@ -141,6 +142,100 @@ fn slab_cover(edges: &[(P, P)], ids: &[u32], a: f64, b: f64) -> Vec<(f64, f64)> 
 /// slanted edges, never less, so the gap always holds (design choice).
 /// `band` is the strip width in units (B057).
 pub fn profile(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profile {
+    profile_with(polys, w, h, grow, band, split_at_straight_edges)
+}
+
+/// `profile` with every straight edge tested against all the edges, one by one
+/// (the plain way; kept to check the quicker one against).
+#[cfg(test)]
+pub(crate) fn profile_reference(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profile {
+    profile_with(polys, w, h, grow, band, split_at_straight_edges_reference)
+}
+
+/// A strip boundary where a straight edge runs along Y, if both pieces stay
+/// ≥ 0.5 mm. `bx` holds the boundaries so far, sorted; `sx` is the end of the
+/// last strip.
+#[cfg(test)]
+fn split_at_straight_edges_reference(edges: &[(P, P)], bx: &mut Vec<i32>, sx: i32, grow: f64) {
+    for &(p, q) in edges {
+        if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() <= SPLIT_EDGE {
+            continue;
+        }
+        let e = (p[0] + q[0]) / 2.0;
+        let my = (p[1] + q[1]) / 2.0;
+        // Material on the left: the grown edge is at e + grow (local e + 2·grow);
+        // on the right: at e − grow (local e).
+        let s = if inside(edges, [e - 1e-3, my]) { ((e + 2.0 * grow) * UNITS).ceil() as i32 } else { (e * UNITS).floor() as i32 };
+        let i = bx.partition_point(|&x| x < s);
+        let prev = if i > 0 { bx[i - 1] } else { i32::MIN / 2 };
+        let next = bx.get(i).copied().unwrap_or(sx);
+        if s - prev >= MIN_STRIP && next - s >= MIN_STRIP {
+            bx.insert(i, s);
+        }
+    }
+}
+
+/// A strip boundary where a straight edge runs along Y, if both pieces stay
+/// ≥ 0.5 mm. `bx` holds the boundaries so far, sorted; `sx` is the end of the
+/// last strip.
+///
+/// Which side the material is on is an even-odd count of the edges crossing a
+/// line through the edge's middle. Only edges whose Y range holds that middle
+/// can cross it, so the edges are first sorted into rows of Y and only the
+/// middle's row is counted; and an edge is not looked at when neither of its
+/// two possible boundaries has room. Both give the same boundaries as counting
+/// every edge (a block of many parts has thousands).
+fn split_at_straight_edges(edges: &[(P, P)], bx: &mut Vec<i32>, sx: i32, grow: f64) {
+    let (mut ylo, mut yhi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(p, q) in edges {
+        ylo = ylo.min(p[1]).min(q[1]);
+        yhi = yhi.max(p[1]).max(q[1]);
+    }
+    let rows = ((edges.len() as f64).sqrt() as usize).clamp(1, 512);
+    // Never falls as y grows, so an edge's rows run from its lowest end's to
+    // its highest end's.
+    let row_of = |y: f64| -> usize { if rows == 1 || yhi <= ylo { 0 } else { (((y - ylo) / (yhi - ylo) * rows as f64) as usize).min(rows - 1) } };
+    let mut by_row: Vec<Vec<u32>> = vec![vec![]; rows];
+    for (ei, &(p, q)) in edges.iter().enumerate() {
+        let (r0, r1) = (row_of(p[1].min(q[1])), row_of(p[1].max(q[1])));
+        for r in by_row.iter_mut().take(r1 + 1).skip(r0) {
+            r.push(ei as u32);
+        }
+    }
+    let room = |bx: &[i32], s: i32| -> Option<usize> {
+        let i = bx.partition_point(|&x| x < s);
+        let prev = if i > 0 { bx[i - 1] } else { i32::MIN / 2 };
+        let next = bx.get(i).copied().unwrap_or(sx);
+        (s - prev >= MIN_STRIP && next - s >= MIN_STRIP).then_some(i)
+    };
+    for &(p, q) in edges {
+        if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() <= SPLIT_EDGE {
+            continue;
+        }
+        let e = (p[0] + q[0]) / 2.0;
+        let my = (p[1] + q[1]) / 2.0;
+        // Material on the left: the grown edge is at e + grow (local e + 2·grow);
+        // on the right: at e − grow (local e).
+        let (left, right) = (((e + 2.0 * grow) * UNITS).ceil() as i32, (e * UNITS).floor() as i32);
+        if room(bx, left).is_none() && room(bx, right).is_none() {
+            continue;
+        }
+        let pt = [e - 1e-3, my];
+        let mut c = false;
+        for &i in &by_row[row_of(my)] {
+            let (a, b) = edges[i as usize];
+            if (a[1] > pt[1]) != (b[1] > pt[1]) && pt[0] < (b[0] - a[0]) * (pt[1] - a[1]) / (b[1] - a[1]) + a[0] {
+                c = !c;
+            }
+        }
+        let s = if c { left } else { right };
+        if let Some(i) = room(bx, s) {
+            bx.insert(i, s);
+        }
+    }
+}
+
+fn profile_with(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32, split: impl Fn(&[(P, P)], &mut Vec<i32>, i32, f64)) -> Profile {
     let band = band.max(MIN_STRIP);
     let sx = ((w + 2.0 * grow) * UNITS).ceil().max(1.0) as i32;
     let box_top = ((h + 2.0 * grow) * UNITS).ceil().max(1.0) as i32;
@@ -151,23 +246,7 @@ pub fn profile(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profil
     while bx.len() > 1 && sx - bx[bx.len() - 1] < MIN_STRIP {
         bx.pop();
     }
-    // A boundary where a straight edge runs along Y, if both pieces stay ≥ 0.5 mm.
-    for &(p, q) in &edges {
-        if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() <= SPLIT_EDGE {
-            continue;
-        }
-        let e = (p[0] + q[0]) / 2.0;
-        let my = (p[1] + q[1]) / 2.0;
-        // Material on the left: the grown edge is at e + grow (local e + 2·grow);
-        // on the right: at e − grow (local e).
-        let s = if inside(&edges, [e - 1e-3, my]) { ((e + 2.0 * grow) * UNITS).ceil() as i32 } else { (e * UNITS).floor() as i32 };
-        let i = bx.partition_point(|&x| x < s);
-        let prev = if i > 0 { bx[i - 1] } else { i32::MIN / 2 };
-        let next = bx.get(i).copied().unwrap_or(sx);
-        if s - prev >= MIN_STRIP && next - s >= MIN_STRIP {
-            bx.insert(i, s);
-        }
-    }
+    split(&edges, &mut bx, sx, grow);
     bx.push(sx);
     let n = bx.len() - 1;
     // Edges by the strips they reach (slab of strip k, footprint coordinates:
@@ -232,14 +311,80 @@ pub struct Spot {
     pub key2: Option<f64>,
 }
 
-/// Drops already worked out for one profile on one sheet: X → lowest Y (or no
-/// fit). A result stays true until a part is placed over that X range, because
-/// placing only ever takes free space away (rebuild's speed-up; the original
-/// re-drops).
+/// What is known about dropping one profile at one sheet strip. Placing only
+/// ever takes free space away, so a drop can only end higher than it did
+/// before, and one that found no room never finds any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    /// No room at any height, for the rest of this sheet.
+    Never,
+    /// It fits at this Y, and nothing was placed over its X range since.
+    At(i32),
+    /// No fit below this Y: where it fitted before a part was placed over its
+    /// X range, or where a drop was stopped because the spot could not win.
+    From(i32),
+}
+
+/// How a drop ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    /// No room at any height.
+    No,
+    /// The lowest Y where it fits.
+    At(i32),
+    /// Stopped on the way up: no fit below this Y, the rest not looked at.
+    Above(i32),
+}
+
+/// Drops already worked out for one profile on one sheet, by the X of the sheet
+/// strip (rebuild's speed-up; the original re-drops).
 #[derive(Clone, Debug, Default)]
 pub struct Memo {
     seen: usize,
+    drops: std::collections::HashMap<i32, Known, std::hash::BuildHasherDefault<StripHasher>>,
+    /// The (part strip, sheet strip) pairs of the drop in hand (kept between
+    /// drops so the list isn't allocated each time).
+    pairs: Vec<(u32, u32)>,
+}
+
+/// `Memo` for `Sheet::search_reference`: X → lowest Y (or no fit); a result is
+/// dropped when a part is placed over that X range.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct MemoReference {
+    seen: usize,
     drops: std::collections::HashMap<i32, Option<i32>>,
+}
+
+/// Hash of a strip's X for `Memo`: one multiplication, folded so both halves
+/// of the result are mixed. The map is only ever looked up by X or changed
+/// entry by entry, so its order plays no part in any result.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StripHasher(u64);
+
+impl std::hash::Hasher for StripHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn write_i32(&mut self, v: i32) {
+        let h = (v as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// The Y that puts a part stretch `lo..hi` (local) at the bottom of the first
+/// free stretch it fits in at height `y` or above; a result at or below `y`
+/// means it fits at `y`. None: no free stretch reaches that high and is long
+/// enough. `free` is sorted and disjoint.
+#[inline]
+fn lowest_fit(free: &[(i32, i32)], lo: i32, hi: i32, y: i32) -> Option<i32> {
+    let (len, need) = (hi - lo, y + hi);
+    free.iter().find(|f| f.1 >= need && f.1 - f.0 >= len).map(|f| f.0 - lo)
 }
 
 /// The sheet's strips with their free stretches.
@@ -310,8 +455,115 @@ impl Sheet {
     /// part stretch must lie inside one free stretch of every sheet strip it
     /// overlaps. Y only goes up: each stretch asks for the smallest Y ≥ the current
     /// one where it fits; the largest of those becomes the new Y, until all agree.
-    /// Exact to 0.1 mm.
+    /// Exact to 0.1 mm. (The search drops with `drop_from`.)
+    #[cfg(test)]
     pub fn drop_at(&self, prof: &Profile, si: usize) -> Option<i32> {
+        match self.drop_from(prof, si, self.y0, &mut vec![], |_| true) {
+            Dropped::At(y) => Some(y),
+            _ => None,
+        }
+    }
+
+    /// The drop of `drop_at`, started at `from_y` and stopped early when
+    /// `may_rise` says so.
+    ///
+    /// The answer is the lowest Y at or above the start where every stretch
+    /// fits. Each stretch is tested as soon as its two strips are met and raises
+    /// Y at once; a stretch that finds no room at all ends the drop there. If Y
+    /// rose, the pairs are tested again, round and round, until every one has
+    /// passed at the same Y. Y never passes the answer on the way, so the
+    /// answer is the same whatever the order of the tests and wherever the
+    /// drop starts, as long as nothing fits below the start: the sheet's bottom,
+    /// or a height an earlier drop of this profile at this strip reached on
+    /// this sheet (`Known`).
+    ///
+    /// `may_rise(y)` is asked each time Y rises to `y`; false stops the drop
+    /// with `Above(y)`. `pairs` is working space.
+    fn drop_from(&self, prof: &Profile, si: usize, from_y: i32, pairs: &mut Vec<(u32, u32)>, mut may_rise: impl FnMut(i32) -> bool) -> Dropped {
+        let Some(s0) = self.strips.get(si) else { return Dropped::No };
+        let px = s0.x0;
+        if px + prof.sx > self.x1 || prof.sy > self.y1 - self.y0 {
+            return Dropped::No;
+        }
+        let top = self.y1 - prof.sy;
+        let mut y = from_y.max(self.y0);
+        if y > top {
+            return Dropped::No;
+        }
+        pairs.clear();
+        // The pair that last raised Y (none yet).
+        let mut rose_at = usize::MAX;
+        let (mut j, mut k) = (0usize, si);
+        while j < prof.strips.len() && k < self.strips.len() {
+            let (pj, s) = (&prof.strips[j], &self.strips[k]);
+            let (a, b) = (px + pj.x0, px + pj.x1);
+            if s.x1 <= a {
+                k += 1;
+                continue;
+            }
+            if !pj.iv.is_empty() {
+                for &(lo, hi) in &pj.iv {
+                    let Some(t) = lowest_fit(&s.iv, lo, hi, y) else { return Dropped::No };
+                    if t > y {
+                        y = t;
+                        if y > top {
+                            return Dropped::No;
+                        }
+                        if !may_rise(y) {
+                            return Dropped::Above(y);
+                        }
+                        rose_at = pairs.len();
+                    }
+                }
+                pairs.push((j as u32, k as u32));
+            }
+            match s.x1.cmp(&b) {
+                std::cmp::Ordering::Less => k += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    j += 1;
+                    k += 1;
+                }
+            }
+        }
+        if j < prof.strips.len() {
+            return Dropped::No; // runs past the last sheet strip
+        }
+        if rose_at == usize::MAX {
+            return Dropped::At(y);
+        }
+        // The pairs after the one that last raised Y passed at this Y already.
+        let n = pairs.len();
+        let mut passed = n - 1 - rose_at;
+        let mut i = 0;
+        while passed < n {
+            let (j, k) = pairs[i];
+            let free = &self.strips[k as usize].iv;
+            let mut rose = false;
+            for &(lo, hi) in &prof.strips[j as usize].iv {
+                let Some(t) = lowest_fit(free, lo, hi, y) else { return Dropped::No };
+                if t > y {
+                    y = t;
+                    if y > top {
+                        return Dropped::No;
+                    }
+                    if !may_rise(y) {
+                        return Dropped::Above(y);
+                    }
+                    rose = true;
+                }
+            }
+            passed = if rose { 0 } else { passed + 1 };
+            i = if i + 1 == n { 0 } else { i + 1 };
+        }
+        Dropped::At(y)
+    }
+
+    /// `drop_at` the plain way (kept to check the quicker one against): the
+    /// list of strip pairs is made first, then every stretch is tested against
+    /// the same Y, pass after pass, until a pass leaves Y where it was.
+    #[cfg(test)]
+    fn drop_at_reference(&self, prof: &Profile, si: usize) -> Option<i32> {
         let px = self.strips.get(si)?.x0;
         if px + prof.sx > self.x1 || prof.sy > self.y1 - self.y0 {
             return None;
@@ -378,8 +630,119 @@ impl Sheet {
     /// strip is tried until the rest of the sheet is untouched, and a spot replaces
     /// the best so far only when its cost is lower and either lower by at least
     /// `tie` or its second key is lower too. `cost` must never fall as Y rises or
-    /// X grows (true of every rule in `nest::spot_cost`).
+    /// X grows (true of every rule in `nest::spot_cost`), and whether it gives a
+    /// second key must not depend on the spot.
+    ///
+    /// Rebuild's exact shortcuts (the original scans on and re-drops), all
+    /// resting on that rule and on free space only ever shrinking: once the cost
+    /// at the bottom of a strip can't replace the best, no later strip can, and
+    /// the search ends; a drop is given up as soon as its height can't replace
+    /// the best; and what earlier searches learned about a strip is kept (`Known`).
     pub fn search(&self, prof: &Profile, from_x: i32, full: bool, tie: f64, memo: &mut Memo, mut cost: impl FnMut(i32, i32) -> (f64, Option<f64>)) -> Option<Spot> {
+        if memo.seen > self.placed.len() {
+            memo.drops.clear();
+        } else if memo.seen < self.placed.len() {
+            // A fit with a new part over its X range is now only a height
+            // nothing fits below.
+            let new = &self.placed[memo.seen..];
+            for (&px, k) in memo.drops.iter_mut() {
+                if let Known::At(y) = *k {
+                    if new.iter().any(|&(a, b)| px < b && px + prof.sx > a) {
+                        *k = Known::From(y);
+                    }
+                }
+            }
+        }
+        memo.seen = self.placed.len();
+        let start = self.strips.partition_point(|s| s.x0 < from_x);
+        let mut best: Option<Spot> = None;
+        let mut first = None;
+        let mut pairs = std::mem::take(&mut memo.pairs);
+        for si in start..self.strips.len() {
+            let px = self.strips[si].x0;
+            if px + prof.sx > self.x1 {
+                break;
+            }
+            // Could a spot at this strip, at height `y` or above, still replace
+            // the best? (Always, while there is no best: first fit never has one.)
+            let bound = best.as_ref().map(|b| (b.cost, b.key2.is_some()));
+            let mut can_win = |y: i32| match bound {
+                None => true,
+                Some((bc, two_keys)) => {
+                    let (c, k2) = cost(px, y);
+                    c < bc && (bc - c >= tie || (two_keys && k2.is_some()))
+                }
+            };
+            // Every cost rule only grows as Y rises or X moves on, so once the
+            // bottom of this strip can't replace the best, no later strip can.
+            if !can_win(self.y0) {
+                break;
+            }
+            let from_y = match memo.drops.get(&px) {
+                Some(Known::Never) => continue,
+                Some(&Known::At(y)) => Ok(y),
+                Some(&Known::From(y)) => Err(y),
+                None => Err(self.y0),
+            };
+            let py = match from_y {
+                Ok(y) => y,
+                Err(lb) => {
+                    // Nothing fits below `lb`: a spot that can't win there is
+                    // not dropped at all. (Above the sheet's bottom the strips
+                    // under it are not untouched, so the scan goes on.)
+                    if lb > self.y0 && !can_win(lb) {
+                        continue;
+                    }
+                    match self.drop_from(prof, si, lb, &mut pairs, &mut can_win) {
+                        Dropped::No => {
+                            memo.drops.insert(px, Known::Never);
+                            continue;
+                        }
+                        Dropped::Above(y) => {
+                            memo.drops.insert(px, Known::From(y));
+                            continue;
+                        }
+                        Dropped::At(y) => {
+                            memo.drops.insert(px, Known::At(y));
+                            y
+                        }
+                    }
+                }
+            };
+            let (c, k2) = cost(px, py);
+            let first = *first.get_or_insert(px);
+            let sp = Spot { px, py, first, cost: c, key2: k2 };
+            if !full {
+                memo.pairs = pairs;
+                return Some(sp);
+            }
+            let better = match &best {
+                None => true,
+                Some(b) => c < b.cost && (b.cost - c >= tie || matches!((k2, b.key2), (Some(x), Some(y)) if x < y)),
+            };
+            if better {
+                best = Some(Spot { first, ..sp });
+            }
+            if self.free_from(si, prof.sx) {
+                break;
+            }
+        }
+        memo.pairs = pairs;
+        best
+    }
+
+    /// `search` the plain way (kept to check the quicker one against): every
+    /// strip visited is dropped to its exact height, and a drop is worked out
+    /// again from the sheet's bottom once a part was placed over it.
+    /// The best spot for a profile:
+    /// sheet strips are tried from `from_x` onward. With `full` false the first
+    /// strip where the part fits wins at once; with `full` (methods 8–11) every
+    /// strip is tried until the rest of the sheet is untouched, and a spot replaces
+    /// the best so far only when its cost is lower and either lower by at least
+    /// `tie` or its second key is lower too. `cost` must never fall as Y rises or
+    /// X grows (true of every rule in `nest::spot_cost`).
+    #[cfg(test)]
+    pub fn search_reference(&self, prof: &Profile, from_x: i32, full: bool, tie: f64, memo: &mut MemoReference, mut cost: impl FnMut(i32, i32) -> (f64, Option<f64>)) -> Option<Spot> {
         if memo.seen > self.placed.len() {
             memo.drops.clear();
         } else if memo.seen < self.placed.len() {
@@ -406,7 +769,7 @@ impl Sheet {
             let dropped = match memo.drops.get(&px) {
                 Some(&r) => r,
                 None => {
-                    let r = self.drop_at(prof, si);
+                    let r = self.drop_at_reference(prof, si);
                     memo.drops.insert(px, r);
                     r
                 }
@@ -543,5 +906,248 @@ mod tests {
         let mut v = vec![(0, 100)];
         subtract(&mut v, 20, 30);
         assert_eq!(v, vec![(0, 20), (30, 100)]);
+    }
+
+    /// Made-up numbers, the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 33) as usize % n.max(1)
+        }
+        /// A size from `lo` to `hi` mm, mostly on whole or half millimetres.
+        fn mm(&mut self, lo: f64, hi: f64) -> f64 {
+            let v = lo + (hi - lo) * (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+            match self.below(4) {
+                0 => v,
+                1 => (v * 2.0).round() / 2.0,
+                _ => v.round(),
+            }
+        }
+    }
+
+    /// A made-up shape in its box: plates, brackets, gussets, discs, combs and
+    /// plates with holes, some as arrays of several.
+    fn shape(r: &mut Rng) -> (Vec<Vec<P>>, f64, f64) {
+        let (w, h) = (r.mm(8.0, 160.0).max(4.0), r.mm(8.0, 120.0).max(4.0));
+        let ring = |cx: f64, cy: f64, rx: f64, ry: f64, n: usize| -> Vec<P> { (0..n).map(|i| (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| [cx + rx * c, cy + ry * s]).collect() };
+        let mut polys: Vec<Vec<P>> = match r.below(7) {
+            0 => vec![rect(0.0, 0.0, w, h)],
+            1 => {
+                let (t, u) = (w * 0.4, h * 0.35);
+                vec![vec![[0.0, 0.0], [w, 0.0], [w, u], [t, u], [t, h], [0.0, h]]]
+            }
+            2 => vec![vec![[0.0, 0.0], [w, 0.0], [0.0, h]]],
+            3 => vec![ring(w / 2.0, h / 2.0, w / 2.0, h / 2.0, 12 + r.below(40))],
+            4 => {
+                // A comb: teeth pointing up.
+                let teeth = 2 + r.below(4);
+                let pitch = w / (2 * teeth - 1) as f64;
+                let mut o = vec![[0.0, 0.0], [w, 0.0]];
+                for k in (0..teeth).rev() {
+                    let x = 2.0 * k as f64 * pitch;
+                    o.extend([[x + pitch, h], [x, h]]);
+                    if k > 0 {
+                        o.extend([[x, h * 0.3], [x - pitch, h * 0.3]]);
+                    }
+                }
+                vec![o]
+            }
+            5 => {
+                let mut hole = rect(w * 0.25, h * 0.2, w * 0.7, h * 0.75);
+                hole.reverse();
+                vec![rect(0.0, 0.0, w, h), hole]
+            }
+            _ => {
+                let mut v = vec![rect(0.0, 0.0, w, h)];
+                for k in 0..1 + r.below(3) {
+                    let cx = w * (0.2 + 0.3 * k as f64);
+                    v.push(ring(cx, h / 2.0, w * 0.08, h * 0.3, 8 + r.below(16)));
+                }
+                v
+            }
+        };
+        if r.below(3) > 0 {
+            return (polys, w, h);
+        }
+        // An array of the shape, a gap apart, odd rows sometimes shifted.
+        let (cols, rows) = (1 + r.below(6), 1 + r.below(5));
+        let (gap, shift) = (r.mm(0.0, 12.0), if r.below(2) == 0 { 0.0 } else { w / 2.0 });
+        let one = std::mem::take(&mut polys);
+        for k in 0..cols * rows {
+            let (dx, dy) = ((k % cols) as f64 * (w + gap) + if (k / cols) % 2 == 1 { shift } else { 0.0 }, (k / cols) as f64 * (h + gap));
+            polys.extend(one.iter().map(|q| q.iter().map(|v| [v[0] + dx, v[1] + dy]).collect::<Vec<P>>()));
+        }
+        let bw = cols as f64 * (w + gap) - gap + if rows > 1 { shift } else { 0.0 };
+        (polys, bw, rows as f64 * (h + gap) - gap)
+    }
+
+    fn same_profile(a: &Profile, b: &Profile) -> bool {
+        a.strips == b.strips && a.sx == b.sx && a.sy == b.sy && a.cg.0.to_bits() == b.cg.0.to_bits() && a.cg.1.to_bits() == b.cg.1.to_bits() && a.grow.to_bits() == b.grow.to_bits()
+    }
+
+    #[test]
+    fn the_quick_strip_boundaries_give_the_same_profile_as_testing_every_edge() {
+        let mut r = Rng(0x5eed_0001);
+        let mut split = 0;
+        for n in 0..700 {
+            let (polys, w, h) = shape(&mut r);
+            let grow = [0.0, 0.05, 2.55, 4.05, r.mm(0.0, 6.0)][r.below(5)];
+            let band = [5, 50, 137, 140, 3 + r.below(300) as i32][r.below(5)];
+            // Turned on its side as well, as horizontal nesting does.
+            let turned: Vec<Vec<P>> = polys.iter().map(|q| q.iter().map(|v| [v[1], v[0]]).collect()).collect();
+            for (ps, pw, ph) in [(&polys, w, h), (&turned, h, w)] {
+                let (a, b) = (profile(ps, pw, ph, grow, band), profile_reference(ps, pw, ph, grow, band));
+                assert!(same_profile(&a, &b), "shape {n}, grow {grow}, band {band}:\n{a:?}\n{b:?}");
+                split += a.strips.iter().filter(|s| s.x0 % band.max(MIN_STRIP) != 0).count();
+            }
+        }
+        assert!(split > 1000, "the shapes have straight sides that become strip edges: {split}");
+    }
+
+    /// A made-up sheet (a remnant's shape now and then) with a few parts
+    /// already on it, and profiles to try on it.
+    fn sheet_and_profiles(r: &mut Rng) -> (Sheet, Vec<Profile>) {
+        let band = [50, 50, 140, 20 + r.below(200) as i32][r.below(4)];
+        let (l, w) = (r.mm(150.0, 900.0), r.mm(120.0, 600.0));
+        let m = r.mm(0.0, 12.0);
+        let mut sh = Sheet::new(m, l - m, m, w - m, band);
+        match r.below(5) {
+            // An L: the top right corner is gone.
+            0 => sh.keep_inside(&[vec![[m, m], [l - m, m], [l - m, w * 0.55], [l * 0.6, w * 0.55], [l * 0.6, w - m], [m, w - m]]]),
+            // A hole in the middle.
+            1 => sh.keep_inside(&[rect(m, m, l - m, w - m), rect(l * 0.4, w * 0.3, l * 0.55, w * 0.6)]),
+            _ => {}
+        }
+        let grow = [0.05, 2.55, 4.05][r.below(3)];
+        let profs: Vec<Profile> = (0..3 + r.below(6))
+            .map(|_| {
+                let (polys, pw, ph) = shape(r);
+                profile(&polys, pw, ph, grow, band)
+            })
+            .collect();
+        (sh, profs)
+    }
+
+    #[test]
+    fn the_quick_drop_gives_the_same_height_as_the_plain_one() {
+        let mut r = Rng(0x5eed_0002);
+        let (mut fits, mut none, mut stopped) = (0, 0, 0);
+        for n in 0..60 {
+            let (mut sh, profs) = sheet_and_profiles(&mut r);
+            for round in 0..14 {
+                for (pi, p) in profs.iter().enumerate() {
+                    for si in 0..sh.strips.len() + 1 {
+                        let want = sh.drop_at_reference(p, si);
+                        assert_eq!(sh.drop_at(p, si), want, "sheet {n}, round {round}, profile {pi}, strip {si}");
+                        match want {
+                            Some(y) => {
+                                fits += 1;
+                                // Started anywhere up to the answer, the answer is the same.
+                                let from = sh.y0 + r.below((y - sh.y0 + 1) as usize) as i32;
+                                assert_eq!(sh.drop_from(p, si, from, &mut vec![], |_| true), Dropped::At(y));
+                                assert_eq!(sh.drop_from(p, si, y, &mut vec![], |_| true), Dropped::At(y));
+                                // Stopped on the way up: never past the answer.
+                                let limit = sh.y0 + r.below((y - sh.y0 + 2) as usize) as i32;
+                                match sh.drop_from(p, si, sh.y0, &mut vec![], |v| v < limit) {
+                                    Dropped::At(v) => assert_eq!(v, y),
+                                    Dropped::Above(v) => {
+                                        stopped += 1;
+                                        assert!(v >= limit && v <= y, "{v} {limit} {y}");
+                                        assert_eq!(sh.drop_from(p, si, v, &mut vec![], |_| true), Dropped::At(y));
+                                    }
+                                    Dropped::No => panic!("it fits at {y}"),
+                                }
+                            }
+                            None => {
+                                none += 1;
+                                let limit = sh.y0 + r.below((sh.y1 - sh.y0 + 1) as usize) as i32;
+                                assert!(!matches!(sh.drop_from(p, si, sh.y0, &mut vec![], |v| v < limit), Dropped::At(_)));
+                            }
+                        }
+                    }
+                }
+                // Put one more part on, at the first strip (from a made-up one) where it fits.
+                let p = &profs[r.below(profs.len())];
+                let from = r.below(sh.strips.len().max(1));
+                if let Some((si, y)) = (from..sh.strips.len()).find_map(|si| sh.drop_at_reference(p, si).map(|y| (si, y))) {
+                    let px = sh.strips[si].x0;
+                    sh.place(p, px, y);
+                }
+            }
+        }
+        assert!(fits > 20_000 && none > 5_000 && stopped > 2_000, "{fits} {none} {stopped}");
+    }
+
+    /// Cost rules shaped like the nester's (never falling as X or Y grows), the
+    /// last two with a second key.
+    fn rule(code: usize, x: f64, y: f64, cg: (f64, f64), l: f64, w: f64) -> (f64, Option<f64>) {
+        let (cx, cy) = (x + cg.0, y + cg.1);
+        match code {
+            0 => (cy, None),
+            1 => ((cx + cy) / 2.0, None),
+            2 => (y + cy / w, None),
+            3 => ((y + x) / 2.0 + ((cx + cy) / 2.0) / l, None),
+            4 => (cx, Some(cy)),
+            _ => (((cy / 20.0).floor() + (cx / 50.0).floor()) / 2.0, Some(cx + cy)),
+        }
+    }
+
+    #[test]
+    fn the_quick_search_finds_the_same_spots_as_the_plain_one_while_a_sheet_fills() {
+        let mut r = Rng(0x5eed_0003);
+        let (mut spots, mut placed) = (0, 0);
+        for n in 0..90 {
+            let (mut sh, profs) = sheet_and_profiles(&mut r);
+            let (full, code) = (r.below(3) > 0, r.below(6));
+            let tie = [0.0, 1.0, 10.0, 28.0][r.below(4)];
+            let (l, w) = ((sh.x1 - sh.x0) as f64 / UNITS, (sh.y1 - sh.y0) as f64 / UNITS);
+            let (fx0, fy0) = (sh.x0, sh.y0);
+            // Per profile: how many are left, where its next search starts, and
+            // what each search remembers.
+            let mut left: Vec<usize> = profs.iter().map(|_| 1 + r.below(12)).collect();
+            let mut from: Vec<i32> = vec![i32::MIN; profs.len()];
+            let mut memo: Vec<(Memo, MemoReference)> = profs.iter().map(|_| Default::default()).collect();
+            loop {
+                let mut best: Option<(usize, Spot)> = None;
+                for (pi, p) in profs.iter().enumerate() {
+                    // Some rounds leave a profile out, so its next search sees
+                    // several new parts at once.
+                    if left[pi] == 0 || from[pi] == i32::MAX || r.below(5) == 0 {
+                        continue;
+                    }
+                    let cost = |px: i32, py: i32| rule(code, (px - fx0) as f64 / UNITS, (py - fy0) as f64 / UNITS, p.cg, l, w);
+                    let got = sh.search(p, from[pi], full, tie, &mut memo[pi].0, cost);
+                    let want = sh.search_reference(p, from[pi], full, tie, &mut memo[pi].1, cost);
+                    let bits = |s: &Option<Spot>| s.map(|s| (s.px, s.py, s.first, s.cost.to_bits(), s.key2.map(f64::to_bits)));
+                    assert_eq!(bits(&got), bits(&want), "sheet {n}, profile {pi}, full {full}, rule {code}, tie {tie}, {placed} placed");
+                    let Some(s) = got else {
+                        from[pi] = i32::MAX;
+                        continue;
+                    };
+                    spots += 1;
+                    from[pi] = s.first;
+                    if best.as_ref().is_none_or(|b| s.cost < b.1.cost) {
+                        best = Some((pi, s));
+                    }
+                }
+                match best {
+                    Some((pi, s)) => {
+                        sh.place(&profs[pi], s.px, s.py);
+                        left[pi] -= 1;
+                        placed += 1;
+                    }
+                    None if (0..profs.len()).all(|pi| left[pi] == 0 || from[pi] == i32::MAX) => break,
+                    None => {}
+                }
+            }
+        }
+        assert!(spots > 3_000 && placed > 800, "{spots} {placed}");
     }
 }

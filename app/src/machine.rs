@@ -313,6 +313,10 @@ impl Punch {
 /// only holes that are standard shapes; a punching machine punches every
 /// standard shape and nibbles the other contours.
 pub fn punch_for(kind: MachineKind, pts: &[P], inner: bool) -> Option<Punch> {
+    // A cutting machine punches nothing, whatever the shape.
+    if matches!(kind.family(), Family::Cut) {
+        return None;
+    }
     let std = recognise(pts);
     match (kind.family(), std) {
         (Family::Cut, _) => None,

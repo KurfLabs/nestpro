@@ -226,10 +226,12 @@ impl App {
     pub fn contour_snap(&self, c: Placed, reach: f64) -> Option<Placed> {
         let others = self.ghost_others();
         let dirs = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]];
+        // The other parts stay put: their outlines are worked out once for all six slides.
+        let memo = std::cell::RefCell::new(nest::ShapeMemo::new(&self.parts));
         let slide = |c: Placed, us: &[[f64; 2]]| -> Option<(f64, Placed)> {
             us.iter()
                 .filter_map(|&u| {
-                    let t = nest::free_slide(&self.parts, others, usize::MAX, c, u, &self.cur_spec(), reach + 1.0);
+                    let t = nest::free_slide_with(&mut memo.borrow_mut(), others, usize::MAX, c, u, &self.cur_spec(), reach + 1.0);
                     (t > 0.05 && t <= reach).then(|| (t, Placed { x: c.x + u[0] * t, y: c.y + u[1] * t, ..c }))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))

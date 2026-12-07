@@ -972,7 +972,7 @@ fn placed_json(job: &JobFile, s: usize) -> Value {
 }
 
 pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
-    let plans = job.plans();
+    let plans = ctx.plans.plans(job);
     let parts: Vec<Value> = job
         .parts
         .iter()
@@ -1255,7 +1255,7 @@ fn speeds_json(spec: &crate::nest::SheetSpec, t: &crate::ct1::MachineTech) -> Va
 
 /// The job's kerf compensation (KC1–KC6, KC18): the machine's settings, the
 /// job's choice, and per contour of one sheet what it gets.
-fn compensation_report(job: &JobFile, a: &Args) -> Result<(String, Value), String> {
+fn compensation_report(job: &JobFile, ctx: &Ctx, a: &Args) -> Result<(String, Value), String> {
     let mt = crate::ct1::for_spec(&job.spec);
     let s = &mt.comp;
     let line = crate::kerf::status_line(&job.spec);
@@ -1279,7 +1279,8 @@ fn compensation_report(job: &JobFile, a: &Args) -> Result<(String, Value), Strin
     let mut msg = format!("{line}.");
     if !job.sheets.is_empty() {
         let k = sheet_idx(job, a)?;
-        let plans = job.plans();
+        // The not_cut list is every sheet's.
+        let plans = ctx.plans.plans(job);
         let p = &plans[k];
         data["sheet"] = json!(k + 1);
         data["contours"] = json!(p.contours.iter().enumerate().filter(|(_, c)| c.punch.is_none()).map(|(n, c)| json!({
@@ -3655,7 +3656,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(v) = system {
                 job.spec.kerf.system = v;
             }
-            let (msg, data) = compensation_report(job, &a)?;
+            let (msg, data) = compensation_report(job, ctx, &a)?;
             Ok(if changed { Outcome { message: format!("Compensation set. {msg}"), data, changed: true, files: vec![] } } else { Outcome::read(msg, data) })
         }
         "joint-at" => {
@@ -3878,7 +3879,6 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             Ok(Outcome::msg(if kind == CutKind::Remnant { "Remnant line added (edge to edge) — cut last." } else { "Cut line added — it is cut after the parts." }))
         }
         "verify" => {
-            let plans = job.plans();
             let ks: Vec<usize> = match a.str("sheet").as_deref().map(str::trim) {
                 None | Some("all") => (0..job.sheets.len()).collect(),
                 Some(_) => vec![sheet_idx(job, &a)?],
@@ -3886,6 +3886,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if ks.is_empty() {
                 return Err("No sheets are nested yet — run nest first.".into());
             }
+            // Only the sheets asked about are planned.
+            let plans: Vec<_> = if ks.len() == job.sheets.len() { ctx.plans.plans(job) } else { ks.iter().map(|&k| ctx.plans.plan_of(job, k)).collect() };
             let safe = match a.num("safe")? {
                 Some(v) if v <= 0.0 => None,
                 Some(v) => Some(v),
@@ -3894,8 +3896,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let mut bad = 0;
             let res: Vec<Value> = ks
                 .iter()
-                .map(|&k| {
-                    let issues = verify_sheet(&job.parts, &job.sheets[k], &job.spec_at(k), &plans[k], job.cuts(k), safe);
+                .zip(&plans)
+                .map(|(&k, plan)| {
+                    let issues = verify_sheet(&job.parts, &job.sheets[k], &job.spec_at(k), plan, job.cuts(k), safe);
                     if !issues.is_empty() {
                         bad += 1;
                     }
@@ -3912,18 +3915,18 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(why) = on.post.refusal() {
                 return Err(why);
             }
-            let plans = job.plans();
+            let plan = ctx.plans.plan_of(job, s);
             // JOB-41, MAC-46, VP4: the same stop as export.
-            let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s));
+            let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s));
             if !stops.is_empty() {
                 return Err(stop_refusal(s + 1, &stops));
             }
             let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
             let text = if on.blm.on {
                 let layout = job.formats.get(s).map(|f| f.layout_in(&job.sheets[s])).unwrap_or_default();
-                let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
+                let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
                 // BL39: the same refusal as export.
-                let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plans[s], job.cuts(s), &marks);
+                let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plan, job.cuts(s), &marks);
                 if !issues.is_empty() {
                     return Err(readback::refusal(s + 1, &issues));
                 }
@@ -3935,11 +3938,11 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             } else {
                 // OM1, OM3: the same refusal as export.
                 if on.post.omax {
-                    if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
+                    if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
                         return Err(why);
                     }
                 }
-                program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plans[s], job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s))
+                program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s))
             };
             // QR6: say so when parts on the sheet overlap.
             let warn = sheet_overlap_note(&job.parts, s, &job.sheets[s], &job.spec_at(s)).map_or(String::new(), |w| format!(" Warning: {w} and would be cut through each other."));

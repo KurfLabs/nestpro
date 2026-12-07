@@ -75,6 +75,17 @@ fn quoted(rest: &str) -> Option<String> {
     Some(rest[a + 1..b].to_string())
 }
 
+/// Is `v` a number written plainly with two decimals: an optional minus,
+/// digits with no extra zero in front, a point and two digits, 14 characters
+/// at most? Such a number reads back as the value nearest to it, and that
+/// value written with two decimals is the same text again.
+fn two_decimals(v: &str) -> bool {
+    let b = v.as_bytes();
+    let d = b.strip_prefix(b"-").unwrap_or(b);
+    let Some(k) = d.len().checked_sub(3) else { return false };
+    b.len() <= 14 && k >= 1 && d[k] == b'.' && d[k + 1].is_ascii_digit() && d[k + 2].is_ascii_digit() && d[..k].iter().all(u8::is_ascii_digit) && (k == 1 || d[0] != b'0')
+}
+
 impl PostConfig {
     /// Read the `Annn` lines of a post library (.CFF / .CF1). Lines it doesn't
     /// have keep the defaults.
@@ -129,11 +140,14 @@ impl PostConfig {
     /// Block number `n`: prefix, then the number — padded with zeros to A007
     /// characters when A008 keeps the zeros.
     pub fn block(&self, n: u32) -> String {
-        if self.zero_suppress == 0 {
-            format!("{}{:0w$}", self.prefix, n, w = self.block_digits as usize)
-        } else {
-            format!("{}{}", self.prefix, n)
-        }
+        let mut s = String::new();
+        self.write_block(&mut s, n);
+        s
+    }
+
+    fn write_block(&self, out: &mut String, n: u32) {
+        use std::fmt::Write;
+        let _ = if self.zero_suppress == 0 { write!(out, "{}{:0w$}", self.prefix, n, w = self.block_digits as usize) } else { write!(out, "{}{}", self.prefix, n) };
     }
 
     /// Decimals for coordinates (mm 2, inch 4).
@@ -144,6 +158,76 @@ impl PostConfig {
     /// Rewrite a program written in mm with N10, N20… blocks into this post's
     /// form: block numbers, units and axis signs. Comments are left alone.
     pub fn apply(&self, program: &str) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(program.len() + program.len() / 8);
+        let mut n = self.first;
+        // One axis turned round mirrors the path, so the scrap side of every
+        // cut swaps: G41 ↔ G42 (KC2, our rule for the axis signs), and every
+        // arc turns the other way: G2 ↔ G3.
+        let mirrored = self.sign_x * self.sign_y < 0.0;
+        let decimals = self.decimals();
+        for line in program.lines() {
+            let (code, comment) = match line.find('(') {
+                Some(k) => (&line[..k], &line[k..]),
+                None => (line, ""),
+            };
+            let mut any = false;
+            for (i, t) in code.split_whitespace().enumerate() {
+                if i == 0 && t.starts_with('N') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1 {
+                    self.write_block(&mut out, n);
+                    out.push(' ');
+                    n += self.step;
+                    continue;
+                }
+                if any {
+                    out.push(' ');
+                }
+                any = true;
+                let axis = t.chars().next().unwrap_or(' ');
+                // A coordinate already written the way this post writes it
+                // (mm, the axis not turned, two decimals) is read and written
+                // back as the same text, so it is copied.
+                let kept = match axis {
+                    'X' | 'I' => self.sign_x == 1.0,
+                    'Y' | 'J' => self.sign_y == 1.0,
+                    _ => false,
+                };
+                if kept && self.units == 1.0 && two_decimals(&t[1..]) {
+                    out.push_str(t);
+                    continue;
+                }
+                let val = t.get(1..).and_then(|v| v.parse::<f64>().ok());
+                match (axis, val) {
+                    ('X' | 'I', Some(v)) => {
+                        let _ = write!(out, "{axis}{:.*}", decimals, v / self.units * self.sign_x);
+                    }
+                    ('Y' | 'J', Some(v)) => {
+                        let _ = write!(out, "{axis}{:.*}", decimals, v / self.units * self.sign_y);
+                    }
+                    ('F', Some(v)) if self.units > 1.0 => {
+                        let _ = write!(out, "F{:.1}", v / self.units);
+                    }
+                    ('G', Some(v)) if mirrored && (v == 41.0 || v == 42.0) => out.push_str(if v == 41.0 { "G42" } else { "G41" }),
+                    ('G', Some(v)) if mirrored && (v == 2.0 || v == 3.0) => out.push_str(if v == 2.0 { "G3" } else { "G2" }),
+                    ('G', Some(v)) if self.units > 1.0 && (v - 21.0).abs() < 1e-9 => out.push_str("G20"),
+                    _ => out.push_str(t),
+                }
+            }
+            if !comment.is_empty() {
+                if any {
+                    out.push(' ');
+                }
+                out.push_str(comment);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// `apply` building each line from a list of its words, every number read
+    /// and written again. Kept to check the quick version against.
+    #[cfg(test)]
+    fn apply_plain(&self, program: &str) -> String {
         let mut out = String::with_capacity(program.len());
         let mut n = self.first;
         // One axis turned round mirrors the path, so the scrap side of every
@@ -240,5 +324,93 @@ mod post_tests {
         let d = PostConfig::default();
         assert_eq!(d.block(10), "N10");
         assert_eq!(d.file_name("Sample job 1", 2), "SAMPLEJOB1X2.CNC");
+    }
+
+    #[test]
+    fn a_program_comes_out_the_same_written_straight_as_word_by_word() {
+        let mut r = crate::cnc::testrand::Rng(0x5EED_0021);
+        let posts: Vec<PostConfig> = [(1.0, 1.0, 1.0), (1.0, 1.0, -1.0), (1.0, -1.0, 1.0), (1.0, -1.0, -1.0), (25.4, 1.0, 1.0), (25.4, -1.0, 1.0), (0.5, 1.0, 1.0), (2.0, 1.0, -1.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(k, (units, sign_x, sign_y))| PostConfig { units, sign_x, sign_y, zero_suppress: (k % 3 == 0) as u8, first: [10, 1, 5][k % 3], step: [10, 1, 7][k % 3], prefix: ["N", "", "N:"][k % 3].into(), block_digits: [5, 3, 0][k % 3], ..PostConfig::default() })
+            .chain([PostConfig::default()])
+            .collect();
+        // Numbers as the writer gives them, and every odd way a number or a
+        // word could be written.
+        let odd = ["X0", "X-0.00", "Y007.50", "Y+1.00", "X.5", "I1e3", "XNaN", "Yinf", "J-inf", "X", "Y", "N", "N12", "NX", "G", "G2", "G02", "G3", "G41", "G42", "G21", "G21.0", "G40", "D2", "F", "F2540", "F12.5", "M30", "X1.005", "X-0.005", "Y0.5", "Y-.25", "I12345678901.23", "J-12345678901.23", "X123456789012.34", "X0.00", "Y00.00", "X-", "X-.", "X1.2.3", "Y1.", "Y1.0", "Y1.000", "X--1.00", "É1.00", "XÉ.00", "Y1.0É", "x1.00", "T1"];
+        let number = |r: &mut crate::cnc::testrand::Rng| {
+            let v = match r.below(6) {
+                0 => r.range(-10.0, 10.0),
+                1 => r.range(-0.02, 0.02),
+                2 => r.range(-1e6, 1e6),
+                3 => (r.range(-3000.0, 3000.0) * 100.0).round() / 100.0 + 0.005,
+                4 => r.range(-1e13, 1e13),
+                _ => r.range(-4000.0, 4000.0),
+            };
+            match r.below(8) {
+                0 => format!("{v:.3}"),
+                1 => format!("{v:.1}"),
+                2 => format!("{v}"),
+                3 => format!("{v:.0}"),
+                _ => format!("{v:.2}"),
+            }
+        };
+        let mut text = String::new();
+        let mut copied = 0;
+        for line in 0..6000 {
+            let mut words: Vec<String> = vec![];
+            match r.below(10) {
+                0 => {}
+                1 => words.push(odd[r.below(odd.len())].to_string()),
+                _ => words.push(format!("N{}", line * 10)),
+            }
+            for _ in 0..r.below(7) {
+                if r.below(6) == 0 {
+                    words.push(odd[r.below(odd.len())].to_string());
+                } else {
+                    let w = format!("{}{}", ["X", "Y", "I", "J", "F", "G", "D"][r.below(7)], number(&mut r));
+                    copied += usize::from(two_decimals(&w[1..]));
+                    words.push(w);
+                }
+            }
+            let gap = ["", " ", "  ", "\t"][r.below(4)];
+            text.push_str(gap);
+            text.push_str(&words.join([" ", "  ", " \t"][r.below(3)]));
+            match r.below(6) {
+                0 => text.push_str(" ( CUT X1.00 )"),
+                1 => text.push_str("( PART (A) Y2 )"),
+                2 => text.push(' '),
+                _ => {}
+            }
+            text.push_str(["\n", "\r\n"][usize::from(r.below(9) == 0)]);
+        }
+        assert!(copied > 4000, "{copied} plain numbers");
+        for p in &posts {
+            assert_eq!(p.apply(&text), p.apply_plain(&text), "units {} signs {} {}", p.units, p.sign_x, p.sign_y);
+        }
+        for p in &posts {
+            for t in ["", "\n", "N10", "N10\n", "( A )", "N10 ( A )", " ", "X1.00", "N10 X1.00 Y-0.00 I0.00 J-12.50\nN20 M30"] {
+                assert_eq!(p.apply(t), p.apply_plain(t), "{t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_two_decimal_number_reads_and_writes_back_as_itself() {
+        let mut r = crate::cnc::testrand::Rng(0x5EED_0022);
+        for (t, plain) in [("0.00", true), ("-0.00", true), ("7.50", true), ("-12345678901.23", false), ("12345678901.23", true), ("-1234567890.12", true), ("07.50", false), ("00.00", false), (".50", false), ("-.50", false), ("1.5", false), ("1.500", false), ("+1.50", false), ("1e3", false), ("", false), ("-", false), ("1.5a", false), ("a.50", false), ("1,50", false), ("--1.50", false)] {
+            assert_eq!(two_decimals(t), plain, "{t:?}");
+        }
+        for _ in 0..200_000 {
+            let v = match r.below(4) {
+                0 => r.range(-1.0, 1.0),
+                1 => r.range(-5000.0, 5000.0),
+                2 => r.range(-1e10, 1e10),
+                _ => r.range(-0.006, 0.006),
+            };
+            let t = format!("{v:.2}");
+            assert!(two_decimals(&t), "{t}");
+            assert_eq!(format!("{:.2}", t.parse::<f64>().unwrap() / 1.0 * 1.0), t);
+        }
     }
 }

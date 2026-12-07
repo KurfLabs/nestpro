@@ -9,7 +9,7 @@
 
 use super::part_fits_format;
 use super::selection::Window;
-use crate::nest::{self, Part, Placed, SheetFormat, SheetSpec, P};
+use crate::nest::{self, AcrossIx, Part, Placed, SheetFormat, SheetSpec, P};
 
 /// A direction on the sheet (X right, Y up).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,23 +106,55 @@ pub fn window_select(parts: &[Part], sheet: &[Placed], w: &Window) -> Vec<usize>
 /// among themselves, so they aren't tested against each other.
 #[allow(clippy::too_many_arguments)]
 pub fn group_ok(parts: &[Part], sheet: &[Placed], sel: &[usize], d: P, spec: &SheetSpec, f: &SheetFormat, collision: bool) -> bool {
-    ok_except(parts, sheet, sel, d, spec, f, collision, &[])
+    ok_except(&mut nest::ShapeMemo::new(parts), sheet, sel, d, spec, f, collision, &[])
 }
 
-/// `group_ok`, leaving the parts in `skip` out of the collision test.
+/// `group_ok`, leaving the parts in `skip` out of the collision test; the
+/// outlines of the parts that stay put are kept in `memo` from one test to
+/// the next.
 #[allow(clippy::too_many_arguments)]
-fn ok_except(parts: &[Part], sheet: &[Placed], sel: &[usize], d: P, spec: &SheetSpec, f: &SheetFormat, collision: bool, skip: &[usize]) -> bool {
+fn ok_except(memo: &mut nest::ShapeMemo, sheet: &[Placed], sel: &[usize], d: P, spec: &SheetSpec, f: &SheetFormat, collision: bool, skip: &[usize]) -> bool {
+    let parts = memo.parts();
     let gap = spec.gap - 1e-6;
+    let out = left_out(sheet.len(), &[sel, skip]);
     sel.iter().all(|&i| {
         let c = shift(sheet[i], d);
-        part_fits_format(parts, spec, f, &c) && (!collision || sheet.iter().enumerate().all(|(j, o)| sel.contains(&j) || skip.contains(&j) || !nest::clash_exact(parts, &c, o, gap)))
+        part_fits_format(parts, spec, f, &c) && (!collision || {
+            let mut mv = memo.moving(c);
+            sheet.iter().enumerate().all(|(j, o)| out[j] || !memo.clash(&mut mv, j, o, gap))
+        })
     })
+}
+
+/// For each part on the sheet: is it in one of the lists?
+fn left_out(n: usize, lists: &[&[usize]]) -> Vec<bool> {
+    let mut out = vec![false; n];
+    for &k in lists.iter().flat_map(|l| l.iter()) {
+        if k < n {
+            out[k] = true;
+        }
+    }
+    out
 }
 
 /// Outline and holes of a placed part, as closed rings.
 fn rings(parts: &[Part], p: &Placed) -> Vec<Vec<P>> {
     let (o, holes) = nest::placed_shape(parts, p);
     std::iter::once(o).chain(holes).filter(|r| r.len() >= 2).collect()
+}
+
+/// `rings` of a part that stays put, each with its edges filed for the
+/// move (`filed` as `ShapeMemo::filed` gives them).
+fn rings_of<'a>(s: &'a nest::PlacedShape, filed: &'a [AcrossIx]) -> Vec<(&'a [P], &'a AcrossIx)> {
+    std::iter::once(&s.0).chain(s.1.iter()).zip(filed).filter(|(r, _)| r.len() >= 2).map(|(r, f)| (r.as_slice(), f)).collect()
+}
+
+/// `rings` of a moving part, each with its edges filed for a move along `u`.
+fn filed_rings(parts: &[Part], p: &Placed, u: P) -> Vec<(Vec<P>, AcrossIx)> {
+    rings(parts, p).into_iter().map(|r| {
+        let f = AcrossIx::for_move(&r, u).expect("an axis move");
+        (r, f)
+    }).collect()
 }
 
 /// How far the selection, moved by `d0`, can go further along `dir` (HM2): up
@@ -137,23 +169,30 @@ pub fn room(parts: &[Part], sheet: &[Placed], sel: &[usize], d0: P, dir: Dir, sp
     let u = dir.u();
     let gap = spec.gap;
     let movers: Vec<Placed> = sel.iter().map(|&i| shift(sheet[i], d0)).collect();
+    // The outlines of the parts that stay put, kept for the whole search.
+    let mut memo = nest::ShapeMemo::new(parts);
+    let picked = left_out(sheet.len(), &[sel]);
     // Parts the selection already sits too close to (after a forced move)
     // don't hold it back when it moves away from them.
     let mut behind: Vec<usize> = vec![];
-    if collision && !group_ok(parts, sheet, sel, d0, &spec, f, collision) {
+    if collision && !ok_except(&mut memo, sheet, sel, d0, &spec, f, collision, &[]) {
+        let mut moving: Vec<nest::Moving> = movers.iter().map(|&c| memo.moving(c)).collect();
+        let mut mine: Option<Vec<Vec<(Vec<P>, AcrossIx)>>> = None;
         for (j, o) in sheet.iter().enumerate() {
-            if sel.contains(&j) || !movers.iter().any(|c| nest::clash_exact(parts, c, o, gap - 1e-6)) {
+            if picked[j] || !moving.iter_mut().any(|c| memo.clash(c, j, o, gap - 1e-6)) {
                 continue;
             }
-            let theirs = rings(parts, o);
-            let ahead = movers.iter().any(|c| rings(parts, c).iter().any(|a| theirs.iter().any(|b| nest::contact_along(a, b, u).is_some())));
+            let mine = mine.get_or_insert_with(|| movers.iter().map(|c| filed_rings(parts, c, u)).collect());
+            let (s, filed) = memo.filed(j, o, u).expect("an axis move");
+            let theirs = rings_of(s, filed);
+            let ahead = mine.iter().any(|m| m.iter().any(|(a, ia)| theirs.iter().any(|&(b, ib)| nest::contact_along_filed(a, ia, b, ib, u).is_some())));
             if ahead {
                 return 0.0;
             }
             behind.push(j);
         }
     }
-    if sel.is_empty() || !ok_except(parts, sheet, sel, d0, &spec, f, collision, &behind) {
+    if sel.is_empty() || !ok_except(&mut memo, sheet, sel, d0, &spec, f, collision, &behind) {
         return 0.0;
     }
     // The sheet margin (a part's box is its contour's extent).
@@ -171,10 +210,11 @@ pub fn room(parts: &[Part], sheet: &[Placed], sel: &[usize], d0: P, dir: Dir, sp
     }
     if collision {
         let horizontal = u[1] == 0.0;
+        let out = left_out(sheet.len(), &[sel, &behind]);
         for c in &movers {
-            let mine = rings(parts, c);
+            let mine = filed_rings(parts, c, u);
             for (j, o) in sheet.iter().enumerate() {
-                if sel.contains(&j) || behind.contains(&j) {
+                if out[j] {
                     continue;
                 }
                 // Only parts in the band the move sweeps, and not wholly behind it.
@@ -188,10 +228,11 @@ pub fn room(parts: &[Part], sheet: &[Placed], sel: &[usize], d0: P, dir: Dir, sp
                 if !in_band || behind {
                     continue;
                 }
-                let theirs = rings(parts, o);
-                for a in &mine {
-                    for b in &theirs {
-                        if let Some(k) = nest::contact_along(a, b, u) {
+                let (s, filed) = memo.filed(j, o, u).expect("an axis move");
+                let theirs = rings_of(s, filed);
+                for (a, ia) in &mine {
+                    for &(b, ib) in &theirs {
+                        if let Some(k) = nest::contact_along_filed(a, ia, b, ib, u) {
                             t = t.min((k - gap).max(0.0));
                         }
                     }
@@ -199,7 +240,7 @@ pub fn room(parts: &[Part], sheet: &[Placed], sel: &[usize], d0: P, dir: Dir, sp
             }
         }
     }
-    let ok = |t: f64| ok_except(parts, sheet, sel, add(d0, scale(u, t)), &spec, f, collision, &behind);
+    let mut ok = |t: f64| ok_except(&mut memo, sheet, sel, add(d0, scale(u, t)), &spec, f, collision, &behind);
     if t <= EPS {
         return 0.0;
     }
@@ -308,7 +349,9 @@ pub fn drag(parts: &[Part], sheet: &[Placed], sel: &[usize], last: Option<P>, wa
 /// plus the four axis points.
 #[allow(clippy::too_many_arguments)]
 pub fn nearest_free(parts: &[Part], sheet: &[Placed], sel: &[usize], spec: &SheetSpec, f: &SheetFormat, collision: bool, step: f64, max_r: f64) -> Option<P> {
-    if group_ok(parts, sheet, sel, [0.0, 0.0], spec, f, collision) {
+    let mut memo = nest::ShapeMemo::new(parts);
+    let mut group_ok = |d: P| ok_except(&mut memo, sheet, sel, d, spec, f, collision, &[]);
+    if group_ok([0.0, 0.0]) {
         return Some([0.0, 0.0]);
     }
     let step = step.max(0.5);
@@ -319,7 +362,7 @@ pub fn nearest_free(parts: &[Part], sheet: &[Placed], sel: &[usize], spec: &Shee
         for k in 0..n {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
             let d = [r * a.cos(), r * a.sin()];
-            if group_ok(parts, sheet, sel, d, spec, f, collision) && best.is_none_or(|b| len(d) < b.0) {
+            if group_ok(d) && best.is_none_or(|b| len(d) < b.0) {
                 best = Some((len(d), d));
             }
         }
@@ -828,6 +871,167 @@ mod tests {
         // A small crossing box on #2's edge takes #2 alone.
         let edge = Window::new([195.0, 15.0], [205.0, 25.0], Take::Touching);
         assert_eq!(window_select(&ps, &sheet, &edge), vec![1]);
+    }
+
+    /// `ok_except` and `room` as they were before the outlines were kept for
+    /// a search: every part tested afresh, every corner against every edge.
+    #[allow(clippy::too_many_arguments)]
+    fn ok_except_reference(parts: &[Part], sheet: &[Placed], sel: &[usize], d: P, spec: &SheetSpec, f: &SheetFormat, collision: bool, skip: &[usize]) -> bool {
+        let gap = spec.gap - 1e-6;
+        sel.iter().all(|&i| {
+            let c = shift(sheet[i], d);
+            part_fits_format(parts, spec, f, &c) && (!collision || sheet.iter().enumerate().all(|(j, o)| sel.contains(&j) || skip.contains(&j) || !nest::clash_exact_reference(parts, &c, o, gap)))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn room_reference(parts: &[Part], sheet: &[Placed], sel: &[usize], d0: P, dir: Dir, spec: &SheetSpec, f: &SheetFormat, limit: f64, collision: bool) -> f64 {
+        let spec = spec.for_format(f);
+        let u = dir.u();
+        let gap = spec.gap;
+        let movers: Vec<Placed> = sel.iter().map(|&i| shift(sheet[i], d0)).collect();
+        let mut behind: Vec<usize> = vec![];
+        if collision && !ok_except_reference(parts, sheet, sel, d0, &spec, f, collision, &[]) {
+            for (j, o) in sheet.iter().enumerate() {
+                if sel.contains(&j) || !movers.iter().any(|c| nest::clash_exact_reference(parts, c, o, gap - 1e-6)) {
+                    continue;
+                }
+                let theirs = rings(parts, o);
+                let ahead = movers.iter().any(|c| rings(parts, c).iter().any(|a| theirs.iter().any(|b| nest::contact_along_all(a, b, u).is_some())));
+                if ahead {
+                    return 0.0;
+                }
+                behind.push(j);
+            }
+        }
+        if sel.is_empty() || !ok_except_reference(parts, sheet, sel, d0, &spec, f, collision, &behind) {
+            return 0.0;
+        }
+        let mut t = limit;
+        for c in &movers {
+            t = t.min(match dir {
+                Dir::Left => c.x - spec.margin,
+                Dir::Right => spec.w - spec.margin - (c.x + c.w),
+                Dir::Down => c.y - spec.margin,
+                Dir::Up => spec.h - spec.margin - (c.y + c.h),
+            });
+        }
+        if t <= EPS {
+            return 0.0;
+        }
+        if collision {
+            let horizontal = u[1] == 0.0;
+            for c in &movers {
+                let mine = rings(parts, c);
+                for (j, o) in sheet.iter().enumerate() {
+                    if sel.contains(&j) || behind.contains(&j) {
+                        continue;
+                    }
+                    let in_band = if horizontal { o.y < c.y + c.h + gap && c.y < o.y + o.h + gap } else { o.x < c.x + c.w + gap && c.x < o.x + o.w + gap };
+                    let behind = match dir {
+                        Dir::Left => o.x > c.x + c.w + gap,
+                        Dir::Right => o.x + o.w < c.x - gap,
+                        Dir::Down => o.y > c.y + c.h + gap,
+                        Dir::Up => o.y + o.h < c.y - gap,
+                    };
+                    if !in_band || behind {
+                        continue;
+                    }
+                    let theirs = rings(parts, o);
+                    for a in &mine {
+                        for b in &theirs {
+                            if let Some(k) = nest::contact_along_all(a, b, u) {
+                                t = t.min((k - gap).max(0.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ok = |t: f64| ok_except_reference(parts, sheet, sel, add(d0, scale(u, t)), &spec, f, collision, &behind);
+        if t <= EPS {
+            return 0.0;
+        }
+        if ok(t) {
+            return t;
+        }
+        let (mut lo, mut hi) = (0.0, t);
+        for _ in 0..BACKOFF_STEPS {
+            let mid = (lo + hi) / 2.0;
+            if ok(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn hand_moves_find_the_same_room_as_the_plain_search() {
+        use crate::nest::geo_demo::{self, Rng};
+        let mut r = Rng(0xa77a_4e01);
+        let mut moved = 0;
+        for round in 0..5 {
+            let parts = geo_demo::parts(&mut r);
+            let sp = geo_demo::spec(&mut r);
+            let sheet = geo_demo::sheet(&mut r, &parts, &sp, if round < 1 { 120 } else { 45 });
+            let f = SheetFormat::rect(sp.w, sp.h);
+            for _ in 0..40 {
+                // One part, a few neighbours, or a whole row; sometimes
+                // already shifted onto or next to others (a forced move).
+                let n = r.pick(&[1, 1, 1, 2, 3, 8]);
+                let first = r.below(sheet.len());
+                let sel: Vec<usize> = (0..n).map(|k| (first + k * r.pick(&[1, 2, 5])) % sheet.len()).collect();
+                let sel = clean(&sheet, &sel);
+                let d0 = match r.below(4) {
+                    0 => [0.0, 0.0],
+                    1 => [r.f(-3.0, 3.0), r.f(-3.0, 3.0)],
+                    2 => [(r.f(-40.0, 40.0)).round(), 0.0],
+                    _ => [0.0, -sp.gap * 0.5],
+                };
+                for dir in Dir::ALL {
+                    for limit in [f64::INFINITY, 1.0, 14.0] {
+                        for collision in [true, false] {
+                            let a = room(&parts, &sheet, &sel, d0, dir, &sp, &f, limit, collision);
+                            let b = room_reference(&parts, &sheet, &sel, d0, dir, &sp, &f, limit, collision);
+                            assert_eq!(a.to_bits(), b.to_bits(), "{sel:?} {d0:?} {dir:?} {limit} {collision}");
+                            moved += (a > 0.0) as usize;
+                        }
+                    }
+                }
+                let a = group_ok(&parts, &sheet, &sel, d0, &sp, &f, true);
+                assert_eq!(a, ok_except_reference(&parts, &sheet, &sel, d0, &sp, &f, true, &[]));
+            }
+        }
+        assert!(moved > 600, "{moved}");
+    }
+
+    #[test]
+    fn the_first_free_spot_is_the_one_the_full_search_keeps() {
+        use crate::nest::geo_demo::{self, Rng};
+        let mut r = Rng(0xf4ee_5907);
+        let mut found = 0;
+        for round in 0..12 {
+            let parts = geo_demo::parts(&mut r);
+            let sp = geo_demo::spec(&mut r);
+            let n = if round < 3 { 150 } else { 30 };
+            let mut sheet = geo_demo::sheet(&mut r, &parts, &sp, n);
+            // Same corners more than once, and a part at -0.0.
+            if let Some(&p) = sheet.first() {
+                sheet.push(Placed { y: p.y + 600.0, ..p });
+            }
+            let f = SheetFormat::rect(sp.w, sp.h);
+            for _ in 0..12 {
+                let k = r.below(parts.len());
+                let (turns, mirror, collision) = (r.below(4) as u8, r.below(2) == 0, r.below(5) != 0);
+                let a = super::super::free_spot(&parts, &sheet, &sp, &f, k, turns, mirror, collision);
+                let b = super::super::free_spot_reference(&parts, &sheet, &sp, &f, k, turns, mirror, collision);
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                found += a.is_some() as usize;
+            }
+        }
+        assert!(found > 50, "{found}");
     }
 
     #[test]

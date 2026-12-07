@@ -492,6 +492,98 @@ fn crosses_itself(poly: &[P]) -> bool {
     false
 }
 
+/// How close a hole may come to the outline (mm) before it counts as
+/// touching it.
+const HOLE_EDGE_GAP: f64 = 1e-6;
+
+/// For each hole: is it not wholly inside the outline (a point of it outside,
+/// or an edge of it touching or crossing the outline)? (JOB-41, VP1)
+fn holes_outside(outline: &[P], holes: &[Vec<P>]) -> Vec<bool> {
+    let one_by_one = |h: &Vec<P>| !h.iter().all(|&q| nest::point_in_poly(outline, q)) || nest::contours_within(h, outline, HOLE_EDGE_GAP);
+    if outline.iter().any(|q| !(q[0].is_finite() && q[1].is_finite())) {
+        return holes.iter().map(one_by_one).collect();
+    }
+    let edges = OutlineEdges::new(outline);
+    holes
+        .iter()
+        .map(|h| {
+            if h.iter().any(|q| !(q[0].is_finite() && q[1].is_finite())) {
+                return one_by_one(h);
+            }
+            !h.iter().all(|&q| edges.holds(q)) || edges.near(h)
+        })
+        .collect()
+}
+
+/// A closed outline's edges filed by height (each edge grown by
+/// HOLE_EDGE_GAP), so a hole is checked against the outline edges at its
+/// own height instead of the whole outline. Edge k runs from point k to
+/// point k + 1.
+struct OutlineEdges<'a> {
+    outline: &'a [P],
+    bb: [f64; 4],
+    cells: nest::Cells,
+}
+
+impl<'a> OutlineEdges<'a> {
+    fn new(outline: &'a [P]) -> Self {
+        let n = outline.len();
+        let gap = HOLE_EDGE_GAP;
+        let grown: Vec<[f64; 2]> = (0..n)
+            .map(|j| {
+                let (r, s) = (outline[j], outline[(j + 1) % n]);
+                let (lo, hi) = (r[1].min(s[1]) - gap, r[1].max(s[1]) + gap);
+                [lo.min(hi), lo.max(hi)]
+            })
+            .collect();
+        OutlineEdges { outline, bb: nest::bbox_of(outline), cells: nest::Cells::new(&grown, n / 2) }
+    }
+
+    /// Is the point inside the outline? The same even-odd count as
+    /// nest::point_in_poly: only an edge spanning the point's height can be
+    /// crossed, and those are all filed in the cell of that height.
+    fn holds(&self, p: P) -> bool {
+        let n = self.outline.len();
+        let mut inside = false;
+        for &k in self.cells.at(self.cells.cell(p[1])) {
+            let k = k as usize;
+            let (a, b) = (self.outline[(k + 1) % n], self.outline[k]);
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// Does the closed contour `h` come closer than HOLE_EDGE_GAP to the
+    /// outline anywhere? The same edge pairs and tests as
+    /// nest::contours_within(h, outline, HOLE_EDGE_GAP); pairs whose heights
+    /// (grown by the gap) don't meet fail its box test and are not looked at.
+    fn near(&self, h: &[P]) -> bool {
+        let (o, bb, gap) = (self.outline, self.bb, HOLE_EDGE_GAP);
+        let n = o.len();
+        for i in 0..h.len() {
+            let (p, q) = (h[i], h[(i + 1) % h.len()]);
+            if p[0].max(q[0]) < bb[0] - gap || p[0].min(q[0]) > bb[2] + gap || p[1].max(q[1]) < bb[1] - gap || p[1].min(q[1]) > bb[3] + gap {
+                continue;
+            }
+            for c in self.cells.cell(p[1].min(q[1]))..=self.cells.cell(p[1].max(q[1])) {
+                for &j in self.cells.at(c) {
+                    let j = j as usize;
+                    let (r, s) = (o[j], o[(j + 1) % n]);
+                    if p[0].max(q[0]) < r[0].min(s[0]) - gap || p[0].min(q[0]) > r[0].max(s[0]) + gap || p[1].max(q[1]) < r[1].min(s[1]) - gap || p[1].min(q[1]) > r[1].max(s[1]) + gap {
+                        continue;
+                    }
+                    if nest::seg_seg_dist(p, q, r, s) < gap {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// The largest loop a self-crossing may close off and still be cut as drawn
 /// (mm², VP1): a fifth of a 0.5 mm square.
 const GLITCH_AREA: f64 = 0.05;
@@ -535,8 +627,9 @@ pub fn cut_problems(part: &Part) -> Vec<String> {
     let order = crate::dxf::cut_order(&crate::engine::contours::list(part));
     let no = |k: usize| order.get(k).map_or(k, |n| *n) + 1;
     let boxes: Vec<[f64; 4]> = g.holes.iter().map(|h| nest::bbox_of(h)).collect();
+    let outside = holes_outside(&g.outline, &g.holes);
     for (k, h) in g.holes.iter().enumerate() {
-        if !h.iter().all(|&q| nest::point_in_poly(&g.outline, q)) || nest::contours_within(h, &g.outline, 1e-6) {
+        if outside[k] {
             out.push(format!("hole {} is not inside the outside contour", no(k)));
         }
         for (j, h2) in g.holes.iter().enumerate().skip(k + 1) {
@@ -1414,6 +1507,96 @@ mod drawing_tests {
 
     fn part(shape: Shape) -> Part {
         Part { name: "P".into(), shape, w: 200.0, h: 120.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+    }
+
+    /// The hole check as it was before the outline's edges were filed by
+    /// height: every hole point and edge against the whole outline.
+    fn holes_outside_every_edge(outline: &[P], holes: &[Vec<P>]) -> Vec<bool> {
+        holes.iter().map(|h| !h.iter().all(|&q| nest::point_in_poly(outline, q)) || nest::contours_within(h, outline, 1e-6)).collect()
+    }
+
+    #[test]
+    fn filing_the_outline_by_height_finds_the_same_holes_outside() {
+        // JOB-41, VP1: the same answer for every hole on many made-up plates:
+        // holes well inside, outside, across the outline, a hair from it, with
+        // corners on the outline's own points and edges, and odd short holes.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let tau = std::f64::consts::TAU;
+        let ring = |c: P, r: f64, n: usize, a0: f64| -> Vec<P> { (0..n).map(|k| { let a = a0 + k as f64 / n as f64 * tau; [c[0] + r * a.cos(), c[1] + r * a.sin()] }).collect() };
+        let mut checked = 0;
+        for case in 0..150 {
+            let outline: Vec<P> = match case % 5 {
+                0 => vec![[0.0, 0.0], [400.0, 0.0], [400.0, 300.0], [0.0, 300.0]],
+                // Gear: many short edges turning back and forth.
+                1 => {
+                    let n = 200 + (rnd() * 4000.0) as usize;
+                    (0..n).map(|k| { let a = k as f64 / n as f64 * tau; let r = 200.0 + if k % 10 < 5 { 6.0 } else { 0.0 }; [250.0 + r * a.cos(), 250.0 + r * a.sin()] }).collect()
+                }
+                // Concave comb: long straight teeth with flat tops at whole heights.
+                2 => {
+                    let mut o = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 100.0]];
+                    for t in (0..10).rev() {
+                        let x = t as f64 * 50.0;
+                        o.extend([[x + 40.0, 100.0], [x + 40.0, 300.0], [x + 10.0, 300.0], [x + 10.0, 100.0]]);
+                    }
+                    o.push([0.0, 100.0]);
+                    o
+                }
+                // Random star: concave, spiky, made of points at random radii.
+                3 => {
+                    let n = 20 + (rnd() * 600.0) as usize;
+                    (0..n).map(|k| { let a = k as f64 / n as f64 * tau; let r = 80.0 + rnd() * 170.0; [250.0 + r * a.cos(), 250.0 + r * a.sin()] }).collect()
+                }
+                // Polylined round plate.
+                _ => ring([250.0, 250.0], 240.0, 64 + (rnd() * 3000.0) as usize, rnd()),
+            };
+            let bb = nest::bbox_of(&outline);
+            let mut holes: Vec<Vec<P>> = vec![];
+            for _ in 0..(5 + (rnd() * 200.0) as usize) {
+                let c = [bb[0] - 20.0 + rnd() * (bb[2] - bb[0] + 40.0), bb[1] - 20.0 + rnd() * (bb[3] - bb[1] + 40.0)];
+                let kind = (rnd() * 8.0) as usize;
+                let hole = match kind {
+                    0 => ring(c, 0.5 + rnd() * 20.0, 3 + (rnd() * 70.0) as usize, rnd()),
+                    // Corners on the outline's own points.
+                    1 => {
+                        let k = (rnd() * outline.len() as f64) as usize % outline.len();
+                        let q = outline[k];
+                        vec![q, [q[0] + 3.0, q[1] + 1.0], [q[0] + 1.0, q[1] + 3.0]]
+                    }
+                    // A corner on an outline edge, or a hair inside or outside it.
+                    2 => {
+                        let k = (rnd() * outline.len() as f64) as usize % outline.len();
+                        let (a, b) = (outline[k], outline[(k + 1) % outline.len()]);
+                        let t = rnd();
+                        let off = [0.0, 1e-7, -1e-7, 5e-7, 2e-6][(rnd() * 5.0) as usize % 5];
+                        let q = [a[0] + t * (b[0] - a[0]) + off, a[1] + t * (b[1] - a[1]) + off];
+                        vec![q, [q[0] - 2.0, q[1] - 0.5], [q[0] - 0.5, q[1] - 2.0]]
+                    }
+                    // A point at the exact height of an outline point.
+                    3 => {
+                        let k = (rnd() * outline.len() as f64) as usize % outline.len();
+                        let y = outline[k][1];
+                        vec![[c[0], y], [c[0] + 4.0, y], [c[0] + 2.0, y + 3.0]]
+                    }
+                    4 => vec![c],
+                    5 => vec![c, [c[0] + 1.0, c[1]]],
+                    6 => vec![c, c, [c[0] + 2.0, c[1] + 1.0], [c[0] + 2.0, c[1] + 1.0]],
+                    // A long slot.
+                    _ => vec![c, [c[0] + 120.0 * rnd(), c[1]], [c[0] + 120.0 * rnd(), c[1] + 3.0], [c[0], c[1] + 3.0]],
+                };
+                holes.push(hole);
+            }
+            let (fast, every) = (holes_outside(&outline, &holes), holes_outside_every_edge(&outline, &holes));
+            assert_eq!(fast, every, "plate {case}");
+            checked += fast.iter().filter(|&&o| o).count();
+        }
+        assert!(checked > 100, "too few holes outside to test: {checked}");
     }
 
     #[test]

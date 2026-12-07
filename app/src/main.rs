@@ -238,14 +238,85 @@ pub struct Job {
     pub read_only: Option<String>,
 }
 
+/// The machine program of the shown sheet as the program panel shows it.
+/// What it is made from is taken at the refresh; the text itself is made the
+/// first time it is read, and is the same whenever that is.
+#[derive(Default)]
+pub struct ProgramText {
+    from: Option<Box<ProgramFrom>>,
+    text: std::cell::OnceCell<String>,
+}
+
+/// What the shown sheet's program is made from.
+struct ProgramFrom {
+    sheet_no: usize,
+    parts: Vec<Part>,
+    placed: Vec<nest::Placed>,
+    spec: SheetSpec,
+    plan: std::sync::Arc<cnc::SheetPlan>,
+    cuts: Vec<cutoff::CutLine>,
+    marks: Vec<Vec<nest::P>>,
+    post: post::PostConfig,
+    bridge: f64,
+    runs: usize,
+    /// The material list the header's material name is read from, as it
+    /// was at the refresh (another PC may change the Library's list later).
+    list: std::sync::Arc<engine::material::List>,
+    /// The date an OMAX file carries, as it was at the refresh.
+    date: f64,
+}
+
+impl ProgramText {
+    /// A text known already (no sheet, or why there is no program).
+    fn said(text: String) -> Self {
+        let t = ProgramText::default();
+        let _ = t.text.set(text);
+        t
+    }
+
+    /// The text, made now if it wasn't yet.
+    pub fn get(&self) -> &str {
+        self.text.get_or_init(|| match &self.from {
+            Some(f) => engine::material::reading_shared(f.list.clone(), || engine::program_dated(f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.marks, &f.post, f.bridge, f.runs, f.date)),
+            None => String::new(),
+        })
+    }
+}
+
+/// One sheet's Verify machining findings and what they were found on.
+struct SheetCheck {
+    plan: std::sync::Arc<cnc::SheetPlan>,
+    spec: String,
+    cuts: String,
+    safe: Option<u64>,
+    issues: Vec<v44::Issue>,
+}
+
 pub struct App {
     pub job_name: String,
     pub parts: Vec<Part>,
     pub sel_part: Option<usize>,
     pub spec: SheetSpec,
     pub result: NestResult,
-    pub plans: Vec<cnc::SheetPlan>,
-    pub program: String,
+    /// Every sheet's cutting plan, as of the last `refresh`.
+    pub plans: Vec<std::sync::Arc<cnc::SheetPlan>>,
+    /// The shown sheet's machine program (the program panel), made when read.
+    program: ProgramText,
+    /// Plans kept per open job: a sheet is planned again only when something
+    /// its plan is made from has changed (see engine::planmemo).
+    plan_memos: Vec<engine::planmemo::PlanMemo>,
+    /// Verify machining's findings per sheet, kept with the plan they were
+    /// found on, so Export's review and its Export button check a sheet once.
+    sheet_checks: Vec<SheetCheck>,
+    /// A drag on the Part screen changed the parts, and the sheets' plans
+    /// (not shown there) wait for the pointer to be let go.
+    plans_behind: bool,
+    /// The Part screen's plan of the shown part, kept while nothing it is
+    /// made from changes.
+    part_plans: partview::PartPlans,
+    /// The sheet simulation's steps, kept while the shown sheet's plan and
+    /// part names stay the same.
+    sheet_sim_ops: sheetsim::KeptOps,
     pub stale: bool,
     pub cur_sheet: usize,
     pub sel_placed: Option<usize>,
@@ -583,14 +654,10 @@ fn demo_parts() -> Vec<Part> {
     .collect()
 }
 
-/// A few sample work orders grouped by week, each already nested.
-fn demo_jobs(first: &App) -> Vec<Job> {
-    let spec = first.spec.clone();
+/// The sample work orders after the first, grouped by week: (week, name,
+/// parts, sheet settings), not nested yet.
+fn demo_orders(spec: &SheetSpec) -> Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)> {
     let p = |name: &str, shape, w, h, qty, color| Part { name: name.into(), shape, w, h, qty, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec| {
-        let result = nest::nest(&parts, &spec);
-        Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None }
-    };
     let mut steel5 = spec.clone();
     steel5.thickness = 5.0;
     let mut alu = spec.clone();
@@ -599,51 +666,47 @@ fn demo_jobs(first: &App) -> Vec<Job> {
     alu.w = 2500.0;
     alu.h = 1250.0;
     vec![
-        Job {
-            week: "W09_10".into(),
-            name: first.job_name.clone(),
-            parts: first.parts.clone(),
-            spec: first.spec.clone(),
-            result: first.result.clone(),
-            stale: false,
-            lib_id: None,
-            lib_read: Default::default(),
-            cut_lines: vec![],
-            manual_cuts: vec![],
-            cam_changed: None,
-            file: None,
-            saved: None,
-            lib_folder: None,
-            material_names: vec![],
-            held: Default::default(),
-            erp: None,
-            read_only: None,
-        },
-        mk(
-            "W09_10",
-            "Brackets-0311",
-            vec![p("BR-100", Shape::LBracket, 220.0, 180.0, 24, 5), p("BR-101", Shape::LBracket, 160.0, 120.0, 30, 1), p("Gusset-S", Shape::Triangle, 140.0, 140.0, 40, 6)],
-            steel5,
-        ),
-        mk(
-            "W11",
-            "Covers-0312",
-            vec![p("Cover-L", Shape::SlottedPlate, 900.0, 300.0, 6, 4), p("Cover-S", Shape::SlottedPlate, 450.0, 200.0, 12, 9), p("Plate-H", Shape::PlateHole, 250.0, 250.0, 10, 3)],
-            alu,
-        ),
-        mk(
-            "W11",
-            "Frames-A",
-            vec![p("Rail-1400", Shape::Strip, 1400.0, 80.0, 12, 1), p("Rail-900", Shape::Strip, 900.0, 80.0, 16, 0), p("Flange-200", Shape::Flange, 200.0, 200.0, 20, 7)],
-            spec.clone(),
-        ),
-        mk(
-            "W12",
-            "Discs-Batch",
-            vec![p("Disc-300", Shape::Disc, 300.0, 300.0, 18, 4), p("Disc-180", Shape::Disc, 180.0, 180.0, 30, 2), p("Washer-90", Shape::Disc, 90.0, 90.0, 60, 9)],
-            spec,
-        ),
+        ("W09_10", "Brackets-0311", vec![p("BR-100", Shape::LBracket, 220.0, 180.0, 24, 5), p("BR-101", Shape::LBracket, 160.0, 120.0, 30, 1), p("Gusset-S", Shape::Triangle, 140.0, 140.0, 40, 6)], steel5),
+        ("W11", "Covers-0312", vec![p("Cover-L", Shape::SlottedPlate, 900.0, 300.0, 6, 4), p("Cover-S", Shape::SlottedPlate, 450.0, 200.0, 12, 9), p("Plate-H", Shape::PlateHole, 250.0, 250.0, 10, 3)], alu),
+        ("W11", "Frames-A", vec![p("Rail-1400", Shape::Strip, 1400.0, 80.0, 12, 1), p("Rail-900", Shape::Strip, 900.0, 80.0, 16, 0), p("Flange-200", Shape::Flange, 200.0, 200.0, 20, 7)], spec.clone()),
+        ("W12", "Discs-Batch", vec![p("Disc-300", Shape::Disc, 300.0, 300.0, 18, 4), p("Disc-180", Shape::Disc, 180.0, 180.0, 30, 2), p("Washer-90", Shape::Disc, 90.0, 90.0, 60, 9)], spec.clone()),
     ]
+}
+
+/// The sample orders of `demo_orders` nested, each on its own sheet
+/// settings; several at once on several cores, each nest reading the
+/// machine technology and material list this thread reads.
+fn nest_demo_orders(orders: &[(&'static str, &'static str, Vec<Part>, SheetSpec)]) -> Vec<NestResult> {
+    let ks: Vec<usize> = (0..orders.len()).collect();
+    engine::per_sheet(&ks, |k| nest::nest(&orders[k].2, &orders[k].3))
+}
+
+/// A few sample work orders grouped by week, each already nested: the open
+/// job first, then `orders` with their nests `results`.
+fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)>, results: Vec<NestResult>) -> Vec<Job> {
+    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None };
+    let mut jobs = vec![Job {
+        week: "W09_10".into(),
+        name: first.job_name.clone(),
+        parts: first.parts.clone(),
+        spec: first.spec.clone(),
+        result: first.result.clone(),
+        stale: false,
+        lib_id: None,
+        lib_read: Default::default(),
+        cut_lines: vec![],
+        manual_cuts: vec![],
+        cam_changed: None,
+        file: None,
+        saved: None,
+        lib_folder: None,
+        material_names: vec![],
+        held: Default::default(),
+        erp: None,
+        read_only: None,
+    }];
+    jobs.extend(orders.into_iter().zip(results).map(|((week, name, parts, spec), result)| mk(week, name, parts, spec, result)));
+    jobs
 }
 
 impl App {
@@ -655,7 +718,12 @@ impl App {
             spec: SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] },
             result: NestResult::default(),
             plans: vec![],
-            program: String::new(),
+            program: ProgramText::default(),
+            plan_memos: vec![],
+            sheet_checks: vec![],
+            plans_behind: false,
+            part_plans: Default::default(),
+            sheet_sim_ops: Default::default(),
             stale: false,
             cur_sheet: 0,
             sel_placed: None,
@@ -834,9 +902,41 @@ impl App {
         }
         // The material list (MA14): the Library's, or this PC's own.
         a.reload_materials(true);
-        a.run_nesting();
+        // The other sample jobs are nested beside the first, unless they are
+        // never shown: examples off (a window of one empty job; screenshots
+        // always show them).
+        let spec = a.spec.clone();
+        let orders = if a.shot.is_some() || a.cfg.examples { demo_orders(&spec) } else { vec![] };
+        let list = engine::material::current();
+        // A panic there counts as a crash as it would here (FB7, FB8).
+        let window = engine::feedback::closes_window();
+        #[cfg(test)]
+        let tech = crate::ct1::thread_active();
+        let results = std::thread::scope(|sc| {
+            let others = (!orders.is_empty()).then(|| {
+                let orders = &orders;
+                sc.spawn(move || {
+                    #[cfg(test)]
+                    crate::ct1::set_thread_active(tech);
+                    engine::feedback::for_window(window, || engine::material::reading_shared(list, || nest_demo_orders(orders)))
+                })
+            });
+            a.run_nesting();
+            others.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        });
+        // They were nested on the first job's sheet settings, which nesting
+        // it leaves as they were.
+        let (orders, results) = match results {
+            Some(r) if format!("{:?}", a.spec) == format!("{spec:?}") => (orders, r),
+            Some(_) => {
+                let orders = demo_orders(&a.spec);
+                let r = nest_demo_orders(&orders);
+                (orders, r)
+            }
+            None => (orders, vec![]),
+        };
         a.undo.clear();
-        a.jobs = demo_jobs(&a);
+        a.jobs = demo_jobs(&a, orders, results);
         // The examples count as saved: nothing to lose when closing them.
         for i in 0..a.jobs.len() {
             a.mark_job_saved(i);
@@ -866,6 +966,13 @@ impl App {
 
     /// Open another job: its products, sheet settings and nested sheets.
     pub fn open_job(&mut self, i: usize) {
+        self.open_job_then(i, true);
+    }
+
+    /// `open_job`; `plan`: false when the caller sets more of the job (its
+    /// cut lines, hand cuts) and refreshes straight after, so the sheets are
+    /// planned once, there (empty sheets still go here, as with `plan`).
+    pub fn open_job_then(&mut self, i: usize, plan: bool) {
         // The Cycles window belongs to the job it was opened on.
         self.cycles_dlg = None;
         if i >= self.jobs.len() || i == self.cur_job {
@@ -907,7 +1014,11 @@ impl App {
             self.libui.question = None;
         }
         self.jobs_reindexed();
-        self.refresh();
+        if plan {
+            self.refresh();
+        } else {
+            self.prune_sheets();
+        }
         self.status = format!("Opened job {}.", self.job_name);
         // The job in front is in use; the one left keeps its hold only with
         // unsaved changes (CU5).
@@ -952,7 +1063,7 @@ impl App {
             read_only: None,
         });
         let i = self.jobs.len() - 1;
-        self.open_job(i);
+        self.open_job_then(i, false);
         // Cut-offs come back as remnant lines (edge to edge) or free cuts.
         self.cut_lines = vec![cuts];
         self.workspace = Workspace::Nesting;
@@ -1132,7 +1243,7 @@ impl App {
         let tried = 0;
         self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()) });
         let i = self.jobs.len() - 1;
-        self.open_job(i);
+        self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
         self.manual_cuts = j.manual_cuts;
         self.stale = j.stale;
@@ -2124,14 +2235,9 @@ impl App {
         // Verify machining on every sheet, so the review can say it passed.
         self.refresh();
         let need = self.safe_need();
-        let checks = (0..self.result.sheets.len())
-            .filter_map(|k| {
-                let (sheet, plan) = (self.result.sheets.get(k)?, self.plans.get(k)?);
-                let cuts = self.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
-                let n = engine::verify_sheet(&self.parts, sheet, &self.sheet_spec(k), plan, cuts, self.nverify.check_safe.then_some(need)).len();
-                (n > 0).then_some((k, n))
-            })
-            .collect();
+        let ks: Vec<usize> = (0..self.result.sheets.len().min(self.plans.len())).collect();
+        let found = self.sheet_issues(&ks, self.nverify.check_safe.then_some(need));
+        let checks = ks.iter().zip(found).filter_map(|(&k, issues)| (!issues.is_empty()).then_some((k, issues.len()))).collect();
         (bad, checks)
     }
 
@@ -2395,7 +2501,14 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
-        // Empty sheets go, except one just added with Add nesting while it is shown.
+        self.prune_sheets();
+        self.plan_sheets();
+        self.show_sheet();
+    }
+
+    /// The first step of `refresh`: empty sheets go, except one just added
+    /// with Add nesting while it is shown; the shown sheet stays in range.
+    fn prune_sheets(&mut self) {
         let keep = self.empty_sheet_kept.filter(|&k| k == self.cur_sheet);
         // Per-sheet cut lines and hand cuts go with their sheet, so later
         // sheets don't pick up their neighbour's lines.
@@ -2408,14 +2521,131 @@ impl App {
         if self.cur_sheet >= self.result.sheets.len() {
             self.cur_sheet = self.result.sheets.len().saturating_sub(1);
         }
-        self.plans = engine::plans(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
+    }
+
+    /// Every sheet's cutting plan. A sheet whose parts, size, settings, hand
+    /// cuts, parts list, machine technology and material list are all as
+    /// they were keeps the plan it had (the same plan, made from the same
+    /// things); the others are planned again.
+    fn plan_sheets(&mut self) {
+        self.plans_behind = false;
+        // One store of plans per open job, so going back to a job finds its
+        // plans; a store used for another job simply plans afresh.
+        let n = self.jobs.len().max(self.cur_job + 1);
+        self.plan_memos.truncate(n);
+        while self.plan_memos.len() <= self.cur_job {
+            self.plan_memos.push(Default::default());
+        }
+        self.plans = self.plan_memos[self.cur_job].plans_for(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
+        #[cfg(test)]
+        self.assert_plans_fresh();
+    }
+
+    /// The shown sheet's overlaps and program text.
+    fn show_sheet(&mut self) {
         self.overlaps = self.result.sheets.get(self.cur_sheet).map_or(vec![], |s| engine::overlapping(&self.parts, s, &self.cur_spec()));
         self.program = match (self.result.sheets.get(self.cur_sheet), self.plans.get(self.cur_sheet)) {
             // EXP2: no program while a post file can't be read.
-            (Some(_), Some(_)) if self.post.refusal().is_some() => format!("( NO PROGRAM: {} )", self.post.refusal().unwrap_or_default().replace(['(', ')'], "")),
-            (Some(s), Some(pl)) => engine::program(self.cur_sheet + 1, &self.parts, s, &self.cur_spec(), pl, self.cut_list(), &self.remnant_marks(self.cur_sheet), &self.post, self.cfg.stock.line.edge_offset, crate::nest::runs_at(&self.result.formats, self.cur_sheet)),
-            _ => "( NO SHEET NESTED )".into(),
+            (Some(_), Some(_)) if self.post.refusal().is_some() => ProgramText::said(format!("( NO PROGRAM: {} )", self.post.refusal().unwrap_or_default().replace(['(', ')'], ""))),
+            (Some(s), Some(pl)) => ProgramText {
+                from: Some(Box::new(ProgramFrom {
+                    sheet_no: self.cur_sheet + 1,
+                    parts: self.parts.clone(),
+                    placed: s.clone(),
+                    spec: self.cur_spec(),
+                    plan: pl.clone(),
+                    cuts: self.cut_list().to_vec(),
+                    marks: self.remnant_marks(self.cur_sheet),
+                    post: self.post.clone(),
+                    bridge: self.cfg.stock.line.edge_offset,
+                    runs: crate::nest::runs_at(&self.result.formats, self.cur_sheet),
+                    list: engine::material::current(),
+                    date: crate::omax::date_now(),
+                })),
+                text: Default::default(),
+            },
+            _ => ProgramText::said("( NO SHEET NESTED )".into()),
         };
+    }
+
+    /// `refresh` after a change made while dragging (a lead, a joint lead, a
+    /// number in Part Properties). On the Part screen, which shows none of
+    /// the sheets' plans, overlaps or program, those wait until the pointer
+    /// is let go (`catch_up_plans`); elsewhere this is `refresh`.
+    pub fn refresh_after_drag(&mut self) {
+        if self.workspace == Workspace::Part {
+            self.prune_sheets();
+            self.plans_behind = true;
+        } else {
+            self.refresh();
+        }
+    }
+
+    /// The `refresh` a drag on the Part screen left waiting, once the pointer
+    /// is let go, a key is pressed or another screen is shown.
+    fn catch_up_plans(&mut self, ctx: &egui::Context) {
+        if !self.plans_behind {
+            return;
+        }
+        let held = ctx.input(|i| i.pointer.any_down() && !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
+        if !(held && self.workspace == Workspace::Part) {
+            self.refresh();
+        }
+    }
+
+    /// The shown sheet's machine program, as the program panel shows it.
+    pub fn program_text(&self) -> &str {
+        self.program.get()
+    }
+
+    /// Tests: every kept plan is the plan made afresh from the job as it is.
+    #[cfg(test)]
+    fn assert_plans_fresh(&self) {
+        let fresh = engine::plans(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
+        assert_eq!(fresh.len(), self.plans.len());
+        for (k, (a, b)) in self.plans.iter().zip(&fresh).enumerate() {
+            assert_eq!(plan_print(self, k, a), plan_print(self, k, b), "sheet {}'s kept plan is the plan made afresh", k + 1);
+        }
+    }
+
+    /// Verify machining's findings on each of the sheets `ks` (with the
+    /// safe distance `safe` checked, when given), right after a `refresh`
+    /// (so the plans are the job's as it is). A sheet checked before
+    /// on the same plan, size, settings and cut lines gives what it gave
+    /// then; the others are checked now, several at once.
+    fn sheet_issues(&mut self, ks: &[usize], safe: Option<f64>) -> Vec<Vec<v44::Issue>> {
+        // Tests: called right after a refresh, so the plans are the job's now.
+        #[cfg(test)]
+        {
+            let now = self.plan_memos[self.cur_job].plans_for(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
+            assert!(now.len() == self.plans.len() && now.iter().zip(&self.plans).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)), "sheet_issues is asked right after a refresh");
+        }
+        let key = |a: &App, k: usize| (format!("{:?}", a.sheet_spec(k)), format!("{:?}", a.cut_lines.get(k).map_or(&[][..], |v| v.as_slice())), safe.map(f64::to_bits));
+        let mut found: Vec<Option<Vec<v44::Issue>>> = vec![];
+        let mut todo = vec![];
+        for &k in ks {
+            let (spec, cuts, safe_bits) = key(self, k);
+            let kept = self.sheet_checks.iter().find(|c| self.plans.get(k).is_some_and(|p| std::sync::Arc::ptr_eq(p, &c.plan)) && c.spec == spec && c.cuts == cuts && c.safe == safe_bits);
+            if kept.is_none() {
+                todo.push(k);
+            }
+            found.push(kept.map(|c| c.issues.clone()));
+        }
+        let specs: Vec<SheetSpec> = (0..self.result.sheets.len()).map(|k| self.sheet_spec(k)).collect();
+        let (parts, sheets, plans, lines) = (&self.parts, &self.result.sheets, &self.plans, &self.cut_lines);
+        let made = engine::per_sheet(&todo, |k| {
+            let cuts = lines.get(k).map_or(&[][..], |v| v.as_slice());
+            engine::verify_sheet(parts, &sheets[k], &specs[k], &plans[k], cuts, safe)
+        });
+        // Only the checks of the plans in use are kept.
+        let plans = &self.plans;
+        self.sheet_checks.retain(|c| plans.iter().any(|p| std::sync::Arc::ptr_eq(p, &c.plan)));
+        for (&k, issues) in todo.iter().zip(&made) {
+            let (spec, cuts, safe) = key(self, k);
+            self.sheet_checks.push(SheetCheck { plan: self.plans[k].clone(), spec, cuts, safe, issues: issues.clone() });
+        }
+        let mut made = made.into_iter();
+        found.into_iter().map(|f| f.unwrap_or_else(|| made.next().expect("a check per sheet checked"))).collect()
     }
 
     pub fn select_sheet(&mut self, i: usize) {
@@ -2577,6 +2807,16 @@ impl App {
 
     /// The net area of every part nested, each sheet as often as it is cut.
     pub fn parts_area_cut(&self) -> f64 {
+        // Each part's area is worked out once and added for every copy, in
+        // the same order as copy by copy.
+        let mut net: Vec<Option<f64>> = vec![None; self.parts.len()];
+        let mut area = |i: usize| *net[i].get_or_insert_with(|| self.parts[i].net_area());
+        self.result.sheets.iter().enumerate().map(|(k, s)| s.iter().map(|p| area(p.part)).sum::<f64>() * self.runs(k) as f64).sum()
+    }
+
+    /// Tests: `parts_area_cut` working out each copy's area on its own.
+    #[cfg(test)]
+    fn parts_area_cut_each_copy(&self) -> f64 {
         self.result.sheets.iter().enumerate().map(|(k, s)| s.iter().map(|p| self.parts[p.part].net_area()).sum::<f64>() * self.runs(k) as f64).sum()
     }
 
@@ -2790,6 +3030,26 @@ impl App {
             let halo_slot = painter.add(EShape::Noop);
             let mut halos: Vec<EShape> = vec![];
             let machined = self.sheet_shows_machined();
+            // Each kind of part's drawing, worked out once for all its copies.
+            let mut draws: Vec<Option<PartDraw>> = (0..self.parts.len()).map(|_| None).collect();
+            // The plan's contours of each placed part, in the plan's order
+            // (one part's contours need not follow one another there).
+            let joints_of: Vec<Vec<usize>> = if !self.moving_parts() {
+                let mut by_part = vec![vec![]; sheet.len()];
+                if let Some(plan) = self.plans.get(sheet_idx) {
+                    for (ci, c) in plan.contours.iter().enumerate() {
+                        if let Some(v) = c.part_no.checked_sub(1).and_then(|k| by_part.get_mut(k)) {
+                            v.push(ci);
+                        }
+                    }
+                }
+                by_part
+            } else {
+                vec![]
+            };
+            // Curves drawn round (DR12) may leave the box of their points.
+            let cull = !crate::engine::arcview::writes_arcs();
+            let clip = painter.clip_rect();
             for (i, pl) in sheet.iter().enumerate() {
                 let part = &self.parts[pl.part];
                 let base = part_color(part.color);
@@ -2827,23 +3087,26 @@ impl App {
                 } else {
                     Stroke::new(1.0, th().part_edge.gamma_multiply(ease))
                 };
-                if selected {
-                    // Soft glow round the selected part's own profile.
-                    halos.extend(selection_halo(part, pl, |q| to_s(q) - Vec2::new(0.0, drop)));
+                let d = draws[pl.part].get_or_insert_with(|| PartDraw::of(part, &mt));
+                // A part wholly outside the view draws nothing: its box on
+                // screen, with room for the widest stroke and glow round it.
+                let shown = !cull || !part.texts.is_empty() || d.screen_box(&|q| to_s(pl.map(q)) - Vec2::new(0.0, drop)).is_none_or(|b| b.expand(PART_PAINT_REACH_PX).intersects(clip));
+                if shown {
+                    if selected {
+                        // Soft glow round the selected part's own profile.
+                        halos.extend(selection_halo_geo(&d.geo, pl, |q| to_s(q) - Vec2::new(0.0, drop)));
+                    }
+                    paint_part_placed_geo(&painter, part, &d.geo, pl, |q| to_s(q) - Vec2::new(0.0, drop), fill, edge, th().sheet);
+                    // Every contour in its cut quality's or state's colour (CS7);
+                    // cut contours only once the sheet is machined (CS8).
+                    let plain = (!machined).then(|| darker(base, 0.42).gamma_multiply(ease));
+                    crate::cutpanel::paint_contour_colours_of(&painter, &d.list, &d.looks, &mt, &|q| to_s(pl.map(q)) - Vec2::new(0.0, drop), 1.2, false, plain);
                 }
-                paint_part_placed(&painter, part, pl, |q| to_s(q) - Vec2::new(0.0, drop), fill, edge, th().sheet);
-                // Every contour in its cut quality's or state's colour (CS7);
-                // cut contours only once the sheet is machined (CS8).
-                let plain = (!machined).then(|| darker(base, 0.42).gamma_multiply(ease));
-                crate::cutpanel::paint_contour_colours(&painter, part, &mt, &|q| to_s(pl.map(q)) - Vec2::new(0.0, drop), 1.2, false, plain);
                 // Micro-joints as the cut plan places them (automatic ones too, holes
                 // included): small uncut bridges on the contours.
-                let planned: Vec<(&[P], (f64, f64))> = if !self.moving_parts() {
-                    self.plans.get(sheet_idx).map_or(vec![], |plan| {
-                        plan.contours.iter().filter(|c| c.part_no == i + 1).flat_map(|c| c.joints.iter().map(move |&j| (c.points.as_slice(), j))).collect()
-                    })
-                } else {
-                    vec![]
+                let planned: Vec<(&[P], (f64, f64))> = match (joints_of.get(i), self.plans.get(sheet_idx)) {
+                    (Some(cs), Some(plan)) => cs.iter().map(|&ci| &plan.contours[ci]).flat_map(|c| c.joints.iter().map(move |&j| (c.points.as_slice(), j))).collect(),
+                    _ => vec![],
                 };
                 for (pts, (a, b)) in planned {
                     let half = ((b - a) / 2.0).max(3.5 / s as f64);
@@ -3195,10 +3458,16 @@ impl App {
         let life = |m: &str| if keep { f64::INFINITY } else { (4.0 + m.len() as f64 / 40.0).min(9.0) };
         self.toasts.retain(|t| now - t.1 < life(&t.0));
         let mut y = rect.bottom() - 14.0;
+        // How long the notices shown stay as they are: they change only while
+        // fading in or out (then every frame), and a notice gone lets an
+        // older one show, which is at the end of a fade out.
+        let mut still: Option<f64> = None;
         for (msg, t0) in self.toasts.iter().rev().take(3) {
             let age = (now - t0) as f32;
             let end = life(msg) as f32;
             let alpha = if age < 0.2 { age / 0.2 } else if age > end - 0.6 { ((end - age) / 0.6).max(0.0) } else { 1.0 };
+            let left = if age < 0.2 || age > end - 0.6 { 0.0 } else { f64::from(end - 0.6 - age) };
+            still = Some(still.map_or(left, |s| s.min(left)));
             let galley = painter.layout(msg.clone(), FontId::proportional(12.5), Color32::WHITE, 420.0);
             let size = galley.size() + Vec2::new(28.0, 14.0);
             let slide = (1.0 - alpha) * 12.0;
@@ -3209,8 +3478,15 @@ impl App {
             painter.galley(card.min + Vec2::new(20.0, 7.0), galley, Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8));
             y -= size.y + 8.0;
         }
-        if !self.toasts.is_empty() {
-            ui.ctx().request_repaint();
+        match still {
+            Some(s) if s > 0.0 => {
+                // Kept notices (--keep-notices) never change.
+                if s.is_finite() {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(s));
+                }
+            }
+            Some(_) => ui.ctx().request_repaint(),
+            None => {}
         }
     }
 }
@@ -3222,7 +3498,16 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.catch_up_plans(&ctx);
+        self.frame_ui(ui, frame);
+        self.catch_up_plans(&ctx);
+    }
+}
+
+impl App {
+    fn frame_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // DR12: curves are drawn round where this machine's program cuts them as arcs.
         crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax);
@@ -4715,6 +5000,84 @@ impl CardAct {
     }
 }
 
+/// How far past a part's points its painting reaches on the sheet, in
+/// points: half the selection glow's widest ring and the stroke's soft edge.
+const PART_PAINT_REACH_PX: f32 = 16.0;
+
+/// A kind of part's drawing on the sheet, the same for all its copies: its
+/// geometry, its contours and how they show, and the box round every point
+/// painted from them.
+struct PartDraw {
+    geo: nest::Geo,
+    list: Vec<dxf::Contour>,
+    looks: Vec<engine::contours::Look>,
+    /// [min x, min y, max x, max y] of every point painted, in the part's
+    /// own coordinates; None for a part with no points.
+    bounds: Option<[f64; 4]>,
+}
+
+impl PartDraw {
+    fn of(part: &Part, mt: &ct1::MachineTech) -> Self {
+        let geo = part.geometry();
+        let list = engine::contours::list(part);
+        let looks = engine::contours::looks(part, mt);
+        let mut b: Option<[f64; 4]> = None;
+        let mut add = |q: &P| {
+            let e = b.get_or_insert([q[0], q[1], q[0], q[1]]);
+            *e = [e[0].min(q[0]), e[1].min(q[1]), e[2].max(q[0]), e[3].max(q[1])];
+        };
+        geo.outline.iter().chain(geo.holes.iter().flatten()).chain(geo.fills.iter().flatten()).for_each(&mut add);
+        list.iter().flat_map(|c| c.pts.iter()).for_each(&mut add);
+        if let Some(c) = &part.custom {
+            c.fills.iter().chain(c.hole_fills.iter()).chain(c.marks.iter()).flatten().for_each(&mut add);
+        }
+        PartDraw { geo, list, looks, bounds: b }
+    }
+
+    /// The box on screen round every point painted, mapped by `to_s` (the
+    /// placement and the view, which keep straight lines straight); None
+    /// when the part has no points or a corner maps to no number.
+    fn screen_box(&self, to_s: &dyn Fn(P) -> Pos2) -> Option<Rect> {
+        let [x0, y0, x1, y1] = self.bounds?;
+        let r = Rect::from_points(&[to_s([x0, y0]), to_s([x1, y0]), to_s([x1, y1]), to_s([x0, y1])]);
+        (r.min.is_finite() && r.max.is_finite()).then_some(r)
+    }
+}
+
+/// Tests: everything a sheet's plan gives the window, its program and its
+/// checks, written out with every number to the bit, so two plans can be
+/// told the same or not.
+#[cfg(test)]
+fn plan_print(a: &App, k: usize, p: &cnc::SheetPlan) -> String {
+    let spec = a.sheet_spec(k);
+    let cuts = a.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
+    let text = engine::program(k + 1, &a.parts, &a.result.sheets[k], &spec, p, cuts, &[], &post::PostConfig::default(), 0.0, nest::runs_at(&a.result.formats, k));
+    let contours: Vec<String> = p
+        .contours
+        .iter()
+        .map(|c| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {} {} {}",
+                c.lead_in, c.lead_path, c.lead_out, c.lead_out_path, c.loops, c.points, c.inner, c.part_no, c.joints, c.joint_leads, c.manual, c.feed.to_bits(), c.overlap.to_bits(), c.closing, c.quality, c.time, c.pierces, c.contour, c.lead_rec, c.lead_hand
+            )
+        })
+        .collect();
+    format!(
+        "{text}\n{}\n{:?}\n{:?}\n{:?}\n{} {} {} {} {} {:?}\n{:?}",
+        contours.join("\n"),
+        p.kerf_issues,
+        p.paths,
+        p.path_before,
+        p.mark_len.to_bits(),
+        p.cut_len.to_bits(),
+        p.rapid_len.to_bits(),
+        p.pierces,
+        p.seconds.to_bits(),
+        p.times,
+        p.timing
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5487,13 +5850,13 @@ mod tech_tests {
     #[test]
     fn micro_joints_reach_the_program_and_cut_length() {
         let a = App::new(None);
-        assert!(a.program.contains("MICRO-JOINT"));
+        assert!(a.program_text().contains("MICRO-JOINT"));
         let mut b = App::new(None);
         for p in &mut b.parts {
             p.tech = None;
         }
         b.refresh();
-        assert!(!b.program.contains("MICRO-JOINT"));
+        assert!(!b.program_text().contains("MICRO-JOINT"));
     }
 
     #[test]
@@ -5597,7 +5960,7 @@ mod part_tech_tests {
         let a = square_app(nest::PartTech { loops: true, ..Default::default() });
         let outer = &a.plans[0].contours[0];
         assert_eq!(outer.loops.len(), 3); // four 90° corners; the start corner has the lead
-        assert!(a.program.contains("( LOOP )"));
+        assert!(a.program_text().contains("( LOOP )"));
     }
 
     #[test]
@@ -5795,7 +6158,7 @@ mod text_tests {
         a.refresh();
         assert!(!a.plans[0].paths.is_empty());
         assert!(a.plans[0].mark_len > 0.0);
-        assert!(a.program.contains("M10"));
+        assert!(a.program_text().contains("M10"));
         // Text added from the ribbon lands inside the part.
         a.sel_part = Some(0);
         a.add_text_to_targets("#REF", 8.0, nest::TextKind::Special);
@@ -5861,5 +6224,334 @@ mod screenshot_settings_tests {
         let now = settings::AppSettings::read_from(&file).unwrap();
         assert_eq!(now.recent_jobs.first(), Some(&job.display().to_string()));
         assert_eq!((now.machines[0].gas_id, now.machines[0].gas_name.as_str()), (1, "Nitrogen"), "the machine's gas as saved");
+    }
+
+    /// A sample job nested on small sheets, so it has several.
+    fn several_sheets() -> App {
+        let mut a = App::new(None);
+        a.spec.w = 700.0;
+        a.spec.h = 500.0;
+        a.run_nesting();
+        assert!(a.result.sheets.len() >= 3, "{}", a.status);
+        a
+    }
+
+    /// Every sheet's kept plan written out, and the plans made afresh.
+    fn kept_and_fresh(a: &App) -> (Vec<String>, Vec<String>) {
+        let fresh = engine::plans(&a.parts, &a.result.sheets, &a.result.formats, &a.spec, &a.manual_cuts);
+        (a.plans.iter().enumerate().map(|(k, p)| plan_print(a, k, p)).collect(), fresh.iter().enumerate().map(|(k, p)| plan_print(a, k, p)).collect())
+    }
+
+    fn same_as_fresh(a: &App, what: &str) {
+        let (kept, fresh) = kept_and_fresh(a);
+        assert_eq!(kept.len(), a.result.sheets.len(), "{what}");
+        for k in 0..kept.len() {
+            assert_eq!(kept[k], fresh[k], "{what}: sheet {}", k + 1);
+        }
+    }
+
+    fn plan_ptrs(a: &App) -> Vec<*const cnc::SheetPlan> {
+        a.plans.iter().map(std::sync::Arc::as_ptr).collect()
+    }
+
+    /// The shown sheet's program as `refresh` made it before it was made
+    /// only when read.
+    fn program_now(a: &App) -> String {
+        match (a.result.sheets.get(a.cur_sheet), a.plans.get(a.cur_sheet)) {
+            (Some(_), Some(_)) if a.post.refusal().is_some() => format!("( NO PROGRAM: {} )", a.post.refusal().unwrap_or_default().replace(['(', ')'], "")),
+            (Some(s), Some(pl)) => engine::program(a.cur_sheet + 1, &a.parts, s, &a.cur_spec(), pl, a.cut_list(), &a.remnant_marks(a.cur_sheet), &a.post, a.cfg.stock.line.edge_offset, nest::runs_at(&a.result.formats, a.cur_sheet)),
+            _ => "( NO SHEET NESTED )".into(),
+        }
+    }
+
+    #[test]
+    fn the_program_text_names_the_material_as_the_list_was_at_the_refresh() {
+        let mut a = several_sheets();
+        a.select_sheet(1);
+        let at_refresh = program_now(&a);
+        let old = engine::material::current();
+        // Another PC renames the job's material; the list is installed
+        // without a refresh, and only then is the program panel opened.
+        let mut renamed = (*old).clone();
+        let m = renamed.materials.iter_mut().find(|m| m.id == a.spec.material).expect("the job's material is listed");
+        m.name = "Renamed grade".into();
+        engine::material::install(renamed);
+        let now = program_now(&a);
+        let shown = a.program_text().to_string();
+        engine::material::install((*old).clone());
+        assert_ne!(now, at_refresh, "the header names the material");
+        assert_eq!(shown, at_refresh, "the text is the one the refresh would have made");
+    }
+
+    #[test]
+    fn an_omax_program_text_carries_the_date_of_the_refresh() {
+        let mut a = several_sheets();
+        a.post.omax = true;
+        let t0 = format!("{:.8}", crate::omax::date_now());
+        a.refresh();
+        let t1 = format!("{:.8}", crate::omax::date_now());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let late = format!("{:.8}", crate::omax::date_now());
+        let text = a.program_text().to_string();
+        let date = text.lines().map(str::trim).find(|l| l.len() == t0.len() && l.parse::<f64>().is_ok() && (l.as_bytes()[..5] == t0.as_bytes()[..5] || l.as_bytes()[..5] == t1.as_bytes()[..5])).expect("the date line").to_string();
+        assert!(t0.as_str() <= date.as_str() && date.as_str() <= t1.as_str(), "{t0} <= {date} <= {t1}");
+        assert!(date < late, "made at the refresh, not when read");
+        let s = &a.result.sheets[a.cur_sheet];
+        let again = engine::program_dated(a.cur_sheet + 1, &a.parts, s, &a.cur_spec(), &a.plans[a.cur_sheet], a.cut_list(), &a.remnant_marks(a.cur_sheet), &a.post, a.cfg.stock.line.edge_offset, nest::runs_at(&a.result.formats, a.cur_sheet), date.parse().unwrap());
+        assert_eq!(text, again);
+    }
+
+    #[test]
+    fn a_sheet_switch_plans_nothing_again_and_shows_the_same() {
+        let mut a = several_sheets();
+        same_as_fresh(&a, "nested");
+        let before = plan_ptrs(&a);
+        for k in [2, 0, 1, 2] {
+            a.select_sheet(k);
+            assert_eq!(a.cur_sheet, k);
+            assert_eq!(plan_ptrs(&a), before, "sheet {}: no sheet planned again", k + 1);
+            same_as_fresh(&a, "switched");
+            assert_eq!(a.program_text(), program_now(&a), "the program of sheet {}", k + 1);
+            let overlaps = engine::overlapping(&a.parts, &a.result.sheets[k], &a.cur_spec());
+            assert_eq!(a.overlaps, overlaps);
+        }
+    }
+
+    #[test]
+    fn every_kind_of_edit_leaves_the_plans_a_fresh_plan_gives() {
+        let mut a = several_sheets();
+        let n = a.result.sheets.len();
+        // Changes to one sheet's parts plan that sheet alone.
+        let one_sheet = |a: &mut App, what: &str, edit: &dyn Fn(&mut App)| {
+            let before = plan_ptrs(a);
+            let k = a.cur_sheet;
+            edit(a);
+            same_as_fresh(a, what);
+            assert_eq!(a.program_text(), program_now(a), "{what}: the program");
+            if a.result.sheets.len() == before.len() {
+                let after = plan_ptrs(a);
+                for j in (0..before.len()).filter(|&j| j != k) {
+                    assert_eq!(after[j], before[j], "{what}: sheet {} kept", j + 1);
+                }
+            }
+        };
+        a.select_sheet(1);
+        a.sel_placed = Some(0);
+        one_sheet(&mut a, "nudge", &|a| a.nudge(engine::arrange::Dir::Right, false, 1.0));
+        one_sheet(&mut a, "slide to the end", &|a| a.nudge(engine::arrange::Dir::Up, true, 5.0));
+        one_sheet(&mut a, "turn", &|a| a.turn_selected_by(180.0));
+        one_sheet(&mut a, "mirror", &|a| a.mirror_selected(false));
+        one_sheet(&mut a, "remnant lines", &|a| {
+            let k = a.cur_sheet;
+            a.auto_lines_sheet(k);
+            a.refresh();
+        });
+        one_sheet(&mut a, "hand cut", &|a| {
+            let k = a.cur_sheet;
+            while a.manual_cuts.len() <= k {
+                a.manual_cuts.push(vec![]);
+            }
+            let pl = a.result.sheets[k][0];
+            a.manual_cuts[k].push(cnc::ManualCut { placed: 0, contour: 0, start: [pl.x, pl.y], reverse: true, whole: None });
+            a.refresh();
+        });
+        one_sheet(&mut a, "delete", &|a| {
+            a.sel_placed = Some(0);
+            a.remove_selected();
+        });
+        one_sheet(&mut a, "undo", &|a| a.undo());
+        one_sheet(&mut a, "redo", &|a| a.redo());
+        // Job-wide changes plan every sheet again.
+        let before = plan_ptrs(&a);
+        let mut t = a.parts[0].tech.unwrap_or_else(cnc::auto_tech);
+        t.lead_in += 1.0;
+        a.parts[0].tech = Some(t);
+        a.refresh();
+        same_as_fresh(&a, "a part's technology");
+        assert!(plan_ptrs(&a).iter().zip(&before).all(|(x, y)| x != y), "a part's change plans every sheet");
+        a.spec.thickness = 4.0;
+        a.refresh();
+        same_as_fresh(&a, "thickness");
+        crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B244 7.5\nB245 2.0\nB156 1.5\n")));
+        a.refresh();
+        same_as_fresh(&a, "machine technology");
+        crate::ct1::set_thread_active(None);
+        a.refresh();
+        same_as_fresh(&a, "machine technology back");
+        // Another job and back: its plans are kept with it.
+        let before = plan_ptrs(&a);
+        a.open_job(1);
+        same_as_fresh(&a, "another job");
+        a.open_job(0);
+        same_as_fresh(&a, "back");
+        assert_eq!(plan_ptrs(&a), before, "the job's plans were kept while another was open");
+        assert_eq!(a.result.sheets.len(), n.min(a.result.sheets.len()));
+    }
+
+    #[test]
+    fn a_drag_on_the_part_screen_plans_the_sheets_once_let_go() {
+        let mut a = several_sheets();
+        a.open_part(0);
+        assert!(a.workspace == Workspace::Part);
+        let before = plan_ptrs(&a);
+        for step in 1..=5 {
+            let mut t = a.parts[0].tech.unwrap_or_else(cnc::auto_tech);
+            t.lead_in = step as f64;
+            a.parts[0].tech = Some(t);
+            a.refresh_after_drag();
+            assert!(a.plans_behind);
+            assert_eq!(plan_ptrs(&a), before, "nothing planned while dragging");
+        }
+        // Let go (no button held): the sheets are planned as a refresh on
+        // every frame would have left them.
+        a.catch_up_plans(&egui::Context::default());
+        assert!(!a.plans_behind);
+        same_as_fresh(&a, "after the drag");
+        let mut b = several_sheets();
+        b.open_part(0);
+        let mut t = b.parts[0].tech.unwrap_or_else(cnc::auto_tech);
+        t.lead_in = 5.0;
+        b.parts[0].tech = Some(t);
+        b.refresh();
+        assert_eq!(kept_and_fresh(&a).0, kept_and_fresh(&b).0, "the same as refreshed on every frame");
+        assert_eq!(a.program_text(), b.program_text());
+        // Elsewhere a drag refreshes at once.
+        a.workspace = Workspace::Nesting;
+        a.parts[0].tech = None;
+        a.refresh_after_drag();
+        assert!(!a.plans_behind);
+        same_as_fresh(&a, "a drag on the sheet screen");
+    }
+
+    #[test]
+    fn verify_and_the_export_review_find_what_a_fresh_check_finds() {
+        let mut a = several_sheets();
+        let fresh = |a: &App| -> Vec<String> {
+            let need = a.safe_need();
+            (0..a.result.sheets.len())
+                .map(|k| {
+                    let plan = engine::plan_at(&a.parts, &a.result.sheets, &a.result.formats, &a.spec, &a.manual_cuts, k);
+                    let cuts = a.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
+                    format!("{:?}", engine::verify_sheet(&a.parts, &a.result.sheets[k], &a.sheet_spec(k), &plan, cuts, a.nverify.check_safe.then_some(need)))
+                })
+                .collect()
+        };
+        let all: Vec<usize> = (0..a.result.sheets.len()).collect();
+        let shown = |a: &mut App| -> Vec<String> {
+            a.refresh();
+            let need = a.safe_need();
+            let safe = a.nverify.check_safe.then_some(need);
+            a.sheet_issues(&all, safe).iter().map(|i| format!("{i:?}")).collect()
+        };
+        assert_eq!(shown(&mut a), fresh(&a));
+        let kept = a.sheet_checks.len();
+        assert_eq!(shown(&mut a), fresh(&a), "asked again");
+        assert_eq!(a.sheet_checks.len(), kept, "nothing checked again");
+        // A part moved onto another: found on that sheet.
+        a.result.sheets[0][1].x = a.result.sheets[0][0].x;
+        a.result.sheets[0][1].y = a.result.sheets[0][0].y;
+        assert_eq!(shown(&mut a), fresh(&a), "parts moved");
+        a.nverify.check_safe = !a.nverify.check_safe;
+        assert_eq!(shown(&mut a), fresh(&a), "safe distance");
+        a.cur_sheet = 1;
+        a.auto_lines_sheet(1);
+        assert_eq!(shown(&mut a), fresh(&a), "cut lines");
+        // The window's own Verify and Export review say what they said before.
+        a.nverify.all_sheets = true;
+        a.verify_nest();
+        let got: Vec<String> = a.nverify.sheets.iter().map(|(_, i)| format!("{i:?}")).collect();
+        assert_eq!(got, fresh(&a));
+        let (bad, checks) = a.export_findings();
+        let want: Vec<(usize, usize)> = fresh(&a).iter().enumerate().filter(|(_, t)| t.as_str() != "[]").map(|(k, _)| k).map(|k| (k, a.nverify.sheets[k].1.len())).collect();
+        assert_eq!(checks, want);
+        assert_eq!(a.export_findings(), (bad, checks));
+    }
+
+    #[test]
+    fn a_job_file_opens_with_its_sheets_planned_as_a_fresh_plan() {
+        let d = crate::testdir::TestDir::made("window_open_plans");
+        let mut a = several_sheets();
+        a.select_sheet(1);
+        a.auto_lines_sheet(1);
+        let pl = a.result.sheets[1][0];
+        while a.manual_cuts.len() <= 1 {
+            a.manual_cuts.push(vec![]);
+        }
+        a.manual_cuts[1].push(cnc::ManualCut { placed: 0, contour: 0, start: [pl.x, pl.y], reverse: false, whole: None });
+        a.refresh();
+        let path = d.join("DEMO-OPEN.snjob");
+        a.save_job_to(&path);
+        assert!(path.exists(), "{}", a.status);
+        let mut b = App::new(None);
+        b.open_job_file(&path);
+        same_as_fresh(&b, "opened");
+        assert_eq!(b.manual_cuts, a.manual_cuts);
+        assert_eq!(b.program_text(), program_now(&b));
+    }
+
+    #[test]
+    fn the_sample_jobs_nest_as_one_after_another() {
+        let a = App::new(None);
+        let orders = demo_orders(&a.spec);
+        assert_eq!(a.jobs.len(), orders.len() + 1);
+        for (j, (_, name, parts, spec)) in a.jobs[1..].iter().zip(&orders) {
+            assert_eq!(&j.name, name);
+            assert_eq!(format!("{:?}", j.result), format!("{:?}", nest::nest(parts, spec)), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn the_area_cut_adds_each_parts_area_as_copy_by_copy() {
+        let mut a = App::new(None);
+        assert_eq!(a.parts_area_cut().to_bits(), a.parts_area_cut_each_copy().to_bits());
+        for (w, h) in [(700.0, 500.0), (1300.0, 900.0), (2500.0, 1250.0)] {
+            a.spec.w = w;
+            a.spec.h = h;
+            a.run_nesting();
+            assert_eq!(a.parts_area_cut().to_bits(), a.parts_area_cut_each_copy().to_bits(), "{w} x {h}");
+        }
+    }
+
+    /// Every point a part's drawing paints, wherever and however it is
+    /// placed, lies in its box on screen.
+    #[test]
+    fn a_parts_box_on_screen_holds_everything_it_paints() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (drawing, _) = dxf::parse(dxf::SAMPLE_DXF).unwrap();
+        let drawing = std::sync::Arc::new(drawing);
+        let mt = ct1::MachineTech::default();
+        for round in 0..400 {
+            let custom = round % 9 == 0;
+            let shape = if custom { Shape::Custom } else { Shape::ALL[round % 8] };
+            let part = Part { name: "DEMO-1".into(), shape, w: 20.0 + (next() % 4000) as f64 / 7.0, h: 20.0 + (next() % 4000) as f64 / 9.0, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+            let d = PartDraw::of(&part, &mt);
+            let (w, h) = part.bbox();
+            let spin = if next() % 3 == 0 { nest::Spin { deg: (next() % 3600) as f64 / 10.0, dx: (next() % 100) as f64, dy: (next() % 100) as f64 } } else { Default::default() };
+            let pl = Placed { part: 0, x: (next() % 3000) as f64 - 500.0, y: (next() % 1500) as f64 - 300.0, w, h, turns: (next() % 4) as u8, mirror: next() % 2 == 0, spin };
+            let (s, o) = ((next() % 400) as f32 / 37.0 + 0.05, Pos2::new((next() % 2000) as f32 - 600.0, (next() % 1400) as f32));
+            let to_s = |p: P| Pos2::new(o.x + p[0] as f32 * s, o.y - p[1] as f32 * s);
+            let map = |q: P| to_s(pl.map(q));
+            let b = d.screen_box(&map).expect("a part has points").expand(0.01);
+            let mut all: Vec<P> = d.geo.outline.iter().chain(d.geo.holes.iter().flatten()).chain(d.geo.fills.iter().flatten()).copied().collect();
+            all.extend(d.list.iter().flat_map(|c| c.pts.iter().copied()));
+            if let Some(c) = &part.custom {
+                all.extend(c.fills.iter().chain(c.hole_fills.iter()).chain(c.marks.iter()).flatten().copied());
+            }
+            assert!(!all.is_empty());
+            for q in all {
+                assert!(b.contains(map(q)), "round {round}: {q:?} at {:?} outside {b:?}", map(q));
+            }
+        }
     }
 }

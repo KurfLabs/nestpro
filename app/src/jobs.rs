@@ -689,49 +689,53 @@ impl App {
                     let (slot, resp) = ui.allocate_exact_size(Vec2::new(200.0, 136.0), Sense::click());
                     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
                     let card = slot.translate(Vec2::new(0.0, -2.0 * hover));
-                    let p = ui.painter();
-                    p.rect_filled(card.translate(Vec2::new(0.0, 2.0 + 2.0 * hover)), CornerRadius::same(10), Color32::from_black_alpha((th().shadow as f32 * (0.6 + hover)) as u8));
-                    p.rect_filled(card, CornerRadius::same(10), th().card);
-                    let sel = i == self.cur_sheet;
-                    p.rect_stroke(card, CornerRadius::same(10), if sel { Stroke::new(2.0, th().accent) } else { Stroke::new(1.0, th().border) }, egui::StrokeKind::Inside);
-                    // Mini sheet
-                    let area = Rect::from_min_max(card.min + Vec2::new(10.0, 10.0), Pos2::new(card.right() - 10.0, card.bottom() - 34.0));
-                    let fs = self.sheet_spec(i);
-                    let s = (area.width() / fs.w as f32).min(area.height() / fs.h as f32);
-                    let sw = fs.w as f32 * s;
-                    let sh = fs.h as f32 * s;
-                    let srect = Rect::from_center_size(area.center(), Vec2::new(sw, sh));
-                    p.rect_filled(srect, CornerRadius::same(2), th().sheet);
-                    let o = srect.left_bottom();
-                    for pl in sheet {
-                        let part = &self.parts[pl.part];
-                        paint_part(
-                            p,
-                            part,
-                            |q| {
-                                let m = pl.map(q);
-                                Pos2::new(o.x + m[0] as f32 * s, o.y - m[1] as f32 * s)
-                            },
-                            part_color(part.color),
-                            Stroke::NONE,
-                            th().sheet,
-                        );
+                    // A card scrolled out of view draws nothing (its shadow
+                    // reaches at most a few points past the slot).
+                    if ui.is_rect_visible(slot.expand(8.0)) {
+                        let p = ui.painter();
+                        p.rect_filled(card.translate(Vec2::new(0.0, 2.0 + 2.0 * hover)), CornerRadius::same(10), Color32::from_black_alpha((th().shadow as f32 * (0.6 + hover)) as u8));
+                        p.rect_filled(card, CornerRadius::same(10), th().card);
+                        let sel = i == self.cur_sheet;
+                        p.rect_stroke(card, CornerRadius::same(10), if sel { Stroke::new(2.0, th().accent) } else { Stroke::new(1.0, th().border) }, egui::StrokeKind::Inside);
+                        // Mini sheet
+                        let area = Rect::from_min_max(card.min + Vec2::new(10.0, 10.0), Pos2::new(card.right() - 10.0, card.bottom() - 34.0));
+                        let fs = self.sheet_spec(i);
+                        let s = (area.width() / fs.w as f32).min(area.height() / fs.h as f32);
+                        let sw = fs.w as f32 * s;
+                        let sh = fs.h as f32 * s;
+                        let srect = Rect::from_center_size(area.center(), Vec2::new(sw, sh));
+                        p.rect_filled(srect, CornerRadius::same(2), th().sheet);
+                        let o = srect.left_bottom();
+                        for pl in sheet {
+                            let part = &self.parts[pl.part];
+                            paint_part(
+                                p,
+                                part,
+                                |q| {
+                                    let m = pl.map(q);
+                                    Pos2::new(o.x + m[0] as f32 * s, o.y - m[1] as f32 * s)
+                                },
+                                part_color(part.color),
+                                Stroke::NONE,
+                                th().sheet,
+                            );
+                        }
+                        // Original marks the picture of a modified nesting (MECHANICS.md "Mechanics read from the original" #5).
+                        if self.stale {
+                            p.rect_filled(srect, CornerRadius::same(2), with_alpha(th().card, 150));
+                            let badge = Rect::from_min_size(srect.left_top() + Vec2::new(4.0, 4.0), Vec2::new(62.0, 18.0));
+                            p.rect_filled(badge, CornerRadius::same(9), th().warn_bg);
+                            p.text(badge.center(), Align2::CENTER_CENTER, "Modified", FontId::proportional(11.0), th().warn_fg);
+                        }
+                        if copies > 1 {
+                            let badge = Rect::from_min_size(Pos2::new(srect.right() - 34.0, srect.top() + 4.0), Vec2::new(30.0, 18.0));
+                            p.rect_filled(badge, CornerRadius::same(9), th().accent);
+                            p.text(badge.center(), Align2::CENTER_CENTER, format!("×{copies}"), FontId::proportional(11.0), Color32::WHITE);
+                        }
+                        let (u, _, _) = self.sheet_usage(i);
+                        p.text(Pos2::new(card.left() + 12.0, card.bottom() - 16.0), Align2::LEFT_CENTER, format!("Sheet {}", i + 1), FontId::proportional(13.0), th().text_strong);
+                        p.text(Pos2::new(card.right() - 12.0, card.bottom() - 16.0), Align2::RIGHT_CENTER, format!("{} parts · {u:.0}%", sheet.len()), FontId::proportional(11.5), th().text_dim);
                     }
-                    // Original marks the picture of a modified nesting (MECHANICS.md "Mechanics read from the original" #5).
-                    if self.stale {
-                        p.rect_filled(srect, CornerRadius::same(2), with_alpha(th().card, 150));
-                        let badge = Rect::from_min_size(srect.left_top() + Vec2::new(4.0, 4.0), Vec2::new(62.0, 18.0));
-                        p.rect_filled(badge, CornerRadius::same(9), th().warn_bg);
-                        p.text(badge.center(), Align2::CENTER_CENTER, "Modified", FontId::proportional(11.0), th().warn_fg);
-                    }
-                    if copies > 1 {
-                        let badge = Rect::from_min_size(Pos2::new(srect.right() - 34.0, srect.top() + 4.0), Vec2::new(30.0, 18.0));
-                        p.rect_filled(badge, CornerRadius::same(9), th().accent);
-                        p.text(badge.center(), Align2::CENTER_CENTER, format!("×{copies}"), FontId::proportional(11.0), Color32::WHITE);
-                    }
-                    let (u, _, _) = self.sheet_usage(i);
-                    p.text(Pos2::new(card.left() + 12.0, card.bottom() - 16.0), Align2::LEFT_CENTER, format!("Sheet {}", i + 1), FontId::proportional(13.0), th().text_strong);
-                    p.text(Pos2::new(card.right() - 12.0, card.bottom() - 16.0), Align2::RIGHT_CENTER, format!("{} parts · {u:.0}%", sheet.len()), FontId::proportional(11.5), th().text_dim);
                     let resp = resp.on_hover_text("Double-click to open on the nesting screen");
                     if resp.clicked() {
                         pick = Some(i);

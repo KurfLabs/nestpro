@@ -936,9 +936,16 @@ pub fn contour_colour(look: Look, names: &CutQualities, plain: Option<Color32>) 
 /// with `left_out` (the panel is open, so they can be painted back). Drawn
 /// on the part's drawing screen and on the sheet.
 pub fn paint_contour_colours(painter: &egui::Painter, part: &crate::nest::Part, mt: &crate::ct1::MachineTech, map: &dyn Fn(P) -> egui::Pos2, w: f32, left_out: bool, plain: Option<Color32>) {
+    paint_contour_colours_of(painter, &contours::list(part), &contours::looks(part, mt), mt, map, w, left_out, plain);
+}
+
+/// `paint_contour_colours` with the part's contours (`contours::list`) and
+/// how they show (`contours::looks` on `mt`) given.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_contour_colours_of(painter: &egui::Painter, list: &[crate::dxf::Contour], looks: &[contours::Look], mt: &crate::ct1::MachineTech, map: &dyn Fn(P) -> egui::Pos2, w: f32, left_out: bool, plain: Option<Color32>) {
     // DR12: curves the machine cuts as arcs are drawn round.
     let ppm = crate::engine::arcview::px_per_mm(map);
-    for (c, look) in contours::list(part).iter().zip(contours::looks(part, mt)) {
+    for (c, &look) in list.iter().zip(looks) {
         let pts: Vec<egui::Pos2> = crate::engine::arcview::display_path(&c.pts, c.closed, ppm).into_iter().map(map).collect();
         contour_line(painter, &pts, look, contour_colour(look, &mt.qualities, plain), w, left_out);
     }

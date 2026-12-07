@@ -490,7 +490,13 @@ pub fn dir_at(pts: &[P], d: f64, arriving: bool) -> P {
 /// part's material (`AnguloPuntos0360`; outer contours: the polygon's interior
 /// angle, holes: 360° minus it).
 pub fn material_angle(pts: &[P], i: usize, inner: bool) -> f64 {
-    let (interior, _) = crate::cnc::corner_at(pts, i);
+    material_angle_dir(pts, i, inner, crate::cnc::runs_ccw(pts))
+}
+
+/// `material_angle` for a contour whose direction is already known (`ccw` =
+/// `cnc::runs_ccw(pts)`).
+fn material_angle_dir(pts: &[P], i: usize, inner: bool, ccw: bool) -> f64 {
+    let (interior, _) = crate::cnc::corner_at_dir(pts, i, ccw);
     if inner {
         360.0 - interior
     } else {
@@ -511,12 +517,20 @@ pub struct Placement {
     pub corner: bool,
 }
 
+/// `corner_valid_dir` working out the contour's direction itself, for one
+/// corner on its own.
+pub fn corner_valid(pts: &[P], i: usize, inner: bool, kind: u8, q: &LeadQuality, ang_tol: f64) -> bool {
+    corner_valid_dir(pts, i, inner, kind, q, ang_tol, crate::cnc::runs_ccw(pts))
+}
+
 /// Is a corner lead of `kind` (10 or 11) valid at vertex i? (Rule AL5.) Type 10: the corner points into the scrap (material angle under
 /// 180°) and is at most `corner_max` (+ tol). Type 11: measured on the scrap side,
 /// between `odd_min` and `odd_max` (± tol); a straight-through point only when
 /// `odd_max` ≥ 180 − tol. No side-length test.
-pub fn corner_valid(pts: &[P], i: usize, inner: bool, kind: u8, q: &LeadQuality, ang_tol: f64) -> bool {
-    let m = material_angle(pts, i, inner);
+/// `ccw` = `cnc::runs_ccw(pts)`, so a search over a contour's corners works
+/// its direction out once.
+fn corner_valid_dir(pts: &[P], i: usize, inner: bool, kind: u8, q: &LeadQuality, ang_tol: f64, ccw: bool) -> bool {
+    let m = material_angle_dir(pts, i, inner, ccw);
     if kind == 10 {
         m < 180.0 - ang_tol && m <= q.corner_max + ang_tol
     } else {
@@ -543,12 +557,14 @@ fn on_side(p: P, b: [f64; 4], side: Option<u8>, tol: f64) -> bool {
 fn corner_search(pts: &[P], inner: bool, kind: u8, q: &LeadQuality, zp: P, side: Option<u8>, b: [f64; 4], tol: f64, ang_tol: f64) -> Option<P> {
     let n = pts.len();
     let mut best: Option<(P, f64)> = None;
+    // Which way the contour runs, worked out at the first corner that asks.
+    let ccw = std::cell::OnceCell::new();
     for i in 0..n {
         let (la, lb) = (dist(pts[(i + n - 1) % n], pts[i]), dist(pts[i], pts[(i + 1) % n]));
         if la <= tol || lb <= tol || turn_at(pts, i) <= crate::nest::ELEMENT_CORNER_DEG {
             continue;
         }
-        if !corner_valid(pts, i, inner, kind, q, ang_tol) || !on_side(pts[i], b, side, tol) {
+        if !corner_valid_dir(pts, i, inner, kind, q, ang_tol, *ccw.get_or_init(|| crate::cnc::runs_ccw(pts))) || !on_side(pts[i], b, side, tol) {
             continue;
         }
         let d = dist(pts[i], zp);
@@ -562,8 +578,8 @@ fn corner_search(pts: &[P], inner: bool, kind: u8, q: &LeadQuality, zp: P, side:
 /// Point at (L − w)/2 from the element's start, w = |overlap| (rule AL6, as for
 /// a pick in the middle third): the lead and its overlap sit
 /// centred on the element.
-fn element_point(pts: &[P], e: &Elem, w: f64) -> P {
-    point_at(pts, e.s0 + (e.len - w) / 2.0)
+fn element_point(along: &crate::cnc::Along, e: &Elem, w: f64) -> P {
+    along.at(e.s0 + (e.len - w) / 2.0)
 }
 
 /// Middle of the element nearest the zone point (rule AL6): straight elements
@@ -573,6 +589,9 @@ fn element_point(pts: &[P], e: &Elem, w: f64) -> P {
 fn element_search(pts: &[P], els: &[Elem], q: &LeadQuality, w: f64, zp: P, side: Option<u8>, b: [f64; 4], tol: f64, long_only: bool) -> Option<P> {
     let mut best: Option<(P, f64)> = None;
     let longest = els.iter().filter(|e| e.turn < 1.0).map(|e| e.len).fold(0.0, f64::max);
+    // The contour's lengths, added up when the first element asks for a point.
+    let along = std::cell::OnceCell::new();
+    let along = || along.get_or_init(|| crate::cnc::Along::new(pts));
     for e in els {
         if e.turn >= 359.0 {
             continue;
@@ -589,13 +608,13 @@ fn element_search(pts: &[P], els: &[Elem], q: &LeadQuality, w: f64, zp: P, side:
         if long_only && (e.turn >= 1.0 || e.len < longest - tol) {
             continue;
         }
-        let mid = point_at(pts, e.s0 + e.len / 2.0);
+        let mid = along().at(e.s0 + e.len / 2.0);
         if !on_side(mid, b, side, tol) {
             continue;
         }
         let d = dist(mid, zp);
         if d < best.map_or(UNSET, |b| b.1) {
-            best = Some((element_point(pts, e, w), d));
+            best = Some((element_point(along(), e, w), d));
         }
     }
     best.map(|b| b.0)
@@ -1243,13 +1262,10 @@ fn segs_cross(a: P, b: P, c: P, d: P) -> bool {
     ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0
 }
 
-/// Does a lead path cross any of the contours? The end that sits on its own
-/// contour (`anchor`) is trimmed by `trim` so the lead's own foot doesn't count.
-pub fn path_hits(path: &[P], anchor: P, polys: &[&[P]], trim: f64) -> bool {
-    if path.len() < 2 {
-        return false;
-    }
-    // Trim `trim` mm off the end touching the anchor (along the path).
+/// A lead path with `trim` mm cut off the end that sits on its own contour
+/// (`anchor`), along the path, so the lead's own foot doesn't count; that end
+/// comes last.
+fn trimmed(path: &[P], anchor: P, trim: f64) -> Vec<P> {
     let mut v = path.to_vec();
     if dist(v[v.len() - 1], anchor) >= dist(v[0], anchor) {
         v.reverse();
@@ -1268,6 +1284,18 @@ pub fn path_hits(path: &[P], anchor: P, polys: &[&[P]], trim: f64) -> bool {
             break;
         }
     }
+    v
+}
+
+/// Does a lead path cross any of the contours? The end that sits on its own
+/// contour (`anchor`) is trimmed by `trim` so the lead's own foot doesn't count.
+#[cfg(test)]
+pub fn path_hits(path: &[P], anchor: P, polys: &[&[P]], trim: f64) -> bool {
+    if path.len() < 2 {
+        return false;
+    }
+    // Trim `trim` mm off the end touching the anchor (along the path).
+    let v = trimmed(path, anchor, trim);
     for w in v.windows(2) {
         let lb = [w[0][0].min(w[1][0]), w[0][1].min(w[1][1]), w[0][0].max(w[1][0]), w[0][1].max(w[1][1])];
         for poly in polys {
@@ -1280,6 +1308,118 @@ pub fn path_hits(path: &[P], anchor: P, polys: &[&[P]], trim: f64) -> bool {
                 if segs_cross(w[0], w[1], c, d) {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+/// Boxes around runs of a closed contour's edges (edge k runs from point k
+/// to point k + 1, the last one back to the first): runs of `EDGE_RUN`
+/// edges, then runs of `EDGE_RUN` of those, up to one box round the whole
+/// contour. A test against a small area then looks only at the edges whose
+/// runs reach it, however long the contour.
+pub struct EdgeBoxes {
+    edges: usize,
+    /// `levels[0]`: one box per run of edges; each next level one box per
+    /// run of the boxes below; the last level is the contour's own box.
+    levels: Vec<Vec<[f64; 4]>>,
+    /// A coordinate isn't a number: the boxes leave it out, so they don't
+    /// show everything the contour's points could do.
+    nan: bool,
+}
+
+/// Edges (or boxes) per box of an `EdgeBoxes` level.
+const EDGE_RUN: usize = 8;
+
+/// A box no point is in: what `EdgeBoxes::bbox` gives for an empty contour.
+const NO_BOX: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+
+impl EdgeBoxes {
+    pub fn new(pts: &[P]) -> EdgeBoxes {
+        let n = pts.len();
+        let grow = |b: [f64; 4], p: P| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+        let mut levels: Vec<Vec<[f64; 4]>> = vec![];
+        if n > 0 {
+            // A run of edges k0..k1 takes in points k0..=k1 (the last edge's
+            // end is the contour's first point).
+            levels.push((0..n).step_by(EDGE_RUN).map(|k0| (k0..=(k0 + EDGE_RUN).min(n)).fold(NO_BOX, |b, k| grow(b, pts[k % n]))).collect());
+            while levels[levels.len() - 1].len() > 1 {
+                let below = &levels[levels.len() - 1];
+                let up = below.chunks(EDGE_RUN).map(|c| c.iter().fold(NO_BOX, |b, o| [b[0].min(o[0]), b[1].min(o[1]), b[2].max(o[2]), b[3].max(o[3])])).collect();
+                levels.push(up);
+            }
+        }
+        EdgeBoxes { edges: n, levels, nan: pts.iter().any(|p| p[0].is_nan() || p[1].is_nan()) }
+    }
+
+    /// The box round the whole contour.
+    pub fn bbox(&self) -> [f64; 4] {
+        self.levels.last().map_or(NO_BOX, |l| l[0])
+    }
+
+    /// Is `y` above or below every point of the contour? Then a level line
+    /// through it meets none of the contour's edges.
+    pub fn clear_in_y(&self, y: f64) -> bool {
+        let b = self.bbox();
+        !self.nan && (y < b[1] || y > b[3])
+    }
+
+    /// The first edge, in the contour's order, that `hit` says yes to, looking
+    /// only at edges whose runs' boxes all pass `reach`. Every edge lies in the
+    /// boxes of its runs, so nothing is missed as long as `hit` can only say
+    /// yes to an edge whose every enclosing box passes `reach`.
+    pub fn find_edge(&self, reach: impl Fn(&[f64; 4]) -> bool, mut hit: impl FnMut(usize) -> bool) -> Option<usize> {
+        if self.levels.is_empty() {
+            return None;
+        }
+        self.find_in(self.levels.len() - 1, 0, &reach, &mut hit)
+    }
+
+    fn find_in(&self, level: usize, i: usize, reach: &impl Fn(&[f64; 4]) -> bool, hit: &mut impl FnMut(usize) -> bool) -> Option<usize> {
+        if !reach(&self.levels[level][i]) {
+            return None;
+        }
+        let from = i * EDGE_RUN;
+        if level == 0 {
+            return (from..(from + EDGE_RUN).min(self.edges)).find(|&k| hit(k));
+        }
+        (from..(from + EDGE_RUN).min(self.levels[level - 1].len())).find_map(|c| self.find_in(level - 1, c, reach, hit))
+    }
+}
+
+/// `path_hits` for contours that come with their edge boxes: the same answer,
+/// from the edges near the lead alone. An edge is tested exactly when its own
+/// box reaches a lead segment's box, as `path_hits` tests it; a run of edges
+/// whose box stays clear of that box holds no such edge.
+pub fn path_hits_boxed<'a>(path: &[P], anchor: P, polys: impl IntoIterator<Item = (&'a [P], &'a EdgeBoxes)>, trim: f64) -> bool {
+    if path.len() < 2 {
+        return false;
+    }
+    let v = trimmed(path, anchor, trim);
+    let apart = |b: &[f64; 4], lb: &[f64; 4]| b[2] < lb[0] || b[0] > lb[2] || b[3] < lb[1] || b[1] > lb[3];
+    // The box round what is left of the lead: a contour clear of it is clear
+    // of every segment.
+    let vb = v.iter().fold(NO_BOX, |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    for (poly, boxes) in polys {
+        if apart(&boxes.bbox(), &vb) {
+            continue;
+        }
+        let n = poly.len();
+        for w in v.windows(2) {
+            let lb = [w[0][0].min(w[1][0]), w[0][1].min(w[1][1]), w[0][0].max(w[1][0]), w[0][1].max(w[1][1])];
+            let crossed = boxes.find_edge(
+                |b| !apart(b, &lb),
+                |k| {
+                    let (c, d) = (poly[k], poly[(k + 1) % n]);
+                    if c[0].max(d[0]) < lb[0] || c[0].min(d[0]) > lb[2] || c[1].max(d[1]) < lb[1] || c[1].min(d[1]) > lb[3] {
+                        return false;
+                    }
+                    segs_cross(w[0], w[1], c, d)
+                },
+            );
+            if crossed.is_some() {
+                return true;
             }
         }
     }
@@ -1720,5 +1860,111 @@ mod lead_tests {
         assert_eq!(test_steps(2), (true, false));
         assert_eq!(test_steps(3), (true, true));
         assert_eq!(test_steps(4), (false, false));
+    }
+}
+
+/// The quicker lead tests give what the plain ones gave.
+#[cfg(test)]
+mod same_answer_tests {
+    use super::*;
+    use crate::cnc::testrand::Rng;
+
+    #[test]
+    fn a_path_is_tested_the_same_against_edge_boxes_as_against_every_edge() {
+        let mut r = Rng(0x5EED_0011);
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..3000 {
+            // Contours of every size, the empty one and the one-point one too.
+            let mut polys: Vec<Vec<P>> = vec![];
+            for _ in 0..1 + r.below(6) {
+                let c = [r.range(-60.0, 60.0), r.range(-60.0, 60.0)];
+                let (rad, n) = (r.range(0.5, 40.0), [0, 1, 2, 3, 4, 7, 8, 9, 16, 17, 63, 64, 65, 200, 513, 4100][r.below(16)]);
+                let mut p = r.blob(c, rad, n);
+                // Now and then a point that isn't a number.
+                if n > 0 && r.below(40) == 0 {
+                    let k = r.below(n);
+                    p[k][r.below(2)] = f64::NAN;
+                }
+                polys.push(p);
+            }
+            let boxes: Vec<EdgeBoxes> = polys.iter().map(|p| EdgeBoxes::new(p)).collect();
+            for (p, b) in polys.iter().zip(&boxes) {
+                let plain = crate::nest::bbox_of(p);
+                assert_eq!(b.bbox().map(f64::to_bits), plain.map(f64::to_bits), "case {case}");
+            }
+            for _ in 0..8 {
+                let reach = [0.5, 5.0, 30.0, 200.0][r.below(4)];
+                let mut path = vec![[r.range(-70.0, 70.0), r.range(-70.0, 70.0)]];
+                for _ in 0..r.below(6) {
+                    let q = path[path.len() - 1];
+                    path.push([q[0] + r.range(-reach, reach), q[1] + r.range(-reach, reach)]);
+                }
+                let anchor = if r.below(2) == 0 { path[0] } else { path[path.len() - 1] };
+                let trim = [0.0, 0.05, 1.0, 1e6][r.below(4)];
+                let plain: Vec<&[P]> = polys.iter().map(|p| p.as_slice()).collect();
+                let quick = path_hits_boxed(&path, anchor, polys.iter().map(|p| p.as_slice()).zip(&boxes), trim);
+                assert_eq!(quick, path_hits(&path, anchor, &plain, trim), "case {case}: {path:?}");
+                if quick {
+                    yes += 1;
+                } else {
+                    no += 1;
+                }
+            }
+        }
+        assert!(yes > 2000 && no > 2000, "{yes} paths hit, {no} were clear");
+    }
+
+    #[test]
+    fn every_edge_is_found_through_its_boxes_in_order() {
+        let mut r = Rng(0x5EED_0012);
+        for n in [0, 1, 2, 7, 8, 9, 63, 64, 65, 511, 512, 513, 5000] {
+            let pts = r.blob([0.0, 0.0], 50.0, n);
+            let boxes = EdgeBoxes::new(&pts);
+            // With every box let through, each edge is offered once, in order.
+            let mut seen = vec![];
+            assert_eq!(boxes.find_edge(|_| true, |k| {
+                seen.push(k);
+                false
+            }), None);
+            assert_eq!(seen, (0..n).collect::<Vec<_>>());
+            // The first edge that says yes is the one given back.
+            for want in [0, n / 3, n.saturating_sub(1)] {
+                assert_eq!(boxes.find_edge(|_| true, |k| k >= want), (n > 0).then_some(want));
+            }
+            // A box that is let through holds its edges' ends.
+            for k in 0..n {
+                let (a, b) = (pts[k], pts[(k + 1) % n]);
+                let holds = |bx: &[f64; 4], p: P| p[0] >= bx[0] && p[0] <= bx[2] && p[1] >= bx[1] && p[1] <= bx[3];
+                assert_eq!(boxes.find_edge(|bx| holds(bx, a) && holds(bx, b), |e| e == k), Some(k), "{n} points, edge {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_lead_is_judged_the_same_with_the_direction_worked_out_once() {
+        let mut r = Rng(0x5EED_0013);
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..300 {
+            let (c, rad, n) = ([r.range(-100.0, 100.0), r.range(-100.0, 100.0)], r.range(1.0, 80.0), 3 + r.below(40));
+            let mut pts = r.blob(c, rad, n);
+            if case % 2 == 1 {
+                pts.reverse();
+            }
+            let q = LeadQuality { corner_max: r.range(30.0, 180.0), odd_min: r.range(0.0, 90.0), odd_max: r.range(90.0, 200.0), ..LeadQuality::default() };
+            let ccw = crate::cnc::runs_ccw(&pts);
+            for i in 0..pts.len() {
+                for (inner, kind) in [(false, 10), (true, 10), (false, 11), (true, 11)] {
+                    let quick = corner_valid_dir(&pts, i, inner, kind, &q, 0.5, ccw);
+                    assert_eq!(quick, corner_valid(&pts, i, inner, kind, &q, 0.5), "case {case} corner {i}");
+                    assert_eq!(material_angle_dir(&pts, i, inner, ccw).to_bits(), material_angle(&pts, i, inner).to_bits());
+                    if quick {
+                        yes += 1;
+                    } else {
+                        no += 1;
+                    }
+                }
+            }
+        }
+        assert!(yes > 1000 && no > 1000, "{yes} corners fit, {no} did not");
     }
 }

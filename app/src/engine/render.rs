@@ -110,6 +110,13 @@ impl Scene {
         }
     }
 
+    /// Whether `png` can make the picture at this size: its only refusal
+    /// ("image too large"), without drawing it.
+    pub fn png_fits(&self) -> Result<(), String> {
+        let (w, h) = self.size_px();
+        tiny_skia::Pixmap::new(w, h).map(drop).ok_or_else(|| "image too large".to_string())
+    }
+
     pub fn png(&self) -> Result<Vec<u8>, String> {
         use tiny_skia::*;
         let (w, h) = self.size_px();
@@ -249,8 +256,9 @@ fn draw_plan(sc: &mut Scene, plan: &SheetPlan, numbers: bool) {
 }
 
 /// One sheet: parts filled in their colours with #numbers, cut lines, the
-/// remnant shaded, and (with `path`) the cut path.
-pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool) -> Result<Scene, String> {
+/// remnant shaded, and (with `path`) the cut path (that sheet's plan only,
+/// from `plans`).
+pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool, plans: &super::planmemo::PlanMemo) -> Result<Scene, String> {
     let sheet = job.sheets.get(k).ok_or_else(|| format!("there is no sheet {} (the job has {})", k + 1, job.sheets.len()))?;
     let f = job.format(k);
     let spec = &job.spec_at(k);
@@ -287,8 +295,7 @@ pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool) -> Result
         draw_shown_only(&mut sc, &job.parts[pl.part], |q| pl.map(q));
     }
     if path {
-        let plans = job.plans();
-        draw_plan(&mut sc, &plans[k], true);
+        draw_plan(&mut sc, &plans.plan_of(job, k), true);
     }
     for (i, pl) in sheet.iter().enumerate() {
         let px = (pl.w.min(pl.h) * sc.scale * 0.35).clamp(10.0, 22.0);

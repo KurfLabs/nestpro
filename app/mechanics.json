@@ -8011,7 +8011,7 @@
  {
   "name": "crash counted",
   "group": "feedback",
-  "value": "an error on the window's own thread that the program doesn't catch itself",
+  "value": "an error on the window's own thread, or on a helper thread doing a share of its work, that the program doesn't catch itself",
   "source": "FB8; own design"
  },
  {

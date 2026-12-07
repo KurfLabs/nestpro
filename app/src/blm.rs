@@ -276,8 +276,9 @@ fn cross(a: P, b: P, c: P) -> f64 {
 const ARC_END_PIECE_RATIO: f64 = 1.5;
 
 /// Does the run pts[i..=j] lie on one circle, turning one way? Returns the
-/// circle's centre and the turning direction.
-fn arc_fit(pts: &[P], i: usize, j: usize) -> Option<(P, bool)> {
+/// circle's centre and the turning direction. `tol` is how close the points
+/// must lie to the circle (the post's own tolerance, at most ARC_TOL).
+fn arc_fit(pts: &[P], i: usize, j: usize, tol: f64) -> Option<(P, bool)> {
     let piece = |k: usize| (pts[k + 1][0] - pts[k][0]).hypot(pts[k + 1][1] - pts[k][1]);
     let inner = (i + 1..j - 1).map(piece).fold(0.0, f64::max);
     if j >= i + 3 && (piece(i) > inner * ARC_END_PIECE_RATIO || piece(j - 1) > inner * ARC_END_PIECE_RATIO) {
@@ -292,7 +293,7 @@ fn arc_fit(pts: &[P], i: usize, j: usize) -> Option<(P, bool)> {
         let d = ((pts[k][0] - c[0]).powi(2) + (pts[k][1] - c[1]).powi(2)).sqrt();
         // A post library may ask for tighter than ARC_TOL, never looser: BL38's
         // limit holds only with the ends this close to the circle.
-        if (d - r).abs() > adi().arc_tol.min(ARC_TOL) {
+        if (d - r).abs() > tol {
             return None;
         }
         if k + 2 <= j && (cross(pts[k], pts[k + 1], pts[k + 2]) > 0.0) != ccw {
@@ -338,6 +339,28 @@ pub fn fit_moves(pts: &[P]) -> Vec<Move> {
 /// `fit_moves`, with no arc running past one of `ends`: where the program a
 /// part was opened from ended one move and began the next (BL83).
 fn fit_moves_at(pts: &[P], ends: &[P]) -> Vec<Move> {
+    // The post's arc tolerance, read once for the whole path (see arc_fit).
+    let tol = adi().arc_tol.min(ARC_TOL);
+    // An arc's run of points turns one way all along, never by more than
+    // ARC_MAX_STEP_DEG at a point. For the turn at each point k (the moves
+    // k -> k+1 -> k+2), `turn_stop[k]` is the first turn from k on that is sharper
+    // than that or goes the other way than turn k: a run starting at i can't
+    // reach past turn_stop[i] + 1, so the search for its end stops there.
+    let turns = pts.len().saturating_sub(2);
+    let mut turn_stop = vec![0usize; turns];
+    for k in (0..turns).rev() {
+        let left = |k: usize| cross(pts[k], pts[k + 1], pts[k + 2]) > 0.0;
+        let sharp = turn_deg(pts[k], pts[k + 1], pts[k + 2]) > ARC_MAX_STEP_DEG;
+        turn_stop[k] = if sharp {
+            k
+        } else if k + 1 >= turns {
+            turns
+        } else if left(k + 1) != left(k) {
+            k + 1
+        } else {
+            turn_stop[k + 1]
+        };
+    }
     let mut out = vec![];
     let mut i = 0;
     let last = pts.len().saturating_sub(1);
@@ -356,8 +379,11 @@ fn fit_moves_at(pts: &[P], ends: &[P]) -> Vec<Move> {
         }
         let mut best = None;
         let mut j = i + ARC_MIN_MOVES;
-        while j <= stop {
-            match arc_fit(pts, i, j) {
+        // The run ends at the next program end (BL83) or where the turns
+        // stop it, whichever comes first.
+        let end = if i < turns { stop.min(turn_stop[i] + 1) } else { stop };
+        while j <= end {
+            match arc_fit(pts, i, j, tol) {
                 Some(f) => best = Some((j, f)),
                 None if best.is_some() => break,
                 None => {}
@@ -2127,6 +2153,163 @@ mod blm_tests {
         assert_eq!(m[1..], [Move::Line([0.0, 0.0]), Move::Line([-10.0, 0.0])]);
         // A square has no arcs.
         assert!(fit_moves(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]).iter().all(|m| matches!(m, Move::Line(_))));
+    }
+
+    /// The arc fit without the search stopping at the first sharp or reversed
+    /// turn: every later point up to the next program end is tried from each
+    /// start.
+    fn fit_moves_every_end(pts: &[P], ends: &[P]) -> Vec<Move> {
+        let mut out = vec![];
+        let mut i = 0;
+        let last = pts.len().saturating_sub(1);
+        let is_end: Vec<bool> = if ends.is_empty() { vec![] } else { pts.iter().map(|q| ends.contains(q)).collect() };
+        while i < last {
+            let stop = (i + 1..last).find(|&k| is_end.get(k).copied().unwrap_or(false)).unwrap_or(last);
+            if !is_end.is_empty() {
+                if let Some((center, ccw)) = program_arc(pts, i, stop) {
+                    out.push(Move::Arc { to: pts[stop], center, ccw });
+                    i = stop;
+                    continue;
+                }
+            }
+            let mut best = None;
+            let mut j = i + ARC_MIN_MOVES;
+            while j <= stop {
+                match arc_fit(pts, i, j, adi().arc_tol.min(ARC_TOL)) {
+                    Some(f) => best = Some((j, f)),
+                    None if best.is_some() => break,
+                    None => {}
+                }
+                j += 1;
+            }
+            match best {
+                Some((j, (center, ccw))) => {
+                    out.push(Move::Arc { to: pts[j], center: arc_centre(pts, i, j, center), ccw });
+                    i = j;
+                }
+                None => {
+                    out.push(Move::Line(pts[i + 1]));
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn same_moves(a: &[Move], b: &[Move]) -> bool {
+        let bits = |p: P| [p[0].to_bits(), p[1].to_bits()];
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(m, n)| match (*m, *n) {
+                (Move::Line(p), Move::Line(q)) => bits(p) == bits(q),
+                (Move::Arc { to, center, ccw }, Move::Arc { to: t2, center: c2, ccw: w2 }) => bits(to) == bits(t2) && bits(center) == bits(c2) && ccw == w2,
+                _ => false,
+            })
+    }
+
+    #[test]
+    fn stopping_the_arc_search_at_a_sharp_or_reversed_turn_fits_the_same_moves() {
+        // BL38: the same moves, bit for bit, on many made-up paths: gear teeth,
+        // wavy edges, polylined circles and arcs between straights, corners,
+        // repeated points, short paths and random zig-zags.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let tau = std::f64::consts::TAU;
+        let mut paths: Vec<Vec<P>> = vec![vec![], vec![[0.0, 0.0]], vec![[0.0, 0.0], [1.0, 0.0]], vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]];
+        for case in 0..240 {
+            let n = 3 + (rnd() * 400.0) as usize;
+            let mut pts: Vec<P> = vec![];
+            match case % 6 {
+                // Gear: teeth of a few points each around a circle.
+                0 => {
+                    let tooth = 2 + (rnd() * 12.0) as usize;
+                    let (r, h) = (20.0 + rnd() * 400.0, rnd() * 10.0);
+                    for k in 0..n {
+                        let a = k as f64 / n as f64 * tau;
+                        let ph = (k % tooth) as f64 / tooth as f64;
+                        let rr = r + if ph < 0.5 { h } else { 0.0 } + 0.3 * h * (ph * tau).sin();
+                        pts.push([rr * a.cos(), rr * a.sin()]);
+                    }
+                }
+                // Wave: a gently bending edge, turning both ways.
+                1 => {
+                    let (amp, per) = (rnd() * 30.0, 5.0 + rnd() * 200.0);
+                    for k in 0..n {
+                        let x = k as f64 * (0.2 + rnd() * 2.0);
+                        pts.push([x, amp * (x / per * tau).sin()]);
+                    }
+                }
+                // Polylined circle, closed, sometimes with its points nudged.
+                2 => {
+                    let r = 0.5 + rnd() * 300.0;
+                    let noise = if rnd() < 0.5 { 0.0 } else { rnd() * 0.01 };
+                    let m = n.max(8);
+                    for k in 0..m {
+                        let a = k as f64 / m as f64 * tau;
+                        pts.push([r * a.cos() + noise * (rnd() - 0.5), r * a.sin() + noise * (rnd() - 0.5)]);
+                    }
+                    pts.push(pts[0]);
+                }
+                // Arcs of either hand joined by straight runs and corners.
+                3 => {
+                    let mut at = [0.0, 0.0];
+                    let mut dir: f64 = 0.0;
+                    while pts.len() < n {
+                        pts.push(at);
+                        if rnd() < 0.5 {
+                            let (r, sweep) = (1.0 + rnd() * 100.0, (rnd() - 0.5) * 1.8 * tau);
+                            let steps = 3 + (rnd() * 40.0) as usize;
+                            let c = [at[0] - r * dir.sin() * sweep.signum(), at[1] + r * dir.cos() * sweep.signum()];
+                            let a0 = (at[1] - c[1]).atan2(at[0] - c[0]);
+                            for s in 1..=steps {
+                                let a = a0 + sweep * s as f64 / steps as f64;
+                                pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+                            }
+                            dir += sweep;
+                            at = *pts.last().unwrap();
+                            pts.pop();
+                        } else {
+                            let len = rnd() * 50.0;
+                            at = [at[0] + len * dir.cos(), at[1] + len * dir.sin()];
+                            dir += (rnd() - 0.5) * tau * 0.6;
+                        }
+                    }
+                }
+                // Random zig-zag with repeated points.
+                4 => {
+                    let mut at = [0.0, 0.0];
+                    for _ in 0..n {
+                        pts.push(at);
+                        if rnd() < 0.1 {
+                            pts.push(at);
+                        }
+                        at = [at[0] + (rnd() - 0.5) * 10.0, at[1] + (rnd() - 0.5) * 10.0];
+                    }
+                }
+                // A spiral turning one way, gently: no arc fits, nothing stops the search.
+                _ => {
+                    let (step, grow) = (0.01 + rnd() * 0.2, 1.0 + rnd() * 5.0);
+                    for k in 0..n {
+                        let a = k as f64 * step;
+                        let r = 5.0 + a * grow;
+                        pts.push([r * a.cos(), r * a.sin()]);
+                    }
+                }
+            }
+            paths.push(pts);
+        }
+        for (k, pts) in paths.iter().enumerate() {
+            let (fast, every) = (fit_moves(pts), fit_moves_every_end(pts, &[]));
+            assert!(same_moves(&fast, &every), "path {k} ({} points): {} moves vs {}", pts.len(), fast.len(), every.len());
+            // BL83: the same with program ends at some of the points.
+            let ends: Vec<P> = pts.iter().copied().filter(|_| rnd() < 0.08).collect();
+            let (fast, every) = (fit_moves_at(pts, &ends), fit_moves_every_end(pts, &ends));
+            assert!(same_moves(&fast, &every), "path {k} with {} ends: {} moves vs {}", ends.len(), fast.len(), every.len());
+        }
     }
 
     #[test]
