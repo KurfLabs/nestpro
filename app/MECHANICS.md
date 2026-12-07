@@ -162,7 +162,18 @@ How the rebuild uses them:
 - **An object drawn twice is cut once (DX4)**: cut or marking objects with the same points (to
   0.001 mm, either way round, whatever their layer) are taken once, so a circle drawn twice isn't
   pierced and cut twice; the notes say how many ("N object(s) drawn twice in the same place, cut
-  once"). Objects that only overlap in part are not merged. The same holds once the pieces are
+  once"). An open object that lies wholly on one other open cut object (a short arc on part of
+  a longer one, a line on part of a longer line, an edge drawn once whole and again in pieces)
+  is that stretch drawn twice: left out and counted in the same note, whichever was drawn
+  first, so it can't lead the joining off the contour it lies on (hatch or tab marks drawn onto
+  the outline would otherwise leave a drawing with no outline round the whole part). Every
+  stretch of it has to lie within 0.01 mm of that one object; two arcs on the same circle
+  (centre and radius within 0.01 mm) may differ by the arc's height over its straight pieces
+  (at most 0.1 mm). Lines or arcs 0.1 mm apart, such as the two sides of a narrow slit, stay
+  two; an object that several others cover only between them stays; and a line on the edge of
+  a closed object (two holes sharing an edge) stays. Objects that overlap for only part of
+  their length (two lines running on past each other's ends) are not merged (FEATURES
+  JOB-105). The same holds once the pieces are
   joined: a closed contour lying on another one (each one's points within about 0.1 mm of the
   other's edges, the same area), such as an outline drawn once as a polyline and again as lines,
   or a hole as a circle and again as two arcs, is cut once and counted in the same note; contours
