@@ -6293,7 +6293,8 @@ mod screenshot_settings_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let late = format!("{:.8}", crate::omax::date_now());
         let text = a.program_text().to_string();
-        let date = text.lines().map(str::trim).find(|l| l.len() == t0.len() && l.parse::<f64>().is_ok() && (l.as_bytes()[..5] == t0.as_bytes()[..5] || l.as_bytes()[..5] == t1.as_bytes()[..5])).expect("the date line").to_string();
+        // The file drops the date's trailing zeros; put them back to compare.
+        let date = text.lines().filter_map(|l| l.trim().parse::<f64>().ok()).map(|v| format!("{v:.8}")).find(|d| d.len() == t0.len() && (d.as_bytes()[..5] == t0.as_bytes()[..5] || d.as_bytes()[..5] == t1.as_bytes()[..5])).expect("the date line");
         assert!(t0.as_str() <= date.as_str() && date.as_str() <= t1.as_str(), "{t0} <= {date} <= {t1}");
         assert!(date < late, "made at the refresh, not when read");
         let s = &a.result.sheets[a.cur_sheet];
