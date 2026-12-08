@@ -5671,6 +5671,12 @@
   "source": "MECHANICS DX4"
  },
  {
+  "name": "an open object lying wholly on one other open cut object is left out as drawn twice (mm; arcs on the same circle may differ by the arc's height over its straight pieces)",
+  "group": "dxf",
+  "value": 0.01,
+  "source": "MECHANICS DX4"
+ },
+ {
   "name": "contour states",
   "group": "contours",
   "value": ["cut", "mark", "no-cut", "bend-line", "leave-out"],

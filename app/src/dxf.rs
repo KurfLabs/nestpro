@@ -1238,6 +1238,199 @@ fn drop_doubled_loops(loops: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Vec<
     loops.into_iter().zip(gone).filter(|(_, g)| !g).map(|(l, _)| l).collect()
 }
 
+/// Most pieces `drop_pieces_on_others` may look at in one drawing; past that
+/// the objects not yet looked at are taken as drawn.
+const COVER_WORK: usize = 50_000_000;
+
+/// One straight piece of a drawn object, for `drop_pieces_on_others`: its
+/// ends, the object it belongs to, and, when it is one of an arc's straight
+/// pieces, the arc's centre and radius and how far the piece lies inside it.
+struct CoverSeg {
+    a: P,
+    b: P,
+    piece: usize,
+    arc: Option<(P, f64, f64)>,
+}
+
+/// The straight pieces of one open object. A piece counts as part of an arc
+/// when the piece next to it is as long and turns away by no more than an
+/// arc's pieces do (DX2: 15°); corners and plain lines are no arc.
+fn cover_segs(pts: &[P], piece: usize) -> Vec<CoverSeg> {
+    let mut pts: Vec<P> = pts.iter().copied().filter(|p| p[0].is_finite() && p[1].is_finite()).collect();
+    pts.dedup_by(|a, b| a == b);
+    let n = pts.len().saturating_sub(1);
+    let vec = |k: usize| [pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]];
+    let len = |k: usize| vec(k)[0].hypot(vec(k)[1]);
+    let most = std::f64::consts::TAU / ARC_MIN_SEGMENTS * 1.05;
+    // The arc piece `j` and its neighbour `k` are two pieces of.
+    let arc_with = |j: usize, k: usize| {
+        let (u, v, l) = (vec(j.min(k)), vec(j.max(k)), len(j));
+        let turn = (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]);
+        if (len(k) - l).abs() > 1e-6 * l || turn.abs() < 1e-9 || turn.abs() > most {
+            return None;
+        }
+        let (w, half) = (vec(j), turn.abs() / 2.0);
+        let r = l / (2.0 * half.sin());
+        let to_centre = turn.signum() * r * half.cos() / l;
+        let centre = [(pts[j][0] + pts[j + 1][0]) / 2.0 - w[1] * to_centre, (pts[j][1] + pts[j + 1][1]) / 2.0 + w[0] * to_centre];
+        Some((centre, r, (l / 2.0 * (half / 2.0).tan()).min(ARC_CHORD_ERR)))
+    };
+    (0..n)
+        .map(|j| {
+            let arc = j.checked_sub(1).and_then(|k| arc_with(j, k)).or_else(|| (j + 1 < n).then(|| arc_with(j, j + 1)).flatten());
+            CoverSeg { a: pts[j], b: pts[j + 1], piece, arc }
+        })
+        .collect()
+}
+
+/// DX4 for an object that lies on another one: an open piece drawn wholly on
+/// top of one other open cut object (a short arc on part of a longer one, a
+/// line on part of a longer line) is that stretch drawn twice. It is left
+/// out and counted as drawn twice, so it can't lead the joining off the
+/// contour it lies on. Every stretch of it has to lie within the join
+/// tolerance of that one object; two arcs on the same circle may differ by
+/// the height of the arc over its straight pieces. A piece that only
+/// crosses, touches or runs on past the other stays, and so does one that
+/// several objects cover only between them. Past `COVER_WORK` looks the rest
+/// is taken as drawn.
+fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Vec<P>> {
+    let mut segs: Vec<CoverSeg> = vec![];
+    let mut own: Vec<std::ops::Range<usize>> = vec![];
+    for (k, c) in open.iter().enumerate() {
+        let from = segs.len();
+        segs.extend(cover_segs(c, k));
+        own.push(from..segs.len());
+    }
+    if segs.is_empty() {
+        return open;
+    }
+    // Filed by horizontal band, as `PolyIndex` files a polygon's edges.
+    let (lo, hi) = segs.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.a[1]).min(s.b[1]), hi.max(s.a[1]).max(s.b[1])));
+    let height = (hi - lo).max(1e-9);
+    let rows_of = |nrows: usize, y0: f64, y1: f64| {
+        let band = height / nrows as f64;
+        let row = |y: f64| (((y - lo) / band).floor().max(0.0) as usize).min(nrows - 1);
+        (row(y0.min(y1)), row(y0.max(y1)))
+    };
+    let mut nrows = (segs.len() / 8).clamp(1, 4096);
+    while nrows > 1 {
+        let budget = 16 * segs.len();
+        let mut filed = 0usize;
+        for s in &segs {
+            let (r0, r1) = rows_of(nrows, s.a[1], s.b[1]);
+            filed += r1 - r0 + 1;
+            if filed > budget {
+                break;
+            }
+        }
+        if filed <= budget {
+            break;
+        }
+        nrows = (nrows / 4).max(1);
+    }
+    let mut rows: Vec<Vec<usize>> = vec![vec![]; nrows];
+    for (i, s) in segs.iter().enumerate() {
+        let (r0, r1) = rows_of(nrows, s.a[1], s.b[1]);
+        for r in rows.iter_mut().take(r1 + 1).skip(r0) {
+            r.push(i);
+        }
+    }
+    let reach = JOIN_TOL + ARC_CHORD_ERR;
+    // How far apart two pieces may be and still be the same stretch.
+    let tol = |s: &CoverSeg, o: &CoverSeg| match (s.arc, o.arc) {
+        (Some((c, r, bow)), Some((oc, or, obow))) if (c[0] - oc[0]).hypot(c[1] - oc[1]) <= JOIN_TOL && (r - or).abs() <= JOIN_TOL => JOIN_TOL + bow.max(obow),
+        _ => JOIN_TOL,
+    };
+    let mut gone = vec![false; open.len()];
+    let mut work = 0usize;
+    for k in 0..open.len() {
+        if own[k].is_empty() {
+            continue;
+        }
+        // The middle of each of its pieces first: a piece that only joins the
+        // others end to end is told apart there, in one band.
+        let near = own[k].clone().all(|i| {
+            let s = &segs[i];
+            let m = [(s.a[0] + s.b[0]) / 2.0, (s.a[1] + s.b[1]) / 2.0];
+            let (r0, r1) = rows_of(nrows, m[1] - reach, m[1] + reach);
+            work <= COVER_WORK
+                && (r0..=r1).any(|r| {
+                    work += rows[r].len();
+                    work <= COVER_WORK
+                        && rows[r].iter().any(|&j| {
+                            let o = &segs[j];
+                            o.piece != k && !gone[o.piece] && crate::nest::seg_point_dist(m, o.a, o.b) <= tol(s, o)
+                        })
+                })
+        });
+        // Then every stretch of every piece: the stretches one other object
+        // lies along, put end to end, have to reach from one end to the
+        // other. `on` holds the objects every piece so far lies on.
+        let mut on: Option<Vec<usize>> = None;
+        for i in own[k].clone().take_while(|_| near) {
+            let s = &segs[i];
+            let mut spans: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+            let (r0, r1) = rows_of(nrows, s.a[1].min(s.b[1]) - reach, s.a[1].max(s.b[1]) + reach);
+            for r in r0..=r1 {
+                work += rows[r].len();
+                if work > COVER_WORK {
+                    break;
+                }
+                for &j in &rows[r] {
+                    let o = &segs[j];
+                    let (e, ol) = ([o.b[0] - o.a[0], o.b[1] - o.a[1]], (o.b[0] - o.a[0]).hypot(o.b[1] - o.a[1]));
+                    if o.piece == k || gone[o.piece] || ol < 1e-12 || on.as_ref().is_some_and(|v| !v.contains(&o.piece)) {
+                        continue;
+                    }
+                    let tol = tol(s, o);
+                    // Across the other piece and along it, both change evenly
+                    // from this piece's start to its end. An arc's height
+                    // counts across only: past the other's end is past it.
+                    let side = |p: P| ((p[0] - o.a[0]) * e[1] - (p[1] - o.a[1]) * e[0]) / ol;
+                    let along = |p: P| ((p[0] - o.a[0]) * e[0] + (p[1] - o.a[1]) * e[1]) / ol;
+                    let within = |v0: f64, v1: f64, min: f64, max: f64| {
+                        if (v1 - v0).abs() < 1e-12 {
+                            return if v0 >= min && v0 <= max { Some((0.0, 1.0)) } else { None };
+                        }
+                        let (t0, t1) = ((min - v0) / (v1 - v0), (max - v0) / (v1 - v0));
+                        Some((t0.min(t1), t0.max(t1)))
+                    };
+                    let (Some(x), Some(y)) = (within(side(s.a), side(s.b), -tol, tol), within(along(s.a), along(s.b), -JOIN_TOL, ol + JOIN_TOL)) else { continue };
+                    let span = (x.0.max(y.0).max(0.0), x.1.min(y.1).min(1.0));
+                    if span.0 <= span.1 {
+                        spans.entry(o.piece).or_default().push(span);
+                    }
+                }
+            }
+            let whole = |mut spans: Vec<(f64, f64)>| {
+                spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let mut covered = 0.0;
+                for (t0, t1) in spans {
+                    if t0 > covered + 1e-9 {
+                        break;
+                    }
+                    covered = t1.max(covered);
+                }
+                covered >= 1.0 - 1e-9
+            };
+            let lies_on: Vec<usize> = if work > COVER_WORK { vec![] } else { spans.into_iter().filter(|(_, v)| whole(v.clone())).map(|(p, _)| p).collect() };
+            let none = lies_on.is_empty();
+            on = Some(lies_on);
+            if none {
+                break;
+            }
+        }
+        if on.is_some_and(|v| !v.is_empty()) {
+            gone[k] = true;
+            report.duplicates += 1;
+        }
+        if work > COVER_WORK {
+            break;
+        }
+    }
+    open.into_iter().zip(gone).filter(|(_, g)| !g).map(|(c, _)| c).collect()
+}
+
 /// Turn a read drawing into one part, using a role per layer (missing = Cut).
 pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(CustomGeo, ImportReport), String> {
     let role = |l: &str| roles.get(l).copied().unwrap_or_else(|| d.default_role(l));
@@ -1284,6 +1477,7 @@ pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(Custom
     // pieces only with each other (CS2), so a bend line ending on an outline
     // corner can't take that corner's place in the outline, while a hole drawn
     // dashed and set to Cut still closes.
+    let open = drop_pieces_on_others(open, &mut report);
     let mut open_lines = join_pieces(open, &mut loops, &mut report)?;
     let bend_lines = join_pieces(bend_pieces, &mut loops, &mut report)?;
     // BE13 (after the dashed rows' loops are in, so a dashed outline counts):
@@ -1492,6 +1686,83 @@ mod tests {
         let body = format!("{rect_lines}{}{}{}", sq(10.0, 10.0), sq(20.0, 10.0), sq(30.0, 20.0));
         let (g, rep) = parse(&file(&body)).unwrap();
         assert_eq!((g.holes.len(), rep.duplicates), (3, 0));
+    }
+
+    /// DX4: hatch marks drawn onto a notch of the outline, with short arcs
+    /// lying on part of the notch's arc where the marks end on it. The short
+    /// arcs are that stretch drawn twice: left out, so the outline still
+    /// closes round the whole plate and the marks stay open lines.
+    #[test]
+    fn a_piece_drawn_on_part_of_another_is_cut_once() {
+        let line = |a: [f64; 4]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
+        let arc = |from: f64, to: f64| format!("0\nARC\n8\n0\n10\n50\n20\n0\n40\n10\n50\n{from}\n51\n{to}\n");
+        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
+        // A 100 × 50 plate with a notch at the bottom right, rounded where it starts.
+        let plate: String = [[0.0, 0.0, 40.0, 0.0], [50.0, 10.0, 100.0, 10.0], [100.0, 10.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat() + &arc(90.0, 180.0);
+        let whole = 5000.0 - 500.0 - 25.0 * std::f64::consts::PI;
+        let (at150, at120) = ([50.0 - 75f64.sqrt(), 5.0], [45.0, 75f64.sqrt()]);
+        let marks: String = [[40.0, 0.0, 40.0, 20.0], [at120[0], at120[1], 45.0, 20.0], [40.0, 20.0, 45.0, 20.0], [at150[0], at150[1], 40.0, at150[1] + at150[0] - 40.0]].map(line).concat();
+        // Whichever is drawn first, the short arcs or the outline.
+        for body in [format!("{}{}{marks}{plate}", arc(150.0, 180.0), arc(120.0, 150.0)), format!("{plate}{marks}{}{}", arc(120.0, 150.0), arc(150.0, 180.0))] {
+            let (g, rep) = parse(&file(&body)).unwrap();
+            assert!((area(&g.outline) - whole).abs() < 1.0, "the whole plate, not {}: {body}", area(&g.outline));
+            assert_eq!((g.holes.len(), rep.duplicates, rep.outside_loops, rep.open_pieces), (0, 2, 0, 0), "{body}");
+            assert!(rep.open_kept >= 1, "the marks stay on the part as open lines");
+        }
+        // A copy of the notch's arc that stops 0.2° short of its end: the
+        // copy goes, never the outline's arc, so no gap opens where it ends.
+        for body in [format!("{}{marks}{plate}", arc(90.2, 180.0)), format!("{plate}{marks}{}", arc(90.2, 180.0))] {
+            let (g, rep) = parse(&file(&body)).unwrap();
+            assert!((area(&g.outline) - whole).abs() < 1.0, "{body}");
+            assert_eq!((rep.duplicates, rep.gaps_closed), (1, 0), "{body}");
+        }
+        // A line on part of a longer one; an edge drawn whole and again in
+        // two halves; and again in two pieces that overlap each other (the
+        // whole edge stays, though the two cover it between them).
+        let rect = [[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat();
+        for (extra, twice, kept) in [
+            ([[20.0, 0.0, 60.0, 0.0], [60.0, 0.0, 60.0, 20.0]].map(line).concat(), 1, 1),
+            ([[0.0, 0.0, 50.0, 0.0], [50.0, 0.0, 100.0, 0.0]].map(line).concat(), 2, 0),
+            ([[0.0, 0.0, 60.0, 0.0], [40.0, 0.0, 100.0, 0.0]].map(line).concat(), 2, 0),
+        ] {
+            for body in [format!("{extra}{rect}"), format!("{rect}{extra}")] {
+                let (g, rep) = parse(&file(&body)).unwrap();
+                assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "{body}");
+                assert_eq!((g.holes.len(), rep.duplicates, rep.open_kept, rep.open_pieces), (0, twice, kept, 0), "{body}");
+            }
+        }
+    }
+
+    /// DX4: lines that only run close by, touch, or lie on another for part of
+    /// their length are not the same stretch drawn twice.
+    #[test]
+    fn pieces_that_only_touch_or_run_close_by_stay() {
+        let line = |a: [f64; 4]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
+        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
+        let rect = [[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat();
+        // A slit 0.1 mm wide, drawn as four lines: still a hole.
+        let slit = [[20.0, 20.0, 60.0, 20.0], [60.0, 20.0, 60.0, 20.1], [60.0, 20.1, 20.0, 20.1], [20.0, 20.1, 20.0, 20.0]].map(line).concat();
+        let (g, rep) = parse(&file(&format!("{rect}{slit}"))).unwrap();
+        assert_eq!((g.holes.len(), rep.duplicates), (1, 0));
+        assert!((area(&g.holes[0]) - 4.0).abs() < 1e-6);
+        // A curved slit 0.1 mm wide, its two sides arcs about one centre: still a hole.
+        let arc = |r: f64| format!("0\nARC\n8\n0\n10\n0\n20\n0\n40\n{r}\n50\n0\n51\n90\n");
+        let curved = format!("{}{}{}{}", arc(100.0), arc(100.1), line([100.0, 0.0, 100.1, 0.0]), line([0.0, 100.0, 0.0, 100.1]));
+        let plate = [[-10.0, -10.0, 120.0, -10.0], [120.0, -10.0, 120.0, 120.0], [120.0, 120.0, -10.0, 120.0], [-10.0, 120.0, -10.0, -10.0]].map(line).concat();
+        let (g, rep) = parse(&file(&format!("{plate}{curved}"))).unwrap();
+        assert_eq!((g.holes.len(), rep.duplicates, rep.open_kept), (1, 0, 0));
+        // Two square holes sharing an edge, one a closed polyline and one four lines: two holes.
+        let square = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n10\n20\n10\n10\n20\n20\n10\n10\n20\n20\n20\n10\n10\n20\n20\n";
+        let beside = [[20.0, 10.0, 30.0, 10.0], [30.0, 10.0, 30.0, 20.0], [30.0, 20.0, 20.0, 20.0], [20.0, 20.0, 20.0, 10.0]].map(line).concat();
+        let (g, rep) = parse(&file(&format!("{rect}{square}{beside}"))).unwrap();
+        assert_eq!((g.holes.len(), rep.duplicates), (2, 0));
+        // A line ending on an edge, and one lying on an edge for half its
+        // length and running on into the part's corner and past it.
+        for extra in [line([50.0, 0.0, 50.0, 20.0]), line([100.0, 30.0, 100.0, 60.0])] {
+            let (g, rep) = parse(&file(&format!("{extra}{rect}"))).unwrap();
+            assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "{extra}");
+            assert_eq!(rep.duplicates, 0, "{extra}");
+        }
     }
 
     #[test]
