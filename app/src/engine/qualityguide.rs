@@ -90,7 +90,7 @@ pub fn guide(spec: &SheetSpec, mt: &crate::ct1::MachineTech, machine: &crate::se
                 pierce: if has_table { sp.pierce_mode(n) } else { None },
                 bands: bands.iter().filter(|b| b.2 == q).map(|b| (b.0, b.1)).collect(),
                 fallback: q == CutQuality::FALLBACK,
-                marking: lc5 && n == crate::blm::QUALITY_MARK,
+                marking: super::contours::marking_quality(machine) == Some(q),
             }
         })
         .collect();
@@ -193,7 +193,7 @@ impl QualityInfo {
             s.push("Auto uses it when nothing else picks a quality.".into());
         }
         if self.marking {
-            s.push("Etchings are made at this quality.".into());
+            s.push("The machine etches at this quality. Set a contour to Mark to etch it: no pierce, no lead-in.".into());
         }
         match (g.has_table, self.speed, self.pierce) {
             (true, Some(v), p) => s.push(format!("On {}: {}{}.", g.sheet(u), speed_words(v, u), p.map_or(String::new(), |p| format!(", {} pierce", pierce_word(p))))),
@@ -230,6 +230,12 @@ impl Guide {
         let b: Vec<String> = self.bands.iter().map(|b| format!("{} → {}", band_words(b.0, b.1, u), names.label(b.2))).collect();
         let whose = if self.bands_from == crate::ct1::SizesFrom::Settings { " (your table in Settings → Machines)" } else { "" };
         format!("Auto picks by contour size{whose}: {}. Anything else: {fb}.", b.join(", "))
+    }
+
+    /// The quality the machine's programs make every mark at, when its post
+    /// fixes one (BL22, CQ10).
+    pub fn marking(&self) -> Option<&QualityInfo> {
+        self.rows.iter().find(|r| r.marking)
     }
 
     /// The quality for `q`.

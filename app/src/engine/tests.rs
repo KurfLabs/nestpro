@@ -2523,6 +2523,44 @@ fn contour_tech_marks_a_bend_line_leaves_out_a_hole_and_sets_every_equal_hole() 
 }
 
 #[test]
+fn the_quality_an_lc5_etches_at_is_set_with_mark_not_given_to_a_cut() {
+    // CQ10. On a machine whose post fixes no marking quality, 9 is a cut
+    // quality like the others.
+    let d = dir("marking_quality");
+    let job = d.join("plate.snjob");
+    let plate = contour_plate(&d);
+    let verify = |s: &mut Session, job: Option<&str>| call(s, "part-info", job, json!({"part": 1}))["data"]["verify_part"].clone();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": plate.to_str().unwrap(), "qty": 1}));
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2", "quality": 9}));
+    assert_eq!(verify(&mut s, None), json!([]));
+
+    // The same job on an LC5, which makes every mark at quality 9 (BL22):
+    // Verify Part names the contour cut through at it.
+    let mut ctx = Ctx::builtin();
+    ctx.cfg.machines = vec![crate::settings::Machine { name: "Demo LC5".into(), output: crate::settings::Output::BlmSiemens, ..Default::default() }];
+    ctx.cfg.active_machine = 0;
+    let mut s = Session::new(ctx);
+    let v = verify(&mut s, Some(job.to_str().unwrap()));
+    let line = v[0].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(line.starts_with("contour 2 cut at Quality 9") && line.contains("set it to Mark to etch it, or give it another cut quality"), "{line}");
+    // Giving a contour that quality is refused, with what to do instead.
+    for args in [json!({"part": 1, "contours": "3", "quality": 9}), json!({"part": 1, "contours": "3", "state": "cut", "quality": "9"})] {
+        let e = err(&mut s, "contour-tech", args);
+        assert!(e.contains("Quality 9 is the quality this machine etches at") && e.contains("state=mark"), "{e}");
+    }
+    let e = err(&mut s, "import-drawing", json!({"path": plate.to_str().unwrap(), "contours": "2=quality 9"}));
+    assert!(e.contains("etches at") && e.contains("contours=\"2=mark\""), "{e}");
+    // The other qualities are taken as before, and Mark etches the contour.
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "3", "quality": 8}));
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2", "state": "mark"}));
+    assert_eq!(verify(&mut s, None), json!([]));
+    assert_eq!(contour_rows(&mut s, 1)[1].2, "mark");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_open_line_inside_a_part_set_to_cut_is_cut_through_and_kept_when_the_program_is_opened() {
     let d = dir("open_cut");
     let job = d.join("plate.snjob");

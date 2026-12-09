@@ -221,7 +221,7 @@ pub static OPS: &[Op] = &[
         c("snap", &["picked", "end", "mid", "center", "quadrant", "near", "mixed"], "What each point snaps to (default picked: the point as given): end and mid of lines and arcs, center of arcs and circles (also from a point on one), quadrant points at 0/90/180/270°, near = nearest point on the drawing, mixed = the nearest end, mid, center or quadrant"),
         a("reach", Ty::Num, "How far, in mm, a point may be from what it snaps to (default 1)"),
     ] },
-    Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut; an open line can be cut only where it lies on the part and meets its outline at one end at most (it is cut through from one end to the other, with no lead and no kerf compensation); a mark always uses the machine's marking quality.", args: &[
+    Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut; an open line can be cut only where it lies on the part and meets its outline at one end at most (it is cut through from one end to the other, with no lead and no kerf compensation); a mark always uses the machine's marking quality, with no pierce and no lead-in. On a machine that etches at one fixed quality (an LC5: quality 9; `qualities` shows it as marking) that quality can't be given to a cut contour: set state=mark to etch it.", args: &[
         PART, r("contours", Ty::Str, "Contour numbers from part-info, e.g. \"5\", \"1,3\" or \"2-4\""),
         c("state", CONTOUR_STATES, "What the contours become (state, quality or both)"),
         c("quality", QUALITIES, "Cut quality set by hand on cut contours: the machine's quality 1-12, or auto = the part's size ranges and quality and the machine's size bands decide (state, quality or both)"),
@@ -1064,7 +1064,22 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
     })
 }
 
-fn part_info(job: &JobFile, i: usize) -> Value {
+/// CQ10: why `paint` isn't taken on the job's machine, when it gives cut
+/// contours the quality that machine etches at.
+fn marking_refusal(ctx: &Ctx, spec: &SheetSpec, paint: contours::Paint) -> Option<String> {
+    let marking = contours::marking_quality(&ctx.cfg.machine())?;
+    contours::marking_refusal(paint, Some(marking), &crate::ct1::for_spec(spec).qualities.label(marking))
+}
+
+/// Verify Part for agents: the drawing's problems (VP1) and contours cut
+/// through at the quality the job's machine etches at (CQ10).
+fn verify_part_lines(ctx: &Ctx, spec: &SheetSpec, p: &Part) -> Vec<String> {
+    let mut v = crate::drawing::verify_part(p);
+    v.extend(contours::cut_at_marking(p, &crate::ct1::for_spec(spec), contours::marking_quality(&ctx.cfg.machine())));
+    v
+}
+
+fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
     let p = &job.parts[i];
     let g = p.geometry();
     let elems = nest::elements_of(&g);
@@ -1150,7 +1165,7 @@ fn part_info(job: &JobFile, i: usize) -> Value {
         })).collect::<Vec<_>>(),
         "texts": p.texts.iter().map(|t| json!({"text": t.text, "kind": format!("{:?}", t.kind).to_lowercase(), "height": r1(t.height), "at": [r1(t.at[0]), r1(t.at[1])]})).collect::<Vec<_>>(),
         "technology": tech_json(&p.tech),
-        "verify_part": crate::drawing::verify_part(p),
+        "verify_part": verify_part_lines(ctx, &job.spec, p),
         "verify_machining": crate::drawing::verify_machining(&plan),
         "machining": { "cut_len_mm": r1(plan.cut_len), "pierces": plan.pierces, "time_s": r1(plan.seconds), "times_s": times_json(&plan.times), "speeds": plan.timing.speeds.label() },
     })
@@ -2287,7 +2302,11 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 let choices = match &wanted {
                     Some(c) => {
                         let (bare, _) = part_from_read(&cfg, &job.spec, &inc.file, &inc.name, &inc.part.drawing, &inc.part.meta, &roles, 0)?;
-                        contour_choices_from(c, contours::list(&bare).len())?
+                        let choices = contour_choices_from(c, contours::list(&bare).len())?;
+                        if let Some(e) = choices.iter().find_map(|c| marking_refusal(ctx, &job.spec, c.paint)) {
+                            return Err(format!("contours: {e}"));
+                        }
+                        choices
                     }
                     None => vec![],
                 };
@@ -2444,7 +2463,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         }
         "part-info" => {
             let i = one_part(job, &a)?;
-            Ok(Outcome::read(format!("Part {} '{}'.", i + 1, job.parts[i].name), part_info(job, i)))
+            Ok(Outcome::read(format!("Part {} '{}'.", i + 1, job.parts[i].name), part_info(job, ctx, i)))
         }
         "part-measure" => {
             let i = one_part(job, &a)?;
@@ -2471,6 +2490,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let same = a.bool("same")?.unwrap_or(false);
             // The same engine function as the window's cut technology panel (CS6).
             let paint = contours::Paint { state, quality };
+            if let Some(e) = marking_refusal(ctx, &job.spec, paint) {
+                return Err(e);
+            }
             let done = contours::paint(&mut job.parts, &job.sheets, &mut job.manual_cuts, i, &picks, paint, same)?;
             if done.nest_changed {
                 job.stale = true;

@@ -342,6 +342,45 @@ pub fn set_quality(part: &mut Part, picks: &[usize], quality: Option<CutQuality>
     Ok(QualityChange { contours: set, skipped })
 }
 
+/// The cut quality `machine`'s programs make every mark at, when its post
+/// fixes one (BL22: quality 9 on an LC5). A contour is never cut through at
+/// it by hand (CQ10): that would pierce and lead into what was meant to be
+/// etched.
+pub fn marking_quality(machine: &crate::settings::Machine) -> Option<CutQuality> {
+    (machine.output == crate::settings::Output::BlmSiemens).then(|| CutQuality::new(crate::blm::QUALITY_MARK)).flatten()
+}
+
+/// Why `paint` isn't taken on a machine that makes its marks at `marking`
+/// (CQ10): it gives cut contours the marking quality. `label` is that
+/// quality's name on the machine, e.g. "Marking (9)".
+pub fn marking_refusal(paint: Paint, marking: Option<CutQuality>, label: &str) -> Option<String> {
+    match (paint.quality, marking) {
+        (Some(Some(q)), Some(m)) if q == m => Some(format!(
+            "{label} is the quality this machine etches at: a contour cut at it is pierced and cut through like any other cut. To etch the contours, make them mark with no quality (contour-tech state=mark; import-drawing contours=\"2=mark\"): no pierce, no lead-in, made at {label}. To cut them through, give another quality."
+        )),
+        _ => None,
+    }
+}
+
+/// Verify Part's line for the contours of `part` that are cut through at
+/// the machine's marking quality (CQ10), however they came by it: each is
+/// pierced and cut through, where an etching is neither.
+pub fn cut_at_marking(part: &Part, mt: &crate::ct1::MachineTech, marking: Option<CutQuality>) -> Option<String> {
+    let m = marking?;
+    let at: Vec<usize> = looks(part, mt).iter().enumerate().filter(|(_, l)| **l == Look::Cut(m)).map(|(k, _)| k + 1).collect();
+    if at.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = at.iter().take(8).map(|k| k.to_string()).collect();
+    let more = if at.len() > shown.len() { format!(" and {} more", at.len() - shown.len()) } else { String::new() };
+    let (s, them, they) = if at.len() == 1 { ("", "it", "it is") } else { ("s", "them", "they are") };
+    Some(format!(
+        "contour{s} {}{more} cut at {}, the quality the machine etches at: {they} pierced and cut through, not etched — set {them} to Mark to etch {them}, or give {them} another cut quality",
+        shown.join(", "),
+        mt.qualities.label(m)
+    ))
+}
+
 /// What painting contours sets: a state, a cut quality by hand, or both
 /// (CS4, CQ6). The agents' `contour-tech` and the window's cut technology
 /// panel (CS6) both paint with it.
