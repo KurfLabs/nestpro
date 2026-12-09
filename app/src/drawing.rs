@@ -1017,7 +1017,9 @@ impl App {
 
     pub fn verify_part_now(&mut self) {
         let Some(i) = self.shown_part() else { return };
-        let probs = verify_part(&self.parts[i]);
+        let mut probs = verify_part(&self.parts[i]);
+        // CQ10: contours cut through at the quality the machine etches at.
+        probs.extend(crate::engine::contours::cut_at_marking(&self.parts[i], &crate::ct1::for_spec(&self.spec), crate::engine::contours::marking_quality(&self.cfg.machine())));
         let g = self.parts[i].geometry();
         let summary = format!("{} contour(s), {} element(s), {} text(s)", g.holes.len() + 1, nest::elements_of(&g).len(), self.parts[i].texts.len());
         self.dv.check = Some((i, "Verify part".into(), probs.is_empty(), if probs.is_empty() { vec![format!("No problems — {summary}.")] } else { probs.clone() }));

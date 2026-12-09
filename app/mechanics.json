@@ -369,6 +369,13 @@
    "estimated": true
   },
   {
+   "name": "a contour isn't cut by hand at the quality the machine etches at (LC5: quality 9); the Mark row etches it, with no pierce or lead-in",
+   "group": "part technology",
+   "value": true,
+   "source": "CQ10",
+   "estimated": true
+  },
+  {
    "name": "cut technology panel rows",
    "group": "part technology",
    "value": ["Cut · quality by size", "each quality the machine offers", "Mark", "No cut", "Bend line", "Leave out"],

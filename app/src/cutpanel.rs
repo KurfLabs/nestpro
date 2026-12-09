@@ -539,8 +539,13 @@ pub fn rows_ui<B>(ui: &mut egui::Ui, panel: &mut CutPanel<B>, names: &CutQualiti
     });
     ui.add_space(4.0);
     let mut rows = vec![Row::Cut(None)];
-    rows.extend(crate::techui::offered_qualities(names).into_iter().map(|q| Row::Cut(Some(q))));
+    rows.extend(cut_rows(names, ex));
     rows.extend([Row::Mark, Row::NoCut, Row::BendLine, Row::LeaveOut]);
+    // A row chosen before the machine changed that it no longer has (CQ10)
+    // paints nothing.
+    if panel.row.is_some_and(|r| !rows.contains(&r)) {
+        panel.row = None;
+    }
     let mut clicked = false;
     for row in rows {
         if row == Row::Mark {
@@ -565,6 +570,13 @@ pub fn rows_ui<B>(ui: &mut egui::Ui, panel: &mut CutPanel<B>, names: &CutQualiti
             .on_hover_text("Also paint every contour of the same shape as the one you paint (moved, not turned or mirrored); never the outline");
     });
     clicked
+}
+
+/// The panel's rows that cut at one quality: each quality the machine
+/// offers, but not the one it etches at (CQ10): the Mark row is how a
+/// contour is etched, with no pierce and no lead-in.
+fn cut_rows(names: &CutQualities, ex: Explain) -> Vec<Row> {
+    crate::techui::offered_qualities(names).into_iter().filter(|&q| !ex.guide.row(q).marking).map(|q| Row::Cut(Some(q))).collect()
 }
 
 /// Screenshots only (`--about-qualities`): "About cut qualities" starts open.
@@ -592,6 +604,8 @@ fn sub_line(row: Row, names: &CutQualities, ex: Explain) -> Option<String> {
         Row::Cut(None) if ex.guide.bands.is_empty() => Some(format!("all at {}", names.label(CutQuality::FALLBACK))),
         Row::Cut(None) => Some("picked by contour size".into()),
         Row::Cut(Some(q)) => ex.guide.row(q).known().then(|| ex.guide.row(q).summary(ex.unit)),
+        // CQ10: the quality the machine etches at is this row, not a cut row.
+        Row::Mark => ex.guide.marking().map(|m| format!("{} · no pierce, no lead-in", m.label)),
         _ => None,
     }
 }
@@ -829,7 +843,14 @@ impl Row {
                 }
                 s
             }
-            Row::Mark => vec!["Etch the line on the surface without cutting through, always at the machine's marking quality.".into()],
+            Row::Mark => {
+                let mut s = vec!["Etch the line on the surface without cutting through: no pierce and no lead-in, open or closed.".to_string()];
+                s.push(match ex.guide.marking() {
+                    Some(m) => format!("The machine etches at {}, so that quality isn't among the cut rows.", m.label),
+                    None => "Always made at the machine's marking quality.".into(),
+                });
+                s
+            }
             Row::NoCut => vec!["Keep the line on the part and on screen, but never cut or mark it.".into()],
             Row::BendLine => vec!["A no-cut line showing where the part is bent later; paint it Mark to etch it.".into()],
             Row::LeaveOut => vec!["Take the line off the part: not drawn on the sheet, not cut, not marked.".into()],
@@ -1238,5 +1259,26 @@ pub(crate) mod tests {
         assert!(card.contains("Settings → Machines → Cut qualities"), "{card}");
         assert!(Row::Cut(None).card(&named, ex).1[1].starts_with("Auto cuts everything at "));
     }
-}
 
+    #[test]
+    fn the_quality_the_machine_etches_at_is_the_mark_row_not_a_cut_row() {
+        // CQ10: an LC5 makes every mark at quality 9, so the panel doesn't
+        // offer 9 as a way to cut; the Mark row says it etches there.
+        let names = CutQualities::default();
+        let spec = crate::nest::SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let lc5 = crate::settings::Machine { output: crate::settings::Output::BlmSiemens, ..Default::default() };
+        let g = crate::engine::qualityguide::guide(&spec, &crate::ct1::MachineTech::default(), &lc5);
+        let ex = Explain { guide: &g, unit: crate::units::LenUnit::Mm };
+        let nine = Row::Cut(CutQuality::new(9));
+        let rows = cut_rows(&names, ex);
+        assert_eq!(rows.len(), 11, "{rows:?}");
+        assert!(!rows.contains(&nine) && rows.contains(&Row::Cut(CutQuality::new(8))));
+        assert_eq!(sub_line(Row::Mark, &names, ex).as_deref(), Some("Quality 9 · no pierce, no lead-in"));
+        assert!(Row::Mark.card(&names, ex).1.join(" ").contains("etches at Quality 9"));
+        // A machine whose post fixes no marking quality cuts at all twelve.
+        let g = crate::engine::qualityguide::guide(&spec, &crate::ct1::MachineTech::default(), &crate::settings::Machine::default());
+        let ex = Explain { guide: &g, unit: crate::units::LenUnit::Mm };
+        assert!(cut_rows(&names, ex).contains(&nine));
+        assert_eq!(sub_line(Row::Mark, &names, ex), None);
+    }
+}
