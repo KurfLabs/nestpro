@@ -8909,6 +8909,54 @@
   "group": "Tube parts",
   "value": "its own, default the job's; saved with number and name, read back by number else by name as a job's",
   "source": "TU12"
+ },
+ {
+  "name": "Tube cut order",
+  "group": "Tube parts",
+  "value": "features cut in their order on the part, 1 first; moving one keeps the others' order, numbered again",
+  "source": "TU13"
+ },
+ {
+  "name": "Tube run end cuts",
+  "group": "Tube parts",
+  "value": "start cut (left end) first, separation cut (right end) last; each once round the outside from the middle of Top towards the Side",
+  "source": "TU14"
+ },
+ {
+  "name": "Tube run speeds",
+  "group": "Tube parts",
+  "value": "cutting 50 mm/s, moves 400 mm/s, 0.5 s a pierce, 8 mm clear on a move; the same for every part until TUB-12",
+  "source": "TU15"
+ },
+ {
+  "name": "Tube turns under the head",
+  "group": "Tube parts",
+  "value": "the tube turns about its axis so the point cut faces the head (tool straight up); square, Top up, with the run off",
+  "source": "TU16"
+ },
+ {
+  "name": "Changing a tube feature",
+  "group": "Tube parts",
+  "value": "place and sizes change with a new feature's checks; keeps its number and place in the cut order; its kind can't change",
+  "source": "TU17"
+ },
+ {
+  "name": "The cutting head as drawn",
+  "group": "Tube parts",
+  "value": "a solid head along the tool's direction, tilting on mitres and bevels; silver in the light view and agents' pictures, graphite in the night view",
+  "source": "TU18"
+ },
+ {
+  "name": "Mitred tube ends",
+  "group": "Tube parts",
+  "value": "seen from the Top and from the Side, up to 60° either way (estimate); length to each end's long point; tool in the end's plane; features kept clear of the plane",
+  "source": "TU19"
+ },
+ {
+  "name": "Bevelled tube ends",
+  "group": "Tube parts",
+  "value": "0–45° (estimate), the tool leant back over the part, the outside shorter; length measured at the outside",
+  "source": "TU20"
  }
 ]
 }

@@ -3835,16 +3835,20 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| self.ribbon_tabs(ui));
         // One fixed height for every tab, so the drawing never jumps when
-        // switching tabs.
-        egui::Panel::top("ribbon")
-            .exact_size(crate::ui_parts::RIBBON_H)
-            .frame(
-                egui::Frame::new()
-                    .fill(th().chrome)
-                    .inner_margin(egui::Margin::symmetric(4, 4))
-                    .stroke(Stroke::new(1.0, th().border)),
-            )
-            .show(ui, |ui| self.ribbon(ui));
+        // switching tabs. Tube cutting's full view hides it (Panels or Esc
+        // brings it back).
+        let full_view = self.screen == Screen::Part3D && self.tube.full;
+        if !full_view {
+            egui::Panel::top("ribbon")
+                .exact_size(crate::ui_parts::RIBBON_H)
+                .frame(
+                    egui::Frame::new()
+                        .fill(th().chrome)
+                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .stroke(Stroke::new(1.0, th().border)),
+                )
+                .show(ui, |ui| self.ribbon(ui));
+        }
         // UP9: the job in front is read-only (a newer version saved it):
         // said above it, on every screen, with what to do.
         if let Some(why) = self.read_only() {

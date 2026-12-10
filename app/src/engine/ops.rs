@@ -268,7 +268,7 @@ pub static OPS: &[Op] = &[
         a("copy", Ty::Bool, "save-job: save as a new job under the first free name (\"DEMO-7 (1)\") instead of over its record; the copy holds no stock of the original (default false)"),
     ] },
     // --- tube parts (Tube cutting, TUB-19) ---
-    Op { name: "tube-add", group: "Tube", kind: Kind::Write, help: "Add a tube part to the job (TUB-3): a section (round, square or rectangular tube with its wall and outside corner radius, TU2, TU3), its length end to end and how many; both ends square (TU9). The part's frame (TU1): X along the bar from the left end, Y across, Z up, the origin on the tube's axis; faces Top, Side (towards you in the starting view), Bottom and Other side. Refused with what to change when the sizes can't be a tube, or another tube part has the name.", args: &[
+    Op { name: "tube-add", group: "Tube", kind: Kind::Write, help: "Add a tube part to the job (TUB-3): a section (round, square or rectangular tube with its wall and outside corner radius, TU2, TU3), its length end to end and how many; both ends square (TU9; tube-end cuts a mitre or a bevel). The part's frame (TU1): X along the bar from the left end, Y across, Z up, the origin on the tube's axis; faces Top, Side (towards you in the starting view), Bottom and Other side. Refused with what to change when the sizes can't be a tube, or another tube part has the name.", args: &[
         a("name", Ty::Str, "The part's name (default Tube 1, Tube 2…); no two tube parts of a job share one"),
         Arg { name: "section", ty: Ty::Str, required: true, help: "The section's shape", choices: TUBE_SECTIONS },
         a("diameter", Ty::Num, "round: the outside diameter, mm"), a("side", Ty::Num, "square: the outside side, mm"),
@@ -286,7 +286,23 @@ pub static OPS: &[Op] = &[
         a("angle", Ty::Num, "slot: its angle on the face, degrees; 0 along the bar, counter-clockwise seen from outside (default 0)"),
     ] },
     Op { name: "tube-feature-remove", group: "Tube", kind: Kind::Write, help: "Take a feature off a tube part (the others keep their order, renumbered).", args: &[TUBE, r("feature", Ty::Int, "The feature's number on the part, from 1 (as tube-info lists them)")] },
-    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
+    Op { name: "tube-feature-change", group: "Tube", kind: Kind::Write, help: "Change a feature on a tube part (TU17): where it is (face or around, along, across) and its sizes (a hole's diameter; a slot's length, width and angle; a rectangle's width, height and corner radius); each value given replaces the one it had, the rest stay. Its kind can't change: take it off with tube-feature-remove and put the new one on with tube-feature. The same checks as a new feature: sizes that can't be cut are refused (TU10), where it lands is checked (TU6–TU8) and any problem is in the reply and in tube-info. It keeps its number and its place in the cut order.", args: &[
+        TUBE, r("feature", Ty::Int, "The feature's number on the part, from 1 (as tube-info lists them)"),
+        c("face", TUBE_FACES, "square and rectangular tube: the face it goes on"), a("around", Ty::Num, "round tube: degrees round the tube from the top (0 top, 90 side, 180 bottom, 270 other side)"),
+        a("along", Ty::Num, "From the part's left end to the feature's centre, mm"), a("across", Ty::Num, "On a face: from the face's centre line to the feature's centre, mm"),
+        a("diameter", Ty::Num, "hole: its diameter, mm"), a("length", Ty::Num, "slot: end to end, mm"), a("width", Ty::Num, "slot: across it, mm; rectangle: along the bar, mm"),
+        a("height", Ty::Num, "rectangle: across the face, mm"), a("corner", Ty::Num, "rectangle: the radius of its corners, mm"),
+        a("angle", Ty::Num, "slot: its angle on the face, degrees; 0 along the bar, counter-clockwise seen from outside"),
+    ] },
+    Op { name: "tube-order", group: "Tube", kind: Kind::Write, help: "Change the order a tube part's features are cut in (TU13): move one feature to another place; the others keep their order and are numbered again, so a feature's number is its place in the cut order. The part's cutting run is the left end first (the start cut), the features in their order, the right end last (the separation cut, TU14); tube-info gives the run with each cut's times.", args: &[
+        TUBE, r("feature", Ty::Int, "The feature to move: its number on the part, from 1"), r("to", Ty::Int, "Its new place in the cut order, from 1 (1: first after the start cut)"),
+    ] },
+    Op { name: "tube-end", group: "Tube", kind: Kind::Write, help: "Cut a tube part's end (TUB-7): square, a mitre and a bevel. A mitre is the end's plane turned seen from the Top (top=, degrees: + makes the Side the short side at that end) and/or seen from the Side (side=: + makes the Top the short side), each within ±60° (TU19); the part's length stays end to end at each end's long point, and the reply gives it at its shortest. A bevel (bevel=, 0–45°) leans the cut back from the end's plane for a weld, the outside shorter than the inside (TU20). The head cuts a mitre with its tool in the end's plane and tilts further by the bevel; tube-info's run and the 3D view show it. Each value given replaces the one the end had, the rest stay; square=true sets all three to 0. end=both gives both ends the same angles (+ side at both ends: the Top shorter than the Bottom, like a frame's side). Refused when the two ends would meet inside the part. Features are checked against the slanted ends (TU7) and any problem is in the reply.", args: &[
+        TUBE, Arg { name: "end", ty: Ty::Str, required: true, help: "Which end: left (the start cut), right (the separation cut) or both", choices: &["left", "right", "both"] },
+        a("top", Ty::Num, "The mitre seen from the Top, degrees (−60 … 60; 0 square)"), a("side", Ty::Num, "The mitre seen from the Side, degrees (−60 … 60; 0 square)"),
+        a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "true: the end cut square again (top, side and bevel 0)"),
+    ] },
+    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length and its times in seconds from the run's start (pierce, from, to), the run's total and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
         a("part", Ty::Str, "One tube part: its number (from 1) or its name (default all)"), a("points", Ty::Bool, "Also each feature's cut path, point by point (default false)"),
     ] },
     // --- sheet and nesting ---
@@ -477,11 +493,12 @@ pub static OPS: &[Op] = &[
         a("to", Ty::Str, "move: where to: a folder's path or #<number>, or \"/\" for the top of the Library"),
     ] },
     // --- looking at it ---
-    Op { name: "render", group: "View", kind: Kind::Read, help: "Draw a sheet (parts, numbers, cut path, leads, joints, cut lines) or one part (numbered elements, leads, joints) to PNG or SVG; or a tube part (tube=) as a solid with its cut-outs and cut paths and its faces named, or its faces laid out flat with the features numbered (view=unrolled).", args: &[
+    Op { name: "render", group: "View", kind: Kind::Read, help: "Draw a sheet (parts, numbers, cut path, leads, joints, cut lines) or one part (numbered elements, leads, joints) to PNG or SVG; or a tube part (tube=) as a solid with its cut-outs and cut paths and its faces named, or its faces laid out flat with the features numbered (view=unrolled); with run=, partway through its cutting run.", args: &[
         a("sheet", Ty::Int, "Sheet number (default 1)"), a("part", Ty::Parts, "Draw this part instead of a sheet"), a("out", Ty::Path, "File to write (.png or .svg; default next to the job)"),
         a("size", Ty::Int, "Image width in pixels (default 1400)"), a("path", Ty::Bool, "Show the cut path, leads and order (default true)"),
         a("tube", Ty::Str, "Draw this tube part instead: its number (from 1, as tube-info lists them) or its name"),
         c("view", &["front", "back", "unrolled"], "tube: front (default: Top, Side and the left end), back (Bottom, Other side and the right end) or unrolled (each face laid out flat)"),
+        a("run", Ty::Num, "tube: draw its cutting run this many seconds in (tube-info gives each cut's times): the cuts made open and in grey, the one being made traced as far as the head, the head over the point it cuts and the tube turned under it (TU15, TU16); with view front or unrolled"),
     ] },
     // --- reference ---
     // --- the shop (spec #178) ---
@@ -4356,6 +4373,68 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let f = tube::remove_feature(&mut job.tube_parts[i], k)?;
             Ok(Outcome::msg(format!("Took feature {} ({}) off '{}'; {} left.", k + 1, f.kind.label(), job.tube_parts[i].name, job.tube_parts[i].features.len())))
         }
+        "tube-feature-change" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let k = tube_feature_no(&a)?;
+            let old = job.tube_parts[i].features.get(k).cloned().ok_or_else(|| tube::no_feature(&job.tube_parts[i]))?;
+            let f = tube_feature_changed(&old, &a)?;
+            job.tube_parts[i].change_feature(k, f)?;
+            let p = &job.tube_parts[i];
+            let len = tube::path_length(&tube::cut_path(p, k));
+            let mine: Vec<String> = tube::problems(p).into_iter().filter(|x| x.feature == k).map(|x| x.text).collect();
+            let mut m = format!("Feature {} on '{}' is now {} ({} mm of cut).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
+            if !mine.is_empty() {
+                m += &format!(" Problem: {}", mine.join(" "));
+            }
+            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+        }
+        "tube-order" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let k = tube_feature_no(&a)?;
+            let to = usize::try_from(a.need_int("to")? - 1).map_err(|_| "Places in the cut order are numbered from 1.".to_string())?;
+            tube::move_feature(&mut job.tube_parts[i], k, to)?;
+            let p = &job.tube_parts[i];
+            let order: Vec<String> = p.features.iter().enumerate().map(|(n, f)| format!("{} {}", n + 1, f.kind.label())).collect();
+            let m = format!("'{}' is cut in this order now: start cut, {}, separation cut.", p.name, order.join(", "));
+            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+        }
+        "tube-end" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let which = a.need_str("end")?;
+            let sides: &[bool] = match which.as_str() {
+                "left" => &[false],
+                "right" => &[true],
+                "both" => &[false, true],
+                o => return Err(format!("end= is left (the start cut), right (the separation cut) or both; '{o}' isn't one of them.")),
+            };
+            let square = a.bool("square")?.unwrap_or(false);
+            let (top, side, bevel) = (a.num("top")?, a.num("side")?, a.num("bevel")?);
+            if square && (top.is_some() || side.is_some() || bevel.is_some()) {
+                return Err("square=true sets top, side and bevel to 0: give square=true alone, or the angles without it.".into());
+            }
+            if !square && top.is_none() && side.is_none() && bevel.is_none() {
+                return Err("Say how to cut the end: top=, side= and/or bevel= in degrees, or square=true.".into());
+            }
+            let p = &mut job.tube_parts[i];
+            for &right in sides {
+                let mut e = p.ends[usize::from(right)];
+                if square {
+                    e = tube::EndCut::default();
+                }
+                e.top = top.unwrap_or(e.top);
+                e.side = side.unwrap_or(e.side);
+                e.bevel = bevel.unwrap_or(e.bevel);
+                p.set_end(right, e)?;
+            }
+            let p = &job.tube_parts[i];
+            let said: Vec<String> = sides.iter().map(|&r| format!("the {} end is {}", if r { "right" } else { "left" }, p.ends[usize::from(r)].label().to_lowercase())).collect();
+            let mut m = format!("'{}': {}; {} mm long at the long points, {} mm at its shortest.", p.name, said.join(", "), tube::fmt(p.length), tube::fmt(r1(tube::shortest(p))));
+            let probs: Vec<String> = tube::problems(p).into_iter().filter(|x| x.rule == "TU7").map(|x| x.text).collect();
+            if !probs.is_empty() {
+                m += &format!(" Problem: {}", probs.join(" "));
+            }
+            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+        }
         "tube-info" => {
             let points = a.bool("points")?.unwrap_or(false);
             let only = match a.str("part") {
@@ -4448,9 +4527,94 @@ fn tube_feature_from(part: &tube::TubePart, a: &Args) -> Result<tube::Feature, S
     Ok(tube::Feature { kind: k, on, along: a.num("along")?.ok_or("'along' is needed")?, across: a.num("across")?.unwrap_or(0.0) })
 }
 
+/// A feature's number given as `feature=` (from 1), as its place from 0.
+fn tube_feature_no(a: &Args) -> Result<usize, String> {
+    usize::try_from(a.need_int("feature")? - 1).map_err(|_| "Features are numbered from 1.".to_string())
+}
+
+/// `tube-feature-change` (TU17): the feature with each value given put in.
+fn tube_feature_changed(old: &tube::Feature, a: &Args) -> Result<tube::Feature, String> {
+    // Its kind isn't an argument: a new kind is a new feature.
+    let mut f = old.clone();
+    let set = |v: &mut f64, k: &str| -> Result<bool, String> {
+        Ok(match a.num(k)? {
+            Some(x) => {
+                *v = x;
+                true
+            }
+            None => false,
+        })
+    };
+    let mut any = false;
+    let wrong: &[&str] = match &mut f.kind {
+        tube::Kind::Hole { diameter } => {
+            any |= set(diameter, "diameter")?;
+            &["length", "width", "height", "corner", "angle"]
+        }
+        tube::Kind::Slot { length, width, angle } => {
+            any |= set(length, "length")?;
+            any |= set(width, "width")?;
+            any |= set(angle, "angle")?;
+            &["diameter", "height", "corner"]
+        }
+        tube::Kind::Rectangle { width, height, corner } => {
+            any |= set(width, "width")?;
+            any |= set(height, "height")?;
+            any |= set(corner, "corner")?;
+            &["diameter", "length", "angle"]
+        }
+    };
+    if let Some(w) = wrong.iter().find(|w| a.get(w).is_some()) {
+        return Err(format!("A {} doesn't take {w}: a hole takes diameter; a slot length, width and angle; a rectangle width, height and corner.", f.kind.key()));
+    }
+    match (a.str("face"), a.num("around")?) {
+        (Some(_), Some(_)) => return Err("Give face (square and rectangular tube) or around (round tube), not both.".into()),
+        (Some(face), None) => {
+            f.on = tube::On::Face(tube::Face::parse(&face)?);
+            any = true;
+        }
+        (None, Some(deg)) => {
+            f.on = tube::On::Around(deg);
+            any = true;
+        }
+        (None, None) => {}
+    }
+    any |= set(&mut f.along, "along")?;
+    any |= set(&mut f.across, "across")?;
+    if !any {
+        return Err("Say what to change: face or around, along, across, or its sizes (a hole's diameter; a slot's length, width, angle; a rectangle's width, height, corner).".into());
+    }
+    Ok(f)
+}
+
+/// A tube part's cutting run as `tube-info` gives it (TU13–TU15).
+fn tube_run_json(p: &tube::TubePart) -> Value {
+    let run = tube::run(p);
+    let s2 = |x: f64| (x * 100.0).round() / 100.0;
+    let cuts: Vec<Value> = run
+        .cuts
+        .iter()
+        .map(|c| {
+            let feature = match c.cut {
+                tube::Cut::Feature(k) => json!(k + 1),
+                _ => Value::Null,
+            };
+            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": s2(c.pierce), "from": s2(c.start), "to": s2(c.end) })
+        })
+        .collect();
+    json!({ "cuts": cuts, "total": s2(run.total), "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
+}
+
 /// A tube part as `tube-info` gives it (number `i` from 0).
 fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
     let s = &p.section;
+    let ends: Vec<Value> = [false, true]
+        .iter()
+        .map(|&right| {
+            let e = p.ends[usize::from(right)];
+            json!({ "end": if right { "right" } else { "left" }, "top": e.top, "side": e.side, "bevel": e.bevel, "label": e.label() })
+        })
+        .collect();
     let problems = tube::problems(p);
     let feats: Vec<Value> = p
         .features
@@ -4473,8 +4637,9 @@ fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
     json!({
         "number": i + 1, "name": p.name, "material": super::material::name_or(p.material, if p.material_name.is_empty() { "?" } else { &p.material_name }),
         "section": { "shape": s.shape.key(), "label": s.label(), "width": s.width, "height": s.height, "wall": s.wall, "corner": r3(s.corner_radius()), "corner_given": s.corner.is_some() },
-        "length": p.length, "qty": p.qty, "ends": p.ends, "end_web": tube::end_web(s),
-        "features": feats, "cut_length": r1(p.cut_length()),
+        "length": p.length, "qty": p.qty, "shortest": r1(tube::shortest(p)), "end_web": tube::end_web(s),
+        "ends": ends,
+        "features": feats, "cut_length": r1(p.cut_length()), "run": tube_run_json(p),
         "problems": problems.iter().map(|x| json!({ "feature": x.feature + 1, "rule": x.rule, "text": x.text })).collect::<Vec<_>>(),
     })
 }
@@ -4851,6 +5016,26 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("tubeui.rs/Add feature", "tube-feature"),
     ("tubeui.rs/Remove", "tube-feature-remove"),
     ("tubeui.rs/Fit", "view:"),
+    // The tube workbench (TUB-5, TUB-9, TUB-16, TUB-27).
+    ("Feature/Hole", "tube-feature"),
+    ("Feature/Slot", "tube-feature"),
+    ("Feature/Rectangle", "tube-feature"),
+    ("Feature/Remove feature", "tube-feature-remove"),
+    ("Cut order/Cut earlier", "tube-order"),
+    ("Cut order/Cut later", "tube-order"),
+    ("tubeui.rs/Cut earlier", "tube-order"),
+    ("tubeui.rs/Cut later", "tube-order"),
+    ("Tube view/Full view", "view:"),
+    ("Tube view/Unrolled", "view: agents draw the faces laid out flat with render tube=… view=unrolled"),
+    ("tubeui.rs/Hide", "view: agents draw the faces laid out flat with render tube=… view=unrolled"),
+    ("tubeui.rs/Panels", "view:"),
+    ("tubeui.rs/Iso", "view:"),
+    ("tubeui.rs/Front", "view: agents draw the part from the front with render tube=…"),
+    ("tubeui.rs/Top", "view:"),
+    ("tubeui.rs/End", "view:"),
+    ("tubeui.rs/1×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
+    ("tubeui.rs/4×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
+    ("tubeui.rs/10×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
     ("ui_parts.rs/Nest this sheet again", "renest-sheet"),
     // JS1–JS10: adding sheets, the sheet tree and the "Nest all will use" bar.
     ("ui_parts.rs/Add sheets…", "sheet-add"),
