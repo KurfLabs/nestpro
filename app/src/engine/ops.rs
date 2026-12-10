@@ -4472,12 +4472,13 @@ fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), S
     match shape {
         tube::Shape::Rectangular if d.is_some() || side.is_some() => return Err("A rectangular tube takes width= and height=, not diameter= or side=.".into()),
         tube::Shape::Round | tube::Shape::Square => {
-            let mut sizes = given.iter().filter_map(|(k, v)| v.map(|v| (*k, v)));
-            if let Some((k0, v0)) = sizes.next() {
-                if let Some((k, v)) = sizes.find(|(_, v)| (v - v0).abs() > 1e-9) {
-                    let one = if shape == tube::Shape::Round { "diameter" } else { "side" };
-                    return Err(format!("A {} has one size, its {one}: {k0}={v0} and {k}={v} differ. Give one of them, or section=rectangular for two sizes.", shape.name().to_lowercase()));
-                }
+            // The argument the size was taken from.
+            let used = match (shape, d.is_some(), side.is_some()) {
+                (tube::Shape::Round, true, _) | (tube::Shape::Square, _, true) => if shape == tube::Shape::Round { "diameter" } else { "side" },
+                _ => "width",
+            };
+            if let Some((k, v)) = given.iter().filter_map(|(k, v)| v.map(|v| (*k, v))).find(|(_, v)| (v - width).abs() > 1e-9) {
+                return Err(format!("A {} has one size: {used}={width} and {k}={v} differ. Give {used}= alone, or section=rectangular for two sizes.", shape.name().to_lowercase()));
             }
         }
         _ => {}

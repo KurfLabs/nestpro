@@ -1352,6 +1352,10 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
         if !inside {
             return x;
         }
+        // No bevel: the cut face is the end's plane.
+        if part.ends[usize::from(right)].bevel == 0.0 {
+            return end_x(part, right, inner[i].0[0], inner[i].0[1]);
+        }
         let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
         let along = [ky * -nq[1] + kz * nq[0], -nq[1], nq[0]];
         let m = cross(along, end_tool(part, right, [0.0, nq[0], nq[1]]));
