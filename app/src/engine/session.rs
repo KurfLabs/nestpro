@@ -304,13 +304,25 @@ impl Session {
             let mut cfg = self.ctx.cfg.clone();
             let (o, changed) = ops::machine_switches_on(&mut cfg, &ops::Args(&args))?;
             if changed {
-                // This PC's settings file (in tests, the test's own folder).
+                // This PC's settings file (in tests, the test's own folder),
+                // as it is now: the window may have saved other changes since
+                // this session read it, so only this machine's post settings change.
                 let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
-                cfg.save_unless_pending(&f).map_err(|e| format!("The switches couldn't be saved, so nothing was changed: {e}"))?;
+                let which = args.get("machine").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
+                let m = &cfg.machines[super::find_machine(&cfg, &which)?];
+                let mut now = crate::settings::AppSettings::read_from(&f).unwrap_or_else(|| self.ctx.cfg.clone());
+                let Some(saved) = now.machines.iter_mut().find(|x| x.name == m.name) else {
+                    return Err(format!("{} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.", m.name));
+                };
+                saved.bystar = m.bystar.clone();
+                now.save_unless_pending(&f).map_err(|e| format!("The switches couldn't be saved, so nothing was changed: {e}"))?;
                 self.ctx.cfg = cfg;
-                // The machine in use writes with them from the next call.
-                if self.ctx.cfg.machine().output == crate::settings::Output::ByStar {
-                    self.ctx.post = super::load_post(&self.ctx.cfg.machine());
+                // The machine in use writes with them from the next call, and
+                // its technology file is the one beside its post files (BV61).
+                let m = self.ctx.cfg.machine();
+                if m.output == crate::settings::Output::ByStar {
+                    self.ctx.post = super::load_post(&m);
+                    self.ctx.tech = super::install_machine(&m, &self.ctx.cfg.lantek_dir);
                 }
             }
             return Ok(done(Outcome { changed, ..o }));

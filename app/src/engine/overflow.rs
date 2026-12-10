@@ -142,7 +142,7 @@ fn fit(cfg: &AppSettings, k: usize, job: JobRef, on: &CallMachine) -> Result<(Ve
 
 /// EXP4: can machine `k` take the job's nest as it is? Err says why not.
 /// Reads its post and technology files; the machine in use is back after.
-pub fn check(cfg: &AppSettings, k: usize, job: JobRef) -> Result<(), String> {
+pub fn check(cfg: &AppSettings, k: usize, job: JobRef, marks: &dyn Fn() -> Vec<Vec<Vec<crate::nest::P>>>) -> Result<(), String> {
     let m = cfg.machines.get(k).ok_or_else(|| format!("there's no machine {} in Settings → Machines", k + 1))?;
     let on = CallMachine::load_in(&cfg.lantek_dir, m, String::new());
     let (parts, plans) = fit(cfg, k, job, &on)?;
@@ -161,10 +161,11 @@ pub fn check(cfg: &AppSettings, k: usize, job: JobRef) -> Result<(), String> {
             }
         }
     }
-    // BV60: what a ByStar Fiber laser's writer would refuse, likewise.
+    // BV60: what a ByStar Fiber laser's writer would refuse, likewise, with
+    // the marks the write takes (the remnant marks too, BV73).
     if let Some(bp) = on.post.bystar.as_deref() {
         let blm = blm_for(job.spec, &on.blm, job.name);
-        let marks: Vec<Vec<Vec<crate::nest::P>>> = job.formats.iter().map(|f| f.marks.clone()).collect();
+        let marks = marks();
         bystar_files(job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, bp, Some(&blm), &cfg.stock)?;
     }
     Ok(())
@@ -212,7 +213,6 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
         Err(e) => return (vec![], Some(e.to_string())),
     };
     let mut names = std::collections::HashSet::new();
-    names.insert("jobinfo.xml".to_string());
     for k in 1..=999 {
         let nest = crate::blm::nest_name(blm_job, k);
         let bv = crate::bystar::program_name(job_name, k);
@@ -235,7 +235,11 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
                 continue;
             }
         };
-        if names.contains(&e.file_name().to_string_lossy().to_lowercase()) {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        // BV21: the loose ByStar Fiber job file has a fixed name; it is this
+        // job's when its nests are named as this job's programs.
+        let job_file = name == "jobinfo.xml" && std::fs::read(e.path()).is_ok_and(|b| String::from_utf8_lossy(&b).contains(&format!("Name=\"{}", crate::bystar::program_name(job_name, 1).trim_end_matches('1'))));
+        if job_file || names.contains(&name) {
             match e.file_type() {
                 Ok(t) if t.is_file() => out.push(e.path()),
                 Ok(_) => {}

@@ -1867,9 +1867,11 @@ impl App {
                         let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
                         let mut more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
                         // BV59, BV22: a ByStar Fiber laser's .bvc files are per nest
-                        // (identical sheets share one; with B017 one for all).
-                        if self.post.bystar.is_some() {
-                            shown = format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(1));
+                        // (identical sheets share one; with B017 one for all), named
+                        // after the first sheet with something to cut (JS9).
+                        if let Some(bp) = self.post.bystar.as_deref() {
+                            let first = (0..n).find(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k)).map_or(1, |k| k + 1);
+                            shown = if bp.on("B017") { format!("One .bvc with every nest ({})", self.cnc_name(first)) } else { format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(first)) };
                             more = String::new();
                         }
                         egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -2310,7 +2312,7 @@ impl App {
                 let ready = if engine::overflow::same_folder(&dir, &here) {
                     Err(format!("it writes into the same folder as {} ({}), where each export removes the other's programs. Give it its own programs folder in Settings → Machines", engine::overflow::machine_name(&self.cfg, active), here.display()))
                 } else {
-                    engine::overflow::check(&self.cfg, k, self.job_ref())
+                    engine::overflow::check(&self.cfg, k, self.job_ref(), &|| (0..self.result.sheets.len()).map(|i| self.remnant_marks(i)).collect())
                 };
                 AlsoRow { machine: k, dir, ticked: ticked.contains(&k) && ready.is_ok(), ready }
             })

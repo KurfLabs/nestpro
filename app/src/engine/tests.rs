@@ -10578,9 +10578,10 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 50}));
     let j = jobfile::load(&d.join("squares.snjob")).unwrap();
-    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j)).unwrap_err();
+    let none = || vec![];
+    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j), &none).unwrap_err();
     assert!(why.contains("micro-joints"), "{why}");
-    assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j)).is_ok(), "the G-code laser takes it");
+    assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j), &none).is_ok(), "the G-code laser takes it");
     assert_eq!(crate::ct1::active(), tech);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -17271,6 +17272,18 @@ fn also_written_for_a_bystar_takes_the_technology_file_beside_its_post_files() {
     let e = call(&mut s, "export", None, json!({"machines": "1, 2"}));
     assert_eq!(e["data"].as_array().unwrap().iter().map(|r| r["written"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true], "{e}");
     assert!(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").is_file(), "{e}");
+    // The check before writing takes the marks the write takes (BV73).
+    let j = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
+    let marked = || vec![vec![vec![[1.0, 1.0], [20.0, 1.0]]]];
+    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j), &marked).unwrap_err();
+    assert!(why.contains("marks of its own"), "{why}");
+    // On the ByStar in use, a post file changed by an agent brings the
+    // technology file beside it at once.
+    s.ctx.cfg.machines[1].bystar.ps1.clear();
+    use_machine(&mut s, 1);
+    assert_eq!(s.ctx.tech.source, None);
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "ps1": posts.join("DEMO-BYSTAR.ps1").to_str().unwrap()}));
+    assert_eq!(s.ctx.tech.source, Some(posts.join("DEMO-BYSTAR.CT1")));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -17295,10 +17308,13 @@ fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     // The program for one sheet, for that machine, is the .bvc's cut program.
     let p = call(&mut s, "program", None, json!({"sheet": 1, "machine": "Demo ByStar Fiber laser"}));
     assert!(p["message"].as_str().unwrap().contains("the cut program DEMOBVCX1.ccp") && p["data"].as_str().unwrap().starts_with("<?xml"), "{p}");
-    // Written for the BLM, the job's .bvc and its loose files go.
+    // Written for the BLM, the job's .bvc and its loose files go; a job file
+    // of another job's nests in the BLM's job folder stays.
+    std::fs::create_dir_all(d.join("blm-programs").join("DEMO-BVC")).unwrap();
+    std::fs::write(d.join("blm-programs").join("DEMO-BVC").join("JobInfo.xml"), "<JobInfo Name=\"OTHER\"><PlanInfo Name=\"OTHERX1\" /></JobInfo>").unwrap();
     call(&mut s, "export", None, json!({}));
     let blm = names(d.join("blm-programs").join("DEMO-BVC"));
-    assert!(blm.iter().any(|f| f.ends_with(".zip")) && blm.iter().any(|f| f.ends_with(".XML")) && !blm.iter().any(|f| f.ends_with(".bvc")), "{blm:?}");
+    assert!(blm.iter().any(|f| f.ends_with(".zip")) && blm.iter().any(|f| f.ends_with(".XML")) && !blm.iter().any(|f| f.ends_with(".bvc")) && blm.contains(&"JobInfo.xml".to_string()), "{blm:?}");
     assert_eq!(names(bystar_dir(&d, "DEMO-BVC")), vec!["JOB-NAME.txt", "parts.csv"], "EXP6: the ByStar's programs of this job go");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -17417,9 +17433,17 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     assert_eq!((b013["value"].as_str(), b013["from"].as_str(), b013["programs"].as_str()), (Some("0.2"), Some("default"), Some("written")), "B013 is written since #127 (BV65)");
     let r = switches(&mut s, "b015=1");
     assert_eq!(r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B015").unwrap()["from"], json!("set"));
-    // Saved with this PC's settings.
-    let saved = crate::settings::AppSettings::read_from(&s.ctx.pc_dir.join(crate::settings::FILE_NAME)).unwrap();
+    // Saved with this PC's settings, as they are on disk: a change the
+    // window saved since stays.
+    let file = s.ctx.pc_dir.join(crate::settings::FILE_NAME);
+    let saved = crate::settings::AppSettings::read_from(&file).unwrap();
     assert!(saved.machines.iter().any(|m| m.bystar.set.get("B015").map(String::as_str) == Some("1")));
+    let mut window = saved.clone();
+    window.machines[0].programs_dir = "D:\\window".into();
+    window.save_to(&file).unwrap();
+    switches(&mut s, "B016=1");
+    let saved = crate::settings::AppSettings::read_from(&file).unwrap();
+    assert_eq!((saved.machines[0].programs_dir.as_str(), saved.machines[1].bystar.set.get("B016").map(String::as_str)), ("D:\\window", Some("1")));
     switches(&mut s, "B015=file");
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B015=1"})).contains("Demo ByStar Fiber laser"));
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo plasma"})).contains("Demo BLM laser"));

@@ -1171,7 +1171,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
     }
     json!({
         "job": job.name, "week": job.week, "changed_since_nest": job.stale, "sheet": sheet,
-        "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else if ctx.post.bystar.is_some() { "ByStar Fiber laser (a .bvc per nest, BV59)" } else { "ISO G-code" } },
+        "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else if let Some(bp) = ctx.post.bystar.as_deref() { if bp.on("B017") { "ByStar Fiber laser (one .bvc for every nest, B017)" } else { "ByStar Fiber laser (a .bvc per nest, BV59)" } } else { "ISO G-code" } },
         "parts": parts, "sheets": sheets,
         "totals": { "ordered": need, "nested": placed, "sheets": nest::sheets_cut(&job.formats, job.sheets.len()), "nestings": job.sheets.len(), "cut_len_mm": r1(tot.0), "rapid_len_mm": r1(tot.1), "pierces": tot.2, "time_s": r1(tot.3), "method": job.method },
         "warnings": warnings,
