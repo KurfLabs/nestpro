@@ -605,6 +605,10 @@ impl App {
                     typing |= post_field(ui, k, "Post settings (.PS1)", &mut m.blm_ps1, &["PS1", "ps1"], &start, homes);
                     typing |= post_field(ui, k, "Post library (.CF1)", &mut m.blm_cf1, &["CF1", "cf1"], &start, homes);
                 }
+                Output::ByStar => {
+                    typing |= post_field(ui, k, "Post settings (.ps1)", &mut m.bystar.ps1, &["ps1", "PS1"], &start, homes);
+                    typing |= post_field(ui, k, "Post library (.CF1)", &mut m.bystar.cf1, &["CF1", "cf1"], &start, homes);
+                }
                 Output::Omax => dim(ui, "An OMAX machine needs no post file: each sheet is written as an .omx path file."),
             }
             // EXP2: an ISO post library this machine still names is read on

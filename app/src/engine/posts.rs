@@ -24,10 +24,12 @@ pub struct Post {
 }
 
 /// PO1: every post this version has, in the order they are listed.
-pub static POSTS: [Post; 3] = [
+pub static POSTS: [Post; 4] = [
     Post { id: "iso", output: Output::Iso, name: "G-code (ISO)", writes: "a .CNC G-code file", files: "a post library (.CFF / .CF1), or none for the built-in values", since: "0.1.0", on_by_default: true },
     Post { id: "blm", output: Output::BlmSiemens, name: "BLM LC5", writes: "a zipped Siemens 840D .SPF set and an .XML job sheet", files: "the post's .PS1 and .CF1, or none for the built-in values", since: "0.1.0", on_by_default: true },
     Post { id: "omax", output: Output::Omax, name: "OMAX waterjet", writes: "an .omx path file", files: "none", since: "0.1.0", on_by_default: true },
+    // PO2, PO4: a post a later version brings starts off.
+    Post { id: "bystar", output: Output::ByStar, name: "ByStar Fiber laser", writes: "a .bvc job (a cut program per nest and the job file, zipped)", files: "the post's .ps1 and .CF1, or none for the built-in values", since: "0.5.0", on_by_default: false },
 ];
 
 /// The post named `id` (any case).
@@ -154,22 +156,26 @@ mod post_tests {
             assert_eq!(of(p.output).id, p.id);
             assert_eq!(find(&p.id.to_uppercase()).map(|f| f.id), Some(p.id));
         }
-        assert!(find("bystar").is_none());
+        assert!(find("newjet").is_none());
     }
 
     #[test]
     fn the_first_versions_posts_start_on_and_a_choice_sticks() {
         // PO2: nobody chose yet: as shipped. A choice is kept by id.
         let mut c = cfg(vec![on("Demo laser", Output::Iso)]);
-        assert!(POSTS.iter().all(|p| is_on(&c, p)));
+        assert!(POSTS.iter().filter(|p| p.since == "0.1.0").all(|p| is_on(&c, p)));
+        // PO4: one a later version brings starts off, until a machine uses it.
+        assert!(!is_on(&c, find("bystar").unwrap()));
+        c.machines.push(on("Demo fiber", Output::ByStar));
+        assert!(is_on(&c, find("bystar").unwrap()));
         set_on(&mut c, "omax", false).unwrap();
         assert!(!is_on(&c, find("omax").unwrap()));
         assert_eq!(c.posts.get("omax"), Some(&false));
         set_on(&mut c, "OMAX", true).unwrap();
         assert!(is_on(&c, find("omax").unwrap()));
         // A post nobody has is refused, naming the ones there are.
-        let e = set_on(&mut c, "bystar", true).unwrap_err();
-        assert!(e.contains("\"bystar\"") && e.contains("iso, blm, omax"), "{e}");
+        let e = set_on(&mut c, "newjet", true).unwrap_err();
+        assert!(e.contains("\"newjet\"") && e.contains("iso, blm, omax, bystar"), "{e}");
     }
 
     #[test]
@@ -198,20 +204,20 @@ mod post_tests {
     #[test]
     fn a_machine_on_a_post_this_version_lacks_uses_none_of_its_posts() {
         // PO5: listed apart, by the key it was saved with.
-        let lost = Machine { name: "Demo laser 2".into(), unknown_post: "bystar".into(), ..Default::default() };
+        let lost = Machine { name: "Demo laser 2".into(), unknown_post: "newjet".into(), ..Default::default() };
         let c = cfg(vec![on("Demo laser", Output::Iso), lost]);
         assert_eq!(users(&c, find("iso").unwrap()), vec![0]);
-        assert_eq!(unknown(&c), vec![("bystar".to_string(), vec![1])]);
+        assert_eq!(unknown(&c), vec![("newjet".to_string(), vec![1])]);
         // PO3: with no machine on a post of this version, the last post that
         // is on stays on, so a new machine always starts on one.
-        let mut alone = cfg(vec![Machine { unknown_post: "bystar".into(), ..Default::default() }]);
+        let mut alone = cfg(vec![Machine { unknown_post: "newjet".into(), ..Default::default() }]);
         set_on(&mut alone, "iso", false).unwrap();
         set_on(&mut alone, "blm", false).unwrap();
         let e = set_on(&mut alone, "omax", false).unwrap_err();
         assert!(e.contains("only post that is on"), "{e}");
         assert_eq!(first_on(&alone), Output::Omax);
         let (text, data) = report(&c, "0.4.0");
-        assert!(text.lines().any(|l| l.starts_with("bystar") && l.contains("not in this version") && l.ends_with("Demo laser 2")), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("newjet") && l.contains("not in this version") && l.ends_with("Demo laser 2")), "{text}");
         assert_eq!(data["unknown_posts"][0]["machines"][0], "Demo laser 2");
     }
 }

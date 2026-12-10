@@ -46,6 +46,10 @@ pub struct PostConfig {
     /// PO5: the post the machine is saved with when this version doesn't
     /// have it; its programs are refused. Empty when it has.
     pub unknown: String,
+    /// BV61: the machine is a ByStar Fiber laser: its programs are `.bvc`
+    /// jobs written with this post (bystar.rs), not G-code; the values above
+    /// then only name old programs.
+    pub bystar: Option<Box<crate::bystar::Post>>,
 }
 
 impl Default for PostConfig {
@@ -69,6 +73,7 @@ impl Default for PostConfig {
             omax: false,
             missing: vec![],
             unknown: String::new(),
+            bystar: None,
         }
     }
 }

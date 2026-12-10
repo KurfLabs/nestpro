@@ -298,6 +298,20 @@ impl Session {
         let args = if args.is_null() { json!({}) } else { args.clone() };
         ops::check_args(op, &args)?;
         let done = |o: Outcome| Reply { json: o.to_json(), image: None };
+        // BV61: a ByStar Fiber laser's post switches are changed here and saved.
+        if op.name == "machine-switches" {
+            let (o, changed) = ops::machine_switches_on(&mut self.ctx.cfg, &ops::Args(&args))?;
+            if changed {
+                // This PC's settings file (in tests, the test's own folder).
+                let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
+                self.ctx.cfg.save_unless_pending(&f).map_err(|e| format!("The switches changed but the settings couldn't be saved: {e}"))?;
+                // The machine in use writes with them from the next call.
+                if self.ctx.cfg.machine().output == crate::settings::Output::ByStar {
+                    self.ctx.post = super::load_post(&self.ctx.cfg.machine());
+                }
+            }
+            return Ok(done(Outcome { changed, ..o }));
+        }
         if name == "setup" {
             // SH10: a PC that joined a shop works in the shop folder from now on.
             let st = super::shop::setup_in(&self.ctx, &ops::Args(&args))?;

@@ -227,6 +227,7 @@ pub fn post_files(m: &Machine) -> Vec<(&'static str, &str)> {
     let mut files = match m.output {
         Output::Iso => return vec![("Post library", m.post_lib.as_str())],
         Output::BlmSiemens => vec![("Post settings (.PS1)", m.blm_ps1.as_str()), ("Post library (.CF1)", m.blm_cf1.as_str())],
+        Output::ByStar => vec![("Post settings (.ps1)", m.bystar.ps1.as_str()), ("Post library (.CF1)", m.bystar.cf1.as_str())],
         Output::Omax => vec![],
     };
     if !m.post_lib.is_empty() {

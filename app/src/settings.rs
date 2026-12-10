@@ -14,6 +14,9 @@ pub enum Output {
     /// BLM / Siemens 840D: sheet .SPF + one .SPF per part + list, zipped,
     /// with the .XML job sheet (see blm.rs).
     BlmSiemens,
+    /// ByStar Fiber laser: one `.bvc` (job file + XML cut program) per nest,
+    /// written as the original's ByStar Fiber post writes it (see bystar.rs).
+    ByStar,
     /// OMAX waterjet: one `.omx` path file per sheet, the points with their
     /// cut quality and kerf side, no G-code (see omax.rs).
     Omax,
@@ -24,12 +27,15 @@ impl Output {
         match self {
             Output::Iso => "iso",
             Output::BlmSiemens => "blm",
+            Output::ByStar => "bystar",
             Output::Omax => "omax",
         }
     }
     pub fn from_key(s: &str) -> Self {
         if s.eq_ignore_ascii_case("blm") {
             Output::BlmSiemens
+        } else if s.eq_ignore_ascii_case("bystar") {
+            Output::ByStar
         } else if s.eq_ignore_ascii_case("omax") {
             Output::Omax
         } else {
@@ -91,6 +97,10 @@ pub struct Machine {
     /// have it (a newer version's); empty when it has. Kept and saved as
     /// read, and its programs are refused until another post is picked.
     pub unknown_post: String,
+    /// BV61: a ByStar Fiber machine's post files, the switches changed here
+    /// and its technology table's columns; empty = the original's defaults
+    /// (settings saved before have none).
+    pub bystar: crate::bystar::MachinePost,
 }
 
 impl Machine {
@@ -142,7 +152,7 @@ impl Machine {
 
 impl Default for Machine {
     fn default() -> Self {
-        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new(), unknown_post: String::new() }
+        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new(), unknown_post: String::new(), bystar: Default::default() }
     }
 }
 
@@ -567,6 +577,10 @@ impl AppSettings {
             if !m.programs_dir.is_empty() {
                 s += &format!("programs_dir = {}\n", esc(&m.programs_dir));
             }
+            // BV61: only a ByStar Fiber post with something set writes it.
+            if !m.bystar.is_empty() {
+                s += &format!("bystar = {}\n", esc(&serde_json::to_string(&m.bystar).unwrap_or_default()));
+            }
         }
         for i in &self.integrations {
             s += &format!(
@@ -736,6 +750,7 @@ impl AppSettings {
                             "qualities" => m.qualities = crate::qualities::ShopQualities::read(&v),
                             "sizes" => m.sizes = crate::qualities::sizes_read(&v),
                             "programs_dir" => m.programs_dir = v,
+                            "bystar" => m.bystar = serde_json::from_str(&v).unwrap_or_default(),
                             _ => {}
                         }
                     }
@@ -983,16 +998,16 @@ mod settings_tests {
     /// version doesn't have, are saved as they were read.
     #[test]
     fn post_choices_and_a_post_this_version_lacks_are_kept() {
-        let text = "[general]\npost = omax off\npost = bystar on\n[machine]\nname = Demo fiber\noutput = bystar\n[machine]\nname = Demo laser\noutput = iso\n";
+        let text = "[general]\npost = omax off\npost = newjet on\n[machine]\nname = Demo fiber\noutput = newjet\n[machine]\nname = Demo laser\noutput = iso\n";
         let s = AppSettings::parse(text);
         assert_eq!(s.posts.get("omax"), Some(&false));
-        assert_eq!(s.posts.get("bystar"), Some(&true));
-        assert_eq!((s.machines[0].unknown_post.as_str(), s.machines[0].post_key()), ("bystar", "bystar"));
+        assert_eq!(s.posts.get("newjet"), Some(&true));
+        assert_eq!((s.machines[0].unknown_post.as_str(), s.machines[0].post_key()), ("newjet", "newjet"));
         assert!(s.machines[0].post_name().contains("not in this version"));
         assert_eq!((s.machines[1].unknown_post.as_str(), s.machines[1].post_key()), ("", "iso"));
         let again = AppSettings::parse(&s.to_text());
         assert_eq!(again, s);
-        assert!(s.to_text().contains("output = bystar\n"), "{}", s.to_text());
+        assert!(s.to_text().contains("output = newjet\n"), "{}", s.to_text());
         // Settings saved before posts: nothing chosen, every machine on a post it has.
         let old = AppSettings::parse("[machine]\nname = Demo LC5\noutput = blm\n[machine]\nname = Demo\noutput = \n");
         assert!(old.posts.is_empty() && old.machines.iter().all(|m| m.unknown_post.is_empty()));
@@ -1229,7 +1244,7 @@ mod settings_tests {
             active_conn: 1,
             machines: vec![Machine { name: "LC5".into(), output: Output::BlmSiemens, blm_ps1: r"C:\x\PstAdi06.PS1".into(), gas_id: 2, gas_name: "Oxygen".into(), ..Default::default() }, Machine { name: "Plasma table".into(), kind: crate::machine::MachineKind::Plasma, ..Default::default() }],
             active_machine: 0,
-            posts: [("omax".to_string(), false), ("bystar".to_string(), true)].into_iter().collect(),
+            posts: [("omax".to_string(), false), ("newjet".to_string(), true)].into_iter().collect(),
             materials: vec![("S235".into(), "0010".into()), ("304".into(), "0100".into()), ("5052".into(), "0200".into())],
             material_aliases: vec!["A36, S275".into(), String::new(), "AL".into()],
             material_refs: vec!["10".into(), "AISI304".into(), String::new()],
@@ -1369,5 +1384,33 @@ mod settings_tests {
         let old = AppSettings::default().to_text();
         assert_eq!(AppSettings::parse(&old).to_text(), old);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_saved_before_the_bystar_machine_load_and_save_unchanged() {
+        // BV61: a file from before has no ByStar Fiber lines; read and saved
+        // again it is the same, and no machine gets a ByStar post.
+        let before = "# nestpro settings\n[general]\nlantek_dir = x\nactive_machine = 1\n[machine]\nname = Laser 01\noutput = iso\npost_lib = \ngas_id = 1\ngas_name = Nitrogen\nkind = laser\n[machine]\nname = LC5\noutput = blm\nblm_ps1 = C:\\\\x\\\\PstAdi06.PS1\nblm_cf1 = \ngas_id = 3\ngas_name = Oxygen\nkind = laser\nprograms_dir = D:\\\\cnc\n";
+        let s = AppSettings::parse(before);
+        assert!(s.machines.iter().all(|m| m.bystar.is_empty() && m.output != Output::ByStar));
+        let again = AppSettings::parse(&s.to_text());
+        assert_eq!(again, s);
+        assert!(!s.to_text().contains("bystar"), "{}", s.to_text());
+        // A ByStar Fiber machine keeps its post files, switches and table.
+        let mut m = Machine { name: "Demo ByStar Fiber laser".into(), output: Output::ByStar, ..Default::default() };
+        m.bystar.ps1 = r"C:\Lantek\Expert\MchFiles\DEMO.ps1".into();
+        m.bystar.set_switch("b015", "1").unwrap();
+        m.bystar.set_switch("C004", "P").unwrap();
+        m.bystar.modes.insert(4, 9);
+        m.bystar.pierces.insert(0, String::new());
+        let s = AppSettings { machines: vec![m.clone()], ..AppSettings::default() };
+        let back = AppSettings::parse(&s.to_text());
+        assert_eq!(back.machines[0], m, "{}", s.to_text());
+        assert!(m.bystar.set_switch("B099", "1").is_err());
+        assert!(m.bystar.set_switch("B015", "on").is_err());
+        // Setting a switch back to the value it has without a change drops it.
+        m.bystar.ps1.clear();
+        m.bystar.set_switch("B015", "0").unwrap();
+        assert!(!m.bystar.set.contains_key("B015"));
     }
 }

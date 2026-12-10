@@ -161,6 +161,12 @@ pub fn check(cfg: &AppSettings, k: usize, job: JobRef) -> Result<(), String> {
             }
         }
     }
+    // BV60: what a ByStar Fiber laser's writer would refuse, likewise.
+    if let Some(bp) = on.post.bystar.as_deref() {
+        let blm = blm_for(job.spec, &on.blm, job.name);
+        let marks: Vec<Vec<Vec<crate::nest::P>>> = job.formats.iter().map(|f| f.marks.clone()).collect();
+        bystar_files(job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, bp, Some(&blm), &cfg.stock)?;
+    }
     Ok(())
 }
 
@@ -175,7 +181,7 @@ pub fn write(cfg: &AppSettings, k: usize, job: JobRef, base: &Path, marks: &dyn 
     let (parts, plans) = fit(cfg, k, job, &on)?;
     let blm = blm_for(job.spec, &on.blm, job.name);
     let marks = marks();
-    let ex = export(base, job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, &on.post, Some(&blm), bridge)?;
+    let ex = export(base, job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, &on.post, Some(&blm), bridge, &cfg.stock)?;
     Ok((ex, on.blm.clone()))
 }
 
@@ -193,7 +199,9 @@ pub struct Earlier {
 
 /// This job's program files in `dir` as `post` and the LC5 job name
 /// `blm_job` name them (sheets 1–999): plain G-code (under any of the
-/// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`.
+/// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`,
+/// ByStar Fiber `.bvc`, its loose `.ccp`, preview `.png` and job file (BV21,
+/// BV72).
 /// One look at the folder, not one per name. With what was found, why the
 /// folder couldn't be read to the end, if it couldn't.
 pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm_job: &str) -> (Vec<PathBuf>, Option<String>) {
@@ -204,9 +212,11 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
         Err(e) => return (vec![], Some(e.to_string())),
     };
     let mut names = std::collections::HashSet::new();
+    names.insert("jobinfo.xml".to_string());
     for k in 1..=999 {
         let nest = crate::blm::nest_name(blm_job, k);
-        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML")] {
+        let bv = crate::bystar::program_name(job_name, k);
+        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML"), format!("{bv}.bvc"), format!("{bv}.ccp"), format!("{bv}.png")] {
             names.insert(n.to_lowercase());
         }
         for ext in crate::post::PostConfig::PROGRAM_EXTENSIONS {
