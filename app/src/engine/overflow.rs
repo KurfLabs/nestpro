@@ -267,6 +267,10 @@ pub fn earlier_elsewhere(cfg: &AppSettings, job_name: &str, spec: &SheetSpec, wr
             if set && !base.is_dir() {
                 unread = Some(format!("its programs folder {} can't be reached", base.display()));
             }
+        } else if !post.unknown.is_empty() {
+            // PO5: a post this version doesn't have: its names aren't known either.
+            files.clear();
+            unread.get_or_insert(format!("its post \"{}\" isn't in this version, so the names of its programs aren't known", post.unknown));
         } else if !post.missing.is_empty() {
             // Its program names come from its post: one that can't be read
             // leaves them unknown, and its programs stay (EXP2): said, not removed.

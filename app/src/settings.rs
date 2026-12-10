@@ -87,9 +87,24 @@ pub struct Machine {
     /// EXP3: the folder this machine's programs go under (`<folder>\<job>`);
     /// empty = Settings → Folders' export folder, as for every machine before.
     pub programs_dir: String,
+    /// PO5: the post this machine was saved with when this version doesn't
+    /// have it (a newer version's); empty when it has. Kept and saved as
+    /// read, and its programs are refused until another post is picked.
+    pub unknown_post: String,
 }
 
 impl Machine {
+    /// PO1, PO5: the post this machine is saved with, by its key.
+    pub fn post_key(&self) -> &str {
+        if self.unknown_post.is_empty() { self.output.key() } else { &self.unknown_post }
+    }
+
+    /// The post's name for lists ("BLM LC5"), or the key it was saved with
+    /// when this version doesn't have it (PO5).
+    pub fn post_name(&self) -> String {
+        if self.unknown_post.is_empty() { crate::engine::posts::of(self.output).name.to_string() } else { format!("{} (not in this version)", self.unknown_post) }
+    }
+
     /// GS17: the gas of the list this machine is saved with, when its saved
     /// number and name are one of the list's pairs as the LC5 writes them
     /// (GS2, GS12). None for a pair that isn't (2 named Oxygen, 5 named
@@ -127,7 +142,7 @@ impl Machine {
 
 impl Default for Machine {
     fn default() -> Self {
-        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new() }
+        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new(), unknown_post: String::new() }
     }
 }
 
@@ -171,6 +186,10 @@ pub struct AppSettings {
     pub active_conn: usize,
     pub machines: Vec<Machine>,
     pub active_machine: usize,
+    /// PO2: the posts someone turned on (true) or off on this PC, by key; a
+    /// post not here is as the program ships it. Kept as read, keys this
+    /// version doesn't know too.
+    pub posts: std::collections::BTreeMap<String, bool>,
     /// Per material of the app (mild steel, stainless, aluminium): the name
     /// and code written into machine programs.
     pub materials: Vec<(String, String)>,
@@ -353,6 +372,7 @@ impl Default for AppSettings {
             active_conn: 0,
             machines: vec![Machine::default()],
             active_machine: 0,
+            posts: Default::default(),
             materials: crate::engine::material::default_pc_programs(),
             material_aliases: crate::engine::material::default_pc_other_names(),
             material_refs: crate::engine::material::default_pc_machine_refs(),
@@ -480,6 +500,9 @@ impl AppSettings {
         s += &format!("in_use_warn = {}\nin_use_allow = {}\n", self.in_use_warn, self.in_use_allow);
         s += &format!("ui_size = {}\nscroll_speed = {}\n", self.ui_size, self.scroll_speed);
         s += &format!("refresh_minutes = {}\n", self.refresh_minutes);
+        for (id, on) in &self.posts {
+            s += &format!("post = {} {}\n", esc(id), if *on { "on" } else { "off" });
+        }
         s += &format!("stock = {}\n", serde_json::to_string(&self.stock).unwrap_or_default());
         s += &format!("nesting = {}\n", serde_json::to_string(&self.nesting).unwrap_or_default());
         s += &format!("smooth = {}\n", serde_json::to_string(&self.smooth).unwrap_or_default());
@@ -500,7 +523,7 @@ impl AppSettings {
             s += &format!(
                 "[machine]\nname = {}\noutput = {}\npost_lib = {}\nblm_ps1 = {}\nblm_cf1 = {}\ngas_id = {}\ngas_name = {}\nkind = {}\n",
                 esc(&m.name),
-                m.output.key(),
+                esc(m.post_key()),
                 esc(&m.post_lib),
                 esc(&m.blm_ps1),
                 esc(&m.blm_cf1),
@@ -600,6 +623,12 @@ impl AppSettings {
                     "backups" => st.backups = serde_json::from_str(&v).unwrap_or_default(),
                     "nesting" => st.nesting = serde_json::from_str::<NestPrefs>(raw).unwrap_or_default().sane(),
                     "smooth" => st.smooth = serde_json::from_str::<crate::engine::smooth::SmoothSettings>(raw).unwrap_or_default().sane(),
+                    // PO2: `post = <key> on|off`.
+                    "post" => {
+                        if let Some((id, state)) = v.trim().rsplit_once(' ') {
+                            st.posts.insert(id.trim().to_string(), state.trim() == "on");
+                        }
+                    }
                     "refresh_minutes" => st.refresh_minutes = crate::engine::refresh::period(v.parse::<i64>().unwrap_or(0)),
                     "scroll_speed" => st.scroll_speed = v.parse::<f32>().ok().filter(|x| (0.5..=6.0).contains(x)).unwrap_or(SCROLL_SPEED_DEFAULT),
                     _ if k.starts_with("material") => {
@@ -668,7 +697,11 @@ impl AppSettings {
                                 m.kind = crate::machine::MachineKind::guess_from_name(&v);
                                 m.name = v;
                             }
-                            "output" => m.output = Output::from_key(&v),
+                            "output" => {
+                                m.output = Output::from_key(&v);
+                                // PO5: a post this version doesn't have is kept as saved.
+                                m.unknown_post = if v.trim().is_empty() || crate::engine::posts::find(&v).is_some() { String::new() } else { v.trim().to_string() };
+                            }
                             "post_lib" => m.post_lib = v,
                             "blm_ps1" => m.blm_ps1 = v,
                             "blm_cf1" => m.blm_cf1 = v,
@@ -924,6 +957,25 @@ fn read_once(enc: &str, read: impl FnOnce(&str) -> Result<String, String>) -> Re
 mod settings_tests {
     use super::*;
 
+    /// PO2, PO5: the posts turned on or off, and a machine's post this
+    /// version doesn't have, are saved as they were read.
+    #[test]
+    fn post_choices_and_a_post_this_version_lacks_are_kept() {
+        let text = "[general]\npost = omax off\npost = bystar on\n[machine]\nname = Demo fiber\noutput = bystar\n[machine]\nname = Demo laser\noutput = iso\n";
+        let s = AppSettings::parse(text);
+        assert_eq!(s.posts.get("omax"), Some(&false));
+        assert_eq!(s.posts.get("bystar"), Some(&true));
+        assert_eq!((s.machines[0].unknown_post.as_str(), s.machines[0].post_key()), ("bystar", "bystar"));
+        assert!(s.machines[0].post_name().contains("not in this version"));
+        assert_eq!((s.machines[1].unknown_post.as_str(), s.machines[1].post_key()), ("", "iso"));
+        let again = AppSettings::parse(&s.to_text());
+        assert_eq!(again, s);
+        assert!(s.to_text().contains("output = bystar\n"), "{}", s.to_text());
+        // Settings saved before posts: nothing chosen, every machine on a post it has.
+        let old = AppSettings::parse("[machine]\nname = Demo LC5\noutput = blm\n[machine]\nname = Demo\noutput = \n");
+        assert!(old.posts.is_empty() && old.machines.iter().all(|m| m.unknown_post.is_empty()));
+    }
+
     /// A remembered token is decrypted once per run, not on every ERP
     /// search or refresh (each read starts PowerShell); a failed read is
     /// tried again.
@@ -1154,6 +1206,7 @@ mod settings_tests {
             active_conn: 1,
             machines: vec![Machine { name: "LC5".into(), output: Output::BlmSiemens, blm_ps1: r"C:\x\PstAdi06.PS1".into(), gas_id: 2, gas_name: "Oxygen".into(), ..Default::default() }, Machine { name: "Plasma table".into(), kind: crate::machine::MachineKind::Plasma, ..Default::default() }],
             active_machine: 0,
+            posts: [("omax".to_string(), false), ("bystar".to_string(), true)].into_iter().collect(),
             materials: vec![("S235".into(), "0010".into()), ("304".into(), "0100".into()), ("5052".into(), "0200".into())],
             material_aliases: vec!["A36, S275".into(), String::new(), "AL".into()],
             material_refs: vec!["10".into(), "AISI304".into(), String::new()],

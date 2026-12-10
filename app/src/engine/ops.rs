@@ -452,6 +452,7 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "catalog", group: "Reference", kind: Kind::Global, help: "Choices the other operations take: shapes, materials, thicknesses, nesting levels, machine types, lead/joint types, qualities, text kinds and fields, layer roles.", args: &[] },
     Op { name: "machines", group: "Reference", kind: Kind::Global, help: "The machines in Settings (read-only here): what each does (laser, plasma, punch…), output, post library, its gas as saved (the gas a new job starts with; gas_note when its number and name aren't one of the list's pairs, written as saved until a gas is picked in Settings → Machines), the sheet and hole order changed for it in Settings → Machines (order_changes), and the active machine's technology (CT1) values, with how it orders the parts on a sheet (sheet_order: start corner, columns or rows, zig-zag, zones) and a part's holes nobody ordered by hand (hole_order: none, by proximity or by direction with its start corner, rows or columns and tolerance, and cut small holes first with its size limits); for each, where the value comes from (Settings → Machines, the machine file or the default) and what the machine file alone gives.", args: &[] },
+    Op { name: "posts", group: "Reference", kind: Kind::Global, help: "The posts this version of the program has (a post is how a machine's programs are written: G-code, BLM LC5, OMAX waterjet), read-only: each one's key (a machine's `output` in `machines`), name, whether it is on (only a post that is on can be picked for a machine; a post a machine uses is always on), the machines that use it, what it writes and the files it needs, and new when it first shipped in this version. Machines saved with a post this version doesn't have are listed under unknown_posts: their programs are refused. Posts are turned on or off in Settings → Posts (PO1–PO5).", args: &[] },
 ];
 
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -1408,7 +1409,7 @@ fn machines(ctx: &Ctx) -> Value {
         "active": ctx.cfg.active_machine + 1,
         "machines": ctx.cfg.machines.iter().enumerate().map(|(i, m)| {
             let mut v = json!({
-                "machine": i + 1, "name": m.name, "does": m.kind.key(), "output": m.output.key(), "post_lib": m.post_lib, "blm_ps1": m.blm_ps1, "blm_cf1": m.blm_cf1, "gas": m.gas_name, "gas_no": m.gas_id, "programs_folder": super::overflow::programs_base(&ctx.cfg, i),
+                "machine": i + 1, "name": m.name, "does": m.kind.key(), "output": m.post_key(), "post": m.post_name(), "post_lib": m.post_lib, "blm_ps1": m.blm_ps1, "blm_cf1": m.blm_cf1, "gas": m.gas_name, "gas_no": m.gas_id, "programs_folder": super::overflow::programs_base(&ctx.cfg, i),
                 "order_changes": m.order.valid(),
             });
             // GS17: a saved gas that isn't one of the list's pairs, as Settings shows it.
@@ -1632,6 +1633,10 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
         "machines" => Ok(Outcome::read(format!("Active machine: {}.", ctx.cfg.machine().name), machines(ctx))),
+        "posts" => {
+            let (text, data) = super::posts::report(&ctx.cfg, &ctx.version);
+            Ok(Outcome::read(text, data))
+        }
         "import-xml" => import_xml(ctx, &a),
         "job-folders" => super::folderops::run(ctx, &a, crate::library::Kind::Job),
         "part-folders" => super::folderops::run(ctx, &a, crate::library::Kind::Product),
@@ -4381,6 +4386,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("ui_parts.rs/Cycles…", "sheet-cycles"),
     ("stockui.rs/Deal with equal sheets", "nest"),
     // Settings → Machines → Pick quality by size (CQ9): agents read the rows (`qualities`).
+    ("settings_ui.rs/Turn on", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
+    ("settings_ui.rs/Turn off", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
+    ("settings_ui.rs/Add a machine", "todo: [MAC-127] machines are added in the app only; `posts` and `machines` list them"),
     ("settings_ui.rs/+ Add row", "todo: [TEC-37] machine settings are changed in the app only"),
     ("settings_ui.rs/in the order they are on the sheet", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports the sheet order in use (CO31)"),
     ("settings_ui.rs/↑", "todo: [TEC-37] machine settings are changed in the app only"),

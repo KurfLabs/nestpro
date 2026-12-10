@@ -28,6 +28,7 @@ pub mod measure;
 pub mod ops;
 pub mod pattern;
 pub mod planmemo;
+pub mod posts;
 pub mod qualityguide;
 pub mod readback;
 pub mod refresh;
@@ -96,6 +97,7 @@ pub fn load_post(m: &settings::Machine) -> crate::post::PostConfig {
     let mut p = loaded.unwrap_or_default();
     p.omax = m.output == settings::Output::Omax;
     p.missing = unreadable_post_files(m);
+    p.unknown = m.unknown_post.clone();
     p
 }
 

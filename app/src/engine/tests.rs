@@ -1628,6 +1628,29 @@ fn another_machines_folder_whose_job_marker_cant_be_read_is_named_not_skipped() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn another_machine_on_a_post_this_version_lacks_keeps_its_programs() {
+    // PO5, EXP6: how that post names its programs isn't known, so an export
+    // for another machine removes nothing from its folder and says so.
+    use crate::machine::MachineKind;
+    let d = dir("other_unknown_post");
+    let mach = |name: &str, programs: &str| crate::settings::Machine { name: name.into(), kind: MachineKind::Laser, programs_dir: d.join(programs).to_string_lossy().into_owned(), ..Default::default() };
+    let fiber = crate::settings::Machine { unknown_post: "bystar".into(), ..mach("Demo fiber", "m2") };
+    let cfg = shop_settings(&d.join("Lantek"), "# Demo laser\n", vec![mach("Demo laser", "m1"), fiber]);
+    let mut s = squares_job(&d, cfg);
+    let _m = apply_machine(&mut s);
+    let other = d.join("m2").join("squares");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join(JOB_MARKER), "squares\r\n").unwrap();
+    let old = other.join("SQUARESX1.CNC");
+    std::fs::write(&old, "G0 X0 Y0\n").unwrap();
+    let e = call(&mut s, "export", None, json!({}));
+    let m = e["message"].as_str().unwrap();
+    assert!(old.is_file(), "nothing removed: {m}");
+    assert!(m.contains("Demo fiber") && m.contains("\"bystar\""), "{m}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_programs_folder_that_cant_be_looked_through_is_never_said_to_be_clear() {
@@ -10315,6 +10338,44 @@ fn an_omax_waterjet_gets_omax_path_files() {
     s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
     call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     assert!(!omx.exists() && out.join("squares").join("SQUARESX1.CNC").is_file());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_agent_reads_the_posts_and_a_post_this_version_lacks_writes_nothing() {
+    // PO1–PO5 as an agent calls them: `posts` lists each post, whether it
+    // is on and the machines on it; a machine saved by a newer version with
+    // a post this one doesn't have is listed apart, and writes nothing.
+    let d = dir("posts");
+    let fiber = crate::settings::Machine { name: "Demo fiber".into(), unknown_post: "bystar".into(), ..Default::default() };
+    let lc5 = crate::settings::Machine { name: "Demo LC5".into(), output: crate::settings::Output::BlmSiemens, ..Default::default() };
+    let mut cfg = shop_settings(&d.join("Lantek"), "# Demo laser\n", vec![fiber, lc5]);
+    crate::engine::posts::set_on(&mut cfg, "omax", false).unwrap();
+    let mut s = squares_job(&d, cfg);
+    let r = call(&mut s, "posts", None, json!({}));
+    let posts = r["data"]["posts"].as_array().unwrap();
+    assert_eq!(posts.iter().map(|p| p["post"].as_str().unwrap()).collect::<Vec<_>>(), ["iso", "blm", "omax"]);
+    assert_eq!((posts[0]["on"].clone(), posts[0]["machines"].clone()), (json!(true), json!([])));
+    assert_eq!((posts[1]["on"].clone(), posts[1]["machines"].clone()), (json!(true), json!(["Demo LC5"])));
+    assert_eq!((posts[2]["on"].clone(), posts[2]["new"].clone()), (json!(false), json!(false)));
+    assert_eq!(r["data"]["unknown_posts"], json!([{"post": "bystar", "machines": ["Demo fiber"]}]));
+    let text = r["message"].as_str().unwrap();
+    assert!(text.lines().next().unwrap().starts_with("POST") && text.lines().any(|l| l.starts_with("blm") && l.contains("BLM LC5") && l.ends_with("Demo LC5")), "{text}");
+    let m = call(&mut s, "machines", None, json!({}));
+    assert_eq!((m["data"]["machines"][0]["output"].clone(), m["data"]["machines"][1]["post"].clone()), (json!("bystar"), json!("BLM LC5")));
+    // Its programs are refused, never written with another post.
+    let _m = apply_machine(&mut s);
+    s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
+    let out = d.join("out");
+    let why = err(&mut s, "export", json!({"dir": out.to_str().unwrap()}));
+    assert!(why.contains("\"bystar\"") && why.contains("Nothing was written") && why.contains("Settings → Machines"), "{why}");
+    assert!(err(&mut s, "program", json!({"sheet": 1})).contains("doesn't have"));
+    assert!(!out.join("squares").exists());
+    // Another post picked for it: written again.
+    s.ctx.cfg.machines[0].unknown_post.clear();
+    s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(out.join("squares").join("SQUARESX1.CNC").is_file());
     let _ = std::fs::remove_dir_all(&d);
 }
 

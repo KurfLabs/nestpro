@@ -1602,8 +1602,8 @@ of the sheet" is 0.5).
 
 An OMAX waterjet doesn't run G-code. Its own software reads a list of points and works out
 speeds, pierces and the kerf offset itself from each move's OMAX cut quality, so the file carries
-the path only: no speeds, pressures, abrasive or dwells. A machine gets it by picking **OMAX
-waterjet (.omx path file)** as its program format in Settings → Machines; the agents' `program` and
+the path only: no speeds, pressures, abrasive or dwells. A machine gets it by picking the **OMAX
+waterjet** post in Settings → Machines (PO3); the agents' `program` and
 `export` write it the same way. The original ships a flat and a 3D (bevel) OMAX post; the rebuild
 writes the flat file, with the corrections marked below.
 
@@ -1626,6 +1626,23 @@ writes the flat file, with the corrections marked below.
 Not built (FEATURES MAC-94 – MAC-98): the 3D file (tilt data, bevel lead pieces), common-cut contours
 as slits (quality + 20), head-down traverses over short gaps, `.ord` files and the hand-off to
 OMAX's time calculation. A file not yet loaded on an OMAX: MAC-96.
+
+## Posts (rebuild)
+
+A **post** is one way of writing a machine's programs. The program ships its posts, and a new one
+comes with a new version of the program. Settings → Posts turns each on or off; each machine picks
+one that is on in Settings → Machines. Agents read the list with `posts`.
+
+| # | Rule | Source |
+|---|------|--------|
+| PO1 | **The posts**: G-code (ISO: a `.CNC` file shaped by a post library or the built-in values), BLM LC5 (a zipped Siemens 840D `.SPF` set and an `.XML` job sheet) and OMAX waterjet (an `.omx` path file). A machine is saved with its post's key as its `output` (`iso`, `blm`, `omax`). | rebuild |
+| PO2 | **On or off**: a post is as the program ships it until someone turns it on or off in Settings → Posts. The first version's posts ship on; a post a later version brings ships off. A post a machine uses is always on. The choices are kept in this PC's settings, like its machines. | rebuild |
+| PO3 | **Picking a post**: Settings → Machines offers the posts that are on, and a new machine starts on the first post that is on, or on G-code when none is (settings a newer version saved with only its own posts on). A post can't be turned off while a machine uses it (the refusal names the machines), nor when it is the last post that is on. | rebuild |
+| PO4 | **The Posts page** lists the posts machines use first, each with the machines that use it (a click opens the machine), then the others: On, with Turn off and Add a machine, or Off, with Turn on. A post that first shipped in the version running (the same major and minor number) is marked *New in x.y.z*. | rebuild |
+| PO5 | **A post this version doesn't have** (a machine saved by a newer version): the machine keeps it as saved, the Posts page lists it as not in this version, and its programs are refused (Export, the program view, the agents' `program` and `export`), never written with another post, until the PC is updated or another post is picked. An export for another machine removes nothing from its folder, as the names of its programs aren't known, and says so (EXP6). | rebuild |
+
+Not built: agents turning posts on or off (MAC-127), the same posts on every PC of a shop (MAC-128),
+and the roll-out saying which posts a release adds or changes (MAC-129).
 
 ## Database tables (Expert's SQL Server database)
 
