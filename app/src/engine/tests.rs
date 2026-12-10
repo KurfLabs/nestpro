@@ -16100,6 +16100,10 @@ fn a_past_work_order_opens_again_is_never_sent_and_is_scored_however_the_shop_tu
     jobfile::save(&f, &shop).unwrap();
     let r = call(&mut s, "check-answers", Some(&right), json!({"answers": f.to_str().unwrap()}));
     assert_eq!(r["data"]["counts"]["text-missing"], json!(1), "{r}");
+    // A number that only starts the same is the wrong number.
+    call(&mut s, "text", Some(&right), json!({"mode": "add", "parts": "1", "text": "DEMO-PO 47110", "kind": "mark"}));
+    let r = call(&mut s, "check-answers", None, json!({"answers": f.to_str().unwrap()}));
+    assert_eq!(r["data"]["counts"]["text-missing"], json!(1), "{r}");
     // A part of the same name drawn as something else isn't lined up, and says so.
     let other = d.join("shop-other.snjob");
     let mut s2 = Session::new(Ctx::builtin());

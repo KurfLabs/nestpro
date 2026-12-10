@@ -101,6 +101,14 @@ pub fn boxes(list: &[crate::dxf::Contour]) -> Vec<(P, P)> {
     b.iter().map(|(lo, hi)| ([(lo[0] + hi[0]) / 2.0 - origin[0], (lo[1] + hi[1]) / 2.0 - origin[1]], [hi[0] - lo[0], hi[1] - lo[1]])).collect()
 }
 
+/// `text` (upper case) holds `word` as a whole word: "PO 4711" is not in
+/// "PO 47110".
+fn has_word(text: &str, word: &str) -> bool {
+    let w = word.to_uppercase();
+    let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+    text.match_indices(&w).any(|(i, _)| edge(text[..i].chars().next_back()) && edge(text[i + w.len()..].chars().next()))
+}
+
 /// The answers a job known to be right gives: every contour of every part
 /// as it is there, turned the way `job`'s part of that name lies (AG16), and
 /// its etched lettering as one thing each, and its marking texts.
@@ -470,7 +478,7 @@ pub fn score(job: &JobFile, answers: &[PartAnswers]) -> Score {
                 .filter(|x| x.kind.machined())
                 .filter(|x| {
                     let u = x.text.to_uppercase();
-                    t.all.iter().all(|w| u.contains(&w.to_uppercase())) && (t.any.is_empty() || t.any.iter().any(|w| u.contains(&w.to_uppercase())))
+                    t.all.iter().all(|w| has_word(&u, w)) && (t.any.is_empty() || t.any.iter().any(|w| has_word(&u, w)))
                 })
                 .collect();
             // Where the print shows it, when it shows a place.
