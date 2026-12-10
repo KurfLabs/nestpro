@@ -160,6 +160,10 @@ pub struct AppSettings {
     /// kept in memory only (`save` writes nothing), so a PC whose person
     /// closes the program before choosing gets the screen again. Never saved.
     pub setup_pending: bool,
+    /// SH20: the set-up was begun and its Library screen done, but it
+    /// wasn't finished: the next start opens it again where the Library
+    /// screen left it. Saved only while true.
+    pub setup_open: bool,
     /// LIB-2: the settings file is there but couldn't be read (why, in
     /// words): these are defaults, or what could be read of a file with
     /// letters that aren't UTF-8, kept in memory, and nothing is saved over
@@ -359,6 +363,7 @@ impl Default for AppSettings {
             export_dir: String::new(),
             library_dir: String::new(),
             setup_pending: false,
+            setup_open: false,
             unreadable: None,
             examples: true,
             active_job: String::new(),
@@ -488,6 +493,9 @@ impl AppSettings {
         let mut s = String::from("# nestpro settings\n[general]\n");
         s += &format!("lantek_dir = {}\nexport_dir = {}\nactive_conn = {}\nactive_machine = {}\n", esc(&self.lantek_dir), esc(&self.export_dir), self.active_conn, self.active_machine);
         s += &format!("library_dir = {}\nexamples = {}\nname_format = {}\n", esc(&self.library_dir), self.examples, esc(&self.name_format));
+        if self.setup_open {
+            s += "setup_open = true\n";
+        }
         s += &format!("ref_prefix = {}\nref_suffix = {}\nactive_job = {}\n", esc(&self.ref_prefix), esc(&self.ref_suffix), esc(&self.active_job));
         for r in &self.recent_jobs {
             s += &format!("recent_job = {}\n", esc(r));
@@ -603,6 +611,7 @@ impl AppSettings {
                     "export_dir" => st.export_dir = v,
                     "library_dir" => st.library_dir = v,
                     "examples" => st.examples = v != "false",
+                    "setup_open" => st.setup_open = v == "true",
                     "name_format" => st.name_format = v,
                     "ref_prefix" => st.ref_prefix = v,
                     "ref_suffix" => st.ref_suffix = v,
@@ -1190,6 +1199,7 @@ mod settings_tests {
             export_dir: r"\\server\cnc\out".into(),
             library_dir: r"\\server\shop\library".into(),
             setup_pending: false,
+            setup_open: true,
             unreadable: None,
             examples: false,
             name_format: "[Reference]_[Quantity]_*".into(),

@@ -1004,7 +1004,7 @@ impl App {
         });
     }
 
-    fn import_lantek_ui(&mut self) {
+    pub(crate) fn import_lantek_ui(&mut self) {
         let start = if self.cfg.lantek_dir.is_empty() { crate::settings::lantek_default_dir() } else { self.cfg.lantek_dir.clone() };
         if let Some(d) = rfd::FileDialog::new().set_title("Lantek Expert folder (with LANTEKIN.CNI)").set_directory(&start).pick_folder() {
             self.setui.note = self.cfg.import_lantek(&d.display().to_string());

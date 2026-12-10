@@ -125,19 +125,8 @@ pub fn trial_steps(src: &Source, shop: &Path, releases: &Path, root: &Path, vers
     rollout::start_trial(shop, root, version, who, clock, updates::VERSION, own)
 }
 
-/// UP16 (S4): this PC's trial copies: `%LOCALAPPDATA%\nestpro\Trials` on
-/// Windows (app data that stays on this PC), beside the settings elsewhere
-/// (`~/.config/nestpro/Trials`). Never in `Documents\Sheet Nesting`, which
-/// can be the shop folder itself. Trials begun in the old place
-/// (`Documents\Sheet Nesting\Trials`) are still read and ended as usual:
-/// this PC's settings name the copy it works on.
-pub fn trials_root() -> PathBuf {
-    let local = if cfg!(windows) && !cfg!(test) { std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) } else { None };
-    match local {
-        Some(l) => PathBuf::from(l).join("nestpro").join("Trials"),
-        None => crate::settings::AppSettings::file().parent().map(|p| p.join("Trials")).unwrap_or_default(),
-    }
-}
+/// UP16 (S4): this PC's trial copies (`engine::rollout::trials_root`).
+pub use crate::engine::rollout::trials_root;
 
 impl App {
     /// The release folders fetched on this PC (UP16, UP19): beside its
