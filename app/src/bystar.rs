@@ -1918,11 +1918,13 @@ pub fn new_guid() -> String {
 /// The program name of a nest whose first sheet is `sheet_no`: as the ISO
 /// post names a sheet's program (after the job, CFT A007), no extension.
 /// BV43: whether `text` is the job file this post writes for job `job`: its
-/// `JobInfo` element names the job.
+/// `JobInfo` element names the job, compared as the job's programs folder is
+/// (EXP8: trimmed, in any case).
 pub fn is_job_file_of(text: &str, job: &str) -> bool {
     let Some(a) = text.find("<JobInfo ") else { return false };
     let tag = &text[a..text[a..].find('>').map_or(text.len(), |e| a + e)];
-    tag.contains(&format!(" Name=\"{}\"", esc(job)))
+    let Some(v) = tag.split_once(" Name=\"").and_then(|(_, r)| r.split_once('"')).map(|(v, _)| v) else { return false };
+    v.trim().to_lowercase() == esc(job.trim()).to_lowercase()
 }
 
 pub fn program_name(job: &str, sheet_no: usize) -> String {
@@ -2487,6 +2489,15 @@ mod bystar_tests {
         assert_eq!((c[k - 2].0.as_str(), c[k - 1].0.as_str(), c[k + 1].0.as_str()), ("ArcTo", "LineTo", "ArcTo"), "{t}");
         let mid = [c[k - 1].1, c[k - 1].2];
         assert!(d(mid, [50.0, 50.0]) < 50.0 - 1e-4, "the chord's middle is inside the circle: {mid:?}");
+    }
+
+    #[test]
+    fn a_job_file_is_this_jobs_when_it_names_the_job_in_any_case() {
+        // BV43, EXP8: the job's name, trimmed and in any case; a part or nest
+        // named like this job's programs isn't enough.
+        assert!(is_job_file_of("<?xml version=\"1.0\"?>\n<JobInfo Guid=\"{1}\" Name=\"Demo-Bvc\" Material=\"S\">", "DEMO-BVC "));
+        assert!(!is_job_file_of("<JobInfo Name=\"OTHER\"><PlanInfo Name=\"DEMOBVCX1\"><Part Name=\"DEMO-BVC\" /></PlanInfo></JobInfo>", "DEMO-BVC"));
+        assert!(is_job_file_of("<JobInfo Name=\"A &amp; B\">", "a & b") && !is_job_file_of("<PlanInfo Name=\"DEMO-BVC\" />", "DEMO-BVC"));
     }
 
     #[test]

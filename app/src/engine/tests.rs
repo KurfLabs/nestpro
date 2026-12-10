@@ -17441,7 +17441,13 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     let mut window = saved.clone();
     window.machines[0].programs_dir = "D:\\window".into();
     window.machines[1].bystar.ps1 = "D:\\window.ps1".into();
+    window.machines[1].bystar.set_switch("B015", "0").unwrap();
     window.save_to(&file).unwrap();
+    // B015 is 1 in this session but 0 as saved: set to 1 again, it's saved.
+    let r = switches(&mut s, "B015=1");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B015").map(String::as_str), Some("1"));
+    // The reply and the session's machine are the post as saved.
+    assert_eq!((r["data"]["ps1"].as_str(), s.ctx.cfg.machines[1].bystar.ps1.as_str()), (Some("D:\\window.ps1"), "D:\\window.ps1"));
     switches(&mut s, "B016=1");
     let saved = crate::settings::AppSettings::read_from(&file).unwrap();
     assert_eq!(
@@ -17459,6 +17465,13 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     twice.machines.push(twice.machines[1].clone());
     twice.save_to(&file).unwrap();
     let e = err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B016=0"}));
+    assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
+    // The same in this session (the window renamed one since): picked by number, still refused.
+    twice.machines.pop();
+    twice.save_to(&file).unwrap();
+    s.ctx.cfg.machines.push(s.ctx.cfg.machines[1].clone());
+    let e = err(&mut s, "machine-switches", json!({"machine": 3, "set": "B016=0"}));
     assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
     assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
     let _ = std::fs::remove_dir_all(&d);

@@ -300,39 +300,36 @@ impl Session {
         let done = |o: Outcome| Reply { json: o.to_json(), image: None };
         // BV61: a ByStar Fiber laser's post switches are changed here and saved.
         if op.name == "machine-switches" {
-            // Changed on a copy, taken once saved: a save that fails changes nothing.
-            let mut cfg = self.ctx.cfg.clone();
-            let (o, changed) = ops::machine_switches_on(&mut cfg, &ops::Args(&args))?;
+            // Made on this PC's settings file as it is now (in tests, the
+            // test's own folder): the window may have saved other changes
+            // since this session read it, so the change asked for is made
+            // over those, and only this machine's post settings change.
+            let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
+            let which = ops::Args(&args).str("machine").ok_or("'machine' is needed")?;
+            let j = super::find_machine(&self.ctx.cfg, &which)?;
+            let name = self.ctx.cfg.machines[j].name.clone();
+            let mut now = crate::settings::AppSettings::read_from(&f).unwrap_or_else(|| self.ctx.cfg.clone());
+            let named = |c: &crate::settings::AppSettings| c.machines.iter().enumerate().filter(|(_, x)| x.name == name).map(|(i, _)| i).collect::<Vec<usize>>();
+            let (here, saved) = (named(&self.ctx.cfg), named(&now));
+            let i = match saved[..] {
+                [i] if here.len() == 1 => i,
+                [] => return Err(format!("{name} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.")),
+                _ => return Err(format!("{} machines are named {name}, so which one is meant isn't known and nothing was changed. Give them different names in Settings → Machines.", here.len().max(saved.len()))),
+            };
+            let mut on_disk = args.clone();
+            on_disk["machine"] = json!((i + 1).to_string());
+            let (o, changed) = ops::machine_switches_on(&mut now, &ops::Args(&on_disk))?;
             if changed {
-                // This PC's settings file (in tests, the test's own folder),
-                // as it is now: the window may have saved other changes since
-                // this session read it, so only this machine's post settings change.
-                let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
-                let which = args.get("machine").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
-                let name = cfg.machines[super::find_machine(&cfg, &which)?].name.clone();
-                let mut now = crate::settings::AppSettings::read_from(&f).unwrap_or_else(|| self.ctx.cfg.clone());
-                let same: Vec<usize> = now.machines.iter().enumerate().filter(|(_, x)| x.name == name).map(|(i, _)| i).collect();
-                let [i] = same[..] else {
-                    return Err(if same.is_empty() {
-                        format!("{name} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.")
-                    } else {
-                        format!("{} machines in this PC's settings are named {name}, so which one to change isn't known and nothing was changed. Give them different names in Settings → Machines.", same.len())
-                    });
-                };
-                // The change asked for, made on that machine as it is saved now
-                // (its post files may have been changed in the window since).
-                let mut on_disk = args.clone();
-                on_disk["machine"] = json!((i + 1).to_string());
-                ops::machine_switches_on(&mut now, &ops::Args(&on_disk))?;
                 now.save_unless_pending(&f).map_err(|e| format!("The switches couldn't be saved, so nothing was changed: {e}"))?;
-                self.ctx.cfg = cfg;
-                // The machine in use writes with them from the next call, and
-                // its technology file is the one beside its post files (BV61).
-                let m = self.ctx.cfg.machine();
-                if m.output == crate::settings::Output::ByStar {
-                    self.ctx.post = super::load_post(&m);
-                    self.ctx.tech = super::install_machine(&m, &self.ctx.cfg.lantek_dir);
-                }
+            }
+            // The session takes the machine's post as saved; the machine in
+            // use writes with it from the next call, and its technology file
+            // is the one beside its post files (BV61).
+            self.ctx.cfg.machines[j].bystar = now.machines[i].bystar.clone();
+            let m = self.ctx.cfg.machine();
+            if m.output == crate::settings::Output::ByStar {
+                self.ctx.post = super::load_post(&m);
+                self.ctx.tech = super::install_machine(&m, &self.ctx.cfg.lantek_dir);
             }
             return Ok(done(Outcome { changed, ..o }));
         }
