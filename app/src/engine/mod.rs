@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod arcview;
 pub mod arrange;
+pub mod bpf;
 pub mod breakelems;
 pub mod catalogue;
 pub mod contours;
@@ -49,6 +50,8 @@ pub mod smooth;
 pub mod sheetlist;
 pub mod stockflow;
 pub mod tube;
+pub mod tubecam;
+pub mod tubebench;
 
 use crate::cnc::{self, ManualCut, SheetPlan};
 use crate::cutoff::{self, CutKind, CutLine};

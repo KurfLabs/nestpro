@@ -302,6 +302,11 @@ pub static OPS: &[Op] = &[
         a("top", Ty::Num, "The mitre seen from the Top, degrees (−60 … 60; 0 square)"), a("side", Ty::Num, "The mitre seen from the Side, degrees (−60 … 60; 0 square)"),
         a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "true: the end cut square again (top, side and bevel 0)"),
     ] },
+    Op { name: "tube-bench", group: "Tube", kind: Kind::Global, help: "Score the program our BLM LT8 post writes against the maker's (TUB-13, TUB-14): for each BLM part file (.bpf) in a folder and its sub-folders, take the part's cut paths, the machine settings file and the maker's LT8 main program kept in it, write our main program for the same part, and compare the two line by line, with the maker's date and time in the header. Gives each part's lines (the maker's, ours, the lines both share in order), whether it matches line for line, the first places where it differs (the maker's lines there and ours, with the line numbers) and how many places in all (none given when they differ in more than 1 500 lines), then the parts that match and the share of lines that do. Programs that differ in more than 20 000 lines are compared line against line in place, a lower bound marked shared_estimated. A part our post doesn't program yet gives the reason instead (e.g. micro-joints or labels). Reads the files only; writes nothing.", args: &[
+        r("folder", Ty::Path, "The folder of BLM part files (.bpf), searched with its sub-folders"),
+        a("part", Ty::Str, "Only this part: its file name without .bpf"),
+        a("diffs", Ty::Int, "How many places each part lists where it differs (default 3, 0–200)"),
+    ] },
     Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length and its times in seconds from the run's start (pierce, from, to), the run's total and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
         a("part", Ty::Str, "One tube part: its number (from 1) or its name (default all)"), a("points", Ty::Bool, "Also each feature's cut path, point by point (default false)"),
     ] },
@@ -1866,6 +1871,7 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
     let a = Args(args);
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
+        "tube-bench" => tube_bench(&a),
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
         "machines" => Ok(Outcome::read(format!("Active machine: {}.", ctx.cfg.machine().name), machines(ctx))),
@@ -2460,6 +2466,50 @@ fn stock_op(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     Ok(o)
 }
 
+
+/// `tube-bench`: our LT8 programs against the maker's (TUB-13, TUB-14).
+fn tube_bench(a: &Args) -> Result<Outcome, String> {
+    use super::tubebench;
+    let dir = a.need_str("folder")?;
+    let n = match a.int("diffs")? {
+        Some(n) if !(0..=200).contains(&n) => return Err(format!("diffs {n}: give 0 to 200 places")),
+        Some(n) => n as usize,
+        None => 3,
+    };
+    let scores = tubebench::score_folder(Path::new(&dir), a.str("part").as_deref(), n)?;
+    let exact = scores.iter().filter(|s| s.exact()).count();
+    let failed = scores.iter().filter(|s| s.error.is_some()).count();
+    let (same, total) = scores.iter().fold((0usize, 0usize), |(x, y), s| (x + s.same, y + s.theirs.max(s.ours)));
+    let share = if total == 0 { 0.0 } else { 100.0 * same as f64 / total as f64 };
+    let rows: Vec<Value> = scores
+        .iter()
+        .map(|s| {
+            let places: Vec<Value> = s.hunks.iter().map(|h| json!({"line": h.line, "our_line": h.our_line, "theirs": h.theirs, "ours": h.ours, "more_lines": h.more})).collect();
+            json!({
+                "part": s.name,
+                "exact": s.exact(),
+                "their_lines": s.theirs,
+                "our_lines": s.ours,
+                "shared_lines": s.same,
+                "shared_estimated": s.same_estimated,
+                "percent": (s.percent() * 100.0).round() / 100.0,
+                "places": s.hunk_count,
+                "differences": places,
+                "first_difference": s.first_diff.as_ref().map(|(k, t, o)| json!({"line": k, "theirs": t, "ours": o})),
+                "error": s.error,
+            })
+        })
+        .collect();
+    let mut m = format!("{exact} of {} part(s) match the maker's LT8 program line for line; {same} of {total} lines ({:.2}%) match.", scores.len(), share);
+    if failed > 0 {
+        m.push_str(&format!(" {failed} part(s) couldn't be programmed or read (see error)."));
+    }
+    let rough = scores.iter().filter(|s| s.same_estimated).count();
+    if rough > 0 {
+        m.push_str(&format!(" {rough} part(s) differ in too many lines to compare exactly: their shared lines are a lower bound (shared_estimated)."));
+    }
+    Ok(Outcome::read(m, json!({"parts": rows, "exact": exact, "count": scores.len(), "shared_lines": same, "lines": total, "percent": (share * 100.0).round() / 100.0})))
+}
 
 /// Run an operation on a job. The caller saves the job when `changed`.
 pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Outcome, String> {

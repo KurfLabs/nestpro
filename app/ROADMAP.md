@@ -129,7 +129,8 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 | The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head | Part — one speed for every part; no bar, chucks or collisions (TUB-16, TUB-30) | ★★ |
 | Agents: `tube-add`, `tube-feature`, `tube-feature-change`, `tube-order`, `tube-end`, `tube-info` (with the run), `render tube=… view=front/back/unrolled run=…` | Part — saddles, notches, bars and the program to come (TUB-19) | ★★★ |
 | End cuts: square, mitres seen from the Top and the Side, bevels for a weld; the head tilted along them in the run, silver or graphite with the light or night view | Part — no saddles or notches yet; the angle limits are guesses (TUB-7, TUB-31) | ★★★ |
-| Bars, tube technology, the BLM LT8 post | Missing (TUB-10, TUB-12, TUB-13) | ★★★ |
+| The BLM LT8 main program for a part from the maker's CAD file, the same line for line as the maker's post (77 of 77 shop parts, `tube-bench`) | Part — software 02.01 only; no support table or part file for the machine yet; not yet for parts made here (TUB-13, TUB-14, TUB-32, TUB-33) | ★★★ |
+| Bars, tube technology | Missing (TUB-10, TUB-12) | ★★★ |
 
 ## What this means for the next steps
 

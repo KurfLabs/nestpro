@@ -9909,6 +9909,480 @@
   "group": "ByStar Fiber writer",
   "value": "open lines cut through (slits), the automatic end micro-joint over 0 mm, the sheet's texts and remnant marks",
   "source": "MECHANICS BV73"
+ },
+ {
+  "name": "Part file header",
+  "group": "LT8 tube programs",
+  "value": "54-byte header with mark, entry count, table sizes",
+  "source": "TL20"
+ },
+ {
+  "name": "Block list",
+  "group": "LT8 tube programs",
+  "value": "chunks of entries linked to the next",
+  "source": "TL22"
+ },
+ {
+  "name": "Block ids",
+  "group": "LT8 tube programs",
+  "value": "machine.code.sub.prog; first live entry wins",
+  "source": "TL23"
+ },
+ {
+  "name": "Block check",
+  "group": "LT8 tube programs",
+  "value": "XOR check byte per block",
+  "source": "TL24"
+ },
+ {
+  "name": "Block kinds",
+  "group": "LT8 tube programs",
+  "value": "raw, packed XML (zlib), gzip; locked refused",
+  "source": "TL25"
+ },
+ {
+  "name": "Packed XML",
+  "group": "LT8 tube programs",
+  "value": "re-laid one element a line, 1-space indent, CRLF",
+  "source": "TL27"
+ },
+ {
+  "name": "A point's turn",
+  "group": "LT8 tube programs",
+  "value": "angle of the vector's Y–Z part from +Z towards +Y",
+  "source": "TL56"
+ },
+ {
+  "name": "Bar end",
+  "group": "LT8 tube programs",
+  "value": "X = 0 at the separating end; below 0 refused",
+  "source": "TL59"
+ },
+ {
+  "name": "Faces join end to start",
+  "group": "LT8 tube programs",
+  "value": "end snapped to the next start within 0.1 mm and 5°, else a joining point",
+  "source": "TL60"
+ },
+ {
+  "name": "Program form",
+  "group": "LT8 tube programs",
+  "value": "cycle calls, part coordinates plus tool vector",
+  "source": "TL66"
+ },
+ {
+  "name": "Line clean-up",
+  "group": "LT8 tube programs",
+  "value": "trailing spaces dropped, CR LF",
+  "source": "TL67"
+ },
+ {
+  "name": "Numbers",
+  "group": "LT8 tube programs",
+  "value": "half to even, trailing zeros dropped",
+  "source": "TL69"
+ },
+ {
+  "name": "Decimals",
+  "group": "LT8 tube programs",
+  "value": "points iDecimaliPunti (4), vectors iDecimaliVersori (6)",
+  "source": "TL70"
+ },
+ {
+  "name": "Header",
+  "group": "LT8 tube programs",
+  "value": "fixed order ending pInit(<cuts>)",
+  "source": "TL73"
+ },
+ {
+  "name": "Empty comment",
+  "group": "LT8 tube programs",
+  "value": ";--> with a space",
+  "source": "TL74"
+ },
+ {
+  "name": "Unit",
+  "group": "LT8 tube programs",
+  "value": "mm or mm_in",
+  "source": "TL75"
+ },
+ {
+  "name": "Part length",
+  "group": "LT8 tube programs",
+  "value": "machined length",
+  "source": "TL76"
+ },
+ {
+  "name": "3D part",
+  "group": "LT8 tube programs",
+  "value": "max |XZ tilt| ≥ 0.1°",
+  "source": "TL77"
+ },
+ {
+  "name": "Section type",
+  "group": "LT8 tube programs",
+  "value": "type number, 66 written as 6",
+  "source": "TL78"
+ },
+ {
+  "name": "Section sizes",
+  "group": "LT8 tube programs",
+  "value": "larger as horizontal, smaller as vertical",
+  "source": "TL79"
+ },
+ {
+  "name": "Focal extension",
+  "group": "LT8 tube programs",
+  "value": "part option, else the machine's first extension",
+  "source": "TL80"
+ },
+ {
+  "name": "Nozzle and insert",
+  "group": "LT8 tube programs",
+  "value": "MACH_NOZZLE_LEN, MACH_HEAD_INSERT_LEN",
+  "source": "TL81"
+ },
+ {
+  "name": "Cut start",
+  "group": "LT8 tube programs",
+  "value": "Inizio geometria n° <n>, ;pRst(0,0)",
+  "source": "TL82"
+ },
+ {
+  "name": "Setup lines",
+  "group": "LT8 tube programs",
+  "value": "fixed order per cut",
+  "source": "TL83"
+ },
+ {
+  "name": "Faces touched",
+  "group": "LT8 tube programs",
+  "value": "'B<270><180><90><0>'; round 'B0001'",
+  "source": "TL84"
+ },
+ {
+  "name": "Head X range",
+  "group": "LT8 tube programs",
+  "value": "min and max head-centre X",
+  "source": "TL85"
+ },
+ {
+  "name": "Cut angles",
+  "group": "LT8 tube programs",
+  "value": "max cone angle, A span",
+  "source": "TL86"
+ },
+ {
+  "name": "Approach",
+  "group": "LT8 tube programs",
+  "value": "head-down flag, length, min X, start tilt",
+  "source": "TL87"
+ },
+ {
+  "name": "Technology",
+  "group": "LT8 tube programs",
+  "value": "lead-in kind, kerf side, start angle",
+  "source": "TL88"
+ },
+ {
+  "name": "Scrap",
+  "group": "LT8 tube programs",
+  "value": "detaches, trim type, crop",
+  "source": "TL90"
+ },
+ {
+  "name": "Measuring positions",
+  "group": "LT8 tube programs",
+  "value": "four X positions",
+  "source": "TL91"
+ },
+ {
+  "name": "Cut X range",
+  "group": "LT8 tube programs",
+  "value": "pGeoInit(<n>,<xmin>,<xmax>)",
+  "source": "TL95"
+ },
+ {
+  "name": "Markings",
+  "group": "LT8 tube programs",
+  "value": ";Marcatura",
+  "source": "TL97"
+ },
+ {
+  "name": "Lead-in start",
+  "group": "LT8 tube programs",
+  "value": "pLdiInit, then a start pLeadIn when face 0 isn't a lead-in",
+  "source": "TL98"
+ },
+ {
+  "name": "Cycle fields",
+  "group": "LT8 tube programs",
+  "value": "point, deltas, chord, path, side step, row",
+  "source": "TL99"
+ },
+ {
+  "name": "Lead-in points",
+  "group": "LT8 tube programs",
+  "value": "guarded pLeadIn plus guarded point",
+  "source": "TL100"
+ },
+ {
+  "name": "Lead-in end",
+  "group": "LT8 tube programs",
+  "value": "pLdiTerm(<row>), pPointer(...)",
+  "source": "TL101"
+ },
+ {
+  "name": "Row change",
+  "group": "LT8 tube programs",
+  "value": "tTool(<row>)",
+  "source": "TL102"
+ },
+ {
+  "name": "Restart marks",
+  "group": "LT8 tube programs",
+  "value": ";pRst(...) every > 5 mm",
+  "source": "TL103"
+ },
+ {
+  "name": "Lead-out window",
+  "group": "LT8 tube programs",
+  "value": "min(5 mm, 0.2 × length)",
+  "source": "TL104"
+ },
+ {
+  "name": "Over-travel",
+  "group": "LT8 tube programs",
+  "value": "pExtInit … pExtTerm, or pCutOut",
+  "source": "TL105"
+ },
+ {
+  "name": "Release turn",
+  "group": "LT8 tube programs",
+  "value": "pLastSeg(<A>)",
+  "source": "TL108"
+ },
+ {
+  "name": "Sensor Z−",
+  "group": "LT8 tube programs",
+  "value": "OPT_CLC_MINUS 0/1",
+  "source": "TL111"
+ },
+ {
+  "name": "Short points",
+  "group": "LT8 tube programs",
+  "value": "changed axes only",
+  "source": "TL113"
+ },
+ {
+  "name": "Full points",
+  "group": "LT8 tube programs",
+  "value": "X Y Z a3 b3 c3, unit vector",
+  "source": "TL114"
+ },
+ {
+  "name": "Repeated points",
+  "group": "LT8 tube programs",
+  "value": "0.005 mm, 0.1°",
+  "source": "TL115"
+ },
+ {
+  "name": "Vector jump",
+  "group": "LT8 tube programs",
+  "value": "> 91° refused",
+  "source": "TL116"
+ },
+ {
+  "name": "Program end",
+  "group": "LT8 tube programs",
+  "value": "pTerm, Ret, ;PP8",
+  "source": "TL118"
+ },
+ {
+  "name": "Support envelope ties",
+  "group": "LT8 tube programs",
+  "value": "−i·1e-14 per degree",
+  "source": "TL124"
+ },
+ {
+  "name": "Head centre",
+  "group": "LT8 tube programs",
+  "value": "point + L × tool direction",
+  "source": "TL129"
+ },
+ {
+  "name": "Steady rest",
+  "group": "LT8 tube programs",
+  "value": "max of the clearances, at least the least distance",
+  "source": "TL131"
+ },
+ {
+  "name": "Head reach",
+  "group": "LT8 tube programs",
+  "value": "reach at tilt B",
+  "source": "TL132"
+ },
+ {
+  "name": "Shoulder",
+  "group": "LT8 tube programs",
+  "value": "shoulder below the rest pushes it back",
+  "source": "TL133"
+ },
+ {
+  "name": "Slug",
+  "group": "LT8 tube programs",
+  "value": "slug length when it can catch",
+  "source": "TL134"
+ },
+ {
+  "name": "Slug choice",
+  "group": "LT8 tube programs",
+  "value": "contour option 45",
+  "source": "TL135"
+ },
+ {
+  "name": "Holes already cut",
+  "group": "LT8 tube programs",
+  "value": "lowest X drops with each detaching cut",
+  "source": "TL136"
+ },
+ {
+  "name": "Rest position",
+  "group": "LT8 tube programs",
+  "value": "ceil(shift·10)/10 + offset",
+  "source": "TL137"
+ },
+ {
+  "name": "Rest travel",
+  "group": "LT8 tube programs",
+  "value": "refused past the travel",
+  "source": "TL138"
+ },
+ {
+  "name": "Bevel band",
+  "group": "LT8 tube programs",
+  "value": "19 / 15 / 11 / 7",
+  "source": "TL140"
+ },
+ {
+  "name": "Flat or corner row",
+  "group": "LT8 tube programs",
+  "value": "flat: band + speed − 1; corner: band + 3",
+  "source": "TL141"
+ },
+ {
+  "name": "Special rows",
+  "group": "LT8 tube programs",
+  "value": "forced row; marking 28/29",
+  "source": "TL142"
+ },
+ {
+  "name": "Kerf side",
+  "group": "LT8 tube programs",
+  "value": "0 when not compensated by the control",
+  "source": "TL143"
+ },
+ {
+  "name": "Side-step length",
+  "group": "LT8 tube programs",
+  "value": "dTRCoffset or 0.5, ≤ offset − 0.5",
+  "source": "TL144"
+ },
+ {
+  "name": "Side-step direction",
+  "group": "LT8 tube programs",
+  "value": "tangent × normal, towards the move",
+  "source": "TL145"
+ },
+ {
+  "name": "Lift between cuts",
+  "group": "LT8 tube programs",
+  "value": "D/2 + 5; corner reach + 10; + R",
+  "source": "TL146"
+ },
+ {
+  "name": "Head up",
+  "group": "LT8 tube programs",
+  "value": "head-down made head-up on a big turn",
+  "source": "TL147"
+ },
+ {
+  "name": "Move length",
+  "group": "LT8 tube programs",
+  "value": "≥ 6 steps over the envelope",
+  "source": "TL148"
+ },
+ {
+  "name": "Where to measure",
+  "group": "LT8 tube programs",
+  "value": "box middle or nearest intact X",
+  "source": "TL149"
+ },
+ {
+  "name": "Measuring points",
+  "group": "LT8 tube programs",
+  "value": "round 3, square 8",
+  "source": "TL150"
+ },
+ {
+  "name": "Over-travel length",
+  "group": "LT8 tube programs",
+  "value": "min(2 mm, 0.2 × length)",
+  "source": "TL151"
+ },
+ {
+  "name": "Refused parts",
+  "group": "LT8 tube programs",
+  "value": "refusals with reasons",
+  "source": "TL154"
+ },
+ {
+  "name": "Software version",
+  "group": "LT8 tube programs",
+  "value": "02.01 only (TUB-32)",
+  "source": "TL157"
+ },
+ {
+  "name": "Version compare",
+  "group": "LT8 tube programs",
+  "value": "field by field",
+  "source": "TL158"
+ },
+ {
+  "name": "Settings file",
+  "group": "LT8 tube programs",
+  "value": "ini numbers and switches",
+  "source": "TL164"
+ },
+ {
+  "name": "Settings by version",
+  "group": "LT8 tube programs",
+  "value": "sHWCam gates",
+  "source": "TL165"
+ },
+ {
+  "name": "Fibre laser",
+  "group": "LT8 tube programs",
+  "value": "iLaserType 40–59",
+  "source": "TL166"
+ },
+ {
+  "name": "Tilting head",
+  "group": "LT8 tube programs",
+  "value": "b2D3DValue or TILT",
+  "source": "TL167"
+ },
+ {
+  "name": "Tool lengths by code",
+  "group": "LT8 tube programs",
+  "value": "matched by code, else entry 0",
+  "source": "TL168"
+ },
+ {
+  "name": "Sampling point",
+  "group": "LT8 tube programs",
+  "value": "start pLeadIn from the sampling point",
+  "source": "TL179"
  }
 ]
 }
