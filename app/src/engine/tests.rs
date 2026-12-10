@@ -17311,7 +17311,7 @@ fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     // Written for the BLM, the job's .bvc and its loose files go; a job file
     // of another job's nests in the BLM's job folder stays.
     std::fs::create_dir_all(d.join("blm-programs").join("DEMO-BVC")).unwrap();
-    std::fs::write(d.join("blm-programs").join("DEMO-BVC").join("JobInfo.xml"), "<JobInfo Name=\"OTHER\"><PlanInfo Name=\"OTHERX1\" /></JobInfo>").unwrap();
+    std::fs::write(d.join("blm-programs").join("DEMO-BVC").join("JobInfo.xml"), "<JobInfo Name=\"OTHER\"><PlanInfo Name=\"OTHERX1\"><Part Name=\"DEMOBVCX1\" /></PlanInfo></JobInfo>").unwrap();
     call(&mut s, "export", None, json!({}));
     let blm = names(d.join("blm-programs").join("DEMO-BVC"));
     assert!(blm.iter().any(|f| f.ends_with(".zip")) && blm.iter().any(|f| f.ends_with(".XML")) && !blm.iter().any(|f| f.ends_with(".bvc")) && blm.contains(&"JobInfo.xml".to_string()), "{blm:?}");
@@ -17440,15 +17440,27 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     assert!(saved.machines.iter().any(|m| m.bystar.set.get("B015").map(String::as_str) == Some("1")));
     let mut window = saved.clone();
     window.machines[0].programs_dir = "D:\\window".into();
+    window.machines[1].bystar.ps1 = "D:\\window.ps1".into();
     window.save_to(&file).unwrap();
     switches(&mut s, "B016=1");
     let saved = crate::settings::AppSettings::read_from(&file).unwrap();
-    assert_eq!((saved.machines[0].programs_dir.as_str(), saved.machines[1].bystar.set.get("B016").map(String::as_str)), ("D:\\window", Some("1")));
+    assert_eq!(
+        (saved.machines[0].programs_dir.as_str(), saved.machines[1].bystar.ps1.as_str(), saved.machines[1].bystar.set.get("B016").map(String::as_str), saved.machines[1].bystar.set.get("B015").map(String::as_str)),
+        ("D:\\window", "D:\\window.ps1", Some("1"), Some("1")),
+        "the switch is set on the machine as the window saved it"
+    );
     switches(&mut s, "B015=file");
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B015=1"})).contains("Demo ByStar Fiber laser"));
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo plasma"})).contains("Demo BLM laser"));
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B099=1"})).contains("isn't one of the post's switches"));
     assert!(err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "pierce": "3=Hard"})).contains("Normal, Fine, Drilled, NoTime"));
+    // Two machines saved under one name: which to change isn't known.
+    let mut twice = crate::settings::AppSettings::read_from(&file).unwrap();
+    twice.machines.push(twice.machines[1].clone());
+    twice.save_to(&file).unwrap();
+    let e = err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B016=0"}));
+    assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
     let _ = std::fs::remove_dir_all(&d);
 }
 

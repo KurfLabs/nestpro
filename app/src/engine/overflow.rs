@@ -236,9 +236,9 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
             }
         };
         let name = e.file_name().to_string_lossy().to_lowercase();
-        // BV21: the loose ByStar Fiber job file has a fixed name; it is this
-        // job's when its nests are named as this job's programs.
-        let job_file = name == "jobinfo.xml" && std::fs::read(e.path()).is_ok_and(|b| String::from_utf8_lossy(&b).contains(&format!("Name=\"{}", crate::bystar::program_name(job_name, 1).trim_end_matches('1'))));
+        // BV21, BV43: the loose ByStar Fiber job file has a fixed name; it is
+        // this job's when it names this job.
+        let job_file = name == "jobinfo.xml" && std::fs::read(e.path()).is_ok_and(|b| crate::bystar::is_job_file_of(&String::from_utf8_lossy(&b), job_name));
         if job_file || names.contains(&name) {
             match e.file_type() {
                 Ok(t) if t.is_file() => out.push(e.path()),

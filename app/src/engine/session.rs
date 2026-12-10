@@ -309,12 +309,21 @@ impl Session {
                 // this session read it, so only this machine's post settings change.
                 let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
                 let which = args.get("machine").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
-                let m = &cfg.machines[super::find_machine(&cfg, &which)?];
+                let name = cfg.machines[super::find_machine(&cfg, &which)?].name.clone();
                 let mut now = crate::settings::AppSettings::read_from(&f).unwrap_or_else(|| self.ctx.cfg.clone());
-                let Some(saved) = now.machines.iter_mut().find(|x| x.name == m.name) else {
-                    return Err(format!("{} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.", m.name));
+                let same: Vec<usize> = now.machines.iter().enumerate().filter(|(_, x)| x.name == name).map(|(i, _)| i).collect();
+                let [i] = same[..] else {
+                    return Err(if same.is_empty() {
+                        format!("{name} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.")
+                    } else {
+                        format!("{} machines in this PC's settings are named {name}, so which one to change isn't known and nothing was changed. Give them different names in Settings → Machines.", same.len())
+                    });
                 };
-                saved.bystar = m.bystar.clone();
+                // The change asked for, made on that machine as it is saved now
+                // (its post files may have been changed in the window since).
+                let mut on_disk = args.clone();
+                on_disk["machine"] = json!((i + 1).to_string());
+                ops::machine_switches_on(&mut now, &ops::Args(&on_disk))?;
                 now.save_unless_pending(&f).map_err(|e| format!("The switches couldn't be saved, so nothing was changed: {e}"))?;
                 self.ctx.cfg = cfg;
                 // The machine in use writes with them from the next call, and

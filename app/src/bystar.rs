@@ -1917,6 +1917,14 @@ pub fn new_guid() -> String {
 
 /// The program name of a nest whose first sheet is `sheet_no`: as the ISO
 /// post names a sheet's program (after the job, CFT A007), no extension.
+/// BV43: whether `text` is the job file this post writes for job `job`: its
+/// `JobInfo` element names the job.
+pub fn is_job_file_of(text: &str, job: &str) -> bool {
+    let Some(a) = text.find("<JobInfo ") else { return false };
+    let tag = &text[a..text[a..].find('>').map_or(text.len(), |e| a + e)];
+    tag.contains(&format!(" Name=\"{}\"", esc(job)))
+}
+
 pub fn program_name(job: &str, sheet_no: usize) -> String {
     let j: String = job.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     format!("{}X{sheet_no}", if j.is_empty() { "JOB".into() } else { j })

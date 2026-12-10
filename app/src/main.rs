@@ -1870,8 +1870,11 @@ impl App {
                         // (identical sheets share one; with B017 one for all), named
                         // after the first sheet with something to cut (JS9).
                         if let Some(bp) = self.post.bystar.as_deref() {
-                            let first = (0..n).find(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k)).map_or(1, |k| k + 1);
-                            shown = if bp.on("B017") { format!("One .bvc with every nest ({})", self.cnc_name(first)) } else { format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(first)) };
+                            shown = match (0..n).find(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k)) {
+                                None => "No .bvc: no sheet has anything to cut".into(),
+                                Some(k) if bp.on("B017") => format!("One .bvc with every nest ({})", self.cnc_name(k + 1)),
+                                Some(k) => format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(k + 1)),
+                            };
                             more = String::new();
                         }
                         egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
