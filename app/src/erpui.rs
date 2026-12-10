@@ -351,6 +351,11 @@ impl App {
         // replaces all of it, so every material's sheets go together.
         let step = link.work_order.as_ref().map_or(String::new(), |w| w.op_id.clone());
         let siblings = self.erp_step_jobs(&step);
+        // AG16: a past copy of the same step open beside it isn't sent with it.
+        if let Some(&i) = siblings.iter().find(|&&i| self.jobs[i].erp.as_ref().is_some_and(|l| l.past)) {
+            self.status = format!("{} is this work-order step opened again as a past work order, and a send takes every open job of the step: close it, then send. Nothing was sent.", self.jobs[i].name);
+            return;
+        }
         let mut expected: Vec<(String, String)> = vec![];
         for &i in &siblings {
             for m in self.jobs[i].erp.as_ref().map_or(&[][..], |l| &l.step_materials[..]) {

@@ -485,11 +485,16 @@ impl Session {
         let path = self.path.clone().ok_or("no job open")?;
         // UP7: checked under the save lock before the stock is touched.
         let lock = self.lock_job_file()?;
-        let prev = match self.undo.pop() {
+        let mut prev = match self.undo.pop() {
             Some(j) => j,
             // Across runs: the copy kept beside the file.
             None => jobfile::load(&backup_path(&path)).map_err(|_| "Nothing to undo.".to_string())?,
         };
+        // AG10: only a programmer ends a review; undo takes back a question
+        // and leaves the job waiting, as unask does.
+        if prev.review.is_none() && self.job.as_ref().is_some_and(|j| j.review.is_some()) {
+            prev.review = Some(jobfile::Review::default());
+        }
         let note = self.restock_for_undo(prev)?;
         let versions = self.ctx.versions();
         jobfile::save_under(&path, self.job.as_ref().unwrap(), &versions, lock.as_ref())?;

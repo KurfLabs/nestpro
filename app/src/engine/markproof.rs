@@ -401,7 +401,9 @@ impl Near {
 
     /// How much of a line has a written move running along it: (mm, share).
     fn share(&self, pts: &[P]) -> (f64, f64) {
-        let (mut hit, mut all) = (0usize, 0usize);
+        // Each sample stands for its own length: a line drawn as many short
+        // pieces counts the same as one drawn as a single piece.
+        let mut hit = 0.0;
         let mut len = 0.0;
         for w in pts.windows(2) {
             let l = dist(w[0], w[1]);
@@ -413,12 +415,12 @@ impl Near {
             let n = ((l / STEP).ceil() as usize).max(1);
             for k in 0..n {
                 let t = (k as f64 + 0.5) / n as f64;
-                all += 1;
-                hit += self.along([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t], d) as usize;
+                if self.along([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t], d) {
+                    hit += l / n as f64;
+                }
             }
         }
-        let share = if all == 0 { 0.0 } else { hit as f64 / all as f64 };
-        (len * share, share)
+        (hit, if len == 0.0 { 0.0 } else { hit / len })
     }
 }
 
@@ -548,6 +550,12 @@ mod tests {
         assert_eq!(check(&[run(true, bend.pts.clone(), 0)], std::slice::from_ref(&bend), k).issues[0].kind, "never-is-marked");
         assert_eq!(check(&[run(false, bend.pts.clone(), 0)], std::slice::from_ref(&bend), k).issues[0].kind, "never-is-cut");
         assert_eq!(check(&[across], &[line(Must::Cut, vec![[0.0, 50.0], [80.0, 50.0]])], k).issues[0].kind, "cut-missing");
+        // A mark drawn as 400 short pieces, then one long one: 5 mm of the
+        // long one cut is cut, however many pieces the rest has.
+        let mut pts: Vec<P> = (0..=400).map(|i| [10.0 + i as f64 * 0.05, 30.0]).collect();
+        pts.push([50.0, 30.0]);
+        let fine = line(Must::Mark, pts.clone());
+        assert!(!check(&[run(true, pts, 0), run(false, vec![[40.0, 30.0], [45.0, 30.0]], 0)], std::slice::from_ref(&fine), k).safe());
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub fn boxes(list: &[crate::dxf::Contour]) -> Vec<(P, P)> {
 
 /// The answers a job known to be right gives: every contour of every part
 /// as it is there, turned the way `job`'s part of that name lies (AG16), and
-/// its etched lettering as one thing each.
+/// its etched lettering as one thing each, and its marking texts.
 pub fn from_job(right: &JobFile, job: &JobFile) -> Vec<PartAnswers> {
     right
         .parts
@@ -122,7 +122,15 @@ pub fn from_job(right: &JobFile, job: &JobFile) -> Vec<PartAnswers> {
                 unaligned = !cuts.is_empty() && 2 * found < cuts.len();
             }
             let shapes: Vec<Shape> = boxes(&list).into_iter().zip(&list).map(|((mid, size), c)| Shape { mid, size, closed: c.closed, want: Want::of(c.state), area: false }).collect();
-            PartAnswers { part: p.name.clone(), shapes: letterings(shapes), texts: vec![], must_ask: String::new(), unaligned }
+            // Its marking texts: the job's part must mark each one's words.
+            let texts = p
+                .texts
+                .iter()
+                .filter(|t| t.kind.machined())
+                .map(|t| TextWant { all: t.text.split_whitespace().filter(|w| !w.starts_with('#')).map(str::to_string).collect(), any: vec![], what: format!("the marking text \"{}\"", t.text), inside: None })
+                .filter(|t| !t.all.is_empty())
+                .collect();
+            PartAnswers { part: p.name.clone(), shapes: letterings(shapes), texts, must_ask: String::new(), unaligned }
         })
         .collect()
 }

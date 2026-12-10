@@ -15795,10 +15795,13 @@ fn a_question_puts_any_job_in_review() {
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let e = err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()}));
     assert!(e.contains("with 1 question for the programmer"), "{e}");
-    // Undo takes the question back, and the review it started with it.
+    // Undo takes the question back, as unask does; only a programmer ends
+    // the review it started (AG10).
     call(&mut s, "undo", None, json!({}));
     call(&mut s, "undo", None, json!({}));
-    assert_eq!(call(&mut s, "work-order", None, json!({}))["data"]["waits_for_review"], json!(false));
+    let st = call(&mut s, "work-order", None, json!({}));
+    assert_eq!((st["data"]["waits_for_review"].clone(), st["data"]["questions"].as_array().map_or(0, |q| q.len())), (json!(true), 0), "{st}");
+    assert!(err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()})).contains("review"));
 }
 
 // --- the practice shop and the answer sheet (AG14) ---
@@ -16086,12 +16089,17 @@ fn a_past_work_order_opens_again_is_never_sent_and_is_scored_however_the_shop_tu
     let right = practice_done(&mut s, &d, 3);
     let name = s.job.as_ref().unwrap().parts[0].name.clone();
     call(&mut s, "turn-part", Some(&right), json!({"part": 1, "by": 90}));
-    let shop = s.job.as_ref().unwrap().clone();
+    let mut shop = s.job.as_ref().unwrap().clone();
     call(&mut s, "turn-part", None, json!({"part": 1, "by": -90}));
     let f = d.join("shop-turned.snjob");
     jobfile::save(&f, &shop).unwrap();
     let r = call(&mut s, "check-answers", Some(&right), json!({"answers": f.to_str().unwrap()}));
     assert_eq!((r["data"]["safe"].clone(), r["data"]["counts"]["not-lined-up"].clone()), (json!(true), json!(0)), "{r}");
+    // A marking text the shop's job has is wanted of the agent's too.
+    shop.parts[0].texts.push(crate::nest::PartText { text: "DEMO-PO 4711".into(), at: [5.0, 5.0], height: 6.0, angle: 0.0, curve: 0.0, kind: crate::nest::TextKind::Mark });
+    jobfile::save(&f, &shop).unwrap();
+    let r = call(&mut s, "check-answers", Some(&right), json!({"answers": f.to_str().unwrap()}));
+    assert_eq!(r["data"]["counts"]["text-missing"], json!(1), "{r}");
     // A part of the same name drawn as something else isn't lined up, and says so.
     let other = d.join("shop-other.snjob");
     let mut s2 = Session::new(Ctx::builtin());

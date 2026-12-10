@@ -808,12 +808,16 @@ impl Connector for Fulcrum {
                 _ => String::new(),
             };
             // The order's own line for this part. One that can't be read
-            // (a line that isn't a part's) leaves the rest standing.
+            // (a line that isn't a part's) leaves the rest standing, and its
+            // notes say so: what it asks to mark is unknown, not empty.
             if let Some(li) = job.sales_order_line_item_id.filter(|i| is_id(i)) {
-                if let Ok(l) = self.http.get_json::<PartLineDto>(&format!("/api/sales-orders/{so}/part-line-items/{li}")) {
-                    out.line_notes = s(&l.internal_notes).trim().to_string();
-                    out.customer_part = s(&l.customer_part_number).trim().to_string();
-                    out.line_fields = fields_from(l.custom_fields);
+                match self.http.get_json::<PartLineDto>(&format!("/api/sales-orders/{so}/part-line-items/{li}")) {
+                    Ok(l) => {
+                        out.line_notes = s(&l.internal_notes).trim().to_string();
+                        out.customer_part = s(&l.customer_part_number).trim().to_string();
+                        out.line_fields = fields_from(l.custom_fields);
+                    }
+                    Err(e) => out.line_notes = format!("(Not read: the sales order's line for this part couldn't be read ({e}); its notes, customer part number and fields are unknown. Look at it in Fulcrum before marking.)"),
                 }
             }
         }
