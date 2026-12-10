@@ -1781,7 +1781,7 @@ impl App {
             }
         });
         let n = self.result.sheets.len();
-        let title = if let (crate::Workspace::Part, Some(i)) = (self.workspace, self.shown_part()) {
+        let title = if let (crate::Screen::Part, Some(i)) = (self.screen, self.shown_part()) {
             // Like the original drawing module: "Drawing - <part> (<machine> / <material> / <thickness>) - [<database>]".
             format!(
                 "Drawing - {} ({} / {} / {:.4}) - [{}]",
@@ -1791,7 +1791,10 @@ impl App {
                 self.spec.thickness / self.unit().factor(),
                 self.db_label()
             )
-        } else if self.workspace == crate::Workspace::Jobs {
+        } else if self.screen == crate::Screen::Part3D {
+            let part = self.shown_tube().map_or(String::new(), |i| format!(" - {}", self.tube_parts()[i].name));
+            format!("Tube cutting - Part 3D - {}{part}", self.job_name)
+        } else if self.screen == crate::Screen::Jobs {
             // Original title rule (MECHANICS.md "Mechanics read from the original" #8): "(screen) - " prefix, then
             // "<order> - [<database>] - <app>", or "[<database>] - <app>" with no order.
             if self.job_name.is_empty() {
@@ -1822,35 +1825,67 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(4.0);
-            // Segmented switch: Jobs screen, Nesting screen, Part (one part's drawing).
-            let (track, _) = ui.allocate_exact_size(Vec2::new(216.0, 26.0), Sense::hover());
+            // APP-37: the workspace first (2D cutting or Tube cutting); its
+            // screens follow. A screen only one workspace has brings that
+            // workspace with it, whatever opened it.
+            if let Some(w) = crate::Workspace::of(self.screen) {
+                self.workspace = w;
+            }
+            let pick = egui::Frame::new().fill(th().hover).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let mut pick = None;
+                for w in crate::Workspace::ALL {
+                    let on = self.workspace == w;
+                    let label = match w {
+                        crate::Workspace::Cutting2D => ui.selectable_label(on, RichText::new("2D cutting").size(13.0).strong()),
+                        crate::Workspace::Tube => ui.selectable_label(on, RichText::new("Tube cutting").size(13.0).strong()),
+                    };
+                    if label.clicked() && !on {
+                        pick = Some(w);
+                    }
+                }
+                pick
+            });
+            if let Some(w) = pick.inner {
+                self.store_job();
+                self.workspace = w;
+                // The Jobs screen is in both; another screen goes to the
+                // workspace's own work.
+                if self.screen != crate::Screen::Jobs {
+                    self.screen = if w == crate::Workspace::Tube { crate::Screen::Part3D } else { crate::Screen::Nesting };
+                }
+                if !matches!(self.tab, Tab::Home | Tab::Sheet | Tab::Technology | Tab::View | Tab::Machining | Tab::Simulation) || w == crate::Workspace::Tube {
+                    self.tab = Tab::Home;
+                }
+            }
+            ui.add_space(10.0);
+            // Segmented switch: the workspace's screens (2D: Jobs, Nesting,
+            // Part; Tube: Jobs, Part 3D).
+            let screens = self.workspace.screens();
+            let (track, _) = ui.allocate_exact_size(Vec2::new(72.0 * screens.len() as f32, 26.0), Sense::hover());
             ui.painter().rect_filled(track, CornerRadius::same(8), th().hover);
-            let seg_w = track.width() / 3.0;
-            let target = match self.workspace {
-                crate::Workspace::Jobs => 0.0,
-                crate::Workspace::Nesting => 1.0,
-                crate::Workspace::Part => 2.0,
-            };
-            let k = ui.ctx().animate_value_with_time(ui.make_persistent_id("ws_knob"), target, 0.18);
+            let seg_w = track.width() / screens.len() as f32;
+            let target = screens.iter().position(|s| s.0 == self.screen).unwrap_or(0) as f32;
+            let k = ui.ctx().animate_value_with_time(ui.make_persistent_id(("ws_knob", self.workspace as u8)), target, 0.18);
             let knob = Rect::from_min_size(Pos2::new(track.left() + 2.0 + k * seg_w, track.top() + 2.0), Vec2::new(seg_w - 4.0, track.height() - 4.0));
             ui.painter().rect_filled(knob, CornerRadius::same(6), th().accent);
-            for (idx, (ws, label)) in [(crate::Workspace::Jobs, "Jobs"), (crate::Workspace::Nesting, "Nesting"), (crate::Workspace::Part, "Part")]
-                .into_iter()
-                .enumerate()
-            {
+            for (idx, &(ws, label)) in screens.iter().enumerate() {
                 let r = Rect::from_min_size(Pos2::new(track.left() + idx as f32 * seg_w, track.top()), Vec2::new(seg_w, track.height()));
                 let resp = ui.interact(r, ui.make_persistent_id(("ws", idx)), Sense::click());
-                let on = self.workspace == ws;
+                let on = self.screen == ws;
                 let col = if on { Color32::WHITE } else if resp.hovered() { th().text_strong } else { th().text_dim };
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), col);
                 if resp.clicked() && !on {
                     self.store_job();
-                    if ws == crate::Workspace::Part {
+                    if ws == crate::Screen::Part {
                         if let Some(i) = self.sel_part.filter(|&i| i < self.parts.len()).or((!self.parts.is_empty()).then_some(0)) {
                             self.open_part(i);
                         }
+                    } else if ws == crate::Screen::Part3D {
+                        self.screen = ws;
+                        self.tab = Tab::Home;
                     } else {
-                        self.workspace = ws;
+                        self.screen = ws;
                         // The Drawing-only tabs don't exist outside an opened part.
                         if matches!(self.tab, Tab::Notes | Tab::Utilities) {
                             self.tab = Tab::Home;
@@ -1864,11 +1899,12 @@ impl App {
             ui.painter().rect_filled(d, CornerRadius::ZERO, th().border);
             ui.add_space(10.0);
             // An opened part has the Drawing module's own tabs (Ui\Drawing.xml).
-            let tabs: &[(Tab, &str)] = if self.workspace == crate::Workspace::Part {
+            let tabs: &[(Tab, &str)] = if self.screen == crate::Screen::Part {
                 let all: &[(Tab, &str)] = &[(Tab::Home, "Home"), (Tab::Technology, "Technology"), (Tab::Machining, "Machining"), (Tab::View, "View"), (Tab::Simulation, "Simulation"), (Tab::Notes, "Notes"), (Tab::Utilities, "Utilities")];
                 if crate::drawing::utility_tab_shown(&self.dv) { all } else { &all[..6] }
-            } else if self.workspace == crate::Workspace::Jobs {
-                // The job manager has one ribbon; the sheet tabs belong to Nesting.
+            } else if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Part3D) {
+                // The job manager has one ribbon; the sheet tabs belong to
+                // Nesting. Part 3D has the job's commands.
                 &[(Tab::Home, "Home")]
             } else {
                 &[(Tab::Home, "Home"), (Tab::Sheet, "Sheet"), (Tab::Technology, "Technology"), (Tab::Machining, "Machining"), (Tab::View, "View"), (Tab::Simulation, "Simulation")]
@@ -2000,8 +2036,8 @@ impl App {
         // Groups that don't fit fold, from the right, into one drop-down button
         // each (measured last frame). If even that is too wide the ribbon
         // scrolls sideways rather than squeezing labels into tall columns.
-        let tab = if self.workspace == crate::Workspace::Jobs { Tab::Home } else { self.tab };
-        let fit = egui::Id::unique(("ribbon_fit", self.workspace as u8, tab as u8));
+        let tab = if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Part3D) { Tab::Home } else { self.tab };
+        let fit = egui::Id::unique(("ribbon_fit", self.screen as u8, tab as u8));
         let avail = ui.available_width() - 4.0;
         ui.ctx().data_mut(|d| {
             let f = d.get_temp_mut_or_default::<RibbonFit>(fit);
@@ -2018,14 +2054,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     match self.tab {
-                        _ if self.workspace == crate::Workspace::Jobs => self.ribbon_jobs(ui),
-                        _ if self.workspace == crate::Workspace::Part => self.ribbon_drawing(ui),
+                        _ if self.screen == crate::Screen::Jobs => self.ribbon_jobs(ui),
+                        _ if self.screen == crate::Screen::Part => self.ribbon_drawing(ui),
+                        _ if self.screen == crate::Screen::Part3D => self.ribbon_tube(ui),
                         Tab::Home => self.ribbon_home(ui),
                         Tab::Sheet => self.ribbon_technology(ui),
                         Tab::Technology => self.ribbon_part_tech(ui),
                         Tab::View => self.ribbon_view(ui),
-                        Tab::Machining if self.workspace == crate::Workspace::Nesting => self.ribbon_nest_machining(ui),
-                        Tab::Simulation if self.workspace == crate::Workspace::Nesting => self.ribbon_nest_sim(ui),
+                        Tab::Machining if self.screen == crate::Screen::Nesting => self.ribbon_nest_machining(ui),
+                        Tab::Simulation if self.screen == crate::Screen::Nesting => self.ribbon_nest_sim(ui),
                         _ => self.ribbon_home(ui),
                     }
                 });
@@ -3072,7 +3109,7 @@ impl App {
             .horizontal(|ui| {
                 let r = ui.button("🗑 Delete part").clicked();
                 let e = ui.button("Export DXF").on_hover_text("Save this part as a DXF drawing (with a .txt note beside it)").clicked();
-                let o = self.workspace != crate::Workspace::Part
+                let o = self.screen != crate::Screen::Part
                     && ui.button("Open part").on_hover_text("Open this part on its own to apply technology").clicked();
                 (r, e, o)
             })
@@ -3315,7 +3352,7 @@ impl App {
             // Clicking the tile that is already dropping puts it away again.
             if !dragging && self.ghost.is_some_and(|g| g.part == i && !g.dragging) {
                 self.stop_ghost();
-            } else if self.workspace == crate::Workspace::Nesting {
+            } else if self.screen == crate::Screen::Nesting {
                 self.start_ghost(i, dragging);
             }
         }

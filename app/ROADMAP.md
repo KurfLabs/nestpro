@@ -115,6 +115,17 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 | Semi-automatic remnant and rotate/flip remnant sheet for agents | Missing (`todo:` in GUI_MAP) | ★ |
 | True-shape nesting, automatic leads and micro-joints for agents | Have — `nest`, `leads` (default type: the machine's tables), `joints` (`every=`) run the window's code (`nest::nest_plan`, `engine::TechEdit`, `cnc::plan`); the joint size classes are the machine's (FEATURES TEC-9) | |
 
+## Tube cutting (ADR 0009; FEATURES TUB, MECHANICS TU)
+
+| Feature | Rebuild | Pri |
+|---|---|---|
+| Workspace switcher: 2D cutting · Tube cutting in front of the screen tabs | Have (Tube: Jobs, Part 3D; the Bars tab is still to do) | |
+| Tube parts in a job: round, square and rectangular tube, wall, corner radius, length, quantity, material | Part — typed per part, no section library yet (TUB-2, TUB-3) | ★★★ |
+| Holes, slots and rectangles on faces, checked on the flat, from the ends and for overlaps | Part — no drawn shapes, text or both-wall cuts yet (TUB-6) | ★★★ |
+| Part 3D view: turn, zoom, pan, fit, face names, cut paths | Part — faces not picked on the solid yet (TUB-4) | ★★★ |
+| Agents: `tube-add`, `tube-feature`, `tube-info`, `render tube=… view=front/back/unrolled` | Part — end cuts, bars and the program to come (TUB-19) | ★★★ |
+| End cuts, bars, tube technology, the BLM LT8 post | Missing (TUB-7, TUB-10, TUB-12, TUB-13) | ★★★ |
+
 ## What this means for the next steps
 
 For day-to-day laser work the most valuable gaps are, in order:

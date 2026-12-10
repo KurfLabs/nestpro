@@ -132,14 +132,14 @@ impl App {
         // picks "This part type" by hand; that choice is then kept. (Picking a
         // part on the sheet does not change it.) An opened part's commands work
         // on that part. With no part picked, "this part" means nothing.
-        if self.workspace == crate::Workspace::Nesting {
+        if self.screen == crate::Screen::Nesting {
             self.tech_all = self.tech_nest_all.unwrap_or(true);
         }
         if !self.tech_all && self.sel_part.is_none_or(|i| i >= self.parts.len()) && !self.parts.is_empty() {
             self.tech_all = true;
         }
         let has = !self.tech_targets().is_empty();
-        let in_part = self.workspace == crate::Workspace::Part;
+        let in_part = self.screen == crate::Screen::Part;
         // Every command's tooltip ends with which parts it changes; with All
         // part types chosen, each group's name says so too (no badge on the
         // buttons themselves, where it hid their icons).
@@ -174,13 +174,13 @@ impl App {
                 };
                 if ui.add_enabled(sel.is_some(), choice(one, !self.tech_all)).on_hover_text("The commands below change this part only: every piece of it, on every sheet.").clicked() {
                     self.tech_all = false;
-                    if self.workspace == crate::Workspace::Nesting {
+                    if self.screen == crate::Screen::Nesting {
                         self.tech_nest_all = Some(false);
                     }
                 }
                 if ui.add(choice(all, self.tech_all)).on_hover_text("The commands below change every part in the job.").clicked() {
                     self.tech_all = true;
-                    if self.workspace == crate::Workspace::Nesting {
+                    if self.screen == crate::Screen::Nesting {
                         self.tech_nest_all = Some(true);
                     }
                 }
@@ -343,7 +343,7 @@ impl App {
                         .on_hover_text("Bend the text round an arc of this radius (mm): 0 = straight, more than 0 = over the top of a circle, less than 0 = round the bottom. Or click a line, arc or circle and press On element.");
                 });
             });
-            let in_part = self.workspace == crate::Workspace::Part;
+            let in_part = self.screen == crate::Screen::Part;
             let on_elem = in_part && !self.sel_elems.is_empty();
             let tip = if on_elem {
                 "Put the text beside the line you clicked (along it), or round the arc or circle, inside the material."

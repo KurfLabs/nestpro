@@ -554,7 +554,19 @@ impl Session {
         let path = a.bool("path")?.unwrap_or(true);
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
-        let (scene, what, default_out) = if args.get("part").is_some_and(|v| !v.is_null()) {
+        let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+        if !given("tube") && given("view") {
+            return Err("view= is for a tube part: name it with tube=… (its number or name).".into());
+        }
+        let (scene, what, default_out) = if given("tube") {
+            if given("part") || given("sheet") {
+                return Err("Give tube (a tube part) or part / sheet (the sheet work), not both.".into());
+            }
+            let i = super::tube::find_part(&job.tube_parts, &a.str("tube").unwrap_or_default())?;
+            let view = render::TubeView::parse(a.str("view").as_deref())?;
+            let p = &job.tube_parts[i];
+            (render::tube_scene(p, view, width), format!("tube part {} '{}' ({})", i + 1, p.name, view.says()), dir.join(format!("{stem}-tube{}.png", i + 1)))
+        } else if given("part") {
             let v = ops::parts_sel(&job.parts, args.get("part"), false)?;
             let i = *v.first().ok_or("name one part")?;
             (render::part_scene(job, i, width, path), format!("part {} '{}'", i + 1, job.parts[i].name), dir.join(format!("{stem}-part{}.png", i + 1)))
@@ -578,8 +590,13 @@ impl Session {
                 None
             }
         };
+        let colours = if given("tube") {
+            "Colours: the tube in grey, lit from the upper left; dark = a cut-out; red = a feature's cut path; face names on their faces (a round tube's angles). Unrolled: each face's flat, its features numbered as tube-info lists them."
+        } else {
+            "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
+        };
         let o = Outcome {
-            message: format!("Drew {what} to {}. Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements.", out.display()),
+            message: format!("Drew {what} to {}. {colours}", out.display()),
             data: Value::Null,
             changed: false,
             files: vec![out],

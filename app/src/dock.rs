@@ -13,7 +13,7 @@
 
 use crate::theme::th;
 use crate::ui_parts::with_alpha;
-use crate::{App, Workspace};
+use crate::{App, Screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Order, Pos2, Rect, Sense, Shape as EShape, Stroke, UiBuilder, Vec2};
 
@@ -70,11 +70,13 @@ impl PaneId {
         }
     }
 
-    pub fn for_workspace(ws: Workspace) -> &'static [PaneId] {
+    pub fn for_screen(ws: Screen) -> &'static [PaneId] {
         match ws {
-            Workspace::Nesting => &[PaneId::NestTree, PaneId::NestProps],
-            Workspace::Part => &[PaneId::PartList, PaneId::PartProps],
-            Workspace::Jobs => &[PaneId::JobTree, PaneId::JobSummary],
+            Screen::Nesting => &[PaneId::NestTree, PaneId::NestProps],
+            Screen::Part => &[PaneId::PartList, PaneId::PartProps],
+            Screen::Jobs => &[PaneId::JobTree, PaneId::JobSummary],
+            // The tube parts list is the screen's own left panel.
+            Screen::Part3D => &[],
         }
     }
 
@@ -219,13 +221,13 @@ impl Dock {
         &mut self.states.iter_mut().find(|s| s.0 == id).expect("every pane has a state").1
     }
 
-    fn in_ws(&self, ws: Workspace) -> impl Iterator<Item = PaneId> + '_ {
-        let set = PaneId::for_workspace(ws);
+    fn in_ws(&self, ws: Screen) -> impl Iterator<Item = PaneId> + '_ {
+        let set = PaneId::for_screen(ws);
         self.order.iter().copied().filter(move |id| set.contains(id))
     }
 
     /// Open docked (not auto-hidden) panes of a workspace on one side, in order.
-    pub fn docked(&self, ws: Workspace, side: Side) -> Vec<PaneId> {
+    pub fn docked(&self, ws: Screen, side: Side) -> Vec<PaneId> {
         self.in_ws(ws)
             .filter(|&id| {
                 let s = self.get(id);
@@ -234,7 +236,7 @@ impl Dock {
             .collect()
     }
 
-    pub fn auto_hidden(&self, ws: Workspace, side: Side) -> Vec<PaneId> {
+    pub fn auto_hidden(&self, ws: Screen, side: Side) -> Vec<PaneId> {
         self.in_ws(ws)
             .filter(|&id| {
                 let s = self.get(id);
@@ -243,16 +245,16 @@ impl Dock {
             .collect()
     }
 
-    pub fn floating(&self, ws: Workspace) -> Vec<PaneId> {
+    pub fn floating(&self, ws: Screen) -> Vec<PaneId> {
         self.in_ws(ws).filter(|&id| self.get(id).open && self.get(id).floating).collect()
     }
 
-    pub fn open_panes(&self, ws: Workspace) -> Vec<PaneId> {
+    pub fn open_panes(&self, ws: Screen) -> Vec<PaneId> {
         self.in_ws(ws).filter(|&id| self.get(id).open).collect()
     }
 
     /// Option bits of a pane right now, as the original keeps them.
-    pub fn options(&self, ws: Workspace, id: PaneId) -> u32 {
+    pub fn options(&self, ws: Screen, id: PaneId) -> u32 {
         let s = self.get(id);
         let mut o = OPT_HAS_MENU_BUTTON;
         if s.no_dock {
@@ -267,7 +269,7 @@ impl Dock {
     }
 
     /// Hide (close) a pane unless it's the last one open. Returns whether it closed.
-    pub fn close(&mut self, ws: Workspace, id: PaneId) -> bool {
+    pub fn close(&mut self, ws: Screen, id: PaneId) -> bool {
         if self.options(ws, id) & OPT_NO_CLOSEABLE != 0 {
             return false;
         }
@@ -344,12 +346,12 @@ impl Dock {
     }
 
     /// Put the panes of a workspace back where they started.
-    pub fn reset(&mut self, ws: Workspace) {
+    pub fn reset(&mut self, ws: Screen) {
         let d = Dock::default();
-        for &id in PaneId::for_workspace(ws) {
+        for &id in PaneId::for_screen(ws) {
             *self.get_mut(id) = d.get(id);
         }
-        let set = PaneId::for_workspace(ws);
+        let set = PaneId::for_screen(ws);
         self.order.retain(|id| !set.contains(id));
         self.order.extend_from_slice(set);
         self.slide = None;
@@ -358,7 +360,7 @@ impl Dock {
     /// The docking stickers shown while a pane is dragged, with what each does.
     /// One at the middle of the left and right edges; and over the pane under the
     /// pointer an up and a down sticker (dock above / below that pane).
-    pub fn stickers(&self, ws: Workspace, id: PaneId, p: Pos2) -> Vec<(Rect, Drop, &'static str)> {
+    pub fn stickers(&self, ws: Screen, id: PaneId, p: Pos2) -> Vec<(Rect, Drop, &'static str)> {
         let a = self.area;
         let mut out = vec![];
         if !a.is_positive() {
@@ -382,7 +384,7 @@ impl Dock {
     }
 
     /// Where a pane dropped at `p` lands: on a sticker it docks, elsewhere it floats.
-    pub fn drop_target(&self, ws: Workspace, id: PaneId, p: Pos2, grab: Vec2) -> Drop {
+    pub fn drop_target(&self, ws: Screen, id: PaneId, p: Pos2, grab: Vec2) -> Drop {
         if !self.get(id).no_dock {
             // Pane stickers sit on top of the edge stickers.
             if let Some(s) = self.stickers(ws, id, p).into_iter().rev().find(|s| s.0.contains(p)) {
@@ -393,7 +395,7 @@ impl Dock {
     }
 
     /// Move a pane to a drop target.
-    pub fn apply_drop(&mut self, ws: Workspace, id: PaneId, d: Drop) {
+    pub fn apply_drop(&mut self, ws: Screen, id: PaneId, d: Drop) {
         match d {
             Drop::Float(p) => {
                 let s = self.get_mut(id);
@@ -419,7 +421,7 @@ impl Dock {
     }
 
     /// The next open pane for Ctrl+Tab / Alt+F6 (backwards with Shift).
-    pub fn next_pane(&self, ws: Workspace, back: bool) -> Option<PaneId> {
+    pub fn next_pane(&self, ws: Screen, back: bool) -> Option<PaneId> {
         let open = self.open_panes(ws);
         if open.is_empty() {
             return None;
@@ -489,9 +491,9 @@ impl Dock {
             }
         }
         // Every workspace keeps at least one pane open.
-        for ws in [Workspace::Nesting, Workspace::Part, Workspace::Jobs] {
+        for ws in [Screen::Nesting, Screen::Part, Screen::Jobs] {
             if d.open_panes(ws).is_empty() {
-                let first = PaneId::for_workspace(ws)[0];
+                let first = PaneId::for_screen(ws)[0];
                 d.get_mut(first).open = true;
             }
         }
@@ -547,7 +549,7 @@ impl App {
     /// Lay out the side docks, auto-hide tabs and floating panes of the current
     /// workspace. Call it before the central panel.
     pub fn dock_panels(&mut self, ui: &mut egui::Ui) {
-        let ws = self.workspace;
+        let ws = self.screen;
         self.dock.pane_rects.clear();
         self.dock.tab_rects.clear();
         self.dock.side_rects = [None, None];
@@ -632,7 +634,7 @@ impl App {
         if !step {
             return;
         }
-        let ws = self.workspace;
+        let ws = self.screen;
         if let Some(id) = self.dock.next_pane(ws, back) {
             self.dock.active = Some(id);
             if self.dock.get(id).auto_hide {
@@ -727,9 +729,9 @@ impl App {
             return;
         }
         self.dock.drawn.push(id);
-        let ws = self.workspace;
+        let ws = self.screen;
         let st = self.dock.get(id);
-        if !st.open || !st.auto_hide || !PaneId::for_workspace(ws).contains(&id) {
+        if !st.open || !st.auto_hide || !PaneId::for_screen(ws).contains(&id) {
             self.dock.slide = None;
             return;
         }
@@ -804,7 +806,7 @@ impl App {
     }
 
     fn handle_header(&mut self, ctx: &egui::Context, id: PaneId, hdr: Rect, _size: Vec2, a: HeaderActs) {
-        let ws = self.workspace;
+        let ws = self.screen;
         if a.activate {
             self.dock.active = Some(id);
         }
@@ -893,7 +895,7 @@ impl App {
     }
 
     fn hide_pane(&mut self, id: PaneId) {
-        let ws = self.workspace;
+        let ws = self.screen;
         if self.dock.close(ws, id) {
             self.status = format!("'{}' hidden — View → Side panels (or right-click a pane title) shows it again.", id.title());
         } else {
@@ -904,7 +906,7 @@ impl App {
     /// While a pane is dragged: move it, draw the stickers and the translucent
     /// preview, and dock or float it on release. Drawn above everything.
     pub fn dock_overlay(&mut self, ctx: &egui::Context) {
-        let ws = self.workspace;
+        let ws = self.screen;
         let Some(d) = self.dock.dragging else {
             if self.dock.dirty && cfg!(not(test)) && !self.drag_test_on && !ctx.input(|i| i.pointer.any_down()) {
                 self.dock.save();
@@ -981,8 +983,8 @@ impl App {
 
     /// The "Side panels" list shown in the View tab.
     pub fn panels_menu(&mut self, ui: &mut egui::Ui) {
-        let ws = self.workspace;
-        for &id in PaneId::for_workspace(ws) {
+        let ws = self.screen;
+        for &id in PaneId::for_screen(ws) {
             let mut on = self.dock.get(id).open;
             let last = self.dock.options(ws, id) & OPT_NO_CLOSEABLE != 0;
             if ui.add_enabled(!last, egui::Checkbox::new(&mut on, id.title())).changed() {
@@ -1003,7 +1005,7 @@ impl App {
     /// Draw a pane's title bar and read its buttons.
     fn pane_title_bar(&self, ui: &mut egui::Ui, hdr: Rect, id: PaneId) -> HeaderActs {
         let t = th();
-        let ws = self.workspace;
+        let ws = self.screen;
         let st = self.dock.get(id);
         let opts = self.dock.options(ws, id);
         let mut acts = HeaderActs::default();
@@ -1097,7 +1099,7 @@ impl App {
             ctx_menu = pane_menu_items(ui, st, opts);
             ui.separator();
             ui.label(egui::RichText::new("Side panels").strong());
-            for &pid in PaneId::for_workspace(ws) {
+            for &pid in PaneId::for_screen(ws) {
                 let on = self.dock.get(pid).open;
                 let last = self.dock.options(ws, pid) & OPT_NO_CLOSEABLE != 0;
                 if ui.add_enabled(!last, egui::Checkbox::new(&mut on.clone(), pid.title())).clicked() {
@@ -1151,7 +1153,7 @@ mod tests {
 
     #[test]
     fn panes_reorder_move_sides_float_and_reset() {
-        let ws = Workspace::Part;
+        let ws = Screen::Part;
         let mut d = Dock::default();
         assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartList, PaneId::PartProps]);
         d.apply_drop(ws, PaneId::PartProps, Drop::Dock(Side::Left, 0));
@@ -1162,7 +1164,7 @@ mod tests {
         d.apply_drop(ws, PaneId::PartProps, Drop::Float(Pos2::new(400.0, 300.0)));
         assert!(d.docked(ws, Side::Left).is_empty());
         assert_eq!(d.floating(ws), vec![PaneId::PartProps]);
-        assert_eq!(d.docked(Workspace::Nesting, Side::Left), vec![PaneId::NestTree, PaneId::NestProps]);
+        assert_eq!(d.docked(Screen::Nesting, Side::Left), vec![PaneId::NestTree, PaneId::NestProps]);
         d.reset(ws);
         assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartList, PaneId::PartProps]);
         assert!(d.floating(ws).is_empty());
@@ -1170,7 +1172,7 @@ mod tests {
 
     #[test]
     fn panes_dock_only_on_stickers() {
-        let ws = Workspace::Nesting;
+        let ws = Screen::Nesting;
         let mut d = Dock::default();
         d.area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
         d.side_rects[0] = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(250.0, 900.0)));
@@ -1197,7 +1199,7 @@ mod tests {
 
     #[test]
     fn last_open_pane_cannot_be_hidden_and_auto_hide_folds_to_a_tab() {
-        let ws = Workspace::Jobs;
+        let ws = Screen::Jobs;
         let mut d = Dock::default();
         assert_eq!(d.options(ws, PaneId::JobTree) & OPT_NO_CLOSEABLE, 0);
         assert!(d.close(ws, PaneId::JobSummary));
@@ -1214,7 +1216,7 @@ mod tests {
 
     #[test]
     fn layout_survives_save_and_load_and_keyboard_steps_through_panes() {
-        let ws = Workspace::Part;
+        let ws = Screen::Part;
         let mut d = Dock::default();
         d.apply_drop(ws, PaneId::PartProps, Drop::Dock(Side::Right, 0));
         d.toggle_auto_hide(PaneId::PartList);
@@ -1251,7 +1253,7 @@ impl Default for DragTest {
 impl App {
     pub fn drag_test_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, f: u32) {
         use egui::{Event, Modifiers, PointerButton};
-        let ws = self.workspace;
+        let ws = self.screen;
         let a = self.dock.area;
         let first_docked = |d: &Dock| d.pane_rects.first().map(|x| x.2);
         let press = |raw: &mut egui::RawInput, pos: Pos2, pressed: bool| {
@@ -1380,7 +1382,7 @@ mod notify_tests {
 
     #[test]
     fn hiding_a_pane_activates_the_next_open_one() {
-        let ws = Workspace::Nesting;
+        let ws = Screen::Nesting;
         let mut d = Dock::default();
         d.active = Some(PaneId::NestTree);
         d.toggle_auto_hide(PaneId::NestProps);
@@ -1391,7 +1393,7 @@ mod notify_tests {
         // A collapsed next pane opens up.
         let mut d = Dock::default();
         d.get_mut(PaneId::PartProps).collapsed = true;
-        assert!(d.close(Workspace::Part, PaneId::PartList));
+        assert!(d.close(Screen::Part, PaneId::PartList));
         assert_eq!(d.active, Some(PaneId::PartProps));
         assert!(!d.get(PaneId::PartProps).collapsed);
     }

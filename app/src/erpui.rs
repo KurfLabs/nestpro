@@ -223,6 +223,7 @@ impl App {
                 lib_folder: None,
                 material_names: vec![],
                 read_only: None,
+                tube_parts: vec![],
             });
         }
         // (material, job index) of every material the step has a job for.

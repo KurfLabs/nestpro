@@ -345,6 +345,155 @@ pub fn part_scene(job: &JobFile, i: usize, width_px: u32, path: bool) -> Scene {
     sc
 }
 
+/// How a tube part is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TubeView {
+    /// From the front, above and left: Top, Side and the left end.
+    Front,
+    /// From behind, below and right: Bottom, Other side and the right end.
+    Back,
+    /// Each face laid out flat, one above the other.
+    Unrolled,
+}
+
+impl TubeView {
+    pub fn parse(s: Option<&str>) -> Result<TubeView, String> {
+        match s.map(|s| s.trim().to_lowercase()).as_deref() {
+            None | Some("front") | Some("3d") => Ok(TubeView::Front),
+            Some("back") => Ok(TubeView::Back),
+            Some("unrolled") | Some("flat") => Ok(TubeView::Unrolled),
+            Some(o) => Err(format!("view: '{o}' isn't one of front, back, unrolled")),
+        }
+    }
+    pub fn says(self) -> &'static str {
+        match self {
+            TubeView::Front => "from the front: Top, Side and the left end",
+            TubeView::Back => "from the back: Bottom, Other side and the right end",
+            TubeView::Unrolled => "its faces laid out flat",
+        }
+    }
+}
+
+/// The tube's grey, its inside, its ends and a cut-out.
+const TUBE_OUTER: [f64; 3] = [178.0, 186.0, 198.0];
+const TUBE_INNER: [f64; 3] = [118.0, 126.0, 138.0];
+const TUBE_END: [f64; 3] = [150.0, 158.0, 170.0];
+const TUBE_HOLE: Rgba = [30, 33, 40, 255];
+const TUBE_BAND: Rgba = [226, 232, 240, 255];
+
+/// A tube part drawn as a solid (front or back) or its faces laid out flat.
+pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32) -> Scene {
+    use super::tube::{self, Camera, Skin};
+    if view == TubeView::Unrolled {
+        return unrolled_scene(part, width_px);
+    }
+    let cam = if view == TubeView::Back { Camera { yaw: 208.0, pitch: -30.0 } } else { Camera::default() };
+    let pic = tube::picture(part, &cam);
+    let m = ((pic.max[0] - pic.min[0]).max(pic.max[1] - pic.min[1]) * 0.04).max(4.0);
+    let mut sc = Scene::new([pic.min[0] - m, pic.min[1] - m], [pic.max[0] + m, pic.max[1] + m], width_px);
+    for t in &pic.tris {
+        let c = match t.skin {
+            Skin::Hole => TUBE_HOLE,
+            k => {
+                let base = match k {
+                    Skin::Inner => TUBE_INNER,
+                    Skin::End => TUBE_END,
+                    _ => TUBE_OUTER,
+                };
+                let l = t.light;
+                [(base[0] * l).min(255.0) as u8, (base[1] * l).min(255.0) as u8, (base[2] * l).min(255.0) as u8, 255]
+            }
+        };
+        let ring = t.pts.to_vec();
+        sc.fill(vec![ring.clone()], c);
+        // The same colour round its edge hides the seams between triangles.
+        sc.line(ring, true, c, 0.6);
+    }
+    for run in &pic.paths {
+        sc.line(run.pts.clone(), false, CUT, 2.0);
+    }
+    for (at, text) in &pic.labels {
+        // The drawing's letters have no degree sign: a round tube's angles
+        // are plain numbers.
+        sc.label(&text.replace('°', ""), *at, 13.0, INK);
+    }
+    sc
+}
+
+/// Each face of a tube part laid out flat, the first at the top, its name
+/// above it: its flat in light grey, the features' outlines in red with
+/// their numbers. A round tube's surface runs from 0° (its lower edge) to
+/// 360°, the quarter angles dashed and named; a feature across the seam
+/// shows at both edges.
+fn unrolled_scene(part: &super::tube::TubePart, width_px: u32) -> Scene {
+    let bands = super::tube::unrolled(part);
+    let round = part.section.shape == super::tube::Shape::Round;
+    let m = (part.length * 0.02).max(4.0);
+    // Pixels per mm as Scene::new will make it, so the names fit between bands.
+    let scale = (width_px as f64 - 48.0).max(50.0) / (part.length + 2.0 * m);
+    let text_h = 13.0 / scale;
+    let gap = (part.section.width.max(part.section.height) * 0.4).max(text_h * 2.2);
+    let total: f64 = bands.iter().map(|b| b.hi - b.lo + gap).sum();
+    let mut sc = Scene::new([-m, -m], [part.length + m, total + m], width_px);
+    let mut top = total;
+    for b in &bands {
+        let h = b.hi - b.lo;
+        let y0 = top - gap - h;
+        // This band's y on the drawing for a y across it.
+        let at = |q: [f64; 2], shift: f64| [q[0], y0 + (q[1] + shift - b.lo)];
+        let rect = vec![[0.0, y0], [b.length, y0], [b.length, y0 + h], [0.0, y0 + h]];
+        sc.fill(vec![rect.clone()], TUBE_BAND);
+        let mut marks = vec![];
+        if round {
+            // The quarter angles round the tube, dashed, named at the left.
+            let r = part.section.width / 2.0;
+            for deg in [90.0f64, 180.0, 270.0] {
+                let y = y0 + deg.to_radians() * r - b.lo;
+                sc.dashed(vec![[0.0, y], [b.length, y]], NO_CUT, 0.8);
+                marks.push((deg.to_string(), y));
+            }
+        }
+        // One turn on or back, where a feature crosses the seam.
+        let shifts: &[f64] = if round { &[-h, 0.0, h] } else { &[0.0] };
+        let mut numbers = vec![];
+        for (k, pts) in &b.features {
+            for &sh in shifts {
+                let ring: Vec<P> = pts.iter().map(|&q| at(q, sh)).collect();
+                if ring.iter().all(|q| q[1] < y0 - 1e-9) || ring.iter().all(|q| q[1] > y0 + h + 1e-9) {
+                    continue;
+                }
+                sc.fill(vec![ring.clone()], TUBE_HOLE);
+                sc.line(ring.clone(), true, CUT, 1.5);
+                let c = ring.iter().fold([0.0, 0.0], |s, q| [s[0] + q[0], s[1] + q[1]]);
+                let n = ring.len().max(1) as f64;
+                let c = [c[0] / n, c[1] / n];
+                if !round || (c[1] >= y0 && c[1] <= y0 + h) {
+                    numbers.push((k + 1, c));
+                }
+            }
+        }
+        if round {
+            // What runs past the seam is drawn at the other edge: cover it here.
+            // (Past the drawing's own margin too: the picture has a border.)
+            let far = m + h + total;
+            sc.fill(vec![vec![[-far, y0 - far], [b.length + far, y0 - far], [b.length + far, y0], [-far, y0]]], BG);
+            sc.fill(vec![vec![[-far, y0 + h], [b.length + far, y0 + h], [b.length + far, y0 + h + far], [-far, y0 + h + far]]], BG);
+        }
+        sc.line(rect, true, EDGE, 1.0);
+        for (t, y) in marks {
+            let tw = crate::font::width(&t, text_h * 0.85);
+            sc.label(&t, [tw / 2.0 + text_h * 0.4, y + text_h * 0.7], 11.0, EDGE);
+        }
+        for (n, c) in numbers {
+            sc.label(&n.to_string(), c, 12.0, ELEM);
+        }
+        let w = crate::font::width(&b.name, text_h);
+        sc.label(&b.name, [w / 2.0, y0 + h + text_h * 0.9], 13.0, INK);
+        top = y0;
+    }
+    sc
+}
+
 /// Write a scene as .svg or .png (by the extension); returns the PNG bytes
 /// when it was a PNG.
 pub fn write(sc: &Scene, out: &Path) -> Result<Option<Vec<u8>>, String> {

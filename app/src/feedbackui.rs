@@ -64,11 +64,12 @@ pub fn open_link(url: &str) {
 impl App {
     /// The screen and ribbon tab in front, as a person names them.
     pub fn screen_name(&self) -> String {
-        use crate::{Tab, Workspace};
-        let screen = match self.workspace {
-            Workspace::Jobs => "Jobs",
-            Workspace::Nesting => "Nesting",
-            Workspace::Part => "Part",
+        use crate::{Tab, Screen};
+        let screen = match self.screen {
+            Screen::Jobs => "Jobs",
+            Screen::Nesting => "Nesting",
+            Screen::Part => "Part",
+            Screen::Part3D => "Part 3D",
         };
         let tab = match self.tab {
             Tab::Home => "Home",
@@ -80,7 +81,7 @@ impl App {
             Tab::Notes => "Notes",
             Tab::Utilities => "Utilities",
         };
-        if self.workspace == Workspace::Jobs { screen.into() } else { format!("{screen} › {tab}") }
+        if self.screen == Screen::Jobs { screen.into() } else { format!("{screen} › {tab}") }
     }
 
     /// The Feedback button (FB1): a picture of the window is taken as it is

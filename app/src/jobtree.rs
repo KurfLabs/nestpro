@@ -325,7 +325,7 @@ impl App {
         self.mark_cam_changed();
         self.cur_sheet = self.result.sheets.len() - 1;
         self.empty_sheet_kept = Some(self.cur_sheet);
-        self.workspace = crate::Workspace::Nesting;
+        self.screen = crate::Screen::Nesting;
         self.refresh();
         self.store_job();
         self.status = format!("Nesting {} added to {} — drag products from Parts View onto it, or Nest all.", self.cur_sheet + 1, self.job_name);
@@ -359,6 +359,7 @@ impl App {
             library: None,
             library_parts: Default::default(),
             material_name: crate::engine::material::read_name(j.spec.material, &j.material_names),
+            tube_parts: j.tube_parts.clone(),
         }
     }
 
@@ -380,7 +381,7 @@ impl App {
         let j = &self.jobs[i];
         match j.saved {
             Some(s) => s != sig,
-            None => !j.parts.is_empty() || j.result.sheets.iter().any(|s| !s.is_empty()),
+            None => !j.parts.is_empty() || !j.tube_parts.is_empty() || j.result.sheets.iter().any(|s| !s.is_empty()),
         }
     }
 

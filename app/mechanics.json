@@ -8837,6 +8837,78 @@
   "group": "agents",
   "value": "3 marks, 15 mm",
   "source": "MECHANICS AG16"
+ },
+ {
+  "name": "Tube frame",
+  "group": "Tube parts",
+  "value": "x along the bar from the left end, y across level, z up, origin on the axis; faces Top +z, Side -y, Bottom, Other side; round tube by angle from the top (0 top, 90 side)",
+  "source": "TU1"
+ },
+ {
+  "name": "Tube corner radius",
+  "group": "Tube parts",
+  "value": "2 x wall when none is given (outside); inside = outside - wall, at least 0",
+  "source": "TU2"
+ },
+ {
+  "name": "Tube section refusals",
+  "group": "Tube parts",
+  "value": "sizes > 0; wall < half the smallest outside size; corner leaves a flat on every face; round has no corner",
+  "source": "TU3"
+ },
+ {
+  "name": "Tube feature place",
+  "group": "Tube parts",
+  "value": "centre by along (from the left end) and across (from the face's centre line, up the face seen from outside); round tube by angle round it; slot angle counter-clockwise seen from outside",
+  "source": "TU4"
+ },
+ {
+  "name": "Tube cut path",
+  "group": "Tube parts",
+  "value": "on the outer skin, closed, counter-clockwise seen from outside, chords within 0.02 mm; tool direction = outward normal",
+  "source": "TU5"
+ },
+ {
+  "name": "Tube feature on the flat",
+  "group": "Tube parts",
+  "value": "within half the face less the corner radius of the face's centre line; on a round tube not all the way round",
+  "source": "TU6"
+ },
+ {
+  "name": "Tube end web",
+  "group": "Tube parts",
+  "value": "a feature keeps at least the wall (never under 1 mm) from each end",
+  "source": "TU7"
+ },
+ {
+  "name": "Tube feature overlap",
+  "group": "Tube parts",
+  "value": "features on one face (round tube: anywhere, one turn on too) may not overlap or touch",
+  "source": "TU8"
+ },
+ {
+  "name": "Tube ends",
+  "group": "Tube parts",
+  "value": "both ends square; length end to end, > 0",
+  "source": "TU9"
+ },
+ {
+  "name": "Tube feature refusals",
+  "group": "Tube parts",
+  "value": "sizes > 0; slot length >= width; rectangle corner 0 to half its smaller side; face on square/rectangular, angle on round",
+  "source": "TU10"
+ },
+ {
+  "name": "Tube part names",
+  "group": "Tube parts",
+  "value": "unique in the job, any case; new ones Tube 1, Tube 2...",
+  "source": "TU11"
+ },
+ {
+  "name": "Tube part material",
+  "group": "Tube parts",
+  "value": "its own, default the job's; saved with number and name, read back by number else by name as a job's",
+  "source": "TU12"
  }
 ]
 }

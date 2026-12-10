@@ -48,6 +48,7 @@ pub mod sheetpick;
 pub mod smooth;
 pub mod sheetlist;
 pub mod stockflow;
+pub mod tube;
 
 use crate::cnc::{self, ManualCut, SheetPlan};
 use crate::cutoff::{self, CutKind, CutLine};
@@ -2777,7 +2778,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
 
 impl JobFile {
     pub fn new_job(name: &str, spec: SheetSpec) -> JobFile {
-        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None }
+        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![] }
     }
 
     pub fn plans(&self) -> Vec<SheetPlan> {

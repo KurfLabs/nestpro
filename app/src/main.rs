@@ -86,6 +86,7 @@ mod techui;
 mod testdir;
 mod theme;
 mod turnbar;
+mod tubeui;
 mod ui_parts;
 mod units;
 mod updates;
@@ -117,15 +118,45 @@ pub enum BottomTab {
     PartsView,
 }
 
-/// The two main screens: the jobs manager (what the original program is)
-/// and the nesting screen it hands sheets to.
+/// The screens: the jobs manager (what the original program is), the
+/// nesting screen it hands sheets to, one part opened on its own, and a tube
+/// part in 3D.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Workspace {
+pub enum Screen {
     Jobs,
     Nesting,
     /// One part opened on its own to apply technology (the original opens it in
     /// its Drawing module, rule O6).
     Part,
+    /// Tube cutting's Part 3D tab: the job's tube parts as solids (TUB-4).
+    Part3D,
+}
+
+/// APP-37, ADR 0009: the ways of working on the same jobs. Each has its own
+/// screen tabs; the jobs, the Library and the work orders are shared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Workspace {
+    Cutting2D,
+    Tube,
+}
+
+impl Workspace {
+    pub const ALL: [Workspace; 2] = [Workspace::Cutting2D, Workspace::Tube];
+    /// The screen tabs the workspace has, in order.
+    pub fn screens(self) -> &'static [(Screen, &'static str)] {
+        match self {
+            Workspace::Cutting2D => &[(Screen::Jobs, "Jobs"), (Screen::Nesting, "Nesting"), (Screen::Part, "Part")],
+            Workspace::Tube => &[(Screen::Jobs, "Jobs"), (Screen::Part3D, "Part 3D")],
+        }
+    }
+    /// The workspace a screen belongs to (Jobs is in both: None).
+    pub fn of(screen: Screen) -> Option<Workspace> {
+        match screen {
+            Screen::Jobs => None,
+            Screen::Nesting | Screen::Part => Some(Workspace::Cutting2D),
+            Screen::Part3D => Some(Workspace::Tube),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -240,6 +271,9 @@ pub struct Job {
     /// Why the job is read-only here (UP9): a newer version saved it. Shown
     /// above the job; Save and Save to library are refused, saying so.
     pub read_only: Option<String>,
+    /// The job's tube parts (TUB-3), worked on in the Tube cutting
+    /// workspace; kept here, the same in every workspace.
+    pub tube_parts: Vec<engine::tube::TubePart>,
 }
 
 /// The machine program of the shown sheet as the program panel shows it.
@@ -384,7 +418,11 @@ pub struct App {
     last_status: String,
     anim_pending: bool,
     anim_start: f64,
+    pub screen: Screen,
+    /// APP-37: 2D cutting or Tube cutting; picks which screen tabs show.
     pub workspace: Workspace,
+    /// The Part 3D tab: the tube part picked, the view and the forms.
+    pub tube: tubeui::TubeView,
     pub sheet_tab: SheetTab,
     pub jobs: Vec<Job>,
     pub cur_job: usize,
@@ -608,6 +646,8 @@ pub struct Snapshot {
     /// brings back the lines that went with the old layout.
     cut_lines: Vec<Vec<cutoff::CutLine>>,
     manual_cuts: Vec<Vec<cnc::ManualCut>>,
+    /// The job's tube parts (Part 3D's changes undo too).
+    tube_parts: Vec<engine::tube::TubePart>,
 }
 
 fn demo_parts() -> Vec<Part> {
@@ -691,7 +731,7 @@ fn nest_demo_orders(orders: &[(&'static str, &'static str, Vec<Part>, SheetSpec)
 /// A few sample work orders grouped by week, each already nested: the open
 /// job first, then `orders` with their nests `results`.
 fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)>, results: Vec<NestResult>) -> Vec<Job> {
-    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None };
+    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] };
     let mut jobs = vec![Job {
         week: "W09_10".into(),
         name: first.job_name.clone(),
@@ -712,6 +752,7 @@ fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, Sh
         erp: None,
         review: None,
         read_only: None,
+        tube_parts: vec![],
     }];
     jobs.extend(orders.into_iter().zip(results).map(|((week, name, parts, spec), result)| mk(week, name, parts, spec, result)));
     jobs
@@ -777,7 +818,9 @@ impl App {
             last_status: String::new(),
             anim_pending: false,
             anim_start: 0.0,
-            workspace: Workspace::Nesting,
+            screen: Screen::Nesting,
+            workspace: Workspace::Cutting2D,
+            tube: Default::default(),
             sheet_tab: SheetTab::View,
             jobs: vec![],
             cur_job: 0,
@@ -1074,12 +1117,13 @@ impl App {
             erp: None,
             review: None,
             read_only: None,
+            tube_parts: vec![],
         });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         // Cut-offs come back as remnant lines (edge to edge) or free cuts.
         self.cut_lines = vec![cuts];
-        self.workspace = Workspace::Nesting;
+        self.screen = Screen::Nesting;
         self.refresh();
         let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         self.status = format!("Opened {name}: {n_parts} parts of {} kinds on a {} sheet — move, rotate, add or remove parts, then export.{extra}", self.parts.len(), self.unit().size(spec.w, spec.h, 0));
@@ -1192,6 +1236,7 @@ impl App {
             // The library parts it read, and at which revision (LB7).
             library_parts: self.lib_read.parts.clone(),
             material_name: engine::material::read_name(self.spec.material, &self.job_material_names),
+            tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
         };
         let saved = jobfile::save_under(path, &j, &versions, lock.as_ref());
         drop(lock);
@@ -1255,7 +1300,7 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, review: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()) });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, review: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone() });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
@@ -1499,7 +1544,7 @@ impl App {
             return;
         };
         self.store_job();
-        self.jobs.push(Job { week, name, parts: vec![], spec: engine::with_prefs(&self.spec, &self.cfg), result: NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None });
+        self.jobs.push(Job { week, name, parts: vec![], spec: engine::with_prefs(&self.spec, &self.cfg), result: NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] });
         let i = self.jobs.len() - 1;
         self.open_job(i);
         self.status = format!("Created job {} — add products, then nest.", self.job_name);
@@ -1925,7 +1970,7 @@ impl App {
                                 let first = problems.first().map_or(0, |s| s.0);
                                 let primary = egui::Button::new(RichText::new(format!("Show sheet {}", first + 1)).color(Color32::WHITE).strong()).fill(th().accent);
                                 if ui.add(primary).on_hover_text("Go to the sheet; the parts in the way are drawn in red").clicked() {
-                                    self.workspace = Workspace::Nesting;
+                                    self.screen = Screen::Nesting;
                                     self.select_sheet(first);
                                     close = true;
                                 }
@@ -2044,6 +2089,7 @@ impl App {
             stale: self.stale,
             cut_lines: self.cut_lines.clone(),
             manual_cuts: self.manual_cuts.clone(),
+            tube_parts: self.tube_parts().to_vec(),
         }
     }
 
@@ -2091,6 +2137,9 @@ impl App {
         }
         self.cut_lines = s.cut_lines;
         self.manual_cuts = s.manual_cuts;
+        if let Some(j) = self.jobs.get_mut(self.cur_job) {
+            j.tube_parts = s.tube_parts;
+        }
         self.sel_cut = None;
         self.sel_placed = None;
         self.drag = None;
@@ -2642,7 +2691,7 @@ impl App {
     /// the sheets' plans, overlaps or program, those wait until the pointer
     /// is let go (`catch_up_plans`); elsewhere this is `refresh`.
     pub fn refresh_after_drag(&mut self) {
-        if self.workspace == Workspace::Part {
+        if self.screen == Screen::Part {
             self.prune_sheets();
             self.plans_behind = true;
         } else {
@@ -2657,7 +2706,7 @@ impl App {
             return;
         }
         let held = ctx.input(|i| i.pointer.any_down() && !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
-        if !(held && self.workspace == Workspace::Part) {
+        if !(held && self.screen == Screen::Part) {
             self.refresh();
         }
     }
@@ -3460,7 +3509,7 @@ impl App {
                 match a {
                     CardAct::TechAll(k) => {
                         self.tech_all = true;
-                        if self.workspace == Workspace::Nesting {
+                        if self.screen == Screen::Nesting {
                             self.tech_nest_all = Some(true);
                         }
                         self.run_tech(k);
@@ -3733,7 +3782,7 @@ impl App {
         // changes or another tool starts (QR4); a pattern follows the sheet
         // shown while it can (HM21).
         self.check_carry();
-        if self.workspace == Workspace::Nesting {
+        if self.screen == Screen::Nesting {
             // Alt/Ctrl + arrows, Ctrl+Q/W, M, Ctrl+E… on the selected parts.
             self.sheet_keys(&ctx);
         }
@@ -3753,10 +3802,12 @@ impl App {
             // With a pattern on the pointer the keys for the selected parts
             // wait (the selection is the copy dropped last, not what is held).
             let held = self.pattern_on();
+            // The sheet's keys do nothing on Part 3D: its parts are tubes.
+            let held = held || self.screen == Screen::Part3D;
             if dup && !held {
                 self.duplicate_selected();
             }
-            let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5), i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
+            let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5) && self.screen != Screen::Part3D, i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
             if f5 {
                 self.run_nesting();
             }
@@ -3819,13 +3870,14 @@ impl App {
         egui::Panel::bottom("status")
             .frame(egui::Frame::new().fill(th().chrome).stroke(Stroke::new(1.0, th().border)).inner_margin(egui::Margin::symmetric(8, 3)))
             .show(ui, |ui| {
-                match self.workspace {
-                    Workspace::Jobs => self.jobs_status_bar(ui),
-                    Workspace::Part => self.part_status_bar(ui),
-                    Workspace::Nesting => self.status_bar(ui),
+                match self.screen {
+                    Screen::Jobs => self.jobs_status_bar(ui),
+                    Screen::Part => self.part_status_bar(ui),
+                    Screen::Nesting => self.status_bar(ui),
+                    Screen::Part3D => self.tube_status_bar(ui),
                 }
             });
-        if self.workspace == Workspace::Part {
+        if self.screen == Screen::Part {
             self.part_workspace(ui);
             self.radial_ui(&ctx);
             self.text_editor_ui(&ctx);
@@ -3834,7 +3886,12 @@ impl App {
             self.joint_sizes_window(&ctx);
             return;
         }
-        if self.workspace == Workspace::Jobs {
+        if self.screen == Screen::Part3D {
+            self.part3d_screen(ui);
+            self.pending_dialog(&ctx);
+            return;
+        }
+        if self.screen == Screen::Jobs {
             self.jobs_workspace(ui);
             self.dock_overlay(&ctx);
             self.times_window(&ctx);
@@ -4042,7 +4099,7 @@ fn main() -> eframe::Result {
             // Without the example jobs: one empty job (not for screenshots).
             if load_layout && !app.cfg.examples {
                 let spec = app.spec.clone();
-                app.jobs = vec![Job { week: String::new(), name: "New job".into(), parts: vec![], spec, result: nest::NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None }];
+                app.jobs = vec![Job { week: String::new(), name: "New job".into(), parts: vec![], spec, result: nest::NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] }];
                 app.cur_job = 0;
                 app.job_name = "New job".into();
                 app.parts.clear();
@@ -4245,7 +4302,7 @@ fn main() -> eframe::Result {
             }
             if let Some(p) = &import_xml {
                 app.import_xml(p);
-                app.workspace = Workspace::Jobs;
+                app.screen = Screen::Jobs;
             }
             if let Some(p) = &open_nest {
                 app.open_nesting_file(p);
@@ -4284,6 +4341,11 @@ fn main() -> eframe::Result {
             // folder): an open library job another PC saved reloads by
             // itself, with its note (LB15).
             // --reload-note=ask: it has unsaved changes here, so it asks.
+            // --workspace=tube (screenshots): Tube cutting with made-up tube
+            // parts in the open job (APP-37, TUB-4).
+            if std::env::args().any(|a| a == "--workspace=tube") {
+                app.demo_tubes();
+            }
             // --feedback (screenshots): the Feedback window open (FB1).
             if std::env::args().any(|a| a == "--feedback") {
                 app.demo_feedback();
@@ -4324,7 +4386,7 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--lib-tree-open") {
                 app.libui.reveal_all = true;
                 app.libui.loaded = false;
-                app.dock.close(Workspace::Jobs, dock::PaneId::JobSummary);
+                app.dock.close(Screen::Jobs, dock::PaneId::JobSummary);
             }
             // --library-pick=<folder> (screenshots): that folder picked in
             // Settings → Folders, asking first when it holds no Library (LB12).
@@ -4341,7 +4403,7 @@ fn main() -> eframe::Result {
                 app.save_job_to_library();
             }
             if want_lib {
-                app.workspace = Workspace::Jobs;
+                app.screen = Screen::Jobs;
                 app.libui.open = true;
                 // --library-products: on its products tab.
                 if std::env::args().any(|a| a == "--library-products") {
@@ -4469,7 +4531,7 @@ fn main() -> eframe::Result {
             // as many as needed — then nested; --sheet-list-add: the Add
             // sheets window open too (JS1).
             if std::env::args().any(|a| a == "--sheet-list") {
-                app.workspace = Workspace::Nesting;
+                app.screen = Screen::Nesting;
                 if let Some(it) = stock::Stock::load(&app.library_dir()).ok().and_then(|s| s.get("DEMO-R1").cloned()) {
                     let _ = app.add_job_sheets(crate::nest::ListSheet::stock(&it, Some(1)));
                 }
@@ -4514,7 +4576,7 @@ fn main() -> eframe::Result {
             }
             // --erp: the ERP window filled with made-up work (screenshots, no network).
             if std::env::args().any(|a| a == "--erp") {
-                app.workspace = Workspace::Jobs;
+                app.screen = Screen::Jobs;
                 app.erp_demo();
                 // With --settings=erp the page is what is shown.
                 app.erp.open = !std::env::args().any(|a| a == "--settings=erp");
@@ -4534,7 +4596,7 @@ fn main() -> eframe::Result {
                 app.open_cycles(app.cur_sheet);
             }
             if want_db {
-                app.workspace = Workspace::Jobs;
+                app.screen = Screen::Jobs;
                 app.open_db_window();
             }
             if want_sim {
@@ -4660,7 +4722,7 @@ fn main() -> eframe::Result {
             if want_radial {
                 // The Part view's ring, or on the sheet the part ring with a
                 // selection (--select=…) and the sheet ring without.
-                let ring = if app.workspace == Workspace::Part {
+                let ring = if app.screen == Screen::Part {
                     radial::Ring::Part
                 } else if args.iter().any(|a| a.starts_with("--select=")) {
                     radial::Ring::OnPart
@@ -4671,10 +4733,10 @@ fn main() -> eframe::Result {
             }
             if want_float {
                 // Show a floating, a collapsed and a docked-right pane.
-                let ws = app.workspace;
-                let first = dock::PaneId::for_workspace(ws)[1];
+                let ws = app.screen;
+                let first = dock::PaneId::for_screen(ws)[1];
                 app.dock.apply_drop(ws, first, dock::Drop::Float(Pos2::new(1200.0, 300.0)));
-                app.dock.toggle_auto_hide(dock::PaneId::for_workspace(ws)[0]);
+                app.dock.toggle_auto_hide(dock::PaneId::for_screen(ws)[0]);
             }
             if want_tech {
                 app.tab = Tab::Technology;
@@ -4785,7 +4847,7 @@ fn main() -> eframe::Result {
                     "leave-out" => Some(Row::LeaveOut),
                     _ => None,
                 });
-                if app.workspace == Workspace::Part {
+                if app.screen == Screen::Part {
                     app.tab = Tab::Technology;
                 }
             }
@@ -4822,7 +4884,7 @@ fn main() -> eframe::Result {
                 crate::matpick::type_for_shot(&cc.egui_ctx, "shelf", &v);
             }
             if want_jobs {
-                app.workspace = Workspace::Jobs;
+                app.screen = Screen::Jobs;
             }
             // --export-review / --part-check (screenshots): the Export CNC
             // review, or Verify machining's result on the opened part.
@@ -4889,7 +4951,7 @@ fn main() -> eframe::Result {
             // Contours menu open, --order-quality its quality list and
             // --order-card=<manual|automatic|parts|all-marks|all-cut|quality>
             // an item's hover card.
-            if let Some(i) = app.shown_part().filter(|_| app.workspace == Workspace::Part) {
+            if let Some(i) = app.shown_part().filter(|_| app.screen == Screen::Part) {
                 let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
                 let flag = |name: &str| std::env::args().any(|a| a == name);
                 let pts = |s: &str| -> Vec<[f64; 2]> {
@@ -6138,7 +6200,7 @@ mod part_view_tests {
         let n = a.parts.len();
         a.open_scope = OpenScope::All;
         a.open_part(2);
-        assert!(a.workspace == Workspace::Part);
+        assert!(a.screen == Screen::Part);
         assert!(a.tab == Tab::Home, "the Drawing module opens on its Home tab");
         assert_eq!(a.open_set.len(), n);
         assert_eq!(a.shown_part(), Some(2));
@@ -6540,7 +6602,7 @@ mod screenshot_settings_tests {
     fn a_drag_on_the_part_screen_plans_the_sheets_once_let_go() {
         let mut a = several_sheets();
         a.open_part(0);
-        assert!(a.workspace == Workspace::Part);
+        assert!(a.screen == Screen::Part);
         let before = plan_ptrs(&a);
         for step in 1..=5 {
             let mut t = a.parts[0].tech.unwrap_or_else(cnc::auto_tech);
@@ -6564,7 +6626,7 @@ mod screenshot_settings_tests {
         assert_eq!(kept_and_fresh(&a).0, kept_and_fresh(&b).0, "the same as refreshed on every frame");
         assert_eq!(a.program_text(), b.program_text());
         // Elsewhere a drag refreshes at once.
-        a.workspace = Workspace::Nesting;
+        a.screen = Screen::Nesting;
         a.parts[0].tech = None;
         a.refresh_after_drag();
         assert!(!a.plans_behind);
