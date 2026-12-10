@@ -17253,6 +17253,28 @@ fn a_sheet_cut_twice_is_its_nest_run_twice_and_opens_back_so() {
 }
 
 #[test]
+fn also_written_for_a_bystar_takes_the_technology_file_beside_its_post_files() {
+    // EXP4, BV61: a .CT1 beside a ByStar Fiber machine's .ps1 is its own;
+    // without one it isn't written for (the LC5's isn't its).
+    let d = dir("bystar_ct1");
+    let mut s = bystar_job(&d, false);
+    use_machine(&mut s, 0);
+    let posts = d.join("posts");
+    std::fs::create_dir_all(&posts).unwrap();
+    std::fs::write(posts.join("DEMO-BYSTAR.ps1"), "").unwrap();
+    s.ctx.cfg.machines[1].bystar.ps1 = posts.join("DEMO-BYSTAR.ps1").to_string_lossy().into_owned();
+    let e = call(&mut s, "export", None, json!({"machines": "1, 2"}));
+    assert!(e["data"][1]["why"].as_str().unwrap_or_default().contains("no technology file of its own"), "{e}");
+    std::fs::write(posts.join("DEMO-BYSTAR.CT1"), "# Demo ByStar\nB056 6.0\n").unwrap();
+    let m = s.ctx.cfg.machines[1].clone();
+    assert_eq!(crate::ct1::MachineTech::for_machine(&m, &s.ctx.cfg.lantek_dir).source, Some(posts.join("DEMO-BYSTAR.CT1")));
+    let e = call(&mut s, "export", None, json!({"machines": "1, 2"}));
+    assert_eq!(e["data"].as_array().unwrap().iter().map(|r| r["written"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true], "{e}");
+    assert!(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").is_file(), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     // AG4, EXP3, EXP6: the BLM's job written for the ByStar Fiber laser
     // (this call only) goes into the ByStar's programs folder as a .bvc;
@@ -17272,7 +17294,7 @@ fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     assert_eq!((b.nests.len(), b.nests[0].program.calls.len()), (1, 3));
     // The program for one sheet, for that machine, is the .bvc's cut program.
     let p = call(&mut s, "program", None, json!({"sheet": 1, "machine": "Demo ByStar Fiber laser"}));
-    assert!(p["data"].as_str().unwrap().contains("DEMOBVCX1.ccp, sheet 1"), "{p}");
+    assert!(p["message"].as_str().unwrap().contains("the cut program DEMOBVCX1.ccp") && p["data"].as_str().unwrap().starts_with("<?xml"), "{p}");
     // Written for the BLM, the job's .bvc and its loose files go.
     call(&mut s, "export", None, json!({}));
     let blm = names(d.join("blm-programs").join("DEMO-BVC"));

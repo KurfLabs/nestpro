@@ -300,11 +300,14 @@ impl Session {
         let done = |o: Outcome| Reply { json: o.to_json(), image: None };
         // BV61: a ByStar Fiber laser's post switches are changed here and saved.
         if op.name == "machine-switches" {
-            let (o, changed) = ops::machine_switches_on(&mut self.ctx.cfg, &ops::Args(&args))?;
+            // Changed on a copy, taken once saved: a save that fails changes nothing.
+            let mut cfg = self.ctx.cfg.clone();
+            let (o, changed) = ops::machine_switches_on(&mut cfg, &ops::Args(&args))?;
             if changed {
                 // This PC's settings file (in tests, the test's own folder).
                 let f = self.ctx.pc_dir.join(crate::settings::FILE_NAME);
-                self.ctx.cfg.save_unless_pending(&f).map_err(|e| format!("The switches changed but the settings couldn't be saved: {e}"))?;
+                cfg.save_unless_pending(&f).map_err(|e| format!("The switches couldn't be saved, so nothing was changed: {e}"))?;
+                self.ctx.cfg = cfg;
                 // The machine in use writes with them from the next call.
                 if self.ctx.cfg.machine().output == crate::settings::Output::ByStar {
                     self.ctx.post = super::load_post(&self.ctx.cfg.machine());

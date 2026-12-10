@@ -2308,7 +2308,7 @@ pub fn program(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSp
 pub fn program_dated(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64, runs: usize, date: f64) -> String {
     // BV59: a ByStar Fiber laser's programs are .bvc jobs, never G-code.
     if post.bystar.is_some() {
-        return bystar_sheet_text("JOB", sheet_no, parts, sheet, spec, plan, cuts, marks, runs, post);
+        return bystar_sheet_text("JOB", sheet_no, parts, sheet, spec, plan, cuts, &SheetFormat::rect(spec.w, spec.h), marks, runs, post, &Default::default());
     }
     let blocks = program_blocks(cuts, marks, spec, bridge);
     if post.omax {
@@ -2814,18 +2814,16 @@ pub fn bystar_program(job_name: &str, k: usize, parts: &[Part], sheet: &[Placed]
     let kept = stored_remnants(parts, sheet, f, cuts, spec, post, stock);
     let ins = [crate::bystar::SheetIn { parts, sheet, spec, plan, cuts, remnants: &kept, runs, marks }];
     let g = bystar_group(job_name, spec, vec![k], &ins, post, blm)?;
-    let text = g.programs.first().map(|p| p.1.clone()).unwrap_or_default();
-    Ok(format!("<!-- {}.ccp, sheet {} -->\r\n{text}", crate::bystar::program_name(job_name, k + 1), k + 1))
+    Ok(g.programs.first().map(|p| p.1.clone()).unwrap_or_default())
 }
 
 /// BV59: sheet `sheet_no`'s ByStar Fiber cut program as the program panel
-/// shows it, or why it wouldn't be written. Its job file's remnant sheets
-/// (X008) don't change the cut program, so none are worked out here.
+/// shows it, or why it wouldn't be written: checked on the sheet's format
+/// `f` with the stock settings, as the export checks it (X008's remnants).
 #[allow(clippy::too_many_arguments)]
-pub fn bystar_sheet_text(job_name: &str, sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], runs: usize, post: &crate::post::PostConfig) -> String {
+pub fn bystar_sheet_text(job_name: &str, sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], f: &SheetFormat, marks: &[Vec<crate::nest::P>], runs: usize, post: &crate::post::PostConfig, stock: &crate::stock::StockSettings) -> String {
     let Some(bp) = post.bystar.as_deref() else { return String::new() };
-    let f = SheetFormat::rect(spec.w, spec.h);
-    bystar_program(job_name, sheet_no - 1, parts, sheet, spec, plan, cuts, &f, marks, runs, bp, None, &Default::default()).unwrap_or_else(|e| format!("<!-- NO PROGRAM: {} -->", e.replace("--", "-")))
+    bystar_program(job_name, sheet_no - 1, parts, sheet, spec, plan, cuts, f, marks, runs, bp, None, stock).unwrap_or_else(|e| format!("<!-- NO PROGRAM: {} -->", e.replace("--", "-")))
 }
 
 /// Write one ByStar Fiber laser's files into `dir` (BV21, BV22): the loose

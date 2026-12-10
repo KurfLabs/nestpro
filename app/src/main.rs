@@ -301,6 +301,10 @@ struct ProgramFrom {
     post: post::PostConfig,
     bridge: f64,
     runs: usize,
+    /// The sheet's format and the stock settings a ByStar Fiber job file's
+    /// remnants are worked out with (X008), as the export does.
+    format: nest::SheetFormat,
+    stock: crate::stock::StockSettings,
     /// The material list the header's material name is read from, as it
     /// was at the refresh (another PC may change the Library's list later).
     list: std::sync::Arc<engine::material::List>,
@@ -320,7 +324,7 @@ impl ProgramText {
     pub fn get(&self) -> &str {
         self.text.get_or_init(|| match &self.from {
             // BV59: a ByStar Fiber laser's cut program, read back first as an export does.
-            Some(f) if f.post.bystar.is_some() => engine::bystar_sheet_text(&f.job, f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.marks, f.runs, &f.post),
+            Some(f) if f.post.bystar.is_some() => engine::bystar_sheet_text(&f.job, f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.format, &f.marks, f.runs, &f.post, &f.stock),
             Some(f) => engine::material::reading_shared(f.list.clone(), || engine::program_dated(f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.marks, &f.post, f.bridge, f.runs, f.date)),
             None => String::new(),
         })
@@ -1860,8 +1864,14 @@ impl App {
                         let n = self.result.sheets.len();
                         let dir = self.export_dir().join(engine::safe_name(&self.job_name));
                         let names: Vec<String> = (0..n).map(|k| self.cnc_name(k + 1)).collect();
-                        let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                        let more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
+                        let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        let mut more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
+                        // BV59, BV22: a ByStar Fiber laser's .bvc files are per nest
+                        // (identical sheets share one; with B017 one for all).
+                        if self.post.bystar.is_some() {
+                            shown = format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(1));
+                            more = String::new();
+                        }
                         egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                             ui.label(RichText::new("Sheets").color(th().text_dim));
                             // SR1, SR21: one program per nesting, the sheets cut counted with their cycles.
@@ -2690,6 +2700,8 @@ impl App {
                     post: self.post.clone(),
                     bridge: self.cfg.stock.line.edge_offset,
                     runs: crate::nest::runs_at(&self.result.formats, self.cur_sheet),
+                    format: self.result.format(self.cur_sheet, &self.spec),
+                    stock: self.cfg.stock.clone(),
                     list: engine::material::current(),
                     date: crate::omax::date_now(),
                 })),
