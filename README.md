@@ -56,6 +56,13 @@ nestpro render jobs/frames.snjob --sheet=1          # PNG next to the job
 nestpro export jobs/frames.snjob                    # programs + parts.csv
 nestpro export jobs/frames.snjob --machine=2        # for machine 2 in Settings (number or name), this call only
 nestpro stock-book jobs/frames.snjob --mode=book    # sheets out of stock, remnants in
+nestpro work-orders                                 # the planner's work orders waiting for a nest (ERP link)
+nestpro work-order-open --work_order=DEMO-WO-7      # its job files, prints, drawings and order notes; they wait for a programmer's review
+nestpro work-order jobs/DEMO-WO-7.snjob             # where the job is and what comes next; --mode=ask leaves a question for the programmer
+nestpro work-orders --practice=true                 # twelve made-up work orders to try an agent on; check-answers scores each job
+nestpro mark-check jobs/frames.snjob                # read each sheet's written program back: no mark or bend line may be cut in it
+nestpro work-order-open --work_order=DEMO-WO-3 --past  # a work order the shop cut already, to try an agent on; never sent back
+nestpro check-answers jobs/DEMO-WO-3.snjob --answers=shop-cut.snjob   # score it against the job the shop cut
 nestpro ops            # every operation;  nestpro help <operation>  for its options
 nestpro ops --gui      # which GUI ribbon command each operation stands for
 ```

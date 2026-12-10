@@ -135,10 +135,12 @@ impl TextKind {
     }
 }
 
-/// Marking texts on the sheet are kept level: the angle step the original snaps
-/// them to (a step ≥ 359.9° = always 0°). The setting's default isn't in the
-/// program; level text is the rebuild's choice.
-pub const TEXT_ANGLE_STEP: f64 = 360.0;
+/// The angle step the original snaps marking texts on the sheet to (T9;
+/// a step ≥ 359.9° = always 0°). The setting's default isn't in the program.
+/// The rebuild turns a text with its part (no step, TX4): a text fitted clear
+/// of the part's holes stays clear on a part nested turned, as engraving that
+/// is part of the drawing does.
+pub const TEXT_ANGLE_STEP: f64 = 0.0;
 /// A text is turned only when it is off by more than this (rule T10).
 pub const TEXT_ANGLE_TOL: f64 = 0.1;
 
@@ -4326,32 +4328,37 @@ mod readable_text_tests {
     }
 
     #[test]
-    fn marking_text_stays_level_and_unmirrored_on_turned_parts() {
+    fn marking_text_turns_with_its_part_and_is_never_mirrored() {
+        // TX4: the text lands on the sheet where it was put on the part.
         let t = PartText { text: "TA".into(), at: [20.0, 10.0], height: 12.0, angle: 0.0, curve: 0.0, kind: TextKind::Mark };
-        for (turns, mirror) in [(0u8, false), (1, false), (2, false), (3, true), (0, true)] {
+        let box_of = |st: &[Vec<P>]| {
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for p in st.iter().flatten() {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            (lo, hi)
+        };
+        for (turns, mirror) in [(0u8, false), (1, false), (2, false), (3, false), (3, true), (0, true)] {
             let (w, h) = if turns % 2 == 1 { (60.0, 100.0) } else { (100.0, 60.0) };
             let pl = Placed { part: 0, x: 500.0, y: 300.0, w, h, turns, mirror, spin: Default::default() };
             let st = t.sheet_strokes("TA", &pl, TEXT_ANGLE_STEP);
-            // The T's top bar is level and runs left to right.
+            // The T's top bar runs the way the part's own baseline now runs.
+            let (a0, a1) = (pl.map([20.0, 10.0]), pl.map([30.0, 10.0]));
+            let dir = [(a1[0] - a0[0]) / 10.0, (a1[1] - a0[1]) / 10.0];
             let bar = &st[0];
-            assert!((bar[0][1] - bar[1][1]).abs() < 1e-6 && bar[1][0] > bar[0][0], "turns {turns} mirror {mirror}: {bar:?}");
-            // The A comes after the T (reads left to right, not mirrored).
-            let tx = st[0][0][0];
-            let ax = st.last().unwrap()[0][0];
-            assert!(ax > tx);
-            // Its middle is where the part puts it.
-            let local_mid = [20.0 + crate::font::width("TA", 12.0) / 2.0, 16.0];
-            let m = pl.map(local_mid);
-            let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-            for s in &st {
-                for p in s {
-                    x0 = x0.min(p[0]);
-                    x1 = x1.max(p[0]);
-                    y0 = y0.min(p[1]);
-                    y1 = y1.max(p[1]);
-                }
-            }
-            assert!(((x0 + x1) / 2.0 - m[0]).abs() < 1e-6 && ((y0 + y1) / 2.0 - m[1]).abs() < 1e-6);
+            let along = [bar[1][0] - bar[0][0], bar[1][1] - bar[0][1]];
+            let len = along[0].hypot(along[1]);
+            assert!((along[0] / len - dir[0]).abs() < 1e-6 && (along[1] / len - dir[1]).abs() < 1e-6, "turns {turns} mirror {mirror}: {bar:?}");
+            // The A comes after the T along it (reads forwards, not mirrored).
+            let (tp, ap) = (st[0][0], st.last().unwrap()[0]);
+            assert!((ap[0] - tp[0]) * dir[0] + (ap[1] - tp[1]) * dir[1] > 0.0);
+            // Its box on the sheet is its box on the part, moved with the part.
+            let mapped: Vec<Vec<P>> = t.strokes("TA").into_iter().map(|s| s.into_iter().map(|p| pl.map(p)).collect()).collect();
+            let (a, b) = (box_of(&st), box_of(&mapped));
+            assert!((0..2).all(|i| (a.0[i] - b.0[i]).abs() < 1e-6 && (a.1[i] - b.1[i]).abs() < 1e-6), "turns {turns} mirror {mirror}: {a:?} vs {b:?}");
         }
     }
 }

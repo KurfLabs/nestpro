@@ -3,8 +3,8 @@
 //! (the planner's work orders and the work still waiting for one), opening
 //! work as a job, and sending the nest back. The talking is in integrations/.
 
+use crate::engine::workorder::{fetch, fetch_step, Imported};
 use crate::integrations::{self as erp, Connector, ErpJob, Group, GroupFilter, ImportPart, Integration, Provider, SendResult, StationInfo, Task, Units, WorkOrderRef, WorkOrders};
-use crate::nest::{Part, Shape};
 use crate::settings_ui::{card, row, tile};
 use crate::theme::th;
 use crate::ui_parts::*;
@@ -12,22 +12,6 @@ use crate::{App, Job};
 use eframe::egui;
 use egui::RichText;
 use std::collections::BTreeSet;
-
-/// A work package with its drawings, ready to become a job.
-pub struct Imported {
-    pub material: erp::Ref,
-    pub operation: erp::Ref,
-    /// The work-order step it was opened from (planner's work orders).
-    pub work_order: Option<WorkOrderRef>,
-    /// The machine that step is scheduled on, if any.
-    pub equipment: erp::Ref,
-    pub info: Option<erp::MaterialInfo>,
-    /// Every material on the work-order step's cut list, drawing or not (F36).
-    pub step_materials: Vec<erp::Ref>,
-    /// Each part to make and its drawing's text (or why it couldn't be read).
-    pub parts: Vec<(ImportPart, Result<String, String>)>,
-    pub notes: Vec<String>,
-}
 
 /// Where a send's answer goes back to.
 struct SendFor {
@@ -110,94 +94,6 @@ impl Default for ErpUi {
     }
 }
 
-/// A layer's role in an ERP drawing, from its name: marking layers are
-/// marked, drafting layers (dimensions, notes, title block) left out,
-/// everything else cut. A bend layer is cut-role, so its open lines are
-/// Bend lines, never machined (CS2), as from Import drawings (IMP-4).
-/// (Estimate: common CAD layer names.)
-pub fn guess_role(layer: &str) -> crate::dxf::LayerRole {
-    use crate::dxf::LayerRole::*;
-    let l = layer.to_ascii_uppercase();
-    let has = |ws: &[&str]| ws.iter().any(|w| l.contains(w));
-    if has(&["MARK", "ETCH", "SCRIBE", "ENGRAV"]) {
-        Mark
-    } else if has(&["DIM", "TEXT", "NOTE", "TITLE", "BORDER", "FRAME", "CENTER", "CENTRE", "HIDDEN", "DEFPOINTS", "ANNO", "HATCH", "VIEWPORT"]) {
-        Ignore
-    } else {
-        Cut
-    }
-}
-
-/// Fetch the cut list and every drawing (runs on the background thread).
-fn fetch(c: Box<dyn Connector>, group: Group, ops: Vec<(String, String, String)>) -> Result<Imported, String> {
-    let wp = c.work_package(&ops)?;
-    let info = wp.parts.iter().find_map(|p| p.material.clone());
-    let (plan, notes) = erp::plan_import(&wp, None);
-    let mut cache: std::collections::HashMap<String, Result<String, String>> = Default::default();
-    let mut parts = vec![];
-    for p in plan {
-        let text = cache.entry(p.drawing.id.clone()).or_insert_with(|| c.download(&p.drawing).map(|b| String::from_utf8_lossy(&b).into_owned())).clone();
-        parts.push((p, text));
-    }
-    Ok(Imported { material: group.material, operation: group.operation, work_order: None, equipment: Default::default(), info, parts, notes, step_materials: vec![] })
-}
-
-/// Fetch a work-order step's cut list and drawings (F23): the job
-/// operations the step runs, as the planner grouped them.
-fn fetch_step(c: Box<dyn Connector>, group: Group, wo: erp::Ref, step_id: String) -> Result<Imported, String> {
-    let steps = c.work_order_steps(&wo.id)?;
-    let step = steps.into_iter().find(|s| s.id == step_id).ok_or_else(|| format!("Work order {} no longer has that step — refresh the list.", wo.name))?;
-    if step.job_ops.is_empty() {
-        return Err(format!("Work order {} runs no job operations on {} — nothing to nest.", wo.name, group.operation.name));
-    }
-    let ops: Vec<(String, String, String)> = step.job_ops.iter().map(|(j, _, o, itm)| (j.clone(), o.clone(), itm.clone())).collect();
-    let wp = c.work_package(&ops)?;
-    let info = wp.parts.iter().find_map(|p| p.material.clone());
-    let (plan, notes) = erp::plan_import(&wp, Some(&step.id));
-    let step_materials = erp::step_materials(&wp, &step.id, &group.material);
-    let mut cache: std::collections::HashMap<String, Result<String, String>> = Default::default();
-    let mut parts = vec![];
-    for p in plan {
-        let text = cache.entry(p.drawing.id.clone()).or_insert_with(|| c.download(&p.drawing).map(|b| String::from_utf8_lossy(&b).into_owned())).clone();
-        parts.push((p, text));
-    }
-    let operation = if step.operation.id.is_empty() { group.operation } else { step.operation.clone() };
-    Ok(Imported { material: group.material, operation, work_order: Some(WorkOrderRef { id: wo.id, op_id: step.id, name: wo.name }), equipment: step.equipment, info, parts, notes, step_materials })
-}
-
-/// Turn a drawing's text into a part for `ip`, in mm.
-pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &crate::engine::smooth::SmoothSettings, color: usize) -> Result<(Part, Vec<String>), String> {
-    // In mm: the file's own unit, else the integration's drawing unit.
-    let d = crate::dxf::read_in(text, drawing_units.mm())?;
-    // DX3: what the drawing hides or draws as drafting lines stays out whatever its name.
-    let roles: std::collections::BTreeMap<String, crate::dxf::LayerRole> = d.layers().keys().map(|l| (l.clone(), if d.hidden.contains_key(l) { crate::dxf::LayerRole::Ignore } else { guess_role(l) })).collect();
-    let (mut g, rep) = crate::dxf::build(&d, &roles)?;
-    let mut notes = vec![];
-    let ignored: Vec<&String> = roles.iter().filter(|(_, r)| **r == crate::dxf::LayerRole::Ignore).map(|(l, _)| l).collect();
-    if !ignored.is_empty() {
-        notes.push(format!("{}: layer(s) {} left out", ip.name, ignored.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-    }
-    // IMP-3: the same notes as every other import route (DW5).
-    notes.extend(crate::engine::import_notes(&ip.name, &rep));
-    notes.extend(crate::engine::smooth::on_import(&mut g, smooth, &ip.name));
-    let part = Part {
-        name: crate::filename::part_reference("", &ip.name, ""),
-        shape: Shape::Custom,
-        w: g.w,
-        h: g.h,
-        qty: ip.qty(),
-        rotate: true,
-        color,
-        tech: None,
-        texts: g.texts.clone(),
-        group: String::new(),
-        custom: Some(std::sync::Arc::new(g)),
-        rots: Default::default(),
-        erp: ip.demands.clone(),
-    };
-    Ok((part, notes))
-}
-
 impl App {
     fn integ(&self) -> Integration {
         self.cfg.integration(self.erp.provider)
@@ -268,7 +164,7 @@ impl App {
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
         let what = format!("Fetching work order {}: its parts and drawings…", n.work_order.name);
-        self.erp.import = Some(Task::spawn(what, move || fetch_step(Self::connector_for(&integ, &session)?, g, n.work_order, n.op_id)));
+        self.erp.import = Some(Task::spawn(what, move || fetch_step(&*Self::connector_for(&integ, &session)?, g, n.work_order, n.op_id)));
     }
 
     fn erp_test(&mut self) {
@@ -285,7 +181,7 @@ impl App {
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
         let n = ops.len();
-        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {n} job operation(s)…"), move || fetch(Self::connector_for(&integ, &session)?, g, ops)));
+        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {n} job operation(s)…"), move || fetch(&*Self::connector_for(&integ, &session)?, g, ops)));
     }
 
     /// Make a job from an import and open it. A work-order step's parts make
@@ -293,81 +189,25 @@ impl App {
     /// system's (F35); a material whose job is open already isn't made again.
     fn erp_make_job(&mut self, im: Imported) {
         let integ = self.integ();
-        let provider = integ.provider;
-        // The machine the work runs on (F21): the scheduled equipment's, else
-        // the operation's. The job is made for it, so it starts with its gas
-        // (GS12), though it becomes the active machine only once the job is made.
-        let mapped = integ.machine_for(&im.operation.id, &im.equipment.id);
-        let machine = mapped.as_ref().and_then(|m| self.cfg.machines.iter().position(|x| &x.name == m));
-        let on = machine.map_or_else(|| self.cfg.machine(), |k| self.cfg.machines[k].clone());
-        let mut notes = im.notes.clone();
-        let ips: Vec<ImportPart> = im.parts.iter().map(|(p, _)| p.clone()).collect();
-        let materials = match &im.work_order {
-            Some(_) => erp::split_by_material(&ips, &im.material),
-            None => vec![(im.material.clone(), im.info.clone(), (0..ips.len()).collect())],
-        };
-        let week = match &im.work_order {
-            Some(w) => crate::jobtree::subfolder(provider.name(), &w.name),
-            None => provider.name().to_string(),
-        };
         self.store_job();
         let first_new = self.jobs.len();
-        // (material, job index) of every material the step has a job for;
-        // every material on the step, with a job or not (F36).
-        let mut have: Vec<(erp::Ref, usize)> = vec![];
-        let mut expected: Vec<(String, String)> = im.step_materials.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
-        for (mat, info, ix) in materials {
-            if !expected.iter().any(|e| e.0 == mat.id && (!mat.id.is_empty() || e.1 == mat.name)) {
-                expected.push((mat.id.clone(), mat.name.clone()));
-            }
-            if let Some(w) = &im.work_order {
-                if let Some(i) = self.erp_job_for_step(&w.op_id, &mat.id) {
-                    have.push((mat, i));
-                    continue;
-                }
-            }
-            let mut spec = crate::engine::with_prefs_for(&self.spec, &self.cfg, &on);
-            if let Some(m) = &info {
-                match erp::pick_material(&self.cfg, m) {
-                    Some(k) => spec.material = k,
-                    None => notes.push(format!("Material \"{}\" isn't one of the app's — kept {}; add it as an alias in Settings → Materials", if m.material_name.is_empty() { &m.name } else { &m.material_name }, crate::engine::material::name_or(spec.material, "?"))),
-                }
-                if let Some(t) = m.thickness_mm {
-                    spec.thickness = (t * 1000.0).round() / 1000.0;
-                }
-            }
-            let mut parts = vec![];
-            for &k in &ix {
-                let (ip, text) = &im.parts[k];
-                let made = text.clone().and_then(|t| part_from(ip, &t, integ.drawing_units, &self.cfg.smooth, self.color_seq + parts.len()));
-                match made {
-                    Ok((p, n)) => {
-                        notes.extend(n);
-                        parts.push(p);
-                    }
-                    Err(e) => notes.push(format!("{} ({}): {e}", ip.name, ip.drawing.file_name)),
-                }
-            }
-            if parts.is_empty() {
-                if !mat.name.is_empty() {
-                    notes.push(format!("{}: no drawing could be read, so no job was made for it. Send nest waits for it: fix its drawings, then open the work order again", mat.name));
-                }
-                continue;
-            }
-            self.color_seq += parts.len();
-            let base = match (&im.work_order, mat.name.is_empty()) {
-                (Some(w), false) => format!("{} {}", w.name, mat.name),
-                (Some(w), true) => w.name.clone(),
-                (None, false) => format!("{} {}", mat.name, im.operation.name),
-                (None, true) => format!("{} job", provider.name()),
-            };
-            let name = self.unique_job_name(base.trim()).unwrap_or(base);
-            let link = ErpJob { provider, material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), sent: None, sheet_item: String::new(), step_materials: vec![] };
+        let step = im.work_order.as_ref().map(|w| w.op_id.clone());
+        let made = {
+            let this = &*self;
+            crate::engine::workorder::make_jobs(&im, &integ, &self.cfg, &self.spec, self.color_seq, &|step, material| this.erp_job_for_step(step, material).is_some())
+        };
+        let (week, expected, mut notes, mapped) = (made.week, made.expected, made.notes, made.machine);
+        // The jobs already open on the step keep their place; the new ones
+        // follow the jobs there are.
+        let open_at: Vec<Option<usize>> = made.have.iter().map(|(m, k)| if k.is_some() { None } else { step.as_ref().and_then(|s| self.erp_job_for_step(s, &m.id)) }).collect();
+        for j in made.jobs {
+            self.color_seq += j.parts.len();
+            let name = self.unique_job_name(&j.name).unwrap_or(j.name);
             self.jobs.push(Job {
                 week: week.clone(),
                 name,
-                parts,
-                spec,
+                parts: j.parts,
+                spec: j.spec,
                 result: Default::default(),
                 stale: true,
                 lib_id: None,
@@ -376,15 +216,17 @@ impl App {
                 manual_cuts: vec![],
                 cam_changed: None,
                 held: Default::default(),
-                erp: Some(link),
+                erp: Some(j.link),
+                review: None,
                 file: None,
                 saved: None,
                 lib_folder: None,
                 material_names: vec![],
                 read_only: None,
             });
-            have.push((mat, self.jobs.len() - 1));
         }
+        // (material, job index) of every material the step has a job for.
+        let have: Vec<(erp::Ref, usize)> = made.have.into_iter().zip(open_at).filter_map(|((m, k), at)| Some((m, k.map(|k| first_new + k).or(at)?))).collect();
         // F36: each job of the step knows every material on it, a material
         // whose drawings couldn't be read too, so a send waits for them all.
         // Every open job on the step, made before or now.
@@ -410,7 +252,7 @@ impl App {
             return;
         }
         let mut machine_note = String::new();
-        if let Some(m) = mapped {
+        if let Some((m, machine)) = mapped {
             match machine {
                 Some(k) => {
                     // Applied (post, technology) with the next frame's settings pass.
@@ -453,7 +295,7 @@ impl App {
         let plate = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n6\n20\n0\n10\n6\n20\n4\n10\n0\n20\n4\n0\nCIRCLE\n8\n0\n10\n3\n20\n2\n40\n1\n0\nENDSEC\n0\nEOF\n";
         let mat = |id: &str, name: &str, grade: &str, inch: f64| erp::MaterialInfo { shape_id: id.into(), name: name.into(), material_name: name.into(), grade: grade.into(), thickness_mm: Some(inch * 25.4), ..Default::default() };
         let part = |job: &str, item: &str, qty: u32, m: erp::MaterialInfo| {
-            let d = erp::Demand { provider: Provider::Fulcrum, job_id: format!("id-{job}"), job_name: job.into(), op_id: format!("op-{item}"), item_to_make_id: String::new(), item_id: item.into(), qty, customer: "Acme".into(), due: String::new(), drawing_id: item.into(), drawing_name: format!("{item}.dxf") };
+            let d = erp::Demand { provider: Provider::Fulcrum, job_id: format!("id-{job}"), job_name: job.into(), op_id: format!("op-{item}"), item_to_make_id: String::new(), item_id: item.into(), qty, customer: "Acme".into(), due: String::new(), drawing_id: item.into(), drawing_name: format!("{item}.dxf"), order: Default::default() };
             (ImportPart { name: item.into(), drawing: erp::DrawingRef { id: item.into(), file_name: format!("{item}.dxf"), op_specific: false }, demands: vec![d], material: Some(m) }, Ok(plate.to_string()))
         };
         let al = mat("AL-5052-125", "Aluminum 5052-H32 Sheet 1/8\"", "5052", 0.125);
@@ -491,9 +333,19 @@ impl App {
         if !self.erp_can_send() {
             return;
         }
+        // AG14: a practice work order belongs to no order system.
+        if self.erp_job.as_ref().and_then(|l| l.work_order.as_ref()).is_some_and(|w| w.id.starts_with(crate::engine::practice::ID)) {
+            self.status = "This is a practice work order: it is never sent anywhere.".into();
+            return;
+        }
+        // AG16: a past work order opened to try an agent on is never sent.
+        if let Some(Err(why)) = self.erp_job.as_ref().map(erp::may_send) {
+            self.status = why;
+            return;
+        }
         self.store_job();
         let provider = self.parts.iter().find_map(|p| p.erp.first()).map_or(self.erp.provider, |d| d.provider);
-        let mut link = self.erp_job.clone().unwrap_or(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: String::new(), step_materials: vec![] });
+        let mut link = self.erp_job.clone().unwrap_or(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
         // F36: a work-order step cut from several materials has one job per
         // material here; the system keeps one nest per step and a send
         // replaces all of it, so every material's sheets go together.
@@ -597,7 +449,7 @@ impl App {
                         l.sent = Some(erp::now());
                     }
                 } else if to.job == self.cur_job && to.name == self.job_name {
-                    self.erp_job = Some(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: r.work_order.clone(), sent: r.error.is_none().then(erp::now), sheet_item: String::new(), step_materials: vec![] });
+                    self.erp_job = Some(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: r.work_order.clone(), sent: r.error.is_none().then(erp::now), sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
                 }
                 // The step's other materials went in the same nest (F36).
                 if r.error.is_none() {
@@ -1369,6 +1221,7 @@ fn group_tile(ui: &mut egui::Ui, selected: bool, title: &str, sub: &str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::workorder::{guess_role, part_from};
     use crate::dxf::LayerRole;
 
     #[test]
@@ -1393,7 +1246,7 @@ mod tests {
     }
 
     fn demo_part() -> ImportPart {
-        let d = erp::Demand { provider: Provider::Fulcrum, job_id: "j1".into(), job_name: "j1".into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty: 1, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into() };
+        let d = erp::Demand { provider: Provider::Fulcrum, job_id: "j1".into(), job_name: "j1".into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty: 1, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into(), order: Default::default() };
         ImportPart { name: "DEMO-001".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d], material: None }
     }
 
@@ -1787,7 +1640,7 @@ mod tests {
 0\nLINE\n8\n0\n10\n0\n20\n0\n11\n4\n21\n0\n0\nLINE\n8\n0\n10\n4\n20\n0\n11\n4\n21\n2\n\
 0\nLINE\n8\n0\n10\n4\n20\n2\n11\n0\n21\n2\n0\nLINE\n8\n0\n10\n0\n20\n2\n11\n0\n21\n0\n\
 0\nLINE\n8\nDIM\n10\n0\n20\n-1\n11\n4\n21\n-1\n0\nENDSEC\n0\nEOF\n";
-        let d = |job: &str, qty: u32| erp::Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: job.into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into() };
+        let d = |job: &str, qty: u32| erp::Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: job.into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into(), order: Default::default() };
         let ip = ImportPart { name: "PLT-1".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d("j1", 3), d("j2", 4)], material: None };
         let (p, notes) = part_from(&ip, dxf, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!((p.w - 101.6).abs() < 1e-6 && (p.h - 50.8).abs() < 1e-6, "{} × {}", p.w, p.h);

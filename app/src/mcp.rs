@@ -19,6 +19,7 @@ Work like a CAM programmer: 1) `new` (job file path, sheet size, material, thick
 4) technology: `leads` (machine or auto), `joints`, `loops`, `cut_tech`, `tech_set`, `text`, or per element with `part_info` + `lead_at`/`joint_at`; one contour's lead that came out wrong: `lead_edit` (its length and angle, from `part_info`); \
 5) machining: `cut_order` (optional manual order), `remnant` to keep the leftover, `verify` until every sheet is correct; \
 6) `program` to read a sheet's CNC code, `export` to write all programs; 7) `stock_book` mode=book when the job is released: its sheets come out of stock and its remnants go in (later changes keep the stock in step). \
+A planner's work order from the shop's order system: `work_orders` lists them, `work_order_open` makes its job files (one per material) and fetches each part's print, model and order notes; then `work_order` (mode=status) says what is left and what to do next, and mode=ask leaves the programmer a question about a contour you can't prove is a cut or a mark. Such a job waits for a programmer's review: its programs, stock and Library save are refused until they mark it reviewed in the window. \
 Every tool takes `job` (the .snjob path); after the first call it may be left out. Every change is saved to the job file; `undo` steps back. \
 Numbers are from 1 (parts, sheets, placed items #, elements). Lengths are mm, X along the sheet length, Y up. \
 Nothing is ever sent to a machine and settings are not changed from here.";

@@ -8693,6 +8693,150 @@
   "group": "Posts",
   "value": "kept as saved; its programs are refused until the PC is updated or another post is picked",
   "source": "PO5"
+ },
+ {
+  "name": "ERP order notes on each order line",
+  "group": "erp (fulcrum)",
+  "value": "purchase order, sales order number, job notes, the line's routing notes, each of its operations' instructions in run order, and the sales order line's notes, customer part number and own fields; one that can't be read is a note",
+  "source": "MECHANICS F38; Fulcrum API (JobDto.notes, ItemToMakeDto.routingNotes, operation instructions, SalesOrderDto.customerPoNumber); shapes observed on a live system (2026-12-08)"
+ },
+ {
+  "name": "ERP papers fetched per part",
+  "group": "erp (fulcrum)",
+  "value": "the drawing as it came plus every file of the item and the order job (a stored file once), into <folder>/papers/<part>/, each a print, model, drawing or other by file type",
+  "source": "MECHANICS F39; Fulcrum API (attachments list by owner, download); list shape observed on a live system (2026-12-08)"
+ },
+ {
+  "name": "ERP largest paper fetched",
+  "group": "erp (fulcrum)",
+  "value": "50 MB (a bigger one is listed with a note)",
+  "source": "MECHANICS F39; own design"
+ },
+ {
+  "name": "agents list and open the planner's work orders; a step with a nest stored is not opened again",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG9"
+ },
+ {
+  "name": "a job an agent prepared waits for a programmer's review: export, program to a file, stock booking and Library save refused until Mark as reviewed",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG10"
+ },
+ {
+  "name": "an agent's question for the programmer puts the job in review; only a programmer ends a review",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG11"
+ },
+ {
+  "name": "work-order status says what to do next in the app's own operations",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG12"
+ },
+ {
+  "name": "operations that write a file outside the job are announced to agents' clients as writing",
+  "group": "agents",
+  "value": "export, program, export-part-dxf, import-xml, work-order-open",
+  "source": "MECHANICS AG13"
+ },
+ {
+  "name": "a drawing read again in a part's place keeps its reference, quantity, group, turns and order lines; refused on a sheet or when the size differs by more than",
+  "group": "import",
+  "value": "0.5 mm",
+  "source": "MECHANICS IM13"
+ },
+ {
+  "name": "a marking text answers with its height, its box and the contours it comes within",
+  "group": "part technology",
+  "value": "1 mm",
+  "source": "MECHANICS TX1"
+ },
+ {
+  "name": "a marking text given an area is put in its middle, as tall as fits and is clear by",
+  "group": "part technology",
+  "value": "1 mm",
+  "source": "MECHANICS TX3"
+ },
+ {
+  "name": "mark check: a cut counts as running along a line when its beam (half a kerf either side of where it runs) comes within this of it, within 30 degrees",
+  "group": "agents",
+  "value": "0.1 mm",
+  "source": "MECHANICS AG15"
+ },
+ {
+  "name": "mark check: a line that must not be cut fails when a cut runs along more than (or a tenth of it)",
+  "group": "agents",
+  "value": "2 mm",
+  "source": "MECHANICS AG15"
+ },
+ {
+  "name": "mark check: a mark must be made as a mark along at least",
+  "group": "agents",
+  "value": "95 %",
+  "source": "MECHANICS AG15"
+ },
+ {
+  "name": "smallest machined text an agent makes (Settings, General, Marking text; estimate)",
+  "group": "part technology",
+  "value": "2 mm",
+  "source": "MECHANICS TX2"
+ },
+ {
+  "name": "a machined text with no height comes down from 8 mm until it is clear, in steps of",
+  "group": "part technology",
+  "value": "0.5 mm",
+  "source": "MECHANICS TX2"
+ },
+ {
+  "name": "practice work orders kept in the program, each with right answers",
+  "group": "agents",
+  "value": 12,
+  "source": "MECHANICS AG14"
+ },
+ {
+  "name": "answer sheet: how near a contour's place and size must be to count as the same",
+  "group": "agents",
+  "value": "0.3 mm",
+  "source": "MECHANICS AG14; estimate"
+ },
+ {
+  "name": "a marking text on the sheet turns with its part (text angle step)",
+  "group": "part technology",
+  "value": "none (0 deg)",
+  "source": "MECHANICS TX4"
+ },
+ {
+  "name": "a past work order opened to try an agent on is never sent",
+  "group": "agents",
+  "value": true,
+  "source": "MECHANICS AG16"
+ },
+ {
+  "name": "answer sheet: like holes that set the turn of a part have the same area within",
+  "group": "agents",
+  "value": "3 %",
+  "source": "MECHANICS AG16"
+ },
+ {
+  "name": "answer sheet: like holes that set the turn of a part are as far from the outline middle within",
+  "group": "agents",
+  "value": "0.5 mm",
+  "source": "MECHANICS AG16"
+ },
+ {
+  "name": "answer sheet: a part is not lined up when fewer of its cuts line up than",
+  "group": "agents",
+  "value": "half",
+  "source": "MECHANICS AG16"
+ },
+ {
+  "name": "answer sheet: small marks make one lettering: at least, each up to, closer than the taller one's height",
+  "group": "agents",
+  "value": "3 marks, 15 mm",
+  "source": "MECHANICS AG16"
  }
 ]
 }

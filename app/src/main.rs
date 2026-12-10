@@ -222,6 +222,9 @@ pub struct Job {
     pub held: std::collections::BTreeMap<String, i32>,
     /// The ERP/MES work this job was brought in from and sent back to.
     pub erp: Option<integrations::ErpJob>,
+    /// An agent prepared the job and it waits for a programmer's review
+    /// (AG10), with the agent's questions; None once marked reviewed.
+    pub review: Option<jobfile::Review>,
     /// The job as last saved or opened (`job_sig`); None = never saved. It
     /// has unsaved changes when it no longer matches (jobtree.rs).
     pub saved: Option<u64>,
@@ -585,6 +588,8 @@ pub struct App {
     pub round_edge: bool,
     /// The open job's ERP/MES link (see Job::erp).
     pub erp_job: Option<integrations::ErpJob>,
+    /// The open job waits for a programmer's review (see Job::review).
+    pub review: Option<jobfile::Review>,
     /// The open job's material names as read (`Job::material_names`).
     pub job_material_names: engine::material::ReadNames,
     /// ERP/MES window and background requests (erpui.rs).
@@ -686,7 +691,7 @@ fn nest_demo_orders(orders: &[(&'static str, &'static str, Vec<Part>, SheetSpec)
 /// A few sample work orders grouped by week, each already nested: the open
 /// job first, then `orders` with their nests `results`.
 fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)>, results: Vec<NestResult>) -> Vec<Job> {
-    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None };
+    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None };
     let mut jobs = vec![Job {
         week: "W09_10".into(),
         name: first.job_name.clone(),
@@ -705,6 +710,7 @@ fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, Sh
         material_names: vec![],
         held: Default::default(),
         erp: None,
+        review: None,
         read_only: None,
     }];
     jobs.extend(orders.into_iter().zip(results).map(|((week, name, parts, spec), result)| mk(week, name, parts, spec, result)));
@@ -883,6 +889,7 @@ impl App {
             cut_drag: None,
             round_edge: true,
             erp_job: None,
+            review: None,
             job_material_names: vec![],
             erp: Default::default(),
         };
@@ -963,6 +970,7 @@ impl App {
             j.held = self.held.clone();
             j.file = self.job_link.clone();
             j.erp = self.erp_job.clone();
+            j.review = self.review.clone();
             j.material_names = self.job_material_names.clone();
         }
     }
@@ -1000,6 +1008,7 @@ impl App {
         self.job_path = j.file.as_ref().map(|l| l.path.clone());
         self.job_link = j.file;
         self.erp_job = j.erp;
+        self.review = j.review;
         self.job_material_names = j.material_names;
         self.ghost = None;
         self.sel_cut = None;
@@ -1063,6 +1072,7 @@ impl App {
             lib_folder: None,
             material_names: vec![],
             erp: None,
+            review: None,
             read_only: None,
         });
         let i = self.jobs.len() - 1;
@@ -1176,6 +1186,7 @@ impl App {
             // Library job's only when saved to the Library.
             booked: !library_job,
             erp: self.erp_job.clone(),
+            review: self.review.clone(),
             saved: None,
             library: None,
             // The library parts it read, and at which revision (LB7).
@@ -1244,13 +1255,14 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()) });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, review: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()) });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
         self.manual_cuts = j.manual_cuts;
         self.stale = j.stale;
         self.erp_job = j.erp;
+        self.review = j.review;
         self.job_lib_id = None;
         self.refresh();
         self.link_job_file(path, &disk);
@@ -1273,6 +1285,60 @@ impl App {
     /// it), or None.
     pub fn read_only(&self) -> Option<String> {
         self.jobs.get(self.cur_job).and_then(|j| j.read_only.clone())
+    }
+
+    /// AG10: a programmer has checked the open job an agent prepared. Its
+    /// questions go with the review; agents may then write its programs,
+    /// book its stock and save it to the Library.
+    pub fn mark_reviewed(&mut self) {
+        if self.review.take().is_none() {
+            return;
+        }
+        self.store_job();
+        // Agents read the job's file, so the mark is saved into it at once.
+        match self.job_path.clone() {
+            Some(p) => {
+                self.save_job_to(&p);
+                self.status = if jobfile::load(&p).is_ok_and(|j| j.review.is_none()) {
+                    format!("{} marked as reviewed and saved: an agent may now write its programs.", self.job_name)
+                } else {
+                    format!("{} is marked as reviewed here, but its file wasn't saved, so agents still see it waiting. {}", self.job_name, self.status)
+                };
+            }
+            None => self.status = format!("{} marked as reviewed. Save it to a file for an agent to carry on.", self.job_name),
+        }
+    }
+
+    /// AG10: the bar above a job that waits for review.
+    fn review_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.review.clone() else { return };
+        let mut reviewed = false;
+        egui::Panel::top("review")
+            .frame(egui::Frame::new().fill(th().accent_soft).inner_margin(egui::Margin::symmetric(10, 5)).stroke(Stroke::new(1.0, th().border)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let asked = match r.questions.len() {
+                        0 => String::new(),
+                        1 => " It left 1 question:".into(),
+                        n => format!(" It left {n} questions:"),
+                    };
+                    ui.label(RichText::new(format!("{} was prepared by an agent and waits for your review.{asked}", self.job_name)).strong().color(th().accent_fg));
+                    if ui.button("Mark as reviewed").on_hover_text("You checked every part's cuts and marks against its print. Until you press this, no agent writes this job's programs to a folder, books its sheets or saves it to the Library; you can do all of that yourself as always.").clicked() {
+                        reviewed = true;
+                    }
+                });
+                for (k, q) in r.questions.iter().enumerate().take(8) {
+                    let on = if q.contours.is_empty() { String::new() } else { format!(", contour {}", q.contours.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")) };
+                    ui.label(RichText::new(format!("{}. {}{on}: {}", k + 1, q.part, q.text)).color(th().accent_fg));
+                }
+                if r.questions.len() > 8 {
+                    ui.label(RichText::new(format!("… and {} more", r.questions.len() - 8)).color(th().accent_fg));
+                }
+            });
+        if reviewed {
+            self.mark_reviewed();
+        }
     }
 
     pub fn open_job_dialog(&mut self) {
@@ -1433,7 +1499,7 @@ impl App {
             return;
         };
         self.store_job();
-        self.jobs.push(Job { week, name, parts: vec![], spec: engine::with_prefs(&self.spec, &self.cfg), result: NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None });
+        self.jobs.push(Job { week, name, parts: vec![], spec: engine::with_prefs(&self.spec, &self.cfg), result: NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None });
         let i = self.jobs.len() - 1;
         self.open_job(i);
         self.status = format!("Created job {} — add products, then nest.", self.job_name);
@@ -3743,6 +3809,9 @@ impl App {
                     .on_hover_text("A newer version of the program saved this job. This PC can show it and make programs from it, but never saves over it, so nothing the newer version saved is lost. Saving it is refused until this PC is updated.");
                 });
         }
+        // AG10: the job in front was prepared by an agent and waits for a
+        // programmer: said above it, with the agent's questions.
+        self.review_banner(ui);
         // UP13: "Version 0.5.0 is out" while a newer release is offered.
         self.update_banner(ui);
         // UP16, UP21: a trial, or the shop version ready to install.
@@ -3973,7 +4042,7 @@ fn main() -> eframe::Result {
             // Without the example jobs: one empty job (not for screenshots).
             if load_layout && !app.cfg.examples {
                 let spec = app.spec.clone();
-                app.jobs = vec![Job { week: String::new(), name: "New job".into(), parts: vec![], spec, result: nest::NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None }];
+                app.jobs = vec![Job { week: String::new(), name: "New job".into(), parts: vec![], spec, result: nest::NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None }];
                 app.cur_job = 0;
                 app.job_name = "New job".into();
                 app.parts.clear();
@@ -5434,6 +5503,51 @@ mod job_tests {
         assert!(a.parts.is_empty(), "undo brought the newer job's parts into the new job");
         assert!(a.jobs[read_only].read_only.is_some(), "the newer job isn't read-only any more");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_an_agent_prepared_waits_until_the_programmer_marks_it_reviewed() {
+        // AG10, AG11: the agent leaves a question; the window shows it and
+        // only its Mark as reviewed lets the agent write the programs.
+        let dir = crate::testdir::TestDir::made("review_bar");
+        let file = dir.join("DEMO-001.snjob");
+        let jp = file.to_str().unwrap();
+        let mut ctx = engine::Ctx::builtin();
+        ctx.library_dir = dir.join("no-library");
+        let mut s = engine::session::Session::new(ctx);
+        use serde_json::json as j;
+        s.call("new", Some(jp), &j!({"w": 1000, "h": 500, "thickness": 3})).unwrap();
+        s.call("add-shape", None, &j!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2, "name": "DEMO-PLATE"})).unwrap();
+        s.call("nest", None, &j!({"stock": "off"})).unwrap();
+        s.call("work-order", None, &j!({"mode": "ask", "part": 1, "question": "Is the slot a mark?"})).unwrap();
+
+        let mut a = App::new(None);
+        a.cfg.library_dir = dir.join("no-library").display().to_string();
+        a.open_job_file(&file);
+        assert_eq!(a.review.as_ref().map(|r| r.questions.len()), Some(1), "{}", a.status);
+        // The bar draws with the question on it.
+        let ectx = egui::Context::default();
+        ectx.run_ui(egui::RawInput::default(), |ui| a.review_banner(ui)).textures_delta.clear();
+
+        // A second question from the agent reaches the open window.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        s.call("work-order", None, &j!({"mode": "ask", "part": 1, "question": "Which side takes the part number?"})).unwrap();
+        a.disk_poll = -10.0;
+        a.watch_job_file(&ectx);
+        assert_eq!(a.review.as_ref().map(|r| r.questions.len()), Some(2), "{}", a.status);
+        let out = dir.join("cnc");
+        assert!(s.call("export", None, &j!({"dir": out.to_str().unwrap()})).is_err_and(|e| e.contains("waits for a programmer's review")));
+
+        a.mark_reviewed();
+        assert!(a.review.is_none() && a.status.contains("marked as reviewed and saved"), "{}", a.status);
+        assert!(jobfile::load(&file).unwrap().review.is_none(), "the file still waits");
+        // Switching jobs and back keeps it reviewed.
+        let k = a.cur_job;
+        a.new_job();
+        a.open_job(k);
+        assert!(a.review.is_none());
+        s.call("leads", None, &j!({"mode": "machine"})).unwrap();
+        s.call("export", None, &j!({"dir": out.to_str().unwrap()})).unwrap();
     }
 
     #[test]

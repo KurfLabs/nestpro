@@ -408,6 +408,7 @@ impl App {
             // The window books the stock on every save (stock_on_save).
             booked: true,
             erp: self.erp_job.clone(),
+            review: self.review.clone(),
             saved: None,
             library: self.job_lib_id.map(|id| Record { id, revision: self.lib_read.revision, restore: self.lib_read.restore }),
             library_parts: self.lib_read.parts.clone(),
@@ -1630,7 +1631,7 @@ pub(crate) fn job_from_library(id: u64, name: String, j: crate::jobfile::JobFile
     result.normalise(&j.spec);
     let (folder, week) = place;
     let material_names = crate::engine::material::names_read(j.spec.material, &j.material_name);
-    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, cam_changed: None, held: j.held, erp: j.erp, file: None, saved: None, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()) }
+    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, cam_changed: None, held: j.held, erp: j.erp, review: j.review, file: None, saved: None, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()) }
 }
 
 #[cfg(test)]
