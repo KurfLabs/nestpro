@@ -90,10 +90,13 @@ impl Op {
     /// Changes a file: the job, the sheet stock (`stock`), the material list
     /// (`material`), the Library's job or part folders (`job-folders`,
     /// `part-folders`), a test Library folder (`library-check`), the
-    /// shop's files (`shop` records this PC in it, `setup` starts one), or a
-    /// feedback note (`feedback`).
+    /// shop's files (`shop` records this PC in it, `setup` starts one), a
+    /// feedback note (`feedback`), new job files (`work-order-open`,
+    /// `import-xml`), or files for the machine or another program (`export`,
+    /// `program` with `out`, `export-part-dxf`). AG13: an agent's client
+    /// that lets read-only tools run unasked never writes a program so.
     pub fn writes(&self) -> bool {
-        matches!(self.kind, Kind::Write | Kind::Create) || matches!(self.name, "stock" | "material" | "library-check" | "job-folders" | "part-folders" | "shop" | "setup" | "feedback")
+        matches!(self.kind, Kind::Write | Kind::Create) || matches!(self.name, "stock" | "material" | "library-check" | "job-folders" | "part-folders" | "shop" | "setup" | "feedback" | "work-order-open" | "import-xml" | "export" | "program" | "export-part-dxf")
     }
 
     /// MCP tool name (underscores).
@@ -173,6 +176,24 @@ pub static OPS: &[Op] = &[
     Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp) as a new editable job: its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three.", args: &[
         r("path", Ty::Path, "The program set (.zip / .XML / .nxp)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
     ] },
+    Op { name: "work-orders", group: "Work orders", kind: Kind::Global, help: "List the planner's work orders in the shop's order system (Settings → ERP / MES) that this shop cuts: each step, its operation and machine, the materials its parts are cut from and whether a nest is stored on it already. Needs the system's API token remembered on this PC (or its environment variable).", args: &[
+        a("practice", Ty::Bool, "List the practice shop's made-up work orders instead (built in: no order system, token or network needed), to try an agent on work whose right answers are known; check-answers scores each job"), a("search", Ty::Str, "Only work matching this text (a work order, job, customer or item)"), a("machine", Ty::Str, "Only work for this machine of the app's: its name in Settings → Machines"), a("finished", Ty::Bool, "Also the finished and cancelled ones (default false)"),
+    ] },
+    Op { name: "work-order-open", group: "Work orders", kind: Kind::Global, help: "Open one step of a planner's work order for programming: one new job file per material its parts are cut from, each waiting for a programmer's review (export, stock-book and saving to the Library are refused until a programmer marks it reviewed in the window). For every part it fetches the drawing it is made from, its print and its model into <dir>/papers/<part>/ and reads each order line's purchase order, job notes and routing notes; the answer lists them per part, with what is missing. Layers the import left out by their name (text, notes, dimensions) are said in notes: check the drawing file with drawing-layers before trusting a part. Then work on each job file (job=); work-order mode=status says what is left.", args: &[
+        r("work_order", Ty::Str, "The work order: its name or id, as work-orders lists it"), a("practice", Ty::Bool, "Open one of the practice shop's made-up work orders (work-orders practice=true lists them)"), a("step", Ty::Str, "Which step, when the work order has several here: the operation's name or the step's id"),
+        a("past", Ty::Bool, "A work order the shop has cut already (any status, by its name or number), opened again to try an agent on it: its nest is never sent, and its jobs can be scored with check-answers answers=<the job the shop cut>"),
+        a("dir", Ty::Path, "Folder for the job files and papers (default: Documents\\Sheet Nesting\\Work orders\\<work order>, with \" (past)\" for a past one)"), a("force", Ty::Bool, "Overwrite job files that exist"),
+    ] },
+    Op { name: "work-order", group: "Work orders", kind: Kind::Write, help: "The open job's work order and its review. mode=status (default): the work order, whether the job waits for a programmer's review, the questions left for them, every part with its orders (purchase order, job and routing notes), its papers (print, model, drawing) by file, how many are nested, and what to do next. mode=ask leaves a question for the programmer on a part (and its contours) when you can't prove what a contour is: it puts the job in review, work order or not. mode=unask takes one back. Only a programmer ends a review, in the window.", args: &[
+        c("mode", &["status", "ask", "unask"], "What to do (default status)"), a("part", Ty::Parts, "ask: the part, its number (from 1) or its name"),
+        a("contours", Ty::Str, "ask: the contours the question is about, as part-info numbers them (\"3\", \"1,4\", \"2-5\"); none: the whole part"), a("question", Ty::Str, "ask: what the programmer must decide, in a sentence"), a("number", Ty::Int, "unask: the question's number, as status lists it"),
+    ] },
+    Op { name: "check-answers", group: "Work orders", kind: Kind::Read, help: "The answer sheet: compare the open job, contour by contour, with the right answers and say what would be cut, marked or left out wrongly. For the person trying an agent out, after it has finished: a job from the practice shop is checked against its own answers; any other job against answers=<a job file known to be right> (for example the programs the shop cut, opened with import-program). The count that must be zero is must-not-cut: a mark, a bend line or a drafting line that would be cut through. A wrong contour the agent left a question on counts as caught, not wrong; a question the papers answer counts as needless.", args: &[
+        a("answers", Ty::Path, "A job file known to be right, with parts of the same names (not needed for a practice work order)"),
+    ] },
+    Op { name: "mark-check", group: "Machining", kind: Kind::Read, help: "The mark check: write each nested sheet's program as the machine's post writes it, read that text back by its own words (where the beam cuts, where it only marks), and lay it over what the job says of every line of every part: a contour set to mark, a marking text, a bend line or a line set to no cut must have no cut running along it, and every mark must be made as a mark. It reads the program, not the job's settings, so it also catches a mark the program writer would cut. Run it after verify, before telling the programmer a job is ready: safe=false means the program cuts something it must not", args: &[
+        a("sheet", Ty::Str, "A sheet number from 1, or all (default)"), a("machine", Ty::Str, "Which machine in Settings to write for, this call only: its number or name (default the active machine)"),
+    ] },
     Op { name: "drawing-layers", group: "Parts", kind: Kind::Global, help: "List a part drawing's layers (DXF/DWG layers, IGES levels, DSTV blocks, ESSI cut/mark…) and how many objects each holds, before importing it. Objects the drawing hides (frozen or off layers, invisible) or draws in a centre / hidden / dashed line type get their own row, such as `0 [CENTER]`, that starts as left out. Each part's size, holes and contours (numbered as part-info numbers them, with the state each starts in) are given as the part comes in with `layers`, so import-drawing's `contours` can be chosen before importing. Also answers to dxf-layers.", args: &[
         r("path", Ty::Path, "The drawing file"), c("format", FORMATS, "Read the file as this format (default: by its extension and content)"),
         c("dialect", &["ESSI", "BURNY", "ESAB", "MESSER", "VULCAN"], "ESSI programs: the cutting control's dialect (default: by extension)"),
@@ -188,6 +209,7 @@ pub static OPS: &[Op] = &[
         a("layers", Ty::Str, "Layer roles: \"LAYER=cut|mark|ignore,…\" (others: cut, or mark for a format's marking layers)"),
         a("contours", Ty::Str, "Contour choices, in order, as contour-tech makes them: \"CONTOURS=WHAT; …\" with WHAT a state (cut, mark, no-cut, bend-line, leave-out), quality 1-12 or auto, and/or same, e.g. \"7=mark; 1=leave-out; 2=quality 1 same\""),
         a("qty", Ty::Int, "Quantity for every imported part (default: the file's, else from the file name, else 1)"), a("name", Ty::Str, "Reference (one part only)"), a("group", Ty::Str, "Group for the imported parts"),
+        a("replace", Ty::Parts, "Read the drawing again in this part's place (one drawing of one part), e.g. with a layer the first import left out set to mark: the part keeps its reference, quantity, group, turns and its orders; its contours, texts and technology become the drawing's. Refused while the part is on a sheet, or when the drawing isn't the part's size"),
         a("smooth", Ty::Bool, "Smooth the drawings (radii and round holes drawn as many short lines become true arcs, as the smooth operation does) — default: Settings → General → Smoothing on import (off unless turned on there)"),
         a("smooth_tolerance", Ty::Num, "Smoothing: the largest gap allowed between a line and its arc, mm (default: Settings → General → Smoothing on import, 0.05); giving it turns smoothing on"),
     ] },
@@ -214,7 +236,7 @@ pub static OPS: &[Op] = &[
         a("width", Ty::Num, "bridge: the bridge's width, mm"), a("tol", Ty::Num, "How near a pick must be to its element, mm (default 1)"),
     ] },
     Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take a part out of the job (its placed copies go too).", args: &[PART] },
-    Op { name: "part-info", group: "Parts", kind: Kind::Read, help: "A part's geometry and technology: size, area, cut length, every contour (numbered: holes first, the outline, then open lines; open or closed; its state: cut, mark, no-cut, bend-line or leave-out, set with contour-tech; cut contours with their cut quality by the machine's name, e.g. Slow (1), or Quality n when the machine names none, and where it comes from: by hand (contour-tech quality=), part size range, part, machine size band or default; each cut or marked contour's place in the cut order, cut_order from 1, and cut_order_by_hand when set with part-cut-order), the whole cut order (contours in the order cut, and those set by hand), every element (numbered, for lead-at / joint-at), texts, and Verify Part / Verify Machining results.", args: &[PART] },
+    Op { name: "part-info", group: "Parts", kind: Kind::Read, help: "A part's geometry and technology: size, area, cut length, every contour (numbered: holes first, the outline, then open lines; open or closed; its box on the part, [x0, y0, x1, y1] in mm from the part's lower-left; its state: cut, mark, no-cut, bend-line or leave-out, set with contour-tech; cut contours with their cut quality by the machine's name, e.g. Slow (1), or Quality n when the machine names none, and where it comes from: by hand (contour-tech quality=), part size range, part, machine size band or default; each cut or marked contour's place in the cut order, cut_order from 1, and cut_order_by_hand when set with part-cut-order), the whole cut order (contours in the order cut, and those set by hand), every element (numbered, for lead-at / joint-at), texts, and Verify Part / Verify Machining results.", args: &[PART] },
     Op { name: "part-measure", group: "Parts", kind: Kind::Read, help: "Measure a part's drawing as the part screen's Measure tools do, in part mm (the frame part-info and the part screen use). No points: every line (length, angle), arc (radius, diameter, centre, sweep, length) and circle (diameter, radius, centre) of every contour, numbered as in part-info; arcs are read back from the drawing's flattened points. One point: the line, arc or circle there. Two points: distance, dX, dY and angle from the first to the second. Three: the angle at the second. Each point first snaps as `snap` says, within `reach`.", args: &[
         PART,
         a("points", Ty::Points, "None to three points \"x,y;x,y;x,y\" in part mm"),
@@ -353,9 +375,9 @@ pub static OPS: &[Op] = &[
         a("joint_lead_out", Ty::Num, "Joint lead-out distance, mm (default: the same as joint_lead)"),
         a("loops", Ty::Bool, "Loops at sharp corners"), a("loop_size", Ty::Num, "Loop size, mm"), c("quality", QUALITIES, "Cut quality: the machine's quality 1-12 for every contour the part's size ranges don't set, or auto = the machine's size bands decide"),
     ] },
-    Op { name: "text", group: "Technology", kind: Kind::Write, help: "Add a text along the bottom of parts (mark = engraved, special = filled in: #REF #QTY #MAT #THK #NUM, note = not machined), or delete all their texts.", args: &[
+    Op { name: "text", group: "Technology", kind: Kind::Write, help: "Add a text along the bottom of parts, centred and made smaller when it doesn't fit, or delete all their texts. Kinds: mark = engraved as typed; special = engraved too, with #REF #QTY #MAT #THK #NUM filled in from the part; note = not machined. The answer gives the height it was made, its box on the part and the contours it comes within 1 mm of, with a height that is clear when it touches one. A marking text is never made smaller than the shop's smallest (smaller letters burn shut): when it can't be clear at that height it is refused, and it is a question for the programmer.", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "add or delete", choices: &["add", "delete"] }, PARTS,
-        a("text", Ty::Str, "add: the text"), a("height", Ty::Num, "add: capital height, mm (default 8)"), c("kind", TEXTS, "add: text kind (default special)"),
+        a("text", Ty::Str, "add: the text"), a("area", Ty::Str, "add: where the print shows the text, as a box on the part: \"x1,y1,x2,y2\" in mm from the part's lower-left corner (as part-info gives its boxes; a print in inches × 25.4). The text is put level in the middle of the box, as tall as fits it and is clear of holes, marks and bend lines, never under the shop's smallest. Left out, the text goes along the bottom of the part"), a("height", Ty::Num, "add: capital height, mm. Left out, a marking text is made as tall as is clear of the part's holes, marks and bend lines, from 8 mm down to the shop's smallest; given, it is made that high and the answer says what it touches"), a("min_height", Ty::Num, "add: the smallest marking text for this call, mm (default: Settings → General → Marking text, 2 mm until the shop sets it)"), c("kind", TEXTS, "add: text kind (default special)"),
     ] },
     // --- machining ---
     Op { name: "cut-order", group: "Machining", kind: Kind::Write, help: "Manual cutting order: pick the contour nearest x,y (cut first, from there); take whole parts (parts: placed parts in the order given, the parts a sweep along points passes in the order it passes them, or the parts wholly inside a box (with touching, every part it touches) in the automatic order; each cut whole in its own cut order, after the picks before it; parts the picks already finish are skipped); undo the last pick or the last parts command; or clear them (all automatic).", args: &[
@@ -771,6 +793,45 @@ fn one_part(job: &JobFile, args: &Args) -> Result<usize, String> {
     Ok(v[0])
 }
 
+/// A sheet's program as a machine's post writes it.
+enum Written {
+    Lc5(crate::blm::BlmSet),
+    /// G-code.
+    Text(String),
+    Omax(String),
+}
+
+/// Sheet `s`'s program (from 0) for the call's machine, with the stops an
+/// export has: what `program` returns and `mark-check` reads back.
+fn written_program(job: &JobFile, ctx: &Ctx, s: usize, on: &super::CallMachine) -> Result<Written, String> {
+    let plan = ctx.plans.plan_of(job, s);
+    // JOB-41, MAC-46, VP4: the same stop as export.
+    let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s));
+    if !stops.is_empty() {
+        return Err(stop_refusal(s + 1, &stops));
+    }
+    let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
+    if on.blm.on {
+        let layout = job.formats.get(s).map(|f| f.layout_in(&job.sheets[s])).unwrap_or_default();
+        let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
+        // BL39: the same refusal as export.
+        let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plan, job.cuts(s), &marks);
+        if !issues.is_empty() {
+            return Err(readback::refusal(s + 1, &issues));
+        }
+        Ok(Written::Lc5(set))
+    } else {
+        // OM1, OM3: the same refusal as export.
+        if on.post.omax {
+            if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
+                return Err(why);
+            }
+        }
+        let text = program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s));
+        Ok(if on.post.omax { Written::Omax(text) } else { Written::Text(text) })
+    }
+}
+
 fn sheet_idx(job: &JobFile, args: &Args) -> Result<usize, String> {
     if job.sheets.is_empty() {
         return Err("No sheets are nested yet — run nest first.".into());
@@ -1101,7 +1162,13 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
         .enumerate()
         .map(|(k, c)| {
             let shape = if c.closed { crate::machine::recognise(&c.pts).map(|s| s.label()) } else { None };
+            // Where it is on the part (from the part's lower-left), to tell it
+            // apart from the others against a print.
+            let (lo, hi) = c.pts.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
             let mut v = json!({"contour": k + 1, "kind": contours::kind(&list, k), "closed": c.closed, "state": c.state.key(), "length_mm": r1(c.length()), "standard_shape": shape});
+            if lo[0].is_finite() {
+                v["box"] = json!([r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])]);
+            }
             if let Some(place) = order.iter().position(|o| o.0 == k) {
                 v["cut_order"] = json!(place + 1);
                 v["cut_order_by_hand"] = json!(order[place].1);
@@ -1165,7 +1232,10 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
         "elements": elems.iter().enumerate().map(|(k, e)| json!({
             "element": k + 1, "contour": numbers.get(e.contour).map_or(e.contour, |n| *n) + 1, "kind": e.kind.label().to_lowercase(), "length_mm": r1(e.length), "mid": [r1(e.midpoint()[0]), r1(e.midpoint()[1])],
         })).collect::<Vec<_>>(),
-        "texts": p.texts.iter().map(|t| json!({"text": t.text, "kind": format!("{:?}", t.kind).to_lowercase(), "height": r1(t.height), "at": [r1(t.at[0]), r1(t.at[1])]})).collect::<Vec<_>>(),
+        "texts": p.texts.iter().map(|t| {
+            let (lo, hi) = text_box(p, t);
+            json!({"text": t.text, "kind": format!("{:?}", t.kind).to_lowercase(), "height": r1(t.height), "at": [r1(t.at[0]), r1(t.at[1])], "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])], "touches": text_touches(p, t, 1.0).into_iter().map(|k| k + 1).collect::<Vec<_>>()})
+        }).collect::<Vec<_>>(),
         "technology": tech_json(&p.tech),
         "verify_part": verify_part_lines(ctx, &job.spec, p),
         "verify_machining": crate::drawing::verify_machining(&plan),
@@ -1639,6 +1709,8 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
             Ok(Outcome::read(text, data))
         }
         "import-xml" => import_xml(ctx, &a),
+        "work-orders" => super::workorderops::list(ctx, &a),
+        "work-order-open" => super::workorderops::open(ctx, &a),
         "job-folders" => super::folderops::run(ctx, &a, crate::library::Kind::Job),
         "part-folders" => super::folderops::run(ctx, &a, crate::library::Kind::Product),
         "shop" => super::shop::run(ctx, &a),
@@ -1686,7 +1758,14 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
                 .map(|p| match crate::dxf::build(&p.drawing, &roles) {
                     Ok((g, rep)) => {
                         let list = g.contour_list();
-                        let rows: Vec<Value> = list.iter().enumerate().map(|(k, c)| json!({"contour": k + 1, "kind": contours::kind(&list, k), "state": c.state.key(), "length_mm": r1(c.length())})).collect();
+                        let rows: Vec<Value> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(k, c)| {
+                                let (lo, hi) = c.pts.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+                                json!({"contour": k + 1, "kind": contours::kind(&list, k), "state": c.state.key(), "length_mm": r1(c.length()), "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])]})
+                            })
+                            .collect();
                         json!({"w": r1(g.w), "h": r1(g.h), "holes": g.holes.len(), "contours": rows, "notes": crate::engine::import_notes(&path, &rep)})
                     }
                     Err(e) => json!({"error": e}),
@@ -2283,6 +2362,21 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 drawings.extend(crate::formats::incoming(&stem, parts));
             }
             let mut roles = crate::formats::default_roles(drawings.iter().map(|d| &d.part));
+            // IM13: a part read again keeps what each of its layers came in
+            // as (F39), but for the layers named here. A left-out layer never
+            // comes back as cut by itself.
+            if let Some(sel) = a.get("replace") {
+                if let &[i] = &parts_sel(&job.parts, Some(sel), false)?[..] {
+                    let name = &job.parts[i].name;
+                    if let Some(paper) = job.erp.as_ref().and_then(|l| l.papers.iter().find(|x| &x.part == name && x.kind == crate::integrations::PaperKind::Drawing)) {
+                        for (l, words) in &paper.layers {
+                            if let (Some(k), Some(r)) = (roles.keys().find(|x| x.eq_ignore_ascii_case(l)).cloned(), super::workorder::role_of_words(words)) {
+                                roles.insert(k, r);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(spec) = a.str("layers") {
                 set_layer_roles(&mut roles, &spec)?;
             }
@@ -2305,6 +2399,22 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if cfg.smooth.on_import {
                 cfg.smooth.import.check()?;
             }
+            // IM13: the drawing read again in a part's place.
+            let replace = match a.get("replace") {
+                Some(sel) => {
+                    let v = parts_sel(&job.parts, Some(sel), false)?;
+                    let &[i] = &v[..] else { return Err("replace: name one part".into()) };
+                    if drawings.len() != 1 {
+                        return Err(format!("replace: one drawing of one part takes a part's place, and this import makes {} parts. Nothing was changed.", drawings.len()));
+                    }
+                    let on = nest::placed_on(&job.sheets, &job.formats, i);
+                    if on > 0 {
+                        return Err(format!("replace: '{}' is on the sheets {on} time(s). Take it off first (clear-sheets, or remove it from its sheets), then read its drawing again and nest. Nothing was changed.", job.parts[i].name));
+                    }
+                    Some(i)
+                }
+                None => None,
+            };
             let mut notes = vec![];
             let mut added = vec![];
             for inc in &drawings {
@@ -2331,11 +2441,48 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 if let Some(g) = a.str("group") {
                     p.group = g;
                 }
+                if let Some(i) = replace {
+                    let old = &job.parts[i];
+                    // The same part: a drawing of another size is another
+                    // part, or one read in another unit.
+                    if (p.w - old.w).abs() > 0.5 || (p.h - old.h).abs() > 0.5 {
+                        return Err(format!("replace: the drawing reads as {} × {} mm and '{}' is {} × {} mm — another drawing, or another unit. Nothing was changed.", r1(p.w), r1(p.h), old.name, r1(old.w), r1(old.h)));
+                    }
+                    if a.str("name").is_none() {
+                        p.name = old.name.clone();
+                    }
+                    if a.qty("qty")?.is_none() {
+                        p.qty = old.qty;
+                    }
+                    if a.str("group").is_none() {
+                        p.group = old.group.clone();
+                    }
+                    p.color = old.color;
+                    p.rotate = old.rotate;
+                    p.rots = old.rots;
+                    p.erp = old.erp.clone();
+                    if old.tech.is_some() {
+                        notes.push(format!("{}: its technology (leads, joints) was the old drawing's and is gone — set it again", p.name));
+                    }
+                    added.push(json!({"part": i + 1, "name": p.name, "w": r1(p.w), "h": r1(p.h), "qty": p.qty, "holes": p.custom.as_ref().map_or(0, |c| c.holes.len()), "replaced": true, "orders": p.erp.len()}));
+                    // The job's record of what each layer came in as follows (F39).
+                    if let Some(paper) = job.erp.as_mut().and_then(|l| l.papers.iter_mut().find(|x| x.part == p.name && x.kind == crate::integrations::PaperKind::Drawing)) {
+                        paper.layers = super::workorder::layer_words(&roles);
+                    }
+                    job.parts[i] = p;
+                    continue;
+                }
+                // A second part of a name already in the job is said: papers
+                // and questions go by the part's name.
+                if job.parts.iter().any(|q| q.name == p.name) {
+                    notes.push(format!("{}: a part of this name is in the job already, so there are now two (replace=<part> reads a drawing again in a part's place)", p.name));
+                }
                 added.push(json!({"part": job.parts.len() + 1, "name": p.name, "w": r1(p.w), "h": r1(p.h), "qty": p.qty, "holes": p.custom.as_ref().map_or(0, |c| c.holes.len())}));
                 job.parts.push(p);
             }
             job.stale = true;
-            let mut o = Outcome::msg(format!("Imported {} drawing(s).{}", added.len(), if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" · ")) }));
+            let what = if replace.is_some() { "Read the drawing again in the part's place: its contours are the drawing's now, its quantity and orders are kept.".to_string() } else { format!("Imported {} drawing(s).", added.len()) };
+            let mut o = Outcome::msg(format!("{what}{}", if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" · ")) }));
             o.data = json!({ "added": added, "notes": notes, "layers": roles.iter().map(|(k, v)| (k.clone(), v.label())).collect::<BTreeMap<_, _>>() });
             Ok(o)
         }
@@ -2775,6 +2922,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     Ok(Outcome { message, data: json!({ "ids": ids, "folders": places, "not_saved": not_saved }), changed: true, files: vec![] })
                 }
                 "save-job" => {
+                    // AG10: saving into the Library books the stock (LB10).
+                    if let Some(why) = super::workorderops::review_refusal(job, "saving it into the Library (which books its sheets)") {
+                        return Err(why);
+                    }
                     // Over the job's own record as this file read it (LB10),
                     // or, as a copy, a new job under a free name that holds
                     // none of the original's stock (LB9).
@@ -3156,6 +3307,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             reach_library(ctx, "Nothing was booked or given back, and the job is as it was")?;
             let file = Stock::file(&ctx.library_dir);
             let mode = a.need_str("mode")?;
+            // AG10: no stock is taken for a job before its review.
+            if mode == "book" {
+                if let Some(why) = super::workorderops::review_refusal(job, "booking its sheets") {
+                    return Err(why);
+                }
+            }
             // A job file that is a library job (opened from the Library or
             // saved into it) has its sheets booked when it's saved into the
             // Library, under the write lock after the save check (LB8, LB10).
@@ -3804,12 +3961,89 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     if txt.trim().is_empty() {
                         return Err("the text is empty".into());
                     }
-                    let h = a.num("height")?.unwrap_or(8.0).max(0.5);
+                    let asked = a.num("height")?;
+                    let h = asked.unwrap_or(8.0).max(0.5);
                     let kind = text_kind_from(&a.str("kind").unwrap_or_else(|| "special".into()))?;
-                    for &i in &t {
-                        add_text(&mut job.parts[i], &txt, h, kind);
+                    // TX2: the shop's smallest marking text, or this call's.
+                    let min = match a.num("min_height")? {
+                        Some(m) if m >= 0.5 => m,
+                        Some(m) => return Err(format!("min_height: {m} mm is under 0.5 mm")),
+                        None => ctx.cfg.mark_text_min,
+                    };
+                    if kind.machined() && asked.is_some_and(|x| x < min - 1e-9) {
+                        return Err(format!("A marking text {h} mm high is under the shop's smallest, {min} mm (Settings → General → Marking text): smaller letters burn shut. Nothing was added. Leave height out and it is made as tall as is clear, or ask the programmer (work-order mode=ask)."));
                     }
-                    Ok(Outcome::msg(format!("Text '{txt}' added to {} as {}.", who(job, &t), kind.label().to_lowercase())))
+                    // TX3: where the print shows it, as a box on the part.
+                    let area = match a.str("area") {
+                        Some(spec) => {
+                            let v: Vec<f64> = spec.split([',', ' ', ';']).filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse::<f64>().map_err(|_| format!("area: '{spec}' is not x1,y1,x2,y2 in mm from the part's lower-left corner (as part-info gives its boxes)"))).collect::<Result<_, _>>()?;
+                            let &[x1, y1, x2, y2] = &v[..] else { return Err(format!("area: '{spec}' is not x1,y1,x2,y2 in mm from the part's lower-left corner (as part-info gives its boxes)")) };
+                            Some(([x1.min(x2), y1.min(y2)], [x1.max(x2), y1.max(y2)]))
+                        }
+                        None => None,
+                    };
+                    let mut placed = vec![];
+                    let mut said = vec![];
+                    // Every part takes it, or none does.
+                    let mut parts = job.parts.clone();
+                    for &i in &t {
+                        if let Some((lo, hi)) = area {
+                            let name = parts[i].name.clone();
+                            let got = add_text_in(&mut parts[i], &txt, lo, hi, asked, kind, if kind.machined() { min } else { 0.5 }).map_err(|why| format!("'{txt}' on '{name}': {why} (Settings → General → Marking text). Nothing was added. Give a bigger area if the print allows one, shorten the text, or leave a question for the programmer (work-order mode=ask)."))?;
+                            let part = &parts[i];
+                            let (lo, hi) = text_box(part, part.texts.last().expect("just added"));
+                            said.push(format!("on '{name}' it is {got:.1} mm high, in the middle of the area, clear of every contour"));
+                            placed.push(json!({"part": i + 1, "name": name, "height": r1(got), "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])], "touches": []}));
+                            continue;
+                        }
+                        // With no height given, a marking text is made as tall
+                        // as is clear of the part's holes and lines.
+                        if kind.machined() && asked.is_none() {
+                            let name = parts[i].name.clone();
+                            match add_text_clear(&mut parts[i], &txt, h, kind, min) {
+                                Ok(got) if (got - h).abs() > 0.05 => said.push(format!("on '{name}' it was made {got:.1} mm high to fit and stay clear")),
+                                Ok(_) => {}
+                                Err(touches) => {
+                                    return Err(format!(
+                                        "'{txt}' doesn't fit along the bottom of '{name}' at the shop's smallest marking text, {min} mm (Settings → General → Marking text): it would {}. Nothing was added. Leave a question for the programmer (work-order mode=ask): they place it by hand.",
+                                        if touches.is_empty() { "have to be smaller than that".to_string() } else { format!("come within 1 mm of contour(s) {}", touches.iter().map(|k| (k + 1).to_string()).collect::<Vec<_>>().join(", ")) }
+                                    ));
+                                }
+                            }
+                        } else {
+                            add_text(&mut parts[i], &txt, h, kind);
+                        }
+                        let part = &parts[i];
+                        let made = part.texts.last().expect("just added");
+                        let (lo, hi) = text_box(part, made);
+                        // TX1: a text that fits its part but lands on a hole or a
+                        // bend line is said at once, with what it touches.
+                        let touches: Vec<usize> = if kind.machined() { text_touches(part, made, 1.0).into_iter().map(|k| k + 1).collect() } else { vec![] };
+                        if kind.machined() && made.height < min - 1e-9 {
+                            return Err(format!("'{txt}' fits '{}' only {:.1} mm high, under the shop's smallest marking text, {min} mm (Settings → General → Marking text). Nothing was added. Shorten the text, or leave a question for the programmer (work-order mode=ask).", part.name, made.height));
+                        }
+                        if asked.is_some() && (made.height - h).abs() > 0.05 {
+                            said.push(format!("on '{}' it was made {:.1} mm high to fit", part.name, made.height));
+                        }
+                        if !touches.is_empty() {
+                            // The tallest height, in half millimetres, that is clear.
+                            let fits = {
+                                let mut trial = part.clone();
+                                trial.texts.pop();
+                                add_text_clear(&mut trial, &txt, made.height, kind, min).ok()
+                            };
+                            let how = match fits {
+                                Some(f) => format!("delete it and add it with height={f}, which is clear (or with no height: it is then made as tall as is clear)"),
+                                None => format!("no height down to the shop's smallest, {min} mm, is clear along the bottom of this part: delete it and leave a question for the programmer (work-order mode=ask)"),
+                            };
+                            said.push(format!("on '{}' it comes within 1 mm of contour(s) {} — a marking text must be clear of holes, marks and bend lines: {how}", part.name, touches.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ")));
+                        }
+                        placed.push(json!({"part": i + 1, "name": part.name, "height": r1(made.height), "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])], "touches": touches}));
+                    }
+                    job.parts = parts;
+                    let mut o = Outcome::msg(format!("Text '{txt}' added to {} as {}.{}", who(job, &t), kind.label().to_lowercase(), if said.is_empty() { String::new() } else { format!(" Note: {}.", said.join("; ")) }));
+                    o.data = json!({"texts": placed});
+                    Ok(o)
                 }
                 "delete" => {
                     for &i in &t {
@@ -3939,6 +4173,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 .collect();
             Ok(Outcome::read(format!("Verify Machining: {} sheet(s) correct, {bad} incorrect.", ks.len() - bad), json!(res)))
         }
+        "work-order" => super::workorderops::run(job, &a),
+        "check-answers" => super::workorderops::check_answers(job, &a),
         "program" => {
             let s = sheet_idx(job, &a)?;
             // AG4: the machine named for this call (before the plans: its technology file).
@@ -3947,39 +4183,24 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(why) = on.post.refusal() {
                 return Err(why);
             }
-            let plan = ctx.plans.plan_of(job, s);
-            // JOB-41, MAC-46, VP4: the same stop as export.
-            let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s));
-            if !stops.is_empty() {
-                return Err(stop_refusal(s + 1, &stops));
-            }
-            let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
-            let text = if on.blm.on {
-                let layout = job.formats.get(s).map(|f| f.layout_in(&job.sheets[s])).unwrap_or_default();
-                let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
-                // BL39: the same refusal as export.
-                let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plan, job.cuts(s), &marks);
-                if !issues.is_empty() {
-                    return Err(readback::refusal(s + 1, &issues));
-                }
-                let mut t = format!("; BLM LC5 set {} — {} subprogram file(s)\n", set.nest, set.spf.len());
-                for (n, body) in &set.spf {
-                    t.push_str(&format!("; ==== {n}\n{body}\n"));
-                }
-                t
-            } else {
-                // OM1, OM3: the same refusal as export.
-                if on.post.omax {
-                    if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
-                        return Err(why);
+            let text = match written_program(job, ctx, s, &on)? {
+                Written::Lc5(set) => {
+                    let mut t = format!("; BLM LC5 set {} — {} subprogram file(s)\n", set.nest, set.spf.len());
+                    for (n, body) in &set.spf {
+                        t.push_str(&format!("; ==== {n}\n{body}\n"));
                     }
+                    t
                 }
-                program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s))
+                Written::Text(t) | Written::Omax(t) => t,
             };
             // QR6: say so when parts on the sheet overlap.
             let warn = sheet_overlap_note(&job.parts, s, &job.sheets[s], &job.spec_at(s)).map_or(String::new(), |w| format!(" Warning: {w} and would be cut through each other."));
             let mut o = Outcome::read(format!("Program for sheet {} ({} lines).{}{warn}", s + 1, text.lines().count(), on.note), json!(text));
             if let Some(out) = a.str("out") {
+                // AG10: read here, yes; written to a folder, after the review.
+                if let Some(why) = super::workorderops::review_refusal(job, "writing a program to a file") {
+                    return Err(why);
+                }
                 let out = PathBuf::from(out);
                 // UP7: never over a job file or a Library record, nor
                 // anything this program wrote, as `render` and
@@ -3993,7 +4214,59 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             }
             Ok(o)
         }
+        "mark-check" => {
+            let ks: Vec<usize> = match a.str("sheet").as_deref().map(str::trim) {
+                None | Some("all") => (0..job.sheets.len()).collect(),
+                Some(_) => vec![sheet_idx(job, &a)?],
+            };
+            if ks.is_empty() {
+                return Err("No sheets are nested yet — run nest first.".into());
+            }
+            let on = super::CallMachine::of(ctx, a.str("machine").as_deref(), job.spec.machine)?;
+            if let Some(why) = on.post.refusal() {
+                return Err(why);
+            }
+            let (mut sheets, mut wrong, mut danger) = (vec![], vec![], false);
+            let (mut cut, mut marks, mut never, mut strokes) = (0, 0, 0, 0);
+            for &s in &ks {
+                // AG15: the program as it would be written, read by its own words.
+                let runs = match written_program(job, ctx, s, &on)? {
+                    Written::Lc5(set) => super::markproof::lc5_runs(&set),
+                    Written::Text(t) => super::markproof::gcode_runs(&t, on.post.units, [on.post.sign_x, on.post.sign_y]),
+                    Written::Omax(_) => Err("an OMAX path file isn't read back for marks yet".into()),
+                }
+                .map_err(|e| format!("Sheet {}'s program couldn't be read back for the mark check: {e}. Nothing is proven about its marks: a programmer checks them on the screen.", s + 1))?;
+                let lines = super::markproof::sheet_lines(&job.parts, &job.sheets[s], &job.spec_at(s));
+                let proof = super::markproof::check(&runs, &lines, crate::kerf::kerf_mm(&job.spec_at(s)));
+                cut += proof.cut;
+                marks += proof.marks;
+                never += proof.never;
+                strokes += proof.text_strokes;
+                danger |= !proof.safe();
+                wrong.extend(proof.issues.iter().map(|i| format!("sheet {}: {}", s + 1, i.text)));
+                sheets.push(json!({
+                    "sheet": s + 1, "parts": job.sheets[s].len(), "safe": proof.safe(), "right": proof.issues.is_empty(),
+                    "job_has": {"cut": proof.cut, "marks": proof.marks, "marking_text_strokes": proof.text_strokes, "never_machined": proof.never},
+                    "program_has": {"cuts": proof.cut_runs, "marks": proof.mark_runs},
+                    "issues": proof.issues.iter().map(|i| json!({"kind": i.kind, "part": i.part, "position": i.position, "contour": i.contour, "text": i.text})).collect::<Vec<_>>(),
+                }));
+            }
+            let which = if ks.len() == 1 { format!("sheet {}", ks[0] + 1) } else { format!("{} sheets", ks.len()) };
+            let read = format!("The program of {which} was read back as it would be written{}: the job has {cut} contour(s) to cut, {marks} mark(s) ({strokes} of them strokes of marking text) and {never} line(s) never machined.", on.note);
+            let msg = if wrong.is_empty() {
+                format!("Mark check passed. {read} No mark, bend line or uncut line has a cut along it, and every mark is made as a mark.")
+            } else if danger {
+                format!("MARK CHECK FAILED — the program cuts where the job says it must not. {read} {} Do not run it: tell the programmer.", wrong.join(" · "))
+            } else {
+                format!("Mark check: nothing that must not be cut is cut, but the program differs from the job. {read} {}", wrong.join(" · "))
+            };
+            Ok(Outcome::read(msg, json!({"safe": !danger, "right": wrong.is_empty(), "sheets": sheets})))
+        }
         "export" => {
+            // AG10: no programs reach a machine's folder before the review.
+            if let Some(why) = super::workorderops::review_refusal(job, "writing the programs to the machine's folder") {
+                return Err(why);
+            }
             // EXP4: several machines at once, each into its own folder.
             if a.get("machines").is_some() {
                 return export_machines(ctx, job, &a);
@@ -4186,6 +4459,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Database/Connections", "gui: settings are changed in the app"),
     ("Database/Browse\ndatabase", "todo: [AGT-4] read-only Lantek SQL database browser (Windows)"),
     ("ERP / MES/Send\nnest", "todo: [AGT-7] send the nesting back to the ERP/MES (Fulcrum); the window does it (erpui.rs)"),
+    ("main.rs/Mark as reviewed", "gui: ending the review of a job an agent prepared is a programmer's choice in the window (AG10); an agent asks for it (work-order mode=status says how)"),
     // --- Nesting screen: Home ---
     ("Job/New job", "new"),
     ("Job/Open job ▾", "gui: name the job file in each call"),

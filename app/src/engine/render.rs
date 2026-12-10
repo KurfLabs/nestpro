@@ -360,3 +360,80 @@ pub fn write(sc: &Scene, out: &Path) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(png))
     }
 }
+
+/// A plain line drawing with texts, in mm, Y up: black lines on white. The
+/// practice shop's made-up prints are drawn with it (AG14).
+#[derive(Default)]
+pub struct LineDrawing {
+    /// Each line: its points, closed, dashed.
+    pub lines: Vec<(Vec<P>, bool, bool)>,
+    /// Each text: the text, the lower-left of its first letter, its height.
+    pub texts: Vec<(String, P, f64)>,
+}
+
+/// A line drawing as a one-page PDF that fills `min`..`max` (mm), the way a
+/// CAD program prints one: lines as lines, texts as text that can be read
+/// out of the file.
+pub fn line_drawing_pdf(d: &LineDrawing, min: P, max: P) -> Vec<u8> {
+    const PT: f64 = 72.0 / 25.4;
+    let at = |p: P| ((p[0] - min[0]) * PT, (p[1] - min[1]) * PT);
+    let mut c = String::from("0.6 w 0 G 0 g\n");
+    for (pts, closed, dashed) in &d.lines {
+        if pts.len() < 2 {
+            continue;
+        }
+        c.push_str(if *dashed { "[4 3] 0 d\n" } else { "[] 0 d\n" });
+        for (k, p) in pts.iter().enumerate() {
+            let (x, y) = at(*p);
+            c.push_str(&format!("{x:.2} {y:.2} {}\n", if k == 0 { "m" } else { "l" }));
+        }
+        c.push_str(if *closed { "s\n" } else { "S\n" });
+    }
+    for (text, p, h) in &d.texts {
+        let (x, y) = at(*p);
+        // Capitals of Helvetica are 0.72 of the font size.
+        let size = h * PT / 0.72;
+        let safe: String = text.chars().filter(|ch| ch.is_ascii() && !ch.is_ascii_control()).flat_map(|ch| if matches!(ch, '(' | ')' | '\\') { vec!['\\', ch] } else { vec![ch] }).collect();
+        c.push_str(&format!("BT /F1 {size:.2} Tf {x:.2} {y:.2} Td ({safe}) Tj ET\n"));
+    }
+    let (w, h) = ((max[0] - min[0]) * PT, (max[1] - min[1]) * PT);
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2} {h:.2}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+        format!("<< /Length {} >>\nstream\n{c}endstream", c.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = vec![];
+    for (k, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", k + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for o in offsets {
+        out.push_str(&format!("{o:010} 00000 n \n"));
+    }
+    out.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1));
+    out.into_bytes()
+}
+
+/// The picture of a line drawing that fills `min`..`max`, `width_px` wide.
+pub fn line_drawing_png(d: &LineDrawing, min: P, max: P, width_px: u32) -> Result<Vec<u8>, String> {
+    let mut sc = Scene::new(min, max, width_px);
+    for (pts, closed, dashed) in &d.lines {
+        if *dashed {
+            sc.dashed(pts.clone(), INK, 1.5);
+        } else {
+            sc.line(pts.clone(), *closed, INK, 1.5);
+        }
+    }
+    for (text, at, h) in &d.texts {
+        let lw = ((h * sc.scale) / 7.0).clamp(1.0, 3.0) as f32;
+        for s in crate::font::strokes(text, *at, *h, 0.0) {
+            sc.line(s, false, INK, lw);
+        }
+    }
+    sc.png()
+}

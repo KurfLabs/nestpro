@@ -193,6 +193,22 @@ pub struct CreatedDto {
     pub id: String,
 }
 
+/// A list answer, paged or a bare array.
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+pub enum PagedOrBare<T: Default> {
+    Paged(Paged<T>),
+    Bare(Vec<T>),
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkOrderDto {
+    pub id: String,
+    pub number: Option<i64>,
+    pub name: Option<String>,
+}
+
 #[derive(Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WoOpDto {
@@ -269,6 +285,86 @@ pub struct IssueDto {
 pub struct ItemListDto {
     pub id: String,
     pub number: String,
+}
+
+/// A file kept for an item or a job (F39).
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AttachmentDto {
+    pub id: String,
+    /// The stored file: an item's file listed again under its job has
+    /// another id and this same one.
+    pub file_id: Option<String>,
+    pub name: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// One operation of an order line's routing, with its instructions (F38).
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LineOpDto {
+    pub id: String,
+    pub name: Option<String>,
+    pub order: Option<f64>,
+    pub instructions: Option<String>,
+}
+
+/// A job's own notes and its sales order (F38).
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JobDto {
+    pub notes: Option<String>,
+    pub sales_order_id: Option<String>,
+    pub sales_order_line_item_id: Option<String>,
+}
+
+/// The sales order's line for a part (F38): its notes for the shop, the
+/// customer's own part number and the shop's own fields.
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PartLineDto {
+    pub internal_notes: Option<String>,
+    pub customer_part_number: Option<String>,
+    pub custom_fields: Option<serde_json::Value>,
+}
+
+/// The shop's own fields that hold something, as text by name.
+fn fields_from(v: Option<serde_json::Value>) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(serde_json::Value::Object(m)) = v {
+        for (k, x) in m {
+            let t = match x {
+                serde_json::Value::String(t) => t.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            if !t.is_empty() {
+                out.insert(k, t);
+            }
+        }
+    }
+    out
+}
+
+/// One item the job makes, with its routing notes (F38).
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ItemToMakeDto {
+    pub id: String,
+    pub routing_notes: Option<String>,
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SalesOrderDto {
+    pub number: Option<serde_json::Value>,
+    pub customer_po_number: Option<String>,
+}
+
+/// Fulcrum's ids are 24 letters and digits; anything else never goes into a path.
+fn is_id(id: &str) -> bool {
+    id.len() == 24 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 // ---- What is sent ----
@@ -444,6 +540,7 @@ pub fn package_from(m: ManifestDto) -> WorkPackage {
                     due: s(&p.production_due_date_utc),
                     drawing_id: String::new(),
                     drawing_name: String::new(),
+                    order: Default::default(),
                 },
                 qty: p.quantity_to_make,
                 item: p.item.to_ref(),
@@ -644,6 +741,88 @@ impl Connector for Fulcrum {
         steps.sort_by_key(|s| s.order);
         Ok(steps)
     }
+
+    fn attachments(&self, item_id: &str, job_id: &str) -> Result<Vec<Attachment>, String> {
+        let mut out: Vec<Attachment> = vec![];
+        let mut files: Vec<String> = vec![];
+        // One owner per request: the list's filters are joined with "and".
+        for (kind, id) in [("item", item_id), ("job", job_id)] {
+            if !is_id(id) {
+                continue;
+            }
+            let body = serde_json::json!({ "owner": { "type": kind, "id": id } });
+            let v: Vec<AttachmentDto> = self.http.post_json("/api/attachments/list", &[("Skip", "0".into()), ("Take", PAGE.to_string())], &body)?;
+            for a in v {
+                // F39: the job lists the item's files again under new ids;
+                // the stored file tells them apart.
+                let file = a.file_id.clone().filter(|f| !f.is_empty()).unwrap_or_else(|| a.id.clone());
+                if !files.contains(&file) && !out.iter().any(|o| o.id == a.id) {
+                    files.push(file);
+                    out.push(Attachment { id: a.id, name: s(&a.name), size: a.size.unwrap_or(0) });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn work_order_named(&self, name: &str) -> Result<Option<Ref>, String> {
+        // AG16: by number when the name is one ("WO-4312" or "4312"), else by name.
+        let n = name.trim();
+        let digits = n.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let body = match digits.parse::<i32>() {
+            Ok(k) if !digits.is_empty() && n.len() - digits.len() <= 3 => serde_json::json!({ "numbers": [k] }),
+            _ => serde_json::json!({ "names": [n] }),
+        };
+        let v: PagedOrBare<WorkOrderDto> = self.http.post_json("/api/work-orders/list", &[("Skip", "0".into()), ("Take", "50".into())], &body)?;
+        let rows = match v {
+            PagedOrBare::Paged(p) => p.data,
+            PagedOrBare::Bare(v) => v,
+        };
+        Ok(rows.into_iter().next().map(|w| Ref { id: w.id, name: w.name.filter(|x| !x.trim().is_empty()).unwrap_or_else(|| w.number.map_or(String::new(), |k| k.to_string())) }))
+    }
+
+    fn line_instructions(&self, job_id: &str, item_to_make_id: &str) -> Result<Vec<(String, String, String)>, String> {
+        if !is_id(job_id) || !is_id(item_to_make_id) {
+            return Ok(vec![]);
+        }
+        let mut ops: Vec<LineOpDto> = self.http.post_json(&format!("/api/jobs/{job_id}/items-to-make/{item_to_make_id}/operations/list"), &[], &serde_json::json!({}))?;
+        ops.sort_by(|a, b| a.order.unwrap_or(0.0).total_cmp(&b.order.unwrap_or(0.0)));
+        Ok(ops.into_iter().filter_map(|o| Some((o.id, s(&o.name), o.instructions?.trim().to_string()))).filter(|o| !o.2.is_empty()).collect())
+    }
+
+    fn job_papers(&self, job_id: &str) -> Result<JobPapers, String> {
+        if !is_id(job_id) {
+            return Err(format!("not a Fulcrum job id ({job_id})"));
+        }
+        let job: JobDto = self.http.get_json(&format!("/api/jobs/{job_id}"))?;
+        let mut out = JobPapers { notes: s(&job.notes).trim().to_string(), ..Default::default() };
+        let items: Vec<ItemToMakeDto> = self.http.post_json(&format!("/api/jobs/{job_id}/items-to-make/list"), &[], &serde_json::json!({}))?;
+        out.routing = items.into_iter().filter_map(|i| Some((i.id, i.routing_notes?.trim().to_string()))).filter(|(_, n)| !n.is_empty()).collect();
+        // F34: a job with no sales order has no purchase order to read.
+        if let Some(so) = job.sales_order_id.filter(|i| is_id(i)) {
+            let o: SalesOrderDto = self.http.get_json(&format!("/api/sales-orders/{so}"))?;
+            out.po = s(&o.customer_po_number).trim().to_string();
+            out.sales_order = match o.number {
+                Some(serde_json::Value::String(n)) => n,
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            // The order's own line for this part. One that can't be read
+            // (a line that isn't a part's) leaves the rest standing, and its
+            // notes say so: what it asks to mark is unknown, not empty.
+            if let Some(li) = job.sales_order_line_item_id.filter(|i| is_id(i)) {
+                match self.http.get_json::<PartLineDto>(&format!("/api/sales-orders/{so}/part-line-items/{li}")) {
+                    Ok(l) => {
+                        out.line_notes = s(&l.internal_notes).trim().to_string();
+                        out.customer_part = s(&l.customer_part_number).trim().to_string();
+                        out.line_fields = fields_from(l.custom_fields);
+                    }
+                    Err(e) => out.line_notes = format!("(Not read: the sales order's line for this part couldn't be read ({e}); its notes, customer part number and fields are unknown. Look at it in Fulcrum before marking.)"),
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -710,6 +889,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_past_work_order_is_found_by_its_number_or_name() {
+        // AG16: whatever its status, by number when the name is one.
+        let (url, seen) = mock(vec![("/api/work-orders/list", 200, r#"{"data":[{"id":"6650a1a1a1a1a1a1a1a1a1a1","number":4312,"name":"4312 - 2.5MM 304L","status":"complete"}],"hasNextPage":false,"totalCount":1}"#.into())]);
+        let f = Fulcrum::new(&url, "tok123".into(), Units::Inch, false, "lantek");
+        let w = f.work_order_named("WO-4312").unwrap().unwrap();
+        assert_eq!((w.id.as_str(), w.name.as_str()), ("6650a1a1a1a1a1a1a1a1a1a1", "4312 - 2.5MM 304L"));
+        assert!(seen.lock().unwrap()[0].2.contains(r#""numbers":[4312]"#));
+        let (url, seen) = mock(vec![("/api/work-orders/list", 200, r#"[]"#.into())]);
+        let f = Fulcrum::new(&url, "tok123".into(), Units::Inch, false, "lantek");
+        assert_eq!(f.work_order_named("Rush job").unwrap(), None);
+        assert!(seen.lock().unwrap()[0].2.contains(r#""names":["Rush job"]"#));
+    }
+
+    #[test]
+    fn a_jobs_notes_purchase_order_and_files_are_read() {
+        // F38, F39: the calls as the system's public API describes them.
+        let (job, item, so) = ("6650aaaaaaaaaaaaaaaaaaaa", "6650abababababababababab", "6650cdcdcdcdcdcdcdcdcdcd");
+        let (url, seen) = mock(vec![
+            ("/api/jobs/6650aaaaaaaaaaaaaaaaaaaa", 200, format!(r#"{{"notes":" ETCH PART NUMBER AND PO ","salesOrderId":"{so}","salesOrderLineItemId":"6650ababababababababab12"}}"#)),
+            ("/part-line-items/6650ababababababababab12", 200, r#"{"internalNotes":" Etch PO and line on each part ","customerPartNumber":"CUST-77","customFields":{"OrderLine":3,"Certified":true,"Empty":"","Skipped":null,"List":[1]}}"#.into()),
+            ("/items-to-make/list", 200, r#"[{"id":"itm1","routingNotes":"Etch clear of the bend"},{"id":"itm2","routingNotes":"  "},{"id":"itm3"}]"#.into()),
+            ("/api/sales-orders/6650cdcdcdcdcdcdcdcdcdcd", 200, r#"{"number":55,"customerPoNumber":"PO-4471"}"#.into()),
+            ("/api/attachments/list", 200, r#"[{"id":"6650f1f1f1f1f1f1f1f1f1f1","fileId":"f-1","name":"BRK-1.pdf","size":9},{"id":"6650f2f2f2f2f2f2f2f2f2f2","name":null},{"id":"6650f3f3f3f3f3f3f3f3f3f3","fileId":"f-1","name":"BRK-1.pdf","size":9}]"#.into()),
+            ("/items-to-make/6650eeeeeeeeeeeeeeeeeeee/operations/list", 200, r#"[{"id":"op2","name":"Brake","order":2,"instructions":"Bend up"},{"id":"op1","name":"Laser","order":1,"instructions":" Etch part number "},{"id":"op3","name":"Ship","order":3,"instructions":""},{"id":"op4","name":"Pack","order":4}]"#.into()),
+        ]);
+        let f = Fulcrum::new(&url, "tok123".into(), Units::Inch, false, "lantek");
+        let p = f.job_papers(job).unwrap();
+        assert_eq!((p.notes.as_str(), p.po.as_str(), p.sales_order.as_str()), ("ETCH PART NUMBER AND PO", "PO-4471", "55"));
+        assert_eq!(p.routing, vec![("itm1".to_string(), "Etch clear of the bend".to_string())], "a line with no notes has none");
+        // The sales order's line for the part: its notes, the customer's number, the shop's own fields that hold something.
+        assert_eq!((p.line_notes.as_str(), p.customer_part.as_str()), ("Etch PO and line on each part", "CUST-77"));
+        assert_eq!(p.line_fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("Certified", "true"), ("OrderLine", "3")]);
+        let line = p.for_line("itm1");
+        assert_eq!(line.line_fields.get("OrderLine").map(String::as_str), Some("3"));
+        assert_eq!((line.po.as_str(), line.job_notes.as_str(), line.routing_notes.as_str()), ("PO-4471", "ETCH PART NUMBER AND PO", "Etch clear of the bend"));
+        assert!(p.for_line("itm3").routing_notes.is_empty() && p.for_line("itm3").po == "PO-4471");
+        // An id that isn't the system's never goes into an address.
+        assert!(f.job_papers("../x").is_err());
+
+        // The item's files and the job's, each asked for by its owner, a file listed twice kept once.
+        let a = f.attachments(item, job).unwrap();
+        assert_eq!(a.iter().map(|x| (x.name.as_str(), x.size)).collect::<Vec<_>>(), [("BRK-1.pdf", 9), ("", 0)], "the same stored file under another id is the same file");
+        let seen = seen.lock().unwrap();
+        let lists: Vec<&(String, String, String)> = seen.iter().filter(|c| c.0.contains("/api/attachments/list")).collect();
+        assert_eq!(lists.len(), 2);
+        assert!(lists[0].2.contains(r#""type":"item""#) && lists[0].2.contains(item) && lists[1].2.contains(r#""type":"job""#) && lists[1].2.contains(job), "{lists:?}");
+        assert!(seen.iter().all(|c| c.0.starts_with("GET") || c.0.starts_with("POST")) && seen.iter().all(|c| c.1.contains("tok123")));
+        // An item that isn't a stock item's id asks for the job's files alone.
+        drop(seen);
+        assert_eq!(f.attachments("it1", job).unwrap().len(), 2);
+        // F38: what each operation of the line is told, in run order; none said, none listed.
+        assert_eq!(f.line_instructions(job, "6650eeeeeeeeeeeeeeeeeeee").unwrap(), vec![("op1".to_string(), "Laser".to_string(), "Etch part number".to_string()), ("op2".to_string(), "Brake".to_string(), "Bend up".to_string())]);
+        assert!(f.line_instructions(job, "itm1").unwrap().is_empty(), "an id that isn't the system's asks nothing");
+    }
+
+    #[test]
     fn a_round_trip_against_a_stand_in_server() {
         let (url, seen_all) = mock(vec![
             ("/api/auth/validate", 200, r#"{"revocationId":"r","name":"Nesting PC","domain":"example","expirationUtc":"9999-12-31T23:59:59Z"}"#.into()),
@@ -728,7 +963,7 @@ pub(crate) mod tests {
         let wp = f.work_package(&[("6650aaaaaaaaaaaaaaaaaaaa".into(), "jo1".into(), "itm1".into())]).unwrap();
         assert_eq!(wp.parts.len(), 1);
         assert_eq!(f.download(wp.parts[0].dxf().unwrap()).unwrap(), b"0\nEOF\n");
-        let link = ErpJob { provider: Provider::Fulcrum, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: "SHT-304-14".into(), step_materials: vec![] };
+        let link = ErpJob { provider: Provider::Fulcrum, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: "SHT-304-14".into(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false };
         let r = f.send_nest("W45 304 1/4", &link, &[("6650aaaaaaaaaaaaaaaaaaaa".into(), "jo1".into())], &report()).unwrap();
         assert!(r.created && r.error.is_none(), "{:?}", r.error);
         assert_eq!(r.work_order.as_ref().unwrap().op_id, "woop9");

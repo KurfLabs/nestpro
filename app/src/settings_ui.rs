@@ -807,6 +807,16 @@ impl App {
             });
         });
         ui.add_space(10.0);
+        // TX2: the smallest marking text an agent makes.
+        card(ui, "Marking text", "An agent that adds a marking text makes it smaller when the spot is tight, so it stays clear of holes and bend lines. It never goes below this height: smaller letters burn shut. Text you place yourself is not limited.", |ui| {
+            let unit = self.cfg.nesting.units;
+            egui::Grid::new("mark_text").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Smallest height an agent makes");
+                ui.add(crate::units::len_drag(&mut self.cfg.mark_text_min, unit, 0.5, 50.0)).on_hover_text("Capital height. 2 mm (0.08 in) until you set what reads on your machine");
+                ui.end_row();
+            });
+        });
+        ui.add_space(10.0);
         card(ui, "Example jobs", "Five example jobs to try the app with. Turn off to start with one empty job.", |ui| {
             ui.checkbox(&mut self.cfg.examples, "Start with the example jobs (takes effect next start)");
         });

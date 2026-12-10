@@ -21,6 +21,7 @@ pub mod http;
 
 use crate::nest::{Part, Placed, SheetSpec};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// The systems the app can talk to.
@@ -310,6 +311,118 @@ pub struct Demand {
     pub drawing_id: String,
     #[serde(default)]
     pub drawing_name: String,
+    /// What the order says beyond the cut list (F38).
+    #[serde(default, skip_serializing_if = "OrderNotes::is_empty")]
+    pub order: OrderNotes,
+}
+
+/// What an order says beyond the cut list, for one order line (F38): the
+/// customer's purchase order and the notes written on the job and on the
+/// part's routing. Requirements a drawing doesn't show (mark the part
+/// number, mark the purchase order) are written there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderNotes {
+    /// The customer's purchase order number.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub po: String,
+    /// The sales order's number, for people.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sales_order: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_notes: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routing_notes: String,
+    /// What each operation of the line's routing is told to do, in run
+    /// order: where a shop writes "etch the part number" for the laser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<OpNote>,
+    /// The sales order's own line for this part: its notes for the shop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line_notes: String,
+    /// The customer's own number for the part, when the line has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub customer_part: String,
+    /// The shop's own fields on that line, by name (a purchase-order
+    /// line number, for one), those with something in them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_fields: BTreeMap<String, String>,
+}
+
+impl OrderNotes {
+    pub fn is_empty(&self) -> bool {
+        self.po.is_empty() && self.sales_order.is_empty() && self.job_notes.is_empty() && self.routing_notes.is_empty() && self.instructions.is_empty() && self.line_notes.is_empty() && self.customer_part.is_empty() && self.line_fields.is_empty()
+    }
+    /// Something a person wrote (not just the order's numbers).
+    pub fn says_something(&self) -> bool {
+        !self.job_notes.is_empty() || !self.routing_notes.is_empty() || !self.instructions.is_empty() || !self.line_notes.is_empty()
+    }
+}
+
+/// The instructions written on one operation of an order line's routing (F38).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpNote {
+    /// The operation's name ("Laser", "Brake"…).
+    pub operation: String,
+    pub text: String,
+    /// It is the operation this job cuts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_step: bool,
+}
+
+/// What kind of file a paper is, by its name (F39).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperKind {
+    /// The print: the drawing sheet with sizes and notes (PDF or a picture).
+    Print,
+    /// The 3D model (STEP, IGES…).
+    Model,
+    /// A flat drawing (DXF, DWG).
+    Drawing,
+    Other,
+}
+
+impl PaperKind {
+    pub fn of(file_name: &str) -> PaperKind {
+        let ext = file_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "pdf" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" => PaperKind::Print,
+            "step" | "stp" | "igs" | "iges" | "sldprt" | "x_t" | "x_b" | "sat" | "ipt" | "3dm" => PaperKind::Model,
+            "dxf" | "dwg" => PaperKind::Drawing,
+            _ => PaperKind::Other,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            PaperKind::Print => "print",
+            PaperKind::Model => "model",
+            PaperKind::Drawing => "drawing",
+            PaperKind::Other => "other",
+        }
+    }
+}
+
+/// A file the order system keeps for a part (F39): its print, its model, a
+/// drawing. Fetched beside the job file when the work order is opened for
+/// review.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Paper {
+    /// The part it belongs to, by its name in the job.
+    pub part: String,
+    pub kind: PaperKind,
+    /// The file's name in the order system.
+    pub name: String,
+    /// Where it was put, inside the job's papers folder ("" when not fetched).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// Why it wasn't fetched, if it wasn't.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The drawing the part was made from: what each of its layers came in
+    /// as (cut, mark, or left out), so nobody has to guess what the import
+    /// did (F7).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub layers: std::collections::BTreeMap<String, String>,
 }
 
 /// The work order a nest was sent to.
@@ -348,6 +461,34 @@ pub struct ErpJob {
     /// id, name): one job each (F35). A send carries them all (F36).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_materials: Vec<(String, String)>,
+    /// The files kept for the job's parts: prints, models (F39).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub papers: Vec<Paper>,
+    /// The folder the papers were fetched into (each paper's `file` is
+    /// inside it); empty when none were fetched.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub papers_dir: String,
+    /// AG16: a work order the shop has cut already, opened again only to
+    /// try an agent on it. Its nest is never sent: the system's record of
+    /// what was cut stays as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past: bool,
+}
+
+/// Whether a job's nest may be sent to its system (AG16).
+pub fn may_send(link: &ErpJob) -> Result<(), String> {
+    if link.past {
+        let wo = link.work_order.as_ref().map_or(String::new(), |w| format!(" {}", w.name));
+        return Err(format!("This job is past work order{wo} opened again to try an agent on: it was cut already, so its nest is never sent. Nothing was sent."));
+    }
+    Ok(())
+}
+
+impl ErpJob {
+    /// A job's link with nothing on it yet.
+    pub fn new(provider: Provider) -> ErpJob {
+        ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +606,37 @@ pub struct DrawingRef {
     pub op_specific: bool,
 }
 
+/// A file kept for an item or a job in the order system (F39).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// What a job (an order line's job) says beyond the cut list (F38).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JobPapers {
+    pub notes: String,
+    pub po: String,
+    pub sales_order: String,
+    /// Routing notes per item-to-make: (item-to-make id, notes).
+    pub routing: Vec<(String, String)>,
+    /// The sales order's line for this job: its notes, the customer's part
+    /// number and the shop's own fields.
+    pub line_notes: String,
+    pub customer_part: String,
+    pub line_fields: BTreeMap<String, String>,
+}
+
+impl JobPapers {
+    /// The notes for one order line of the job.
+    pub fn for_line(&self, item_to_make_id: &str) -> OrderNotes {
+        let routing = self.routing.iter().find(|(id, _)| id == item_to_make_id).map_or(String::new(), |(_, n)| n.clone());
+        OrderNotes { po: self.po.clone(), sales_order: self.sales_order.clone(), job_notes: self.notes.clone(), routing_notes: routing, instructions: vec![], line_notes: self.line_notes.clone(), customer_part: self.customer_part.clone(), line_fields: self.line_fields.clone() }
+    }
+}
+
 /// One part to cut, for one job operation.
 #[derive(Clone, Debug)]
 pub struct CutPart {
@@ -580,6 +752,26 @@ pub trait Connector: Send {
     fn stations(&self) -> Result<Vec<StationInfo>, String>;
     /// A work order's steps, in run order, with the job operations each runs.
     fn work_order_steps(&self, work_order_id: &str) -> Result<Vec<WorkOrderStep>, String>;
+    /// Every file kept for an item and for a job (F39): prints and models as
+    /// well as drawings. A system without them gives none.
+    fn attachments(&self, _item_id: &str, _job_id: &str) -> Result<Vec<Attachment>, String> {
+        Ok(vec![])
+    }
+    /// A job's notes, its routing notes and its customer's purchase order (F38).
+    fn job_papers(&self, _job_id: &str) -> Result<JobPapers, String> {
+        Ok(JobPapers::default())
+    }
+    /// The instructions on each operation of one order line's routing, in
+    /// run order, as (operation id, operation name, instructions) — those
+    /// with something written (F38).
+    fn line_instructions(&self, _job_id: &str, _item_to_make_id: &str) -> Result<Vec<(String, String, String)>, String> {
+        Ok(vec![])
+    }
+    /// A work order by its name or number, whatever its status: finished
+    /// ones too (AG16). None when there is no such work order.
+    fn work_order_named(&self, _name: &str) -> Result<Option<Ref>, String> {
+        Err("This order system can't look a work order up by its name.".into())
+    }
 }
 
 /// What looking for the planner's work order found.
@@ -1079,7 +1271,7 @@ mod tests {
     use crate::nest::Shape;
 
     fn demand(job: &str, op: &str, qty: u32, due: &str) -> Demand {
-        Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: format!("Job {job}"), op_id: op.into(), item_to_make_id: String::new(), item_id: "item1".into(), qty, customer: String::new(), due: due.into(), drawing_id: "att1".into(), drawing_name: "bracket.dxf".into() }
+        Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: format!("Job {job}"), op_id: op.into(), item_to_make_id: String::new(), item_id: "item1".into(), qty, customer: String::new(), due: due.into(), drawing_id: "att1".into(), drawing_name: "bracket.dxf".into(), order: Default::default() }
     }
 
     fn part(name: &str, erp: Vec<Demand>) -> Part {

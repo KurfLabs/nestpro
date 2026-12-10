@@ -247,6 +247,16 @@ pub struct AppSettings {
     /// Smoothing drawings: on import, and the part screen's Smooth command
     /// (SM10, SM21).
     pub smooth: crate::engine::smooth::SmoothSettings,
+    /// The smallest marking text an agent may make, capital height in mm
+    /// (TX2): smaller letters burn shut on the laser. Kept on each PC.
+    pub mark_text_min: f64,
+}
+
+/// TX2: the smallest marking text until the shop sets its own, and the
+/// range a setting is kept in.
+pub const MARK_TEXT_MIN_DEFAULT: f64 = 2.0;
+pub fn mark_text_min_from(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.5, 50.0) } else { MARK_TEXT_MIN_DEFAULT }
 }
 
 /// Moving parts by hand on the sheet, and the units lengths are shown in
@@ -396,6 +406,7 @@ impl Default for AppSettings {
             refresh_minutes: 0,
             backups: Default::default(),
             smooth: Default::default(),
+            mark_text_min: MARK_TEXT_MIN_DEFAULT,
         }
     }
 }
@@ -511,6 +522,7 @@ impl AppSettings {
         for (id, on) in &self.posts {
             s += &format!("post = {} {}\n", esc(id), if *on { "on" } else { "off" });
         }
+        s += &format!("mark_text_min = {}\n", self.mark_text_min);
         s += &format!("stock = {}\n", serde_json::to_string(&self.stock).unwrap_or_default());
         s += &format!("nesting = {}\n", serde_json::to_string(&self.nesting).unwrap_or_default());
         s += &format!("smooth = {}\n", serde_json::to_string(&self.smooth).unwrap_or_default());
@@ -639,6 +651,7 @@ impl AppSettings {
                         }
                     }
                     "refresh_minutes" => st.refresh_minutes = crate::engine::refresh::period(v.parse::<i64>().unwrap_or(0)),
+                    "mark_text_min" => st.mark_text_min = mark_text_min_from(v.parse::<f64>().unwrap_or(f64::NAN)),
                     "scroll_speed" => st.scroll_speed = v.parse::<f32>().ok().filter(|x| (0.5..=6.0).contains(x)).unwrap_or(SCROLL_SPEED_DEFAULT),
                     _ if k.starts_with("material") => {
                         crate::engine::material::read_pc(&mut st, k, v);
@@ -1221,6 +1234,7 @@ mod settings_tests {
             material_aliases: vec!["A36, S275".into(), String::new(), "AL".into()],
             material_refs: vec!["10".into(), "AISI304".into(), String::new()],
             starter_materials: true,
+            mark_text_min: 1.5,
             theme: "dark".into(),
             warn_tech: false,
             in_use_warn: false,

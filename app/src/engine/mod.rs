@@ -39,6 +39,11 @@ pub mod session;
 pub mod setup;
 pub mod shop;
 pub mod updates;
+pub mod answers;
+pub mod markproof;
+pub mod practice;
+pub mod workorder;
+pub mod workorderops;
 pub mod sheetpick;
 pub mod smooth;
 pub mod sheetlist;
@@ -88,6 +93,10 @@ pub struct Ctx {
     /// Sheet plans kept from earlier calls, given back while nothing they
     /// were made from has changed.
     pub plans: planmemo::PlanMemo,
+    /// A token for the order system given to this session alone (a test's
+    /// stand-in server); empty: the one remembered on this PC, else the
+    /// system's environment variable (F37).
+    pub erp_token: String,
 }
 
 /// The post library of a machine: built-in values when it names none. One it
@@ -451,7 +460,7 @@ impl Ctx {
         let who = crate::shared::Who::this_pc().as_agent();
         let clock = crate::shared::Clock::pc();
         let _ = load_materials(&library_dir, &pc_dir, &cfg, true, Some(&|| crate::library::Library::at(&library_dir, &who, &clock).saved()));
-        Ctx { post: load_post(&m), blm: blm_base(&m), tech, library_dir, cfg, who, clock, watch: Default::default(), pc_dir, version: crate::updates::VERSION.to_string(), releases: crate::updates::source(std::env::var_os("NESTPRO_FAKE_RELEASES").map(PathBuf::from)), plans: Default::default() }
+        Ctx { post: load_post(&m), blm: blm_base(&m), tech, library_dir, cfg, who, clock, watch: Default::default(), pc_dir, version: crate::updates::VERSION.to_string(), releases: crate::updates::source(std::env::var_os("NESTPRO_FAKE_RELEASES").map(PathBuf::from)), plans: Default::default(), erp_token: String::new() }
     }
 
     /// Where the material list lives for this session (MA14).
@@ -1425,6 +1434,129 @@ pub fn joints_follow_machine(t: &mut PartTech, mt: &crate::ct1::MachineTech) {
     if t.joint_width_is_machines() && mt.joint_gap > 0.0 {
         t.joint_width = mt.joint_gap;
         t.joint_width_machine = Some(mt.joint_gap);
+    }
+}
+
+/// The box round a part's text as it is marked, in part coordinates.
+pub fn text_box(part: &Part, t: &nest::PartText) -> (P, P) {
+    let pts: Vec<P> = t.strokes(&t.resolved(part, "", 0.0, 1)).into_iter().flatten().collect();
+    pts.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]))
+}
+
+/// Whether the segment a–b crosses the box lo–hi (Liang–Barsky).
+fn seg_hits_box(a: P, b: P, lo: P, hi: P) -> bool {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    let d = [b[0] - a[0], b[1] - a[1]];
+    for i in 0..2 {
+        for (p, q) in [(-d[i], a[i] - lo[i]), (d[i], hi[i] - a[i])] {
+            if p.abs() < 1e-12 {
+                if q < 0.0 {
+                    return false;
+                }
+            } else {
+                let r = q / p;
+                if p < 0.0 {
+                    t0 = t0.max(r);
+                } else {
+                    t1 = t1.min(r);
+                }
+                if t0 > t1 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The contours a text of the part comes within `clear` mm of (numbered
+/// from 0 as `contours::list`): holes, marks and bend lines, by their
+/// boxes; the outline when the text, `clear` wider, reaches past it or off
+/// the part's material (a notch or the open middle of a ring, TX1).
+pub fn text_touches(part: &Part, t: &nest::PartText, clear: f64) -> Vec<usize> {
+    let (lo, hi) = text_box(part, t);
+    if !lo[0].is_finite() {
+        return vec![];
+    }
+    let list = contours::list(part);
+    let boxes: Vec<(P, P)> = list.iter().map(|c| c.pts.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]))).collect();
+    let area = |b: &(P, P)| (b.1[0] - b.0[0]) * (b.1[1] - b.0[1]);
+    let outline = (0..boxes.len()).filter(|&k| list[k].closed).max_by(|&x, &y| area(&boxes[x]).total_cmp(&area(&boxes[y])));
+    (0..list.len())
+        .filter(|&k| list[k].state != crate::dxf::ContourState::LeaveOut)
+        .filter(|&k| {
+            let (a, b) = boxes[k];
+            if Some(k) == outline {
+                let (el, eh) = ([lo[0] - clear, lo[1] - clear], [hi[0] + clear, hi[1] + clear]);
+                let pts = &list[k].pts;
+                (0..2).any(|i| lo[i] < a[i] + clear || hi[i] > b[i] - clear)
+                    || (0..pts.len()).any(|j| seg_hits_box(pts[j], pts[(j + 1) % pts.len()], el, eh))
+                    || !nest::point_in_poly(pts, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+            } else {
+                (0..2).all(|i| lo[i] - clear <= b[i] && hi[i] + clear >= a[i])
+            }
+        })
+        .collect()
+}
+
+/// TX2: add a marking text along the bottom of a part at the tallest
+/// height, in half millimetres from `height` down to `min`, at which it is
+/// clear of the part's holes, marks and bend lines by 1 mm. Gives the height
+/// used, or the contours in its way at `min` (numbered from 0) with nothing
+/// added.
+pub fn add_text_clear(part: &mut Part, txt: &str, height: f64, kind: nest::TextKind, min: f64) -> Result<f64, Vec<usize>> {
+    let mut h = height;
+    loop {
+        let mut trial = part.clone();
+        add_text(&mut trial, txt, h, kind);
+        let made = trial.texts.last().expect("just added");
+        // The part itself may have made it smaller than asked.
+        let (got, touches) = (made.height, text_touches(&trial, made, 1.0));
+        if touches.is_empty() && got >= min - 1e-9 {
+            *part = trial;
+            return Ok(got);
+        }
+        if got <= min + 1e-9 || h <= min + 1e-9 {
+            return Err(touches);
+        }
+        // Down to the next half millimetre under what was made, not under the smallest.
+        h = (((got.min(h) * 2.0).ceil() - 1.0) / 2.0).max(min);
+    }
+}
+
+/// Add a text in the middle of a box on the part (`lo`..`hi`, mm from the
+/// part's lower-left), level, as tall as fits the box and stays 1 mm clear
+/// of the part's holes, marks and bend lines (TX3): at `asked` mm when a
+/// height is given, else the tallest half millimetre that does, never under
+/// `min`. Gives the height used; when it can't be done, why, with nothing added.
+pub fn add_text_in(part: &mut Part, txt: &str, lo: P, hi: P, asked: Option<f64>, kind: nest::TextKind, min: f64) -> Result<f64, String> {
+    let (bw, bh) = (hi[0] - lo[0], hi[1] - lo[1]);
+    if bw <= 0.0 || bh <= 0.0 {
+        return Err("the area has no size".into());
+    }
+    let per_mm = crate::font::width(txt, 1.0);
+    let fills = bh.min(if per_mm > 0.0 { bw / per_mm } else { bh });
+    let mut h = match asked {
+        Some(a) if a > fills + 1e-9 => return Err(format!("at {a} mm high it is {:.1} × {a} mm, and the area is {:.1} × {:.1} mm: it fits up to {:.1} mm high (leave height out and it is made as tall as fits and is clear)", per_mm * a, bw, bh, fills)),
+        Some(a) => a,
+        None => (fills * 2.0).floor() / 2.0,
+    };
+    loop {
+        if h < min - 1e-9 {
+            return Err(format!("it fits the area ({bw:.1} × {bh:.1} mm) only {:.1} mm high, under the smallest marking text, {min} mm", fills));
+        }
+        let wid = per_mm * h;
+        let mut trial = part.clone();
+        trial.texts.push(nest::PartText { text: txt.to_string(), at: [lo[0] + (bw - wid) / 2.0, lo[1] + (bh - h) / 2.0], height: h, angle: 0.0, curve: 0.0, kind });
+        let touches = if kind.machined() { text_touches(&trial, trial.texts.last().expect("just added"), 1.0) } else { vec![] };
+        if touches.is_empty() {
+            *part = trial;
+            return Ok(h);
+        }
+        if asked.is_some() || h <= min + 1e-9 {
+            return Err(format!("in that area it comes within 1 mm of contour(s) {}{}", touches.iter().map(|k| (k + 1).to_string()).collect::<Vec<_>>().join(", "), if asked.is_some() { " at that height (leave height out and it is made as tall as is clear)".to_string() } else { format!(" even at the smallest marking text, {min} mm") }));
+        }
+        h = (((h * 2.0).ceil() - 1.0) / 2.0).max(min);
     }
 }
 
@@ -2645,7 +2777,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
 
 impl JobFile {
     pub fn new_job(name: &str, spec: SheetSpec) -> JobFile {
-        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new() }
+        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None }
     }
 
     pub fn plans(&self) -> Vec<SheetPlan> {

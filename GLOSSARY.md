@@ -21,7 +21,19 @@ _Avoid_: scheduler, nester
 
 **Drawing**:
 A file from the customer or engineering (DXF, DWG…) that a part's geometry is read from. It arrives with no reliable cut or mark information; the programmer adds that.
-_Avoid_: print, CAD file
+_Avoid_: CAD file (and print: that is the dimensioned sheet, below)
+
+**Print**:
+The dimensioned sheet for a part (usually a PDF) that says how it is made: sizes, bends, notes, and what is marked or etched instead of cut. The programmer, or an agent, reads cut and mark from it; a drawing carries the geometry only.
+_Avoid_: drawing, PDF
+
+**Model**:
+The part as a solid (STEP, IGES…), when the shop has one. A through-opening in it is a cut.
+_Avoid_: 3D file
+
+**Papers**:
+The files kept for a part in the ERP: its print, its model and its drawing.
+_Avoid_: attachments, documents
 
 **Drawn part**:
 A part drawn in the app with the drawing commands rather than imported. It keeps its objects, and its contours are built from them.
@@ -237,3 +249,19 @@ _Avoid_: backlog, work list
 **Keep separate**:
 Said of an ERP operation whose work must never share a nesting job with work from any other operation, such as aerospace work kept apart from commercial work. It limits only which parts go together, not which sheets or remnants are used.
 _Avoid_: AS-only, segregated
+
+**Review**:
+The programmer's check of a job an agent prepared. Until they mark it reviewed, no agent writes its programs, books its sheets or saves it to the Library.
+_Avoid_: hold (that is the Library's in-use note), approval, release
+
+**Question**:
+What an agent leaves for the programmer when it can't prove what a contour is. It puts the job in review.
+_Avoid_: flag, issue
+
+**Mark check**:
+Reading a sheet's written program back to prove that nothing the job has as a mark, a bend line or a line never cut is cut in it, and that every mark is made as a mark.
+_Avoid_: etch check, program validation
+
+**Past work order**:
+A work order the shop has cut already, opened again only to try an agent on it and score its job against the program the shop ran. Its nest is never sent.
+_Avoid_: replay, historical job

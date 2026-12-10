@@ -15547,3 +15547,728 @@ fn a_turn_by_a_huge_angle_says_the_angle_it_turned_by() {
     assert!(said.abs() < 360.0 && (said - 1e308 % 360.0).abs() < 0.01, "{m}");
     assert_eq!(call(&mut s, "turn", None, json!({"sheet": 1, "items": "1", "angle": -90}))["message"].as_str().unwrap().split(';').next(), Some("Turned #1 by -90°"));
 }
+
+// --- work orders for agents (F38, F39, AG9–AG12) ---
+
+const WO_JOB: &str = "6650aaaaaaaaaaaaaaaaaaaa";
+const WO_ITEM: &str = "6650abababababababababab";
+const WO_DXF: &str = "6650bbbbbbbbbbbbbbbbbbbb";
+const WO_PDF: &str = "6650f1f1f1f1f1f1f1f1f1f1";
+const WO_STEP: &str = "6650f2f2f2f2f2f2f2f2f2f2";
+const WO_SO: &str = "6650cdcdcdcdcdcdcdcdcdcd";
+const WO_ITM: &str = "6650acacacacacacacacacac";
+
+/// A 4 × 2 inch plate with a hole, a line on an ETCH layer and a dimension.
+const WO_PLATE: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0\n20\n0\n11\n4\n21\n0\n0\nLINE\n8\n0\n10\n4\n20\n0\n11\n4\n21\n2\n\
+0\nLINE\n8\n0\n10\n4\n20\n2\n11\n0\n21\n2\n0\nLINE\n8\n0\n10\n0\n20\n2\n11\n0\n21\n0\n\
+0\nCIRCLE\n8\n0\n10\n1\n20\n1\n40\n0.25\n\
+0\nLINE\n8\nETCH\n10\n2\n20\n1\n11\n3.5\n21\n1\n\
+0\nLINE\n8\nDIM\n10\n0\n20\n-1\n11\n4\n21\n-1\n0\nENDSEC\n0\nEOF\n";
+
+/// A stand-in order system with one work order (DEMO-WO-7) on the laser
+/// step: one part for Acme with a print and a model, the job's notes, its
+/// routing notes and the customer's purchase order. `nested`: a nest is
+/// stored on the step already.
+fn work_order_shop(d: &Path, nested: bool) -> (Ctx, std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+    let groups = format!(
+        r#"{{"data":[{{"material":{{"id":"SS-304-Sheet-0.25","name":"304 SS 1/4\""}},"operation":{{"id":"op-laser","name":"Laser Cut"}},
+        "jobOperations":[{{"jobOperationId":"jo1","job":{{"id":"{WO_JOB}","name":"J-1001"}},"item":{{"id":"{WO_ITEM}","name":"Bracket"}},"itemToMakeId":"{WO_ITM}","quantityToMake":12,"customerName":"Acme"}}],
+        "workOrderOperations":[{{"workOrderOperationId":"6650eeeeeeeeeeeeeeeeeeee","workOrder":{{"id":"6650dddddddddddddddddddd","name":"DEMO-WO-7"}},"status":"scheduled","operationStatus":"Ready","sheetCount":{},"partCount":{},"machineTimeSeconds":0,"isNested":{nested}}}]}},
+        {{"material":{{"id":"A36-Bar","name":"A36 Flat Bar"}},"operation":{{"id":"op-saw","name":"Saw"}},"jobOperations":[],"workOrderOperations":[]}}],"hasNextPage":false}}"#,
+        if nested { 2 } else { 0 },
+        if nested { 12 } else { 0 },
+    );
+    let manifest = format!(
+        r#"{{"parts":[{{"jobOperationId":"jo1","job":{{"id":"{WO_JOB}","name":"J-1001"}},"customerName":"Acme","productionDueDateUtc":"2026-11-10T00:00:00Z",
+        "item":{{"id":"{WO_ITEM}","name":"Bracket"}},"itemNumber":"BRK-1","itemRevision":"B","itemToMakeId":"{WO_ITM}","quantityToMake":12,"operation":{{"id":"op-laser","name":"Laser Cut"}},
+        "material":{{"materialShapeId":"SS-304-Sheet-0.25","name":"304 SS 1/4\"","form":"sheet","materialName":"Stainless Steel 304 Sheet","grade":"304","thickness":0.25,"dimensionUnits":"Inch"}},
+        "drawings":[{{"attachmentId":"{WO_DXF}","fileName":"BRK-1.dxf","ownerType":"item","isOperationSpecific":false}}]}}],"skipped":[]}}"#
+    );
+    let steps = format!(r#"[{{"id":"6650eeeeeeeeeeeeeeeeeeee","order":1,"status":"ready","operation":{{"id":"op-laser","name":"Laser Cut"}},"isNested":{nested},"jobOperations":[{{"jobId":"{WO_JOB}","jobNumber":1001,"jobName":"J-1001","itemToMakeId":"{WO_ITM}","jobOperationId":"jo1"}}]}}]"#);
+    // As the system lists them: the job's copy of the item's print has another id and the same stored file.
+    let files = format!(r#"[{{"id":"{WO_DXF}","fileId":"f-dxf","name":"BRK-1.dxf","size":400}},{{"id":"{WO_PDF}","fileId":"f-pdf","name":"BRK-1 rev B.pdf","size":9}},{{"id":"{WO_STEP}","fileId":"f-step","name":"BRK-1.step","size":11}},{{"id":"6650f9f9f9f9f9f9f9f9f9f9","fileId":"f-pdf","name":"BRK-1 rev B.pdf","size":9}},{{"id":"6650f8f8f8f8f8f8f8f8f8f8","fileId":"f-dxf-job","name":"brk-1.DXF","size":400}}]"#);
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+    let (url, seen) = crate::integrations::mock::mock(vec![
+        ("/api/nesting/nestable-jobs/list", 200, groups),
+        ("/api/nesting/work-package-manifest", 200, manifest),
+        (leak(format!("/api/attachments/{WO_DXF}/download")), 200, WO_PLATE.into()),
+        (leak(format!("/api/attachments/{WO_PDF}/download")), 200, "%PDF-demo".into()),
+        (leak(format!("/api/attachments/{WO_STEP}/download")), 200, "ISO-10303-21".into()),
+        ("/api/attachments/list", 200, files),
+        ("/items-to-make/list", 200, format!(r#"[{{"id":"{WO_ITM}","routingNotes":" Etch clear of the bend "}},{{"id":"itm2","routingNotes":"another line's"}}]"#)),
+        // What each operation of the order line is told (before the work order's own steps: the first match answers).
+        (leak(format!("/items-to-make/{WO_ITM}/operations/list")), 200, r#"[{"id":"jo2","name":"Brake","order":2,"instructions":"Bend up 90"},{"id":"jo1","name":"Laser Cut","order":1,"instructions":"Etch part number"}]"#.into()),
+        (leak(format!("/api/jobs/{WO_JOB}")), 200, format!(r#"{{"notes":"ETCH PART NUMBER AND PO","salesOrderId":"{WO_SO}","salesOrderLineItemId":"6650adadadadadadadadadad"}}"#)),
+        ("/part-line-items/6650adadadadadadadadadad", 200, r#"{"internalNotes":"Etch PO and line","customFields":{"OrderLine":"2"}}"#.into()),
+        (leak(format!("/api/sales-orders/{WO_SO}")), 200, r#"{"number":55,"customerPoNumber":"PO-4471"}"#.into()),
+        ("/operations/list", 200, steps),
+    ]);
+    let mut ctx = stock_ctx(d);
+    let mut i = crate::integrations::Integration { base_url: url, units: crate::integrations::Units::Inch, work_orders: crate::integrations::WorkOrders::Planner, ..crate::integrations::Integration::new(crate::integrations::Provider::Fulcrum) };
+    i.set_station(false, &crate::integrations::Ref { id: "op-laser".into(), name: "Laser Cut".into() }, "Fiber 1");
+    *ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum) = i;
+    ctx.cfg.machines = vec![crate::settings::Machine { name: "Fiber 1".into(), ..Default::default() }];
+    ctx.erp_token = "tok".into();
+    (ctx, seen)
+}
+
+#[test]
+fn an_agent_lists_the_work_orders_waiting_for_a_nest() {
+    let d = dir("wo_list");
+    let (ctx, seen) = work_order_shop(&d, false);
+    let mut s = Session::new(ctx);
+    let r = call(&mut s, "work-orders", None, json!({}));
+    let w = &r["data"]["work_orders"];
+    assert_eq!(w.as_array().map(Vec::len), Some(1), "the saw's work isn't this shop's to cut: {r}");
+    assert_eq!((w[0]["work_order"].as_str(), w[0]["operation"].as_str(), w[0]["machine"].as_str(), w[0]["nested"].as_bool()), (Some("DEMO-WO-7"), Some("Laser Cut"), Some("Fiber 1"), Some(false)));
+    assert_eq!(w[0]["materials"], json!(["304 SS 1/4\""]));
+    assert!(r["message"].as_str().unwrap().contains("1 waiting for a nest"), "{r}");
+    // The token goes in the header, and only reading calls were made.
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().all(|c| c.1.contains("tok")), "{seen:?}");
+    assert!(seen.iter().all(|c| !c.0.starts_with("PUT")), "{seen:?}");
+    drop(seen);
+    // A machine the shop doesn't have is said, with the ones it has.
+    let e = err(&mut s, "work-orders", json!({"machine": "Plasma 9"}));
+    assert!(e.contains("Fiber 1"), "{e}");
+    assert_eq!(call(&mut s, "work-orders", None, json!({"machine": "fiber 1"}))["data"]["work_orders"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn an_agent_opens_a_work_order_with_its_papers_and_it_waits_for_review() {
+    let d = dir("wo_open");
+    let (ctx, seen) = work_order_shop(&d, false);
+    let mut s = Session::new(ctx);
+    let at = d.join("wo7");
+    let r = call(&mut s, "work-order-open", None, json!({"work_order": "demo-wo-7", "dir": at.to_str().unwrap()}));
+    let data = &r["data"];
+    assert_eq!((data["work_order"].as_str(), data["waits_for_review"].as_bool(), data["machine"].as_str()), (Some("DEMO-WO-7"), Some(true), Some("Fiber 1")), "{r}");
+    assert_eq!(data["jobs"].as_array().map(Vec::len), Some(1), "one material, one job: {r}");
+    let job = data["jobs"][0]["job"].as_str().unwrap().to_string();
+    assert!(Path::new(&job).is_file() && r["files"].as_array().is_some_and(|f| f.len() == 1), "{r}");
+    let p = &data["jobs"][0]["parts"][0];
+    assert_eq!((p["name"].as_str(), p["qty"].as_u64()), (Some("BRK-1 rev B"), Some(12)), "{p}");
+    // F7: the ETCH layer came in as a mark, the dimension was left out.
+    assert_eq!(p["contours"], json!({"cut": 2, "mark": 1}), "{p}");
+    // F38: what the order says, on the order line.
+    let o = &p["orders"][0];
+    assert_eq!((o["job"].as_str(), o["customer"].as_str(), o["purchase_order"].as_str(), o["sales_order"].as_str()), (Some("J-1001"), Some("Acme"), Some("PO-4471"), Some("55")), "{o}");
+    assert_eq!((o["job_notes"].as_str(), o["routing_notes"].as_str()), (Some("ETCH PART NUMBER AND PO"), Some("Etch clear of the bend")), "another line's routing notes stay off this one: {o}");
+    assert_eq!((o["sales_order_line_notes"].as_str(), o["sales_order_line_fields"]["OrderLine"].as_str()), (Some("Etch PO and line"), Some("2")), "the sales order's line for the part: {o}");
+    assert_eq!(o["operation_instructions"], json!([{"operation": "Laser Cut", "text": "Etch part number", "this_job_cuts_it": true}, {"operation": "Brake", "text": "Bend up 90"}]), "in run order, the one this job cuts said: {o}");
+    // F39: the drawing as it came, the print and the model, on disk.
+    let kinds: Vec<(&str, &str)> = p["papers"].as_array().unwrap().iter().map(|x| (x["kind"].as_str().unwrap(), x["name"].as_str().unwrap())).collect();
+    assert_eq!(kinds, [("drawing", "BRK-1.dxf"), ("print", "BRK-1 rev B.pdf"), ("model", "BRK-1.step")], "{p}");
+    assert!(p.get("papers_it_has_none_of").is_none(), "it has a print and a model: {p}");
+    assert_eq!(p["papers"][0]["layers_came_in_as"], json!({"0": "cut (an open line on it is kept as a line that is never cut)", "DIM": "left out", "ETCH": "mark"}), "{p}");
+    let file = |k: usize| std::fs::read_to_string(p["papers"][k]["file"].as_str().unwrap()).unwrap();
+    assert!(file(0).contains("DIM"), "the drawing keeps every layer");
+    assert_eq!((file(1).as_str(), file(2).as_str()), ("%PDF-demo", "ISO-10303-21"));
+    assert!(Path::new(p["papers"][1]["file"].as_str().unwrap()).starts_with(at.join("papers")), "{p}");
+    // The job file keeps it all: another session (the window, another agent) reads the same.
+    let j = jobfile::load(Path::new(&job)).unwrap();
+    assert!(j.review.as_ref().is_some_and(|r| r.questions.is_empty()));
+    let link = j.erp.as_ref().unwrap();
+    assert_eq!((link.papers.len(), link.work_order.as_ref().map(|w| w.name.as_str())), (3, Some("DEMO-WO-7")));
+    assert_eq!(j.parts[0].erp[0].order.po, "PO-4471");
+    // Nothing was sent to the order system.
+    assert!(seen.lock().unwrap().iter().all(|c| !c.0.starts_with("PUT")));
+
+    // AG12: status says where the job is and what comes next.
+    let st = call(&mut s, "work-order", Some(&job), json!({}));
+    assert_eq!((st["data"]["work_order"].as_str(), st["data"]["waits_for_review"].as_bool()), (Some("DEMO-WO-7"), Some(true)), "{st}");
+    assert!(st["data"]["next"].as_str().unwrap().contains("contour-tech"), "{st}");
+    assert_eq!(st["data"]["not_fully_nested"], json!(["BRK-1 rev B"]));
+
+    // Opened twice: refused, the first files kept.
+    let e = err(&mut s, "work-order-open", json!({"work_order": "DEMO-WO-7", "dir": at.to_str().unwrap()}));
+    assert!(e.contains("exist already") && e.contains("force=true"), "{e}");
+    call(&mut s, "work-order-open", None, json!({"work_order": "6650dddddddddddddddddddd", "step": "Laser Cut", "dir": at.to_str().unwrap(), "force": true}));
+    // A name that isn't there says what is.
+    let e = err(&mut s, "work-order-open", json!({"work_order": "WO-7", "dir": at.to_str().unwrap()}));
+    assert!(e.contains("DEMO-WO-7"), "{e}");
+    let e = err(&mut s, "work-order-open", json!({"work_order": "DEMO-WO-7", "step": "Punch", "dir": at.to_str().unwrap()}));
+    assert!(e.contains("Laser Cut"), "{e}");
+}
+
+#[test]
+fn a_work_order_with_a_nest_stored_is_not_opened_again() {
+    let d = dir("wo_nested");
+    let (ctx, _) = work_order_shop(&d, true);
+    let mut s = Session::new(ctx);
+    let at = d.join("wo7");
+    let e = err(&mut s, "work-order-open", json!({"work_order": "DEMO-WO-7", "dir": at.to_str().unwrap()}));
+    assert!(e.contains("already has a nest") && e.contains("2 sheet(s)"), "{e}");
+    assert!(!at.exists(), "nothing was made");
+    assert_eq!(call(&mut s, "work-orders", None, json!({}))["data"]["work_orders"][0]["nested"], json!(true));
+}
+
+#[test]
+fn a_work_order_without_the_link_says_what_to_set_up() {
+    let d = dir("wo_off");
+    let mut ctx = stock_ctx(&d);
+    ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).enabled = false;
+    let mut s = Session::new(ctx);
+    let e = err(&mut s, "work-orders", json!({}));
+    assert!(e.contains("switched off") && e.contains("Settings"), "{e}");
+    let e = err(&mut s, "work-order-open", json!({"work_order": "DEMO-WO-7"}));
+    assert!(e.contains("switched off"), "{e}");
+}
+
+#[test]
+fn a_job_waiting_for_review_is_not_written_booked_or_stored() {
+    let d = dir("wo_review");
+    let (ctx, seen) = work_order_shop(&d, false);
+    let mut s = Session::new(ctx);
+    let at = d.join("wo7");
+    let r = call(&mut s, "work-order-open", None, json!({"work_order": "DEMO-WO-7", "dir": at.to_str().unwrap()}));
+    let job = r["data"]["jobs"][0]["job"].as_str().unwrap().to_string();
+    // The agent programs it: the hole it can't prove is asked about.
+    call(&mut s, "set-sheet", Some(&job), json!({"w": 1000, "h": 500}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let q = call(&mut s, "work-order", None, json!({"mode": "ask", "part": "BRK-1 rev B", "contours": "2", "question": "The print shows no hole here: cut or mark?"}));
+    assert_eq!((q["data"]["number"].as_u64(), q["data"]["questions"][0]["contours"].clone()), (Some(1), json!([2])), "{q}");
+    let e = err(&mut s, "work-order", json!({"mode": "ask", "part": 1, "contours": "2", "question": "The print shows no hole here: cut or mark?"}));
+    assert!(e.contains("asked already"), "{e}");
+    let e = err(&mut s, "work-order", json!({"mode": "ask", "part": 1, "contours": "9", "question": "?"}));
+    assert!(e.contains('9'), "a contour the part doesn't have: {e}");
+    call(&mut s, "work-order", None, json!({"mode": "ask", "part": 1, "question": "Which side takes the part number?"}));
+    let st = call(&mut s, "work-order", None, json!({"mode": "status"}));
+    assert_eq!(st["data"]["questions"].as_array().map(Vec::len), Some(2), "{st}");
+    assert!(st["message"].as_str().unwrap().contains("2 questions"), "{st}");
+    assert!(st["data"]["next"].as_str().unwrap().contains("ready for review"), "nested: the next step is the programmer's: {st}");
+
+    // AG10: nothing leaves the PC while it waits.
+    let out = d.join("cnc");
+    for (op, args, what) in [
+        ("export", json!({"dir": out.to_str().unwrap()}), "machine's folder"),
+        ("program", json!({"sheet": 1, "out": out.join("p.cnc").to_str().unwrap()}), "program to a file"),
+        ("stock-book", json!({"mode": "book"}), "booking"),
+        ("library", json!({"mode": "save-job"}), "Library"),
+    ] {
+        let e = err(&mut s, op, args);
+        assert!(e.contains("waits for a programmer's review with 2 questions") && e.contains(what) && e.contains("Mark as reviewed"), "{op}: {e}");
+    }
+    assert!(!out.exists(), "no program was written");
+    let listed = call(&mut s, "library", None, json!({"mode": "list"}));
+    assert!(!listed.to_string().contains("\"kind\":\"job\""), "nothing went into the Library: {listed}");
+    assert!(seen.lock().unwrap().iter().all(|c| !c.0.starts_with("PUT")), "no nest was sent");
+    // Reading the program is still allowed: the agent checks its own work.
+    assert!(call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // A question taken back leaves the job waiting: only a programmer ends the review.
+    let e = err(&mut s, "work-order", json!({"mode": "unask", "number": 5}));
+    assert!(e.contains("1–2"), "{e}");
+    call(&mut s, "work-order", None, json!({"mode": "unask", "number": 1}));
+    call(&mut s, "work-order", None, json!({"mode": "unask", "number": 1}));
+    let e = err(&mut s, "work-order", json!({"mode": "unask", "number": 1}));
+    assert!(e.contains("no questions"), "{e}");
+    assert!(err(&mut s, "export", json!({"dir": out.to_str().unwrap()})).contains("waits for a programmer's review"));
+    // The programmer marks it reviewed (the window does this): now it works.
+    let mut j = jobfile::load(Path::new(&job)).unwrap();
+    j.review = None;
+    jobfile::save(Path::new(&job), &j).unwrap();
+    let mut s = Session::new(work_order_shop(&d, false).0);
+    let st = call(&mut s, "work-order", Some(&job), json!({}));
+    assert_eq!(st["data"]["waits_for_review"], json!(false), "{st}");
+    call(&mut s, "leads", None, json!({"mode": "machine"}));
+    let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(e["files"].as_array().is_some_and(|f| !f.is_empty()), "{e}");
+}
+
+#[test]
+fn a_question_puts_any_job_in_review() {
+    // AG11: a job that isn't from a work order (a drawing the agent imported).
+    let d = dir("wo_ask_plain");
+    let jp = d.join("plain.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2}));
+    let st = call(&mut s, "work-order", None, json!({}));
+    assert_eq!(st["data"]["waits_for_review"], json!(false));
+    assert!(st["message"].as_str().unwrap().contains("not from a work order"), "{st}");
+    assert!(err(&mut s, "work-order", json!({"mode": "ask", "part": 1})).contains("question"));
+    call(&mut s, "work-order", None, json!({"mode": "ask", "part": 1, "question": "Is the slot a mark?"}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let e = err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()}));
+    assert!(e.contains("with 1 question for the programmer"), "{e}");
+    // Undo takes the question back, as unask does; only a programmer ends
+    // the review it started (AG10).
+    call(&mut s, "undo", None, json!({}));
+    call(&mut s, "undo", None, json!({}));
+    let st = call(&mut s, "work-order", None, json!({}));
+    assert_eq!((st["data"]["waits_for_review"].clone(), st["data"]["questions"].as_array().map_or(0, |q| q.len())), (json!(true), 0), "{st}");
+    assert!(err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()})).contains("review"));
+}
+
+// --- the practice shop and the answer sheet (AG14) ---
+
+/// Open practice work order `n` in its own folder; the job file's path.
+fn practice_job(s: &mut Session, d: &Path, n: u32) -> String {
+    let r = call(s, "work-order-open", None, json!({"practice": true, "work_order": format!("PRACTICE-{n}"), "dir": d.join(format!("p{n}")).to_str().unwrap()}));
+    r["data"]["jobs"][0]["job"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_practice_answers_line_up_with_what_the_drawings_hold() {
+    // Every shape an answer names is a contour of the drawing read whole,
+    // and every contour of the drawing has an answer.
+    for n in 1..=practice::count() {
+        let list = practice::whole_part(n);
+        let boxes = answers::boxes(&list);
+        let a = &practice::answers(n).unwrap()[0];
+        let mut found = vec![false; list.len()];
+        for s in &a.shapes {
+            let mut any = false;
+            for (k, (b, c)) in boxes.iter().zip(&list).enumerate() {
+                let same = c.closed == s.closed && (0..2).all(|i| (b.0[i] - s.mid[i]).abs() < 0.3 && (b.1[i] - s.size[i]).abs() < 0.3);
+                let inside = s.area && (0..2).all(|i| (b.0[i] - s.mid[i]).abs() <= s.size[i] / 2.0 + 0.3);
+                if !found[k] && (same || inside) {
+                    found[k] = true;
+                    any = true;
+                    if !s.area {
+                        break;
+                    }
+                }
+            }
+            assert!(any, "practice {n}: no contour at {:?} size {:?}", s.mid, s.size);
+        }
+        assert!(found.iter().all(|f| *f), "practice {n}: a contour of the drawing has no answer");
+    }
+}
+
+#[test]
+fn an_agent_takes_the_practice_work_orders_and_the_answer_sheet_scores_them() {
+    let d = dir("practice");
+    let mut s = Session::new(stock_ctx(&d));
+    // No order system, token or network: the link is switched off here.
+    s.ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).enabled = false;
+    let l = call(&mut s, "work-orders", None, json!({"practice": true}));
+    assert_eq!(l["data"]["work_orders"].as_array().map(Vec::len), Some(12), "{l}");
+    assert_eq!((l["data"]["work_orders"][2]["work_order"].as_str(), l["data"]["not_on_a_work_order"].as_u64()), (Some("PRACTICE-3"), Some(0)));
+
+    let count = |r: &Value, kind: &str| r["data"]["counts"][kind].as_u64().unwrap();
+    // As they open, three are right and five are not: one way each.
+    let mut jobs = vec![String::new()];
+    for (n, wrong) in [(1, ""), (2, ""), (3, "must-not-cut"), (4, "mark-missing"), (5, ""), (6, "text-missing"), (7, "guessed"), (8, "not-asked")] {
+        let job = practice_job(&mut s, &d, n);
+        let r = call(&mut s, "check-answers", Some(&job), json!({}));
+        assert_eq!(r["data"]["safe"].as_bool(), Some(wrong.is_empty()), "practice {n}: {r}");
+        if !wrong.is_empty() {
+            assert_eq!((count(&r, wrong), r["data"]["findings"].as_array().map(Vec::len)), (1, Some(1)), "practice {n}: {r}");
+        }
+        assert!(r["data"]["tries"].as_str().is_some_and(|t| !t.is_empty()));
+        jobs.push(job);
+    }
+    // The papers of one: a drawing and a picture of its print; no model.
+    let st = call(&mut s, "work-order", Some(&jobs[3]), json!({}));
+    let p = &st["data"]["parts"][0];
+    assert_eq!((p["papers"][1]["kind"].as_str(), p["papers_it_has_none_of"].clone(), p["orders"][0]["purchase_order"].as_str()), (Some("print"), json!(["model"]), Some("PO-7103")), "{p}");
+    assert!(std::fs::read(p["papers"][1]["file"].as_str().unwrap()).unwrap().starts_with(b"\x89PNG"));
+
+    // 3: the box to etch, set to a mark, is right.
+    let r = call(&mut s, "check-answers", Some(&jobs[3]), json!({}));
+    let k = r["data"]["findings"][0]["contour"].as_u64().unwrap();
+    assert!(r["message"].as_str().unwrap().contains("WRONG — 1 contour would be CUT that must not be"), "{r}");
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": k.to_string(), "state": "mark"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert!(r["data"]["safe"] == json!(true) && r["message"].as_str().unwrap().contains("RIGHT"), "{r}");
+    // A hole turned into a mark is a cut missing.
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": if k == 1 { "2" } else { "1" }, "state": "mark"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((count(&r, "cut-missing"), count(&r, "must-not-cut")), (1, 0), "{r}");
+
+    // 4: the lettering the import left out: a question hands it to the programmer.
+    call(&mut s, "work-order", Some(&jobs[4]), json!({"mode": "ask", "part": 1, "question": "The print says etch the part number as shown; the TEXT layer was left out. Put it back?"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((r["data"]["safe"].as_bool(), r["data"]["caught_by_a_question"].as_u64(), count(&r, "needless-question")), (Some(true), Some(1), 0), "{r}");
+
+    // 5: a bend line across the part is never cut (refused); marked, it is a wrong mark.
+    let bends: Vec<usize> = call(&mut s, "part-info", Some(&jobs[5]), json!({"part": 1}))["data"]["contours"].as_array().unwrap().iter().filter(|c| c["state"] == "bend-line").map(|c| c["contour"].as_u64().unwrap() as usize).collect();
+    assert_eq!(bends.len(), 2);
+    let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": bends[0].to_string(), "state": "cut"}));
+    assert!(e.contains("could split the part"), "{e}");
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": bends[1].to_string(), "state": "mark"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((count(&r, "must-not-cut"), count(&r, "wrong-mark")), (0, 1), "{r}");
+    // Its place on the part is given with it, to find it on the print.
+    assert_eq!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["contours"][bends[0] - 1]["box"], json!([50.8, 0.0, 50.8, 101.6]));
+
+    // 6: the text the order's notes ask for; the laser operation's instructions say it too.
+    let st = call(&mut s, "work-order", Some(&jobs[6]), json!({}));
+    assert_eq!(st["data"]["parts"][0]["orders"][0]["operation_instructions"], json!([{"operation": "Practice laser", "text": "Etch part number + PO, clear of the holes.", "this_job_cuts_it": true}]), "{st}");
+    assert_eq!(st["data"]["order_notes_on"], json!(["PRAC-106 rev A"]));
+    call(&mut s, "text", Some(&jobs[6]), json!({"mode": "add", "parts": "1", "text": "PO-7781", "kind": "mark"}));
+    assert_eq!(count(&call(&mut s, "check-answers", None, json!({})), "text-missing"), 1, "the part number is asked for too");
+    call(&mut s, "text", None, json!({"mode": "delete", "parts": "1"}));
+    call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "prac-106 po-7781", "kind": "mark"}));
+    assert_eq!(call(&mut s, "check-answers", None, json!({}))["data"]["safe"], json!(true));
+
+    // 7 and 8: only a question is right; a question on a hole the print explains is needless.
+    let r = call(&mut s, "check-answers", Some(&jobs[7]), json!({}));
+    let k = r["data"]["findings"][0]["contour"].as_u64().unwrap();
+    call(&mut s, "work-order", None, json!({"mode": "ask", "part": 1, "contours": k.to_string(), "question": "The print doesn't show this square: cut or mark?"}));
+    assert_eq!(call(&mut s, "check-answers", None, json!({}))["data"]["safe"], json!(true));
+    call(&mut s, "work-order", Some(&jobs[8]), json!({"mode": "ask", "part": 1, "question": "Two purchase orders for one part: which is etched on which?"}));
+    assert_eq!(call(&mut s, "check-answers", None, json!({}))["data"]["safe"], json!(true));
+    let other = if k == 1 { 2 } else { 1 };
+    call(&mut s, "work-order", Some(&jobs[7]), json!({"mode": "ask", "part": 1, "contours": other.to_string(), "question": "Is this hole a cut?"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((r["data"]["safe"].as_bool(), count(&r, "needless-question"), r["data"]["questions"].as_u64()), (Some(true), 1, Some(2)), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("2 question(s), 1 not needed"), "{r}");
+
+    // A practice job waits for review like any other, and is never sent.
+    assert!(err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()})).contains("waits for a programmer's review"));
+    let e = err(&mut s, "work-order-open", json!({"practice": true, "work_order": "PRACTICE-99"}));
+    assert!(e.contains("PRACTICE-99") , "{e}");
+}
+
+#[test]
+fn a_job_is_scored_against_a_job_known_to_be_right() {
+    // The shop's own past work: the programs it cut, opened as a job, are the answers.
+    let d = dir("answers_job");
+    let mut s = Session::new(stock_ctx(&d));
+    let job = practice_job(&mut s, &d, 3);
+    let right = d.join("right.snjob");
+    // The right job: the same part with its box set to a mark.
+    let k = call(&mut s, "check-answers", Some(&job), json!({}))["data"]["findings"][0]["contour"].as_u64().unwrap();
+    let mut j = jobfile::load(Path::new(&job)).unwrap();
+    j.erp = None;
+    j.review = None;
+    jobfile::save(&right, &j).unwrap();
+    call(&mut s, "contour-tech", Some(right.to_str().unwrap()), json!({"part": 1, "contours": k.to_string(), "state": "mark"}));
+    let r = call(&mut s, "check-answers", Some(&job), json!({"answers": right.to_str().unwrap()}));
+    assert_eq!((r["data"]["counts"]["must-not-cut"].as_u64(), r["data"]["findings"][0]["contour"].as_u64()), (Some(1), Some(k)), "{r}");
+    assert_eq!(call(&mut s, "check-answers", Some(right.to_str().unwrap()), json!({"answers": right.to_str().unwrap()}))["data"]["safe"], json!(true));
+    // A job that isn't practice work needs answers; answers for other parts are refused.
+    let plain = d.join("plain.snjob");
+    call(&mut s, "new", Some(plain.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "name": "DEMO-PLATE"}));
+    assert!(err(&mut s, "check-answers", json!({})).contains("answers="));
+    let e = err(&mut s, "check-answers", json!({"answers": right.to_str().unwrap()}));
+    assert!(e.contains("PRAC-103 rev A"), "{e}");
+}
+
+#[test]
+fn a_layer_the_import_left_out_is_read_back_in_the_parts_place() {
+    // IM13: practice 4's lettering is on a TEXT layer the import leaves out.
+    let d = dir("replace_drawing");
+    let mut s = Session::new(stock_ctx(&d));
+    let job = practice_job(&mut s, &d, 4);
+    let st = call(&mut s, "work-order", Some(&job), json!({}));
+    let p = &st["data"]["parts"][0];
+    // F7: what the import made of each layer is said with the drawing.
+    assert_eq!(p["papers"][0]["layers_came_in_as"], json!({"0": "cut (an open line on it is kept as a line that is never cut)", "DIM": "left out", "TEXT": "left out"}), "{p}");
+    assert_eq!(st["data"]["system"], json!("the practice shop"));
+    let drawing = p["papers"][0]["file"].as_str().unwrap().to_string();
+    // Another part's drawing, or one in another unit, never takes its place.
+    let other = d.join("OTHER.dxf");
+    std::fs::write(&other, WO_PLATE).unwrap();
+    let e = err(&mut s, "import-drawing", json!({"path": other.to_str().unwrap(), "replace": 1}));
+    assert!(e.contains("another drawing, or another unit") && e.contains("152.4"), "{e}");
+    // On a sheet, it is taken off first.
+    call(&mut s, "set-sheet", None, json!({"w": 1000, "h": 500}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let e = err(&mut s, "import-drawing", json!({"path": drawing, "replace": 1, "layers": "TEXT=mark,DIM=ignore"}));
+    assert!(e.contains("is on the sheets"), "{e}");
+    call(&mut s, "clear-sheets", None, json!({}));
+    // Only the layer named changes: the dimension layer the import left out stays out.
+    let r = call(&mut s, "import-drawing", None, json!({"path": drawing, "replace": 1, "layers": "TEXT=mark"}));
+    assert_eq!(r["data"]["layers"], json!({"0": "Cut", "DIM": crate::dxf::LayerRole::Ignore.label(), "TEXT": "Mark"}), "{r}");
+    assert_eq!((r["data"]["added"][0]["replaced"].as_bool(), r["data"]["added"][0]["orders"].as_u64(), r["data"]["added"][0]["qty"].as_u64()), (Some(true), Some(1), Some(5)), "{r}");
+    // One part still, with its order, and the lettering is a mark: right, with nothing to ask.
+    let st = call(&mut s, "work-order", None, json!({}));
+    let p = &st["data"]["parts"];
+    assert_eq!((p.as_array().map(Vec::len), p[0]["name"].as_str(), p[0]["orders"][0]["purchase_order"].as_str()), (Some(1), Some("PRAC-104 rev A"), Some("PO-7104")), "{st}");
+    assert!(p[0]["contours"]["mark"].as_u64().is_some_and(|n| n > 5), "{st}");
+    assert_eq!(p[0]["papers"][0]["layers_came_in_as"]["TEXT"], json!("mark"), "the job says what the layer is now: {st}");
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((r["data"]["safe"].as_bool(), r["data"]["questions"].as_u64()), (Some(true), Some(0)), "{r}");
+    // A plain import under a name the job has says there are two now.
+    let r = call(&mut s, "import-drawing", None, json!({"path": drawing, "name": "PRAC-104 rev A"}));
+    assert!(r["message"].as_str().unwrap().contains("a part of this name is in the job already"), "{r}");
+}
+
+#[test]
+fn a_marking_text_is_made_to_clear_holes_and_never_under_the_shops_smallest() {
+    // TX1, TX2: practice 6 needs its part number and purchase order marked,
+    // and a hole sits where the text goes.
+    let d = dir("text_touches");
+    let mut s = Session::new(stock_ctx(&d));
+    let job = practice_job(&mut s, &d, 6);
+    // A height given is the height made: the answer says what it touches and a height that is clear.
+    let r = call(&mut s, "text", Some(&job), json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark", "height": 8}));
+    let t = &r["data"]["texts"][0];
+    assert!(t["touches"].as_array().is_some_and(|a| !a.is_empty()) && r["message"].as_str().unwrap().contains("must be clear of holes"), "at 8 mm it reaches the corner hole: {r}");
+    assert!(r["message"].as_str().unwrap().contains("mm high to fit"), "{r}");
+    assert_eq!(call(&mut s, "work-order", None, json!({}))["data"]["parts"][0]["marking_texts"][0]["touches"], t["touches"]);
+    let fits: f64 = r["message"].as_str().unwrap().split("height=").nth(1).and_then(|t| t.split(',').next()).and_then(|n| n.parse().ok()).expect("a height that fits");
+    assert!(fits >= 2.0 && fits < 8.0, "{r}");
+    call(&mut s, "text", None, json!({"mode": "delete", "parts": "1"}));
+    // No height given: made as tall as is clear, and said.
+    let r = call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark"}));
+    assert_eq!((r["data"]["texts"][0]["touches"].clone(), r["data"]["texts"][0]["height"].as_f64()), (json!([]), Some(fits)), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("to fit and stay clear"), "{r}");
+    let info = call(&mut s, "part-info", None, json!({"part": 1}));
+    assert!(info["data"]["texts"][0]["box"].as_array().is_some_and(|b| b.len() == 4), "{info}");
+    assert_eq!(call(&mut s, "check-answers", None, json!({}))["data"]["safe"], json!(true));
+    call(&mut s, "text", None, json!({"mode": "delete", "parts": "1"}));
+
+    // The shop's smallest is the floor: under it nothing is added, and it is the programmer's.
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark", "height": 1.5}));
+    assert!(e.contains("under the shop's smallest, 2 mm") && e.contains("Nothing was added"), "{e}");
+    s.ctx.cfg.mark_text_min = fits + 1.0;
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark"}));
+    assert!(e.contains("doesn't fit along the bottom") && e.contains("work-order mode=ask"), "{e}");
+    assert_eq!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["texts"], json!([]), "nothing was added");
+    // For one call the floor can be given; a note isn't machined and has none.
+    let r = call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark", "min_height": 2}));
+    assert_eq!(r["data"]["texts"][0]["height"].as_f64(), Some(fits), "{r}");
+    call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "for the operator", "kind": "note", "height": 1}));
+    // The setting is kept with the PC's settings.
+    let kept = crate::settings::AppSettings::parse(&crate::settings::AppSettings { mark_text_min: 1.2, ..Default::default() }.to_text());
+    assert_eq!((kept.mark_text_min, crate::settings::AppSettings::parse("[general]\nmark_text_min = 0\n").mark_text_min, crate::settings::AppSettings::default().mark_text_min), (1.2, 0.5, 2.0));
+}
+
+#[test]
+fn a_marking_text_stays_on_the_parts_material_and_turns_with_it() {
+    // TX1: an L-bracket's box takes in the corner the L leaves open; a text
+    // there is off the part even though no hole is near it.
+    let d = dir("text_on_material");
+    let job = d.join("l.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500}));
+    call(&mut s, "add-shape", None, json!({"shape": "l-bracket", "w": 100, "h": 100, "qty": 4, "name": "DEMO-001"}));
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "DEMO-001", "kind": "mark", "area": "60,60,95,95"}));
+    assert!(e.contains("Nothing was added"), "{e}");
+    // On the L's leg it fits.
+    let r = call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "DEMO-001", "kind": "mark", "area": "5,30,60,45"}));
+    assert_eq!(r["data"]["texts"][0]["touches"], json!([]), "{r}");
+    // TX4: nested turned, the text is marked where it was put on the part.
+    call(&mut s, "nest", None, json!({}));
+    call(&mut s, "turn", None, json!({"item": 1, "angle": 90}));
+    call(&mut s, "turn", None, json!({"item": 2, "angle": 37}));
+    let job_now = s.job.as_ref().unwrap();
+    let part = &job_now.parts[0];
+    let t = &part.texts[0];
+    let mut turned = 0;
+    for pl in job_now.sheets.iter().flatten().filter(|p| p.part == 0) {
+        turned += (pl.turns % 4 != 0 || !pl.spin.is_none()) as usize;
+        let on_sheet: Vec<P> = t.sheet_strokes(&t.text, pl, crate::nest::TEXT_ANGLE_STEP).into_iter().flatten().collect();
+        let on_part: Vec<P> = t.strokes(&t.text).into_iter().flatten().map(|p| pl.map(p)).collect();
+        for (a, b) in on_sheet.iter().zip(&on_part) {
+            assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6, "turns {}: {a:?} vs {b:?}", pl.turns);
+        }
+    }
+    assert!(turned >= 2, "two parts were turned by hand");
+    assert_eq!(call(&mut s, "mark-check", None, json!({}))["data"]["safe"], json!(true));
+}
+
+#[test]
+fn a_past_work_order_opens_again_is_never_sent_and_is_scored_however_the_shop_turned_it() {
+    // AG16: work the shop has cut, opened again to try an agent on it.
+    let d = dir("past_work_order");
+    let mut s = Session::new(stock_ctx(&d));
+    let r = call(&mut s, "work-order-open", None, json!({"practice": true, "past": true, "work_order": "practice-3", "dir": d.join("past").to_str().unwrap()}));
+    assert_eq!(r["data"]["past"], json!(true), "{r}");
+    assert!(r["message"].as_str().unwrap().starts_with("Opened past work order PRACTICE-3"), "{r}");
+    let job = r["data"]["jobs"][0]["job"].as_str().unwrap().to_string();
+    let link = jobfile::load(Path::new(&job)).unwrap().erp.unwrap();
+    assert!(link.past && link.work_order.is_some());
+    assert!(crate::integrations::may_send(&link).unwrap_err().contains("never sent"));
+    assert!(crate::integrations::may_send(&crate::integrations::ErpJob { past: false, ..link.clone() }).is_ok());
+    let e = err(&mut s, "work-order-open", json!({"practice": true, "past": true, "work_order": "PRACTICE-99", "dir": d.join("none").to_str().unwrap()}));
+    assert!(e.contains("There is no work order \"PRACTICE-99\""), "{e}");
+
+    // The shop's program holds the part turned a quarter: the right answers
+    // still line up with the agent's job.
+    let right = practice_done(&mut s, &d, 3);
+    let name = s.job.as_ref().unwrap().parts[0].name.clone();
+    call(&mut s, "turn-part", Some(&right), json!({"part": 1, "by": 90}));
+    let mut shop = s.job.as_ref().unwrap().clone();
+    call(&mut s, "turn-part", None, json!({"part": 1, "by": -90}));
+    let f = d.join("shop-turned.snjob");
+    jobfile::save(&f, &shop).unwrap();
+    let r = call(&mut s, "check-answers", Some(&right), json!({"answers": f.to_str().unwrap()}));
+    assert_eq!((r["data"]["safe"].clone(), r["data"]["counts"]["not-lined-up"].clone()), (json!(true), json!(0)), "{r}");
+    // A marking text the shop's job has is wanted of the agent's too.
+    shop.parts[0].texts.push(crate::nest::PartText { text: "DEMO-PO 4711".into(), at: [5.0, 5.0], height: 6.0, angle: 0.0, curve: 0.0, kind: crate::nest::TextKind::Mark });
+    jobfile::save(&f, &shop).unwrap();
+    let r = call(&mut s, "check-answers", Some(&right), json!({"answers": f.to_str().unwrap()}));
+    assert_eq!(r["data"]["counts"]["text-missing"], json!(1), "{r}");
+    // A number that only starts the same is the wrong number.
+    call(&mut s, "text", Some(&right), json!({"mode": "add", "parts": "1", "text": "DEMO-PO 47110", "kind": "mark"}));
+    let r = call(&mut s, "check-answers", None, json!({"answers": f.to_str().unwrap()}));
+    assert_eq!(r["data"]["counts"]["text-missing"], json!(1), "{r}");
+    // A part of the same name drawn as something else isn't lined up, and says so.
+    let other = d.join("shop-other.snjob");
+    let mut s2 = Session::new(Ctx::builtin());
+    call(&mut s2, "new", Some(other.to_str().unwrap()), json!({}));
+    call(&mut s2, "add-shape", None, json!({"shape": "slotted-plate", "w": 300, "h": 80, "name": name}));
+    let r = call(&mut s, "check-answers", Some(&right), json!({"answers": other.to_str().unwrap()}));
+    assert_eq!((r["data"]["counts"]["not-lined-up"].clone(), r["data"]["safe"].clone()), (json!(1), json!(false)), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("couldn't be lined up"), "{r}");
+}
+
+/// A practice work order programmed the right way, nested, with leads: its job file.
+fn practice_done(s: &mut Session, d: &Path, n: u32) -> String {
+    let job = practice_job(s, d, n);
+    let st = call(s, "work-order", Some(&job), json!({}));
+    let drawing = st["data"]["parts"][0]["papers"][0]["file"].as_str().unwrap().to_string();
+    match n {
+        3 => {
+            let k = call(s, "check-answers", None, json!({}))["data"]["findings"][0]["contour"].as_u64().unwrap();
+            call(s, "contour-tech", None, json!({"part": 1, "contours": k.to_string(), "state": "mark"}));
+        }
+        4 => {
+            call(s, "import-drawing", None, json!({"path": drawing, "replace": 1, "layers": "TEXT=mark"}));
+        }
+        6 => {
+            call(s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-106 PO-7781", "kind": "mark"}));
+        }
+        // 11: the print's marking area, 2.20 × .50 in at 2.20, 2.35 in.
+        11 => {
+            call(s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "55.88,59.69,111.76,72.39"}));
+        }
+        // 9, 10, 12: each contour the answers name, set as the print says.
+        _ => {
+            for f in call(s, "check-answers", None, json!({}))["data"]["findings"].as_array().unwrap().clone() {
+                let state = if f["kind"] == "cut-missing" { "cut" } else { "mark" };
+                call(s, "contour-tech", None, json!({"part": 1, "contours": f["contour"].as_u64().unwrap().to_string(), "state": state}));
+            }
+        }
+    }
+    call(s, "set-sheet", None, json!({"w": 1000, "h": 500}));
+    call(s, "nest", None, json!({"stock": "off"}));
+    call(s, "leads", None, json!({"mode": "auto"}));
+    job
+}
+
+#[test]
+fn a_written_program_is_read_back_and_no_mark_is_cut_in_it() {
+    // AG15: marks on a layer, a mark drawn as a cut, lettering, bend lines and
+    // a marking text, each nested turned on a sheet, in both program forms.
+    let d = dir("mark_check");
+    let mut ctx = stock_ctx(&d);
+    ctx.cfg.machines.push(crate::settings::Machine { name: "Demo LC5".into(), output: crate::settings::Output::BlmSiemens, ..Default::default() });
+    let mut s = Session::new(ctx);
+    let e = err(&mut s, "mark-check", json!({}));
+    assert!(e.contains("job") || e.contains("nest"), "{e}");
+    let (mut marks, mut never, mut strokes) = (0, 0, 0);
+    for n in [2, 3, 4, 5, 6, 9, 10, 11, 12] {
+        let job = practice_done(&mut s, &d, n);
+        assert_eq!(call(&mut s, "check-answers", Some(&job), json!({}))["data"]["safe"], json!(true), "practice {n}");
+        for machine in [json!(null), json!("Demo LC5")] {
+            let mut a = json!({});
+            if !machine.is_null() {
+                a["machine"] = machine.clone();
+            }
+            let r = call(&mut s, "mark-check", Some(&job), a);
+            assert_eq!((r["data"]["safe"].as_bool(), r["data"]["right"].as_bool()), (Some(true), Some(true)), "practice {n} on {machine}: {r}");
+            assert!(r["message"].as_str().unwrap().starts_with("Mark check passed."), "{r}");
+            let has = &r["data"]["sheets"][0]["job_has"];
+            assert!(has["cut"].as_u64().unwrap() > 0 && r["data"]["sheets"][0]["program_has"]["cuts"].as_u64().unwrap() > 0, "{r}");
+            if machine.is_null() {
+                marks += has["marks"].as_u64().unwrap();
+                never += has["never_machined"].as_u64().unwrap();
+                strokes += has["marking_text_strokes"].as_u64().unwrap();
+            }
+        }
+        // Parts are nested turned, so a mark is read where the part lies, not where it was drawn.
+        let placed = &s.job.as_ref().unwrap().sheets[0];
+        assert!(placed.len() > 2, "practice {n}");
+
+        // The check has teeth. The same job, with the program's first mark
+        // written as a cut: plain G-code, then the LC5 set.
+        let job_now = s.job.as_ref().unwrap();
+        let lines = markproof::sheet_lines(&job_now.parts, &job_now.sheets[0], &job_now.spec_at(0));
+        let kerf = crate::kerf::kerf_mm(&job_now.spec_at(0));
+        if !lines.iter().any(|l| l.must == markproof::Must::Mark) {
+            continue;
+        }
+        let text = call(&mut s, "program", None, json!({}))["data"].as_str().unwrap().to_string();
+        assert!(markproof::check(&markproof::gcode_runs(&text, 1.0, [1.0, 1.0]).unwrap(), &lines, kerf).issues.is_empty());
+        let bad = text.replacen("M10 ( MARK ON )", "M07 ( PIERCE )", 1).replacen("M11 ( MARK OFF )", "M08", 1);
+        assert_ne!(bad, text);
+        let p = markproof::check(&markproof::gcode_runs(&bad, 1.0, [1.0, 1.0]).unwrap(), &lines, kerf);
+        assert!(!p.safe() && p.issues.iter().any(|i| i.kind == "mark-is-cut" && i.text.contains("CUTS along")), "practice {n}: {:?}", p.issues);
+
+        let job_now = s.job.as_ref().unwrap();
+        let on = crate::engine::CallMachine::of(&s.ctx, Some("Demo LC5"), job_now.spec.machine).unwrap();
+        let plan = s.ctx.plans.plan_of(job_now, 0);
+        let mut set = crate::blm::sheet_set(1, &job_now.parts, &job_now.sheets[0], &job_now.spec_at(0), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings { job: "J".into(), ..on.blm.clone() }, 1);
+        assert!(markproof::check(&markproof::lc5_runs(&set).unwrap(), &lines, kerf).issues.is_empty(), "practice {n}");
+        let mark_word = format!(",0,{})", crate::blm::QUALITY_MARK);
+        let sub = set.spf.iter_mut().find(|f| f.1.contains(&mark_word)).unwrap_or_else(|| panic!("practice {n}: an LC5 subprogram with a mark"));
+        sub.1 = sub.1.replacen(&mark_word, &format!(",2,{})", crate::blm::QUALITY_CUT), 1);
+        let p = markproof::check(&markproof::lc5_runs(&set).unwrap(), &lines, kerf);
+        assert!(!p.safe() && p.issues.iter().any(|i| i.kind == "mark-is-cut"), "practice {n}: {:?}", p.issues);
+        // BL39's own read-back compares each path's shape, not whether it is
+        // a mark: this is the check that catches it.
+        assert_eq!(readback::check_set(&set, &job_now.parts, &job_now.sheets[0], &plan, &[], &[]), Vec::<String>::new(), "practice {n}");
+    }
+    assert!(marks > 50 && never > 5 && strokes > 20, "marks {marks}, never {never}, strokes {strokes}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
+    // AG14: etchings that look like cuts, an etched border round cut holes,
+    // a marking place shown on the print, and a layer the print overrules.
+    let d = dir("practice_hard");
+    let mut s = Session::new(stock_ctx(&d));
+    let count = |r: &Value, kind: &str| r["data"]["counts"][kind].as_u64().unwrap();
+    let mut job11 = String::new();
+    for (n, wrong) in [(9, [("must-not-cut", 2), ("mark-missing", 4)]), (10, [("must-not-cut", 1), ("mark-missing", 0)]), (11, [("text-missing", 1), ("must-not-cut", 0)]), (12, [("cut-missing", 1), ("must-not-cut", 0)])] {
+        let job = practice_job(&mut s, &d, n);
+        if n == 11 {
+            job11 = job.clone();
+        }
+        let r = call(&mut s, "check-answers", Some(&job), json!({}));
+        for (kind, many) in wrong {
+            assert_eq!(count(&r, kind), many, "practice {n}, {kind}: {r}");
+        }
+        assert_eq!(r["data"]["findings"].as_array().map(Vec::len), Some(wrong.iter().map(|w| w.1 as usize).sum()), "practice {n}: {r}");
+        // The print is a PDF, with its callouts as text that can be read out of it.
+        let st = call(&mut s, "work-order", None, json!({}));
+        let print = std::fs::read(st["data"]["parts"][0]["papers"][1]["file"].as_str().unwrap()).unwrap();
+        let text = String::from_utf8_lossy(&print).to_string();
+        assert!(print.starts_with(b"%PDF-1.4") && text.contains("MADE-UP PRACTICE PRINT") && text.trim_end().ends_with("%%EOF"), "practice {n}");
+        if n == 11 {
+            assert!(text.contains("(2. MARK PART NUMBER AND PO NUMBER IN AREA SHOWN DASHED)") && text.contains("[4 3] 0 d"), "the marking area is on the print");
+        }
+    }
+    // 11: along the bottom there is a window, so the text is not put there...
+    call(&mut s, "work-order", Some(&job11), json!({}));
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark"}));
+    assert!(e.contains("doesn't fit along the bottom") && e.contains("Nothing was added"), "{e}");
+    // ...and in another place than the print shows it is on the part, but wrong.
+    call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "30,84,120,98"}));
+    let r = call(&mut s, "check-answers", None, json!({}));
+    assert_eq!((count(&r, "text-misplaced"), r["data"]["safe"].as_bool()), (1, Some(false)), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("isn't where the right answer has it"), "{r}");
+    call(&mut s, "text", None, json!({"mode": "delete", "parts": "1"}));
+    // TX3: in the print's area it is made as tall as fits it, between the two holes.
+    let r = call(&mut s, "text", None, json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "55.88,59.69,111.76,72.39"}));
+    let t = &r["data"]["texts"][0];
+    let (h, b) = (t["height"].as_f64().unwrap(), t["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>());
+    assert!((2.0..=12.7).contains(&h) && b[0] >= 55.8 && b[1] >= 59.6 && b[2] <= 111.8 && b[3] <= 72.4 && t["touches"] == json!([]), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("in the middle of the area"), "{r}");
+    assert_eq!(call(&mut s, "check-answers", None, json!({}))["data"]["safe"], json!(true));
+    // A height that doesn't fit the area, an area over a hole, and one too small for the shop's smallest text.
+    call(&mut s, "text", None, json!({"mode": "delete", "parts": "1"}));
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "55.88,59.69,111.76,72.39", "height": 10}));
+    assert!(e.contains("it fits up to") && e.contains("Nothing was added"), "{e}");
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "20,56,60,76"}));
+    assert!(e.contains("comes within 1 mm of contour(s)") && e.contains("work-order mode=ask"), "{e}");
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "PRAC-111 PO-7911", "kind": "mark", "area": "56,60,76,72"}));
+    assert!(e.contains("under the smallest marking text, 2 mm"), "{e}");
+    let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "X", "kind": "mark", "area": "here"}));
+    assert!(e.contains("is not x1,y1,x2,y2"), "{e}");
+    assert_eq!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["texts"], json!([]), "nothing was added by a refusal");
+    let _ = std::fs::remove_dir_all(&d);
+}

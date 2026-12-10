@@ -258,6 +258,7 @@ impl App {
         self.job_path = j.file.as_ref().map(|l| l.path.clone());
         self.job_link = j.file;
         self.erp_job = j.erp;
+        self.review = j.review;
         self.job_material_names = j.material_names;
         self.ghost = None;
         self.sel_cut = None;
@@ -353,6 +354,7 @@ impl App {
             stale: j.stale,
             booked: true,
             erp: j.erp.clone(),
+            review: j.review.clone(),
             saved: None,
             library: None,
             library_parts: Default::default(),
