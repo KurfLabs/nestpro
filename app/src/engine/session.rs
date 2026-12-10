@@ -309,13 +309,18 @@ impl Session {
             let j = super::find_machine(&self.ctx.cfg, &which)?;
             let name = self.ctx.cfg.machines[j].name.clone();
             let mut now = crate::settings::AppSettings::read_from(&f).unwrap_or_else(|| self.ctx.cfg.clone());
-            let named = |c: &crate::settings::AppSettings| c.machines.iter().enumerate().filter(|(_, x)| x.name == name).map(|(i, _)| i).collect::<Vec<usize>>();
+            // Named as find_machine names them (AG4): trimmed, any case.
+            let named = |c: &crate::settings::AppSettings| c.machines.iter().enumerate().filter(|(_, x)| x.name.trim().eq_ignore_ascii_case(name.trim())).map(|(i, _)| i).collect::<Vec<usize>>();
             let (here, saved) = (named(&self.ctx.cfg), named(&now));
             let i = match saved[..] {
                 [i] if here.len() == 1 => i,
                 [] => return Err(format!("{name} isn't in this PC's settings any more (changed in the window since this session started), so nothing was changed. Start the session again to work with the settings as they are.")),
                 _ => return Err(format!("{} machines are named {name}, so which one is meant isn't known and nothing was changed. Give them different names in Settings → Machines.", here.len().max(saved.len()))),
             };
+            let (was, is) = (self.ctx.cfg.machines[j].output, now.machines[i].output);
+            if was != is {
+                return Err(format!("{name} writes {} programs as saved now but {} programs in this session (changed in the window since it started), so nothing was changed. Start the session again to work with the settings as they are.", is.key(), was.key()));
+            }
             let mut on_disk = args.clone();
             on_disk["machine"] = json!((i + 1).to_string());
             let (o, changed) = ops::machine_switches_on(&mut now, &ops::Args(&on_disk))?;

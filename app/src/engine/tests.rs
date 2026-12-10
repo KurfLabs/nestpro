@@ -17470,10 +17470,21 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     // The same in this session (the window renamed one since): picked by number, still refused.
     twice.machines.pop();
     twice.save_to(&file).unwrap();
-    s.ctx.cfg.machines.push(s.ctx.cfg.machines[1].clone());
+    // Names are told apart as an agent names them (AG4): in any case.
+    let mut dup = s.ctx.cfg.machines[1].clone();
+    dup.name = dup.name.to_uppercase();
+    s.ctx.cfg.machines.push(dup);
     let e = err(&mut s, "machine-switches", json!({"machine": 3, "set": "B016=0"}));
     assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
     assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
+    s.ctx.cfg.machines.pop();
+    // A machine the window made a ByStar Fiber laser since: this session
+    // still writes its old programs, so its switches aren't changed here.
+    twice.machines[0].output = crate::settings::Output::ByStar;
+    twice.save_to(&file).unwrap();
+    let e = err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B016=0"}));
+    assert!(e.contains("Start the session again"), "{e}");
+    assert!(crate::settings::AppSettings::read_from(&file).unwrap().machines[0].bystar.set.is_empty(), "nothing was saved");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -17846,8 +17857,10 @@ fn the_job_file_names_the_gas_only_with_the_apps_own_switch() {
     let cfg = crate::settings::AppSettings::parse(before);
     assert_eq!(crate::settings::AppSettings::parse(&cfg.to_text()), cfg);
     assert!(cfg.to_text().contains("bystar = {\"set\":{\"B015\":\"1\"}}\n"), "{}", cfg.to_text());
+    // As this PC's settings: machine-switches reads them as saved.
     s.ctx.cfg.machines = cfg.machines.clone();
     s.ctx.cfg.active_machine = 0;
+    s.ctx.cfg.save_to(&s.ctx.pc_dir.join(crate::settings::FILE_NAME)).unwrap();
     let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser"}));
     let x = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "X001").unwrap().clone();
     assert_eq!((x["value"].as_str(), x["from"].as_str()), (Some("0"), Some("default")), "{x}");
