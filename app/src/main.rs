@@ -47,6 +47,7 @@ mod manual;
 mod radial;
 mod settings;
 mod settings_ui;
+mod setupui;
 mod sheetlistui;
 mod sheetsim;
 mod textedit;
@@ -402,9 +403,10 @@ pub struct App {
     /// A folder picked in Settings that holds no Library, while asking
     /// whether to make a new Library there (LB12).
     pub lib_new_ask: Option<String>,
-    /// SH9, SH16: the first-run screen, or Settings → Shop's Join a shop,
-    /// while it is open.
+    /// SH10, SH14: Settings → Shop's Join a shop, while it is open.
     pub firstrun: Option<startup::FirstRun>,
+    /// SH17: the set-up, while it is open: it has the whole window.
+    pub wizard: Option<setupui::Wizard>,
     /// Original option: warn before changing a part that has technology.
     pub warn_tech: bool,
     /// "Use this answer for the rest" given in the technology question.
@@ -783,6 +785,7 @@ impl App {
             lib_dir_edit: None,
             lib_new_ask: None,
             firstrun: None,
+            wizard: None,
             warn_tech: true,
             tech_answer_all: None,
             tech_all_box: false,
@@ -3507,6 +3510,42 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// A screenshot run (--screenshot): the window is saved as a picture at
+    /// frame 120, then the program ends.
+    fn shot_tick(&mut self, ctx: &egui::Context) {
+        if let Some(path) = &self.shot {
+            ctx.request_repaint();
+            if self.frames == 120 {
+                let path = path.clone();
+                ctx.request_screenshot(move |img| {
+                    let [w, h] = img.size;
+                    let mut bytes = Vec::with_capacity(w * h * 4);
+                    for c in &img.pixels {
+                        bytes.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
+                    }
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let code = match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                        Some(im) => match im.save(&path) {
+                            Ok(_) => 0,
+                            Err(e) => {
+                                eprintln!("screenshot save failed: {e}");
+                                1
+                            }
+                        },
+                        None => 1,
+                    };
+                    std::process::exit(code);
+                });
+            }
+            if self.frames > 900 {
+                eprintln!("screenshot timed out");
+                std::process::exit(2);
+            }
+        }
+    }
+
     fn frame_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // DR12: curves are drawn round where this machine's program cuts them as arcs.
@@ -3535,6 +3574,18 @@ impl App {
         self.watch_job_file(&ctx);
         // Other PCs' saves to the shared Library (JX8, LB14–LB16).
         self.auto_refresh(&ctx);
+        // SH17: the set-up has the whole window until it is closed: nothing
+        // of the program shows, and no key reaches it, meanwhile.
+        if self.wizard.is_some() {
+            // What its screens change is saved as Settings' changes are
+            // (SH20), but not while a post file name is half typed (SH18).
+            if !self.wizard.as_ref().is_some_and(|w| w.typing) {
+                self.settings_window(&ctx);
+            }
+            self.setup_window(ui);
+            self.shot_tick(&ctx);
+            return;
+        }
         if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
             self.save_job(false);
         }
@@ -3598,37 +3649,7 @@ impl App {
         if self.shot.is_some() && self.frames == 60 {
             self.shot_arrange();
         }
-        if let Some(path) = &self.shot {
-            ctx.request_repaint();
-            if self.frames == 120 {
-                let path = path.clone();
-                ctx.request_screenshot(move |img| {
-                    let [w, h] = img.size;
-                    let mut bytes = Vec::with_capacity(w * h * 4);
-                    for c in &img.pixels {
-                        bytes.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
-                    }
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let code = match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
-                        Some(im) => match im.save(&path) {
-                            Ok(_) => 0,
-                            Err(e) => {
-                                eprintln!("screenshot save failed: {e}");
-                                1
-                            }
-                        },
-                        None => 1,
-                    };
-                    std::process::exit(code);
-                });
-            }
-            if self.frames > 900 {
-                eprintln!("screenshot timed out");
-                std::process::exit(2);
-            }
-        }
+        self.shot_tick(&ctx);
 
         // Drawings dropped onto the window become products.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -3968,8 +3989,13 @@ fn main() -> eframe::Result {
             if load_layout {
                 app.open_at_start();
             }
+            // SH17: a new PC starts in the set-up; SH20: one left unfinished
+            // goes on where it was.
             if first_run {
-                app.firstrun = Some(startup::FirstRun::default());
+                app.wizard = Some(setupui::Wizard::new());
+                app.cfg.setup_open = true;
+            } else if load_layout && app.cfg.setup_open && library_dir_arg().is_none() {
+                app.wizard = Some(app.resume_setup());
             }
             // LIB-2: settings there but unreadable: said, and never saved over.
             if let Some(why) = &app.cfg.unreadable {

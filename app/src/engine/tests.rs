@@ -10773,6 +10773,58 @@ fn starting_a_shop_on_a_used_library_adds_the_shop_and_moves_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// SH18, SH19: `app-folders` lists every folder the program keeps for this
+/// PC, with what each holds and whether it is there yet, the shop's own
+/// folders once the Library is a shop, each machine's programs folder, and
+/// where each machine's post files are. Asking makes nothing.
+#[test]
+fn app_folders_lists_each_folder_and_where_each_post_file_is() {
+    let d = dir("app_folders");
+    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
+    let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
+    let lib = s.ctx.library_dir.clone();
+    let post = d.join("Laser01.CFF");
+    std::fs::write(&post, "; made-up post\n").unwrap();
+    s.ctx.cfg.export_dir = d.join("Programs").display().to_string();
+    s.ctx.cfg.machines = vec![
+        settings::Machine { name: "Laser 01".into(), post_lib: post.display().to_string(), ..Default::default() },
+        settings::Machine { name: "LC5".into(), output: settings::Output::BlmSiemens, blm_ps1: d.join("gone.PS1").display().to_string(), ..Default::default() },
+    ];
+    let before = files_under(&lib);
+    let r = call(&mut s, "app-folders", None, json!({}));
+    let folder = |r: &Value, name: &str| r["data"]["folders"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned();
+    for name in ["Jobs", "Products", "Sheets", "Holds", "Feedback", "Backups", "Settings"] {
+        assert!(folder(&r, name).is_some(), "{name} isn't listed: {r}");
+    }
+    assert!(folder(&r, "Shop").is_none() && folder(&r, "Updates").is_none(), "a Library that is no shop has no shop folders: {r}");
+    let jobs = folder(&r, "Jobs").unwrap();
+    assert_eq!((jobs["area"].as_str(), jobs["there"].as_bool()), (Some("library"), Some(true)), "{jobs}");
+    assert!(jobs["holds"].as_str().unwrap().contains("jobs") && !jobs["made"].as_str().unwrap().is_empty(), "{jobs}");
+    // Where programs go: the export folder, not made by asking.
+    let progs: Vec<&Value> = r["data"]["folders"].as_array().unwrap().iter().filter(|f| f["area"] == "programs").collect();
+    assert_eq!(progs.len(), 1, "{r}");
+    assert_eq!(progs[0]["path"], d.join("Programs").display().to_string());
+    assert_eq!(progs[0]["there"], false);
+    // SH18: where each post file is.
+    let posts = |k: usize| r["data"]["machines"][k]["post_files"].as_array().unwrap().iter().map(|p| p["where"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(posts(0), ["this_pc"]);
+    assert_eq!(posts(1), ["missing", "built_in"]);
+    assert!(r["message"].as_str().unwrap().contains("Machine 2 LC5"), "{}", r["message"]);
+    assert_eq!(files_under(&lib), before, "asking changed the Library");
+    assert!(!d.join("Programs").exists());
+    // A shop: its own folders are in the shop folder.
+    call(&mut s, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let r = call(&mut s, "app-folders", None, json!({}));
+    assert_eq!(r["data"]["shop"], true);
+    for name in ["Shop", "Updates", "Backups"] {
+        let f = folder(&r, name).unwrap_or_else(|| panic!("{name} isn't listed: {r}"));
+        assert_eq!(f["path"], lib.join(name).display().to_string());
+        assert_eq!(f["there"], true, "{f}");
+    }
+    assert!(r["message"].as_str().unwrap().contains("In the shop folder"), "{}", r["message"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// SH4, SH5: two sessions acting as two PCs, on two versions, both record
 /// themselves when they use the program, at the same time, and both show in
 /// `shop status` with who, their version and when they were last seen.

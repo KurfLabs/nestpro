@@ -218,6 +218,20 @@ pub fn pack_in(folder: &Path, version: &str) -> Result<Pack, String> {
     Ok(Pack { version: version.trim().trim_start_matches('v').to_string(), package, index, notes, size, sha256: hex("SHA256"), sha1: hex("SHA1") })
 }
 
+/// UP16 (S4): this PC's trial copies: `%LOCALAPPDATA%\nestpro\Trials` on
+/// Windows (app data that stays on this PC), beside the settings elsewhere
+/// (`~/.config/nestpro/Trials`). Never in `Documents\Sheet Nesting`, which
+/// can be the shop folder itself. Trials begun in the old place
+/// (`Documents\Sheet Nesting\Trials`) are still read and ended as usual:
+/// this PC's settings name the copy it works on.
+pub fn trials_root() -> PathBuf {
+    let local = if cfg!(windows) && !cfg!(test) { std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) } else { None };
+    match local {
+        Some(l) => PathBuf::from(l).join("nestpro").join("Trials"),
+        None => crate::settings::AppSettings::file().parent().map(|p| p.join("Trials")).unwrap_or_default(),
+    }
+}
+
 /// `Updates\<version>` in a shop folder: where the shop keeps a release it
 /// rolled out (UP19).
 pub fn release_dir(dir: &Path, version: &str) -> PathBuf {

@@ -54,22 +54,46 @@ publisher" warning, because the installer isn't signed yet: choose **More info**
 
 ## 5. Start the shop on the admin PC, then join it from the others
 
-The first time the program opens on a PC with no settings, it asks where that PC keeps its work:
+The first time the program opens on a PC with no settings, it opens in the **set-up** instead of
+the program: a full window with its screens listed down the left. The program itself shows once the
+set-up is finished.
 
-- **Start a shop** — on the PC that will be the **admin PC** (the one that rolls out updates and
-  restores backups): pick `\\srv\Nesting` and type the shop's name, `Acme`. If the folder holds no
-  Library yet, the program asks before it makes a new, empty one there.
-- **Join a shop** — on every other PC: pick `\\srv\Nesting`. Before it says yes, the program checks
-  that the folder can be reached, that it holds a Library and a shop, that this PC can take the
-  Library's write lock there and make, change and remove a file there, and compares this PC's
-  version with the shop's. A PC on an older version than the shop's may join and is told to update.
-  Each check is shown; a refusal says what to fix, and nothing is made in the folder.
-- **Just this PC** — a Library on this PC only, as before. It can join a shop later.
+1. **Welcome** says what the set-up covers and what to have ready.
+2. **How this PC works**: pick one of three.
+   - **Start a shop**: on the PC that will be the **admin PC** (the one that rolls out updates and
+     restores backups).
+   - **Join a shop**: on every other programming PC.
+   - **Just this PC**: a Library on this PC only, as before. It can join a shop later.
+3. **Shop folder** (or **This PC's Library**):
+   - Starting: pick `\\srv\Nesting`, type the shop's name, `Acme`, and press **Start the shop**. If
+     the folder holds no Library yet, the program asks before it makes a new, empty one there.
+   - Joining: pick `\\srv\Nesting` and press **Join the shop**. Before it says yes, the program
+     checks that the folder can be reached, that it holds a Library and a shop, that this PC can take
+     the Library's write lock there and make, change and remove a file there, and compares this PC's
+     version with the shop's. A PC on an older version than the shop's may join and is told to
+     update. Each check is shown; a refusal says what to fix, and nothing is made in the folder.
+4. **Machines & posts**: each machine you cut on, what it does, its post (the posts turned on in Settings → Posts) and its post
+   files. A Lantek Expert install found on the PC has already brought its machines over; **Bring
+   machines over from Lantek Expert…** picks another install. Each post file says where it is: on the
+   server (every PC can read it), on a mapped drive, on this PC only, or missing. Keep post files in
+   a folder on the server, for example `\\srv\Nesting\Posts`, and pick them by their `\\srv\...`
+   path. Each PC keeps its own list of machines for now, so set the same machines up on every PC.
+5. **Programs**: the folder Export CNC writes into (a folder per job), and for each machine the
+   folder its control reads, if it has its own. With none set, the set-up suggests
+   `Documents\Sheet Nesting\Programs`.
+6. **Backups** (starting a shop, or just this PC): how many days of backups to keep and a second
+   place on another drive or a NAS. A joining PC skips this screen: the backups are the shop's.
+7. **Review & finish**: how this PC is set up, and every folder the program keeps with what it
+   holds and whether it is there yet. **Start working** opens the program.
 
-Until one of the three is done, nothing is saved: close the program first and the screen comes
-back next time.
+Until the shop folder screen is done, nothing is saved: close the program first and the set-up starts
+again next time. After that, closing the program halfway brings the set-up back at **Machines &
+posts**; **Skip the rest** opens the program straight away, and each later screen is a page of
+Settings.
 
-A PC that already has a Library set skips this screen: use **Settings → Shop** (Start a shop here,
+`nestpro app-folders --text` prints the same list of folders as the last screen.
+
+A PC that already has a Library set skips the set-up: use **Settings → Shop** (Start a shop here,
 or Join a shop…). Joining leaves the PC's own Library as it was on disk; its materials join the
 shop's material list. A PC that is already in another shop is asked first, naming the shop it
 leaves.

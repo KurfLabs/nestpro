@@ -36,6 +36,7 @@ pub mod render;
 pub mod rollout;
 pub mod selection;
 pub mod session;
+pub mod setup;
 pub mod shop;
 pub mod updates;
 pub mod sheetpick;

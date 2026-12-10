@@ -7794,6 +7794,36 @@
   "source": "SH16; own design"
  },
  {
+  "name": "set-up",
+  "group": "shop",
+  "value": "a new PC opens in a full-window set-up before the program: Welcome, How this PC works, shop folder (or this PC's Library), Machines & posts, Programs, Backups (not when joining), Review & finish; Back stops after the Library screen once it is done; Skip the rest after it",
+  "source": "SH17; own design"
+ },
+ {
+  "name": "post file home",
+  "group": "shop",
+  "value": "each post file: on the server (\\\\server\\share), on a mapped drive (the share behind it), on this PC only, can't be opened, or built-in values; looked up once the box is left",
+  "source": "SH18; own design"
+ },
+ {
+  "name": "folders the program keeps",
+  "group": "shop",
+  "value": "Library: its folder, Jobs, Products, Sheets, Holds, Feedback; shop: Shop, Updates, Backups (own Library: Backups beside it); this PC: settings, Releases, Trials, Documents\\Sheet Nesting, its Feedback; each machine's programs folder; what each holds, when made, there or not; nothing made by asking (app-folders)",
+  "source": "SH19; own design"
+ },
+ {
+  "name": "set-up resumes",
+  "group": "shop",
+  "value": "setup_open = true in this PC's settings from the Library screen until Start working or Skip the rest; the next start opens at Machines & posts",
+  "source": "SH20; own design"
+ },
+ {
+  "name": "programs folder suggested",
+  "group": "shop",
+  "value": "no programs folder set: the set-up fills in Documents\\Sheet Nesting\\Programs",
+  "source": "SH21; estimated"
+ },
+ {
   "name": "file version",
   "group": "versions",
   "value": "every Library file (job, library part, the Library's list, sheet stock, material list, shop file) records program_version, the version that last wrote it; none = written before, counts as old",

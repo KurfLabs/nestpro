@@ -443,6 +443,7 @@ pub static OPS: &[Op] = &[
         a("start", Ty::Path, "Start a shop in this Library folder (e.g. \\\\srv\\Nesting)"),
         a("name", Ty::Str, "start: the shop's name (e.g. Acme)"),
     ] },
+    Op { name: "app-folders", group: "Library", kind: Kind::Global, help: "Every folder the program keeps for this PC's set-up, as the last screen of the set-up lists them (SH19): in the Library (the shop folder in a shop: Jobs, Products, Sheets, Holds, Feedback, and Shop, Updates and Backups in a shop, or Backups beside a Library of this PC's own), on this PC (its settings folder, Releases and Trials on the admin PC, Documents\\Sheet Nesting and its Feedback folder) and where each machine's programs go; for each what it holds, when it is made and whether it is there now. Also each machine's post files and where each is (SH18): on the server (a \\\\server\\share path every PC can read), on a mapped drive, on this PC only, can't be opened, or none (built-in values). Read-only: it only looks at the paths. As with every call, the first in a Library joins this PC's materials to its list first (MA28), which can make the Library's Sheets folder and this PC's settings folder.", args: &[] },
     Op { name: "feedback", group: "Help", kind: Kind::Global, help: "Feedback from the people who use the program (the Feedback button on every screen). mode=send saves a note (kind problem, idea or question, and the text) in the Library's Feedback folder, in a folder of its own named by its time, PC and kind, holding note.txt to read and note.json; it records who, when, the version and system, the active machine and \"agent\" as the screen. attach_job= adds a job file to it (job.snjob). It never needs the Library's write lock. A Library that can't be reached or holds no Library saves it in this PC's Documents\\Sheet Nesting\\Feedback instead, and says so. An empty text is refused. Every send also gives github_link: a link that opens a new public issue on GitHub with only the kind, the text and the version (never the PC, user, machine, job or attachments; text over 4000 characters cut and marked). Agents never open it; give it to a person, who decides whether to post. mode=list gives the notes in the Library's Feedback folder (or this PC's when the Library can't be used), newest first: folder, kind, when, who, version, screen, machine, job name, text, a crash's details and the files attached; limit= keeps the newest that many.", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["send", "list"] },
         a("kind", Ty::Str, "send: problem, idea or question (default problem)"),
@@ -1643,6 +1644,10 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
         "shop" => super::shop::run(ctx, &a),
         "feedback" => super::feedback::run(ctx, &a),
         "setup" => super::shop::setup(ctx, &a),
+        "app-folders" => {
+            let r = super::setup::Roots::of(&ctx.library_dir, &ctx.pc_dir);
+            Ok(Outcome::read(super::setup::lines(&ctx.cfg, &r), super::setup::report(&ctx.cfg, &r)))
+        }
         "library-check" => {
             let rounds = match a.int("rounds")? {
                 Some(n) if n < 1 => return Err(format!("rounds {n}: at least 1")),
@@ -4335,18 +4340,32 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Settings → Shop/Restore…", "gui: a person restores a backup, on the admin PC, after it asks once more (BK8); shop mode=restore refuses agents with the reason"),
     ("Settings → Shop/Save backup settings", "todo: [APP-16] agents see Keep and the second place in shop status but can't change them yet"),
     ("Settings → Shop/Join a shop…", "setup"),
-    // --- the first-run screen (SH9, SH16) ---
-    ("startup.rs/Start a shop", "setup"),
-    ("startup.rs/Join a shop", "setup"),
-    ("startup.rs/Just this PC", "gui: this PC keeps its own Library, in the default place; agents work in the Library this PC's settings name"),
+    // --- Settings → Shop's Join a shop (SH10, SH14) ---
     ("startup.rs/Browse…", "view: picks the folder for the box; agents give it (setup join= or start=)"),
     ("startup.rs/Join the shop", "setup"),
     ("startup.rs/Leave that shop and join", "setup"),
     ("startup.rs/Join this shop instead", "setup"),
-    ("startup.rs/Start the shop", "setup"),
-    ("startup.rs/Make a Library there and start the shop", "gui: a new Library is made only after a person says yes (LB12); setup start= needs a Library there"),
-    ("startup.rs/Use this PC only", "gui: this PC keeps its own Library, in the default place; agents work in the Library this PC's settings name"),
-    ("startup.rs/Start working", "view: closes the first-run screen"),
+    ("startup.rs/Start working", "view: closes the Join a shop window"),
+    // --- the set-up (SH17–SH21): an agent's set-up is `setup`, then `app-folders` ---
+    ("setupui.rs/Get started", "view: the set-up's next screen"),
+    ("setupui.rs/Continue", "view: the set-up's next screen"),
+    ("setupui.rs/Back", "view: the set-up's screen before"),
+    ("setupui.rs/Skip the rest", "view: closes the set-up; each of its screens is a page of Settings"),
+    ("setupui.rs/Start a shop", "setup"),
+    ("setupui.rs/Join a shop", "setup"),
+    ("setupui.rs/Just this PC", "gui: this PC keeps its own Library, in the default place; agents work in the Library this PC's settings name"),
+    ("setupui.rs/Start the shop", "setup"),
+    ("setupui.rs/Make a Library there and start the shop", "gui: a new Library is made only after a person says yes (LB12); setup start= needs a Library there"),
+    ("setupui.rs/Join the shop", "setup"),
+    ("setupui.rs/Leave that shop and join", "setup"),
+    ("setupui.rs/Join this shop instead", "setup"),
+    ("setupui.rs/Use this PC only", "gui: this PC keeps its own Library, in the default place; agents work in the Library this PC's settings name"),
+    ("setupui.rs/Browse…", "view: picks the folder or post file for the box"),
+    ("setupui.rs/Bring machines over from Lantek Expert…", "todo: [APP-6a] machines are set up in the window only; agents read them with `machines` and `app-folders`"),
+    ("setupui.rs/+ Add a machine", "todo: [APP-6a] machines are set up in the window only; agents read them with `machines` and `app-folders`"),
+    ("setupui.rs/Remove this machine", "todo: [APP-6a] machines are set up in the window only; agents read them with `machines` and `app-folders`"),
+    ("setupui.rs/Save and continue", "todo: [APP-16] agents see Keep and the second place in shop status but can't change them yet"),
+    ("setupui.rs/Start working", "view: closes the set-up and opens the program; `app-folders` gives the same review"),
     ("Settings → Shop/Make this PC the admin PC", "gui: a person changes the admin PC, after a warning (SH7); shop mode=admin refuses agents with the reason"),
     // --- Settings → Agents (AG5–AG8): connecting an agent is a person's
     // choice on this PC; an agent that is connected already has every operation.
@@ -4574,7 +4593,8 @@ mod parity {
     /// label is written out, as "file.rs/Label" (labels built at run time
     /// can't be found this way). The OK/Cancel kind of a dialog is left out.
     pub fn panel_controls() -> Vec<(String, String)> {
-        const CALLS: &[(&str, bool)] = &[(".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true)];
+        // The set-up's own buttons and cards (setupui.rs) count too.
+        const CALLS: &[(&str, bool)] = &[(".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false), ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false)];
         const DIALOG: &[&str] = &["OK", "Cancel", "Close", "Yes", "No", "✖", "×"];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out: Vec<(String, String)> = vec![];

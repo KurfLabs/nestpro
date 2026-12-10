@@ -93,6 +93,10 @@ nestpro ops --gui      # which GUI ribbon command each operation stands for
   prints each check (reached, a Library and a shop there, the write lock, a
   file written and removed, the shop version) and exits non-zero on a
   refusal; a PC already in another shop adds `--leave`. `docs/shop-setup.md` is the guide to setting a shop up.
+  `nestpro app-folders --text` lists every folder the program keeps for this
+  PC (in the shop folder, on this PC, and each machine's programs folder),
+  what each holds and whether it is there yet, and where each machine's post
+  files are.
 - **Job folders** are the Library's, the same on every PC: `job-folders
   --mode=list` shows the tree, and `new`, `rename`, `delete` (empty folders
   only) and `move` (a saved job or a folder) change it, as the Job Explorer's
