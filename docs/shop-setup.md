@@ -72,7 +72,7 @@ set-up is finished.
      the Library's write lock there and make, change and remove a file there, and compares this PC's
      version with the shop's. A PC on an older version than the shop's may join and is told to
      update. Each check is shown; a refusal says what to fix, and nothing is made in the folder.
-4. **Machines & posts**: each machine you cut on, what it does, its program format and its post
+4. **Machines & posts**: each machine you cut on, what it does, its post (the posts turned on in Settings → Posts) and its post
    files. A Lantek Expert install found on the PC has already brought its machines over; **Bring
    machines over from Lantek Expert…** picks another install. Each post file says where it is: on the
    server (every PC can read it), on a mapped drive, on this PC only, or missing. Keep post files in

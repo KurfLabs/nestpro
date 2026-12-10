@@ -478,7 +478,7 @@ impl App {
     // --- Machines & posts ---
 
     fn page_machines(&mut self, ui: &mut egui::Ui, wz: &mut Wizard, w: f32) {
-        title(ui, "Machines & posts", "Add each machine you cut on: what it does, the program format its control reads, and the post files its programs are written with.");
+        title(ui, "Machines & posts", "Add each machine you cut on: what it does, the post that writes the programs its control reads, and the post files its programs are written with.");
         ui.horizontal(|ui| {
             if wiz_secondary(ui, "Bring machines over from Lantek Expert…", true).on_hover_text("Adds the machines and the database connection of a Lantek Expert install, with their post files").clicked() {
                 let before = self.cfg.machines.len();
@@ -490,7 +490,7 @@ impl App {
                 wz.homes.clear();
             }
             if wiz_secondary(ui, "+ Add a machine", true).clicked() {
-                self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), ..Default::default() });
+                self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: crate::engine::posts::first_on(&self.cfg), ..Default::default() });
                 wz.machine = self.cfg.machines.len() - 1;
             }
         });
@@ -561,6 +561,7 @@ impl App {
         let can_remove = self.cfg.machines.len() > 1;
         let mut remove = false;
         let kind_before = self.cfg.machines[k].kind;
+        let posts_on: Vec<&'static crate::engine::posts::Post> = crate::engine::posts::POSTS.iter().filter(|p| crate::engine::posts::is_on(&self.cfg, p)).collect();
         let homes = &mut wz.homes;
         let mut typing = false;
         crate::settings_ui::card(ui, "Machine", "", |ui| {
@@ -581,10 +582,15 @@ impl App {
                 ui.label(RichText::new(m.kind.describe()).size(11.5).color(th().text_dim));
             });
             ui.add_space(4.0);
-            crate::settings_ui::row(ui, "Program format", |ui| {
+            // PO3: a machine picks a post that is on (Settings → Posts).
+            crate::settings_ui::row(ui, "Post", |ui| {
                 ui.vertical(|ui| {
-                    for (o, words) in [(Output::Iso, "ISO G-code (.CNC), most controls"), (Output::BlmSiemens, "BLM / Siemens 840D (.SPF set and XML, zipped)"), (Output::Omax, "OMAX waterjet (.omx path file)")] {
-                        ui.radio_value(&mut m.output, o, words);
+                    for p in &posts_on {
+                        let sel = m.unknown_post.is_empty() && m.output == p.output;
+                        if ui.radio(sel, format!("{}: {}", p.name, p.writes)).clicked() {
+                            m.output = p.output;
+                            m.unknown_post.clear();
+                        }
                     }
                 });
             });
