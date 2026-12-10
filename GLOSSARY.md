@@ -216,6 +216,40 @@ Making the previous release the shop version again.
 A dated copy of a Library, with its shop settings, kept to recover from a mistake or a lost folder.
 _Avoid_: snapshot, export
 
+## Tube cutting
+
+**Workspace**:
+One of the program's three ways of working on the same jobs: 2D cutting, Tube cutting and Press brakes. Each has its own screen tabs; the jobs, the Library and the work orders are shared.
+_Avoid_: module, app, mode
+
+**Route**:
+Which workspace a part is programmed in: sheet (2D cutting), tube (Tube cutting) or bent (Press brakes).
+_Avoid_: routing (the ERP's list of operations), process
+
+**Section**:
+The cross-section shape and size a tube part is made on: round, square or rectangular tube, flat bar, angle, channel, beam…, with its wall thickness and corner radius.
+_Avoid_: profile (for the size), shape, tube type
+
+**Tube part**:
+A part made on a section, with its length, its end cuts and the features on its faces.
+_Avoid_: tube, 3D part, profile part
+
+**Face**:
+One flat side of a square or rectangular section (top, side, bottom, other side), or the surface of a round one, that features are placed on.
+_Avoid_: side, wall (for where features go)
+
+**End cut**:
+How a tube part's end is cut: square, mitre, bevel, saddle or notch.
+_Avoid_: end type, end prep
+
+**Bar**:
+One length of a section as it comes from stock, which tube parts are nested along and cut from.
+_Avoid_: stick, tube, length (for the piece of stock)
+
+**Dead zone**:
+The end of a bar the chucks hold and the head can't reach; it is never part of a part.
+_Avoid_: chuck waste, last piece
+
 ## Work from the ERP
 
 **ERP**:
