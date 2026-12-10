@@ -3464,5 +3464,5 @@ TUB-33.
 | TL165 | **Settings by version.** Which settings are read depends on the settings file's own version | observed |
 | TL166 | **Fibre laser.** Laser types 40–59 are fibre lasers | observed |
 | TL167 | **Tilting head.** The head tilts when the machine's settings say so or its version names a tilt head; then the tool vector's X part is written | observed |
-| TL168 | **Tool lengths by code.** The nozzle (part's code, else 10) and focal extension are looked up by code in the machine's list; without a match the first entry is used | observed |
+| TL168 | **Tool lengths by code.** The nozzle (part's code, else 10) and focal extension are looked up by code in the machine's list when it lists more than one; with one, or without a match, the first entry is used. The header and each cut's setup lines use the same lengths | observed |
 | TL179 | **Sampling point.** When the CAD asks the head to sample its height before a cut (a lead-in from outside the section), the cut's start line is measured from that point, the lead-in counts as closed, and the side steps lean towards it | observed |

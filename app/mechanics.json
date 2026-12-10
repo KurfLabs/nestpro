@@ -10375,7 +10375,7 @@
  {
   "name": "Tool lengths by code",
   "group": "LT8 tube programs",
-  "value": "matched by code, else entry 0",
+  "value": "matched by code when more than one is listed, else entry 0",
   "source": "TL168"
  },
  {

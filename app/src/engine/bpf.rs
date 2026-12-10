@@ -42,7 +42,9 @@ const ENTRY_BYTES: usize = 20;
 const BLOCK_HEADER_BYTES: usize = 16;
 
 /// One decoded block.
-#[allow(dead_code)] // for reading a whole part file (TUB-14); the bench reads single blocks
+// Tests only: the app reads single blocks with `block`, whose size is
+// capped; a whole-file read has no total cap.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// `machine.code.sub.prog`, e.g. `0.1.0.0`.
@@ -162,7 +164,7 @@ fn read_entry(bytes: &[u8], at: usize, block_header: usize) -> Result<Entry, Str
 /// Every live block, decoded, in file order. Packed-XML blocks (kind 1) come
 /// back as XML text bytes. Fails on the first block it cannot decode (e.g. a
 /// locked one); [`entries`] and [`block`] read around such a block.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn blocks(bytes: &[u8]) -> Result<Vec<Block>, String> {
     entries(bytes)?
         .into_iter()
@@ -200,6 +202,7 @@ fn decode(bytes: &[u8], e: &Entry) -> Result<Vec<u8>, String> {
         0 if e.level == 1 => Err(format!(
             "block {id} is locked (scrambled); this reader opens unlocked files only"
         )),
+        0 if stored.len() > MAX_DECODED => Err(format!("block {id} is larger than 256 MB")),
         0 => Ok(stored.to_vec()),
         1 if stored.starts_with(b"BZh") => Err(format!(
             "block {id} is packed XML over bzip2, which this reader does not open"

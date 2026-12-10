@@ -12,7 +12,7 @@
 //! from the previous cut. Numbers are printed the post's way (`lt8::num`).
 
 use crate::engine::tubecam::{face, geo, CamContour, CamPoint, TubeCam};
-use crate::lt8::{num, num3, round_to, Machine};
+use crate::lt8::{focal_extension, nozzle_length, num, num3, round_to, Machine};
 
 /// For each cut, in order, its setup lines from `GEO_FACES_BITMASK` to
 /// `OPT_MEAS_POS` (machine software 02.01), without line ends.
@@ -200,27 +200,14 @@ impl Settings {
         }
         // Head outline: node 0 runs straight down to the nozzle tip, the
         // others mark the head's body; the nozzle and focal extension are
-        // the ones part options 49/50 name (the nozzle coded 10 when the
-        // part names none), else the first listed (TL168).
+        // the ones the header names (TL168).
         let n_nodes = m.int("hardware", "iNumNodi", 1).max(1);
         let mut head_nodes = vec![(0.0, m.num("hardware", "dLunghezza", 250.0))];
         for i in 1..n_nodes.min(100) {
             head_nodes.push((m.num("hardware", &format!("d_Xnodo({i})"), 79.0), m.num("hardware", &format!("d_Znodo({i})"), 100.0)));
         }
-        let pick = |count_key: &str, code_key: &str, len_key: &str, opt: u32, def_code: Option<f64>, def: f64| -> f64 {
-            let n = m.int("hardware", count_key, 1);
-            let code = cam.option(opt).and_then(|v| v.trim().parse::<f64>().ok()).filter(|c| *c >= 0.0).or(def_code);
-            if let (Some(code), true) = (code, n > 1) {
-                for i in 0..n.min(100) {
-                    if m.num("hardware", &format!("{code_key}({i})"), code) == code {
-                        return m.num("hardware", &format!("{len_key}({i})"), def);
-                    }
-                }
-            }
-            m.num("hardware", &format!("{len_key}(0)"), def)
-        };
-        let nozzle = pick("iNumUgelli", "iCodiceUgello", "dLunghUgello", 49, Some(10.0), 18.0);
-        let extension = pick("iNumProlungheFocale", "iCodiceProlungaFocale", "dLunghezzaProlungaFocale", 50, None, 0.0);
+        let nozzle = nozzle_length(cam, m);
+        let extension = focal_extension(cam, m).1;
         // Every head node above the tube gets the focal extension (the
         // attach height the settings file names is not used), node 0 also
         // the nozzle; node 0 is the head's whole length (TL129, TL132).

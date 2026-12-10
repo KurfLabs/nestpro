@@ -66,11 +66,11 @@ impl Machine {
     }
     /// Coordinate decimals (TL70).
     pub fn point_dec(&self) -> i32 {
-        self.int("Parameters", "iDecimaliPunti", 4).clamp(0, 9) as i32
+        self.int("Parameters", "iDecimaliPunti", 4).clamp(0, 15) as i32
     }
     /// Tool-vector decimals (TL70).
     pub fn vector_dec(&self) -> i32 {
-        self.int("Parameters", "iDecimaliVersori", 6).clamp(0, 9) as i32
+        self.int("Parameters", "iDecimaliVersori", 6).clamp(0, 15) as i32
     }
     /// The head tilts (writes the tool vector's X part) (TL113).
     pub fn tilts(&self) -> bool {
@@ -1223,30 +1223,33 @@ pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// The length of the machine's tool part with this code, from its numbered
-/// keys (`<code key>(i)` → `<length key>(i)`); entry 0's when none has the
-/// code (TL168).
-fn coded_length(m: &Machine, code: i64, code_key: &str, len_key: &str) -> f64 {
-    for i in 0..64 {
-        match m.text("hardware", &format!("{code_key}({i})")).and_then(ini_number) {
-            Some(c) if c.round() as i64 == code => return m.num("hardware", &format!("{len_key}({i})"), 0.0),
-            Some(_) => {}
-            None => break,
+/// keys (`<code key>(i)` → `<length key>(i)`) when the machine lists more
+/// than one; else, or when none has the code, entry 0's (TL168). The header
+/// and each cut's setup lines both take their lengths from here.
+fn tool_length(m: &Machine, code: Option<f64>, count_key: &str, code_key: &str, len_key: &str, def: f64) -> f64 {
+    let n = m.int("hardware", count_key, 1);
+    if let (Some(code), true) = (code, n > 1) {
+        for i in 0..n.min(100) {
+            if m.num("hardware", &format!("{code_key}({i})"), code) == code {
+                return m.num("hardware", &format!("{len_key}({i})"), def);
+            }
         }
     }
-    m.num("hardware", &format!("{len_key}(0)"), 0.0)
+    m.num("hardware", &format!("{len_key}(0)"), def)
 }
 
 /// The nozzle's length (TL168): part option 49's nozzle code, else 10.
-fn nozzle_length(cam: &TubeCam, m: &Machine) -> f64 {
-    let code = cam.option(49).and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v.round() as i64).unwrap_or(10);
-    coded_length(m, code, "iCodiceUgello", "dLunghUgello")
+pub fn nozzle_length(cam: &TubeCam, m: &Machine) -> f64 {
+    let code = cam.option(49).and_then(|v| v.trim().parse::<f64>().ok()).filter(|c| *c >= 0.0).unwrap_or(10.0);
+    tool_length(m, Some(code), "iNumUgelli", "iCodiceUgello", "dLunghUgello", 18.0)
 }
 
 /// The focal extension's code and length (TL80, TL168): part option 50
 /// when set, else the machine's first extension (estimated).
-fn focal_extension(cam: &TubeCam, m: &Machine) -> (i64, f64) {
+pub fn focal_extension(cam: &TubeCam, m: &Machine) -> (i64, f64) {
     let code = cam.option(50).and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v.round() as i64).filter(|c| *c > 0).unwrap_or_else(|| m.int("hardware", "iCodiceProlungaFocale(0)", 0)).max(0);
-    (code, coded_length(m, code, "iCodiceProlungaFocale", "dLunghezzaProlungaFocale"))
+    // The length is the extension the header names, so the two agree.
+    (code, tool_length(m, Some(code as f64), "iNumProlungheFocale", "iCodiceProlungaFocale", "dLunghezzaProlungaFocale", 0.0))
 }
 
 #[cfg(test)]
@@ -1414,13 +1417,13 @@ mod tests {
     /// source, and tool lengths found by their code.
     #[test]
     fn settings_file_values_follow_the_post() {
-        let m = Machine::from_ini("[Parameters]\r\niLaserType=45 ; fibre\r\ndA=1,5;;x\r\nbOn=True\r\nbOff=-1\r\n[hardware]\r\niCodiceUgello(0)=10\r\ndLunghUgello(0)=18\r\niCodiceUgello(1)=12\r\ndLunghUgello(1)=22\r\n");
+        let m = Machine::from_ini("[Parameters]\r\niLaserType=45 ; fibre\r\ndA=1,5;;x\r\nbOn=True\r\nbOff=-1\r\n[hardware]\r\niNumUgelli=2\r\niCodiceUgello(0)=10\r\ndLunghUgello(0)=18\r\niCodiceUgello(1)=12\r\ndLunghUgello(1)=22\r\n");
         assert!(m.fiber());
         assert_eq!(m.num("Parameters", "dA", 0.0), 1.5);
         assert!(m.flag("Parameters", "bOn", false));
         assert!(!m.flag("Parameters", "bOff", true));
-        assert_eq!(coded_length(&m, 12, "iCodiceUgello", "dLunghUgello"), 22.0);
-        assert_eq!(coded_length(&m, 99, "iCodiceUgello", "dLunghUgello"), 18.0);
+        assert_eq!(tool_length(&m, Some(12.0), "iNumUgelli", "iCodiceUgello", "dLunghUgello", 0.0), 22.0);
+        assert_eq!(tool_length(&m, Some(99.0), "iNumUgelli", "iCodiceUgello", "dLunghUgello", 0.0), 18.0);
         assert!(!Machine::default().fiber());
     }
 

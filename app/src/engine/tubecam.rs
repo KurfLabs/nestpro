@@ -204,9 +204,13 @@ impl Node {
     }
     /// An `x`/`y`/`z` attribute triple at `path`; zeros when missing.
     pub fn xyz(&self, path: &str) -> [f64; 3] {
+        self.xyz_or(path, 0.0)
+    }
+    /// The same, with `missing` for each part not there or not a number.
+    pub fn xyz_or(&self, path: &str, missing: f64) -> [f64; 3] {
         match self.at(path) {
-            Some(n) => ["x", "y", "z"].map(|k| n.attr(k).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)),
-            None => [0.0; 3],
+            Some(n) => ["x", "y", "z"].map(|k| n.attr(k).and_then(|v| v.trim().parse().ok()).unwrap_or(missing)),
+            None => [missing; 3],
         }
     }
 }
@@ -416,8 +420,9 @@ impl TubeCam {
 
 fn point(n: &Node) -> CamPoint {
     CamPoint {
-        p: n.xyz("pt_3d"),
-        v: n.xyz("versore"),
+        // NaN when missing, so `usable` refuses the point.
+        p: n.xyz_or("pt_3d", f64::NAN),
+        v: n.xyz_or("versore", f64::NAN),
         n: n.xyz("normale"),
         tilt: n.num("ang_vers_norm"),
         tilt_sr: n.num("ang_vers_norm_SR"),
@@ -433,7 +438,7 @@ fn point(n: &Node) -> CamPoint {
 }
 
 /// Whether a point can drive the head: a finite position and a tool
-/// direction (the CAD writes unit vectors; a missing one reads as zeros).
+/// direction (the CAD writes unit vectors).
 fn usable(q: &CamPoint) -> bool {
     let len2: f64 = q.v.iter().map(|x| x * x).sum();
     q.p.iter().all(|x| x.is_finite()) && len2.is_finite() && len2 > 0.25
