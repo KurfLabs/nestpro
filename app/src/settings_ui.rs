@@ -4,13 +4,9 @@
 
 use crate::settings::{AppSettings, Connection, Machine, Output};
 
-/// A program format in a few words, for machine lists.
+/// A machine's post, for machine lists (PO1).
 pub fn output_name(o: Output) -> &'static str {
-    match o {
-        Output::Iso => "ISO G-code",
-        Output::BlmSiemens => "BLM / Siemens",
-        Output::Omax => "OMAX waterjet",
-    }
+    crate::engine::posts::of(o).name
 }
 use crate::theme::th;
 use crate::ui_parts::*;
@@ -29,6 +25,8 @@ pub enum Section {
     Shortcuts,
     Connections,
     Machines,
+    /// PO1–PO5: the posts machines can use, each on or off.
+    Posts,
     Nesting,
     Materials,
     Folders,
@@ -43,7 +41,7 @@ impl Section {
     const GROUPS: [(&'static str, &'static [Section]); 5] = [
         ("SHOP", &[Section::Shop]),
         ("APP", &[Section::General, Section::Appearance, Section::Shortcuts]),
-        ("PRODUCTION", &[Section::Connections, Section::Machines, Section::Nesting, Section::Materials, Section::Folders]),
+        ("PRODUCTION", &[Section::Connections, Section::Machines, Section::Posts, Section::Nesting, Section::Materials, Section::Folders]),
         ("INTEGRATIONS", &[Section::Integrations, Section::Agents]),
         ("INFO", &[Section::About]),
     ];
@@ -55,6 +53,7 @@ impl Section {
             Section::Shortcuts => "Shortcuts",
             Section::Connections => "Connections",
             Section::Machines => "Machines & output",
+            Section::Posts => "Posts",
             Section::Nesting => "Nesting",
             Section::Materials => "Materials",
             Section::Folders => "Folders",
@@ -71,6 +70,7 @@ impl Section {
             Section::Shortcuts => "Keys and mouse",
             Section::Connections => "Databases to open",
             Section::Machines => "How programs are written",
+            Section::Posts => "Which posts are on",
             Section::Nesting => "Units, part gap, moving parts",
             Section::Materials => "The shop's material list",
             Section::Folders => "Imports and exports",
@@ -87,6 +87,7 @@ impl Section {
             Section::Shortcuts => "⌨",
             Section::Connections => "🗄",
             Section::Machines => "⚙",
+            Section::Posts => "📄",
             Section::Nesting => "▣",
             Section::Materials => "🔩",
             Section::Folders => "📁",
@@ -492,6 +493,50 @@ pub(crate) fn tile(ui: &mut egui::Ui, selected: bool, active: bool, title: &str,
     resp.on_hover_text(format!("{title}\n{sub}{}", if active { "\n● in use" } else { "" })).clicked()
 }
 
+/// A group's heading on a Settings page ("IN USE").
+fn group_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(11.0).strong().color(th().text_dim));
+    ui.add_space(4.0);
+}
+
+/// One post on Settings → Posts: its name (and New), a line under it, and
+/// its buttons on the right.
+fn post_row(ui: &mut egui::Ui, name: &str, new: Option<String>, line: impl FnOnce(&mut egui::Ui), buttons: impl FnOnce(&mut egui::Ui)) {
+    let t = th();
+    egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(15.0).strong().color(t.text_strong));
+                    if let Some(n) = &new {
+                        chip(ui, n, t.accent_soft, t.accent_fg);
+                    }
+                });
+                ui.horizontal(line);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// "Used by LC5, Laser 01": each machine a link that opens it.
+fn used_by(ui: &mut egui::Ui, cfg: &AppSettings, users: &[usize], open: &mut Option<usize>) {
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.label(RichText::new("Used by ").size(12.5).color(th().text_dim));
+    for (n, &i) in users.iter().enumerate() {
+        if n > 0 {
+            ui.label(RichText::new(", ").size(12.5).color(th().text_dim));
+        }
+        if ui.link(RichText::new(&cfg.machines[i].name).size(12.5)).on_hover_text("Open this machine").clicked() {
+            *open = Some(i);
+        }
+    }
+}
+
 /// The connection string, as Expert builds it (DB2, CN1: no user → OLE DB with Windows
 /// sign-in, otherwise the ODBC "SQL Server" driver), password masked.
 pub fn conn_string(c: &Connection) -> String {
@@ -541,6 +586,8 @@ impl App {
             self.post.omax = m.output == Output::Omax;
             // EXP2: and with it which post files it needs.
             self.post.missing = crate::engine::unreadable_post_files(&m);
+            // PO5: and whether this version has its post.
+            self.post.unknown = m.unknown_post.clone();
             // BLM post values and the machine's technology file: cutting zones
             // and their order (B110–B123), leads, joints, grouping.
             crate::engine::install_machine(&m, &self.cfg.lantek_dir);
@@ -659,6 +706,7 @@ impl App {
                             Section::About => self.settings_about(ui),
                             Section::Connections => self.settings_connections(ui),
                             Section::Machines => self.settings_machines(ui),
+                            Section::Posts => self.settings_posts(ui),
                             Section::Nesting => self.settings_nesting(ui),
                             Section::Materials => self.settings_materials(ui),
                             Section::Folders => self.settings_folders(ui),
@@ -1100,19 +1148,20 @@ impl App {
             ui.label(RichText::new("Machines & output").size(18.0).strong().color(th().text_strong));
             ui.add_space(16.0);
             if ui.button("+ New machine").clicked() {
-                self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), ..Default::default() });
+                // PO3: on the first post that is on.
+                self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: crate::engine::posts::first_on(&self.cfg), ..Default::default() });
                 self.setui.sel_machine = self.cfg.machines.len() - 1;
             }
             if ui.button("Import from Lantek…").clicked() {
                 self.import_lantek_ui();
             }
         });
-        ui.label(RichText::new("Your shop's machines: what each one does and its program format. Pick the machine a job is cut on from the Sheet tab; the one marked ● is in use.").size(11.5).color(th().text_dim));
+        ui.label(RichText::new("Your shop's machines: what each one does and its post. Pick the machine a job is cut on from the Sheet tab; the one marked ● is in use.").size(11.5).color(th().text_dim));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for k in 0..self.cfg.machines.len() {
                 let m = &self.cfg.machines[k];
-                let sub = format!("{} · {}", m.kind.process(), output_name(m.output));
+                let sub = format!("{} · {}", m.kind.process(), m.post_name());
                 if tile(ui, self.setui.sel_machine == k, self.cfg.active_machine == k, &m.name, &sub) {
                     self.setui.sel_machine = k;
                 }
@@ -1126,6 +1175,10 @@ impl App {
         let mut use_now = false;
         let kind_before = self.cfg.machines[k].kind;
         let export_dir = if self.cfg.export_dir.is_empty() { "Documents\\Sheet Nesting".to_string() } else { self.cfg.export_dir.clone() };
+        // PO3: a machine picks a post that is on.
+        let posts_on: Vec<&'static crate::engine::posts::Post> = crate::engine::posts::POSTS.iter().filter(|p| crate::engine::posts::is_on(&self.cfg, p)).collect();
+        let some_off = posts_on.len() < crate::engine::posts::POSTS.len();
+        let mut to_posts = false;
         card(ui, "Machine", "", |ui| {
             let can_delete = self.cfg.machines.len() > 1;
             let active = self.cfg.active_machine == k;
@@ -1142,11 +1195,27 @@ impl App {
                 });
                 ui.label(RichText::new(m.kind.describe()).size(11.5).color(th().text_dim));
             });
-            row(ui, "Program format", |ui| {
-                for (o, title) in [(Output::Iso, "ISO G-code (.CNC) — most controls"), (Output::BlmSiemens, "BLM / Siemens 840D (.SPF set + XML, zipped)"), (Output::Omax, "OMAX waterjet (.omx path file)")] {
-                    ui.radio_value(&mut m.output, o, title);
-                }
+            row(ui, "Post", |ui| {
+                ui.vertical(|ui| {
+                    for p in &posts_on {
+                        let sel = m.unknown_post.is_empty() && m.output == p.output;
+                        if ui.radio(sel, p.name).on_hover_text(format!("Writes {} per sheet", p.writes)).clicked() {
+                            m.output = p.output;
+                            m.unknown_post.clear();
+                        }
+                    }
+                    if some_off && ui.link(RichText::new("More posts").size(12.0)).on_hover_text("Settings → Posts").clicked() {
+                        to_posts = true;
+                    }
+                });
             });
+            // PO5: saved by a newer version with a post this one doesn't have.
+            if !m.unknown_post.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(154.0);
+                    ui.add(egui::Label::new(RichText::new(format!("⚠ Set to the post \"{}\", which this version doesn't have: its programs are refused. Update this PC, or pick a post.", m.unknown_post)).size(11.5).color(th().warn_fg)).wrap());
+                });
+            }
             // EXP3: where this machine's programs go, the folder its control reads.
             row(ui, "Programs folder", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut m.programs_dir).desired_width(300.0).hint_text(&export_dir)).on_hover_text(
@@ -1201,6 +1270,10 @@ impl App {
                 }
             });
         });
+        if to_posts {
+            self.setui.section = Section::Posts;
+            return;
+        }
         // In use = the open job is cut on it too (MK1).
         if use_now || (self.cfg.active_machine == k && self.spec.machine != self.cfg.machines[k].kind && kind_before != self.cfg.machines[k].kind) {
             self.cfg.active_machine = k;
@@ -1261,7 +1334,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut p.extension).desired_width(80.0));
                 });
             });
-        } else {
+        } else if output == Output::BlmSiemens {
             card(ui, "BLM / Siemens post", "The post's own settings files give the cut-off overruns, CORNER angle and arc tolerance.", |ui| {
                 let m = &mut self.cfg.machines[k];
                 file_row(ui, "Post settings (.PS1)", &mut m.blm_ps1, ("BLM post settings", &["PS1", "ps1"]), &start);
@@ -1298,6 +1371,87 @@ impl App {
                 let preview: String = text.lines().take(18).collect::<Vec<_>>().join("\n");
                 ui.add(egui::Label::new(RichText::new(preview).monospace().size(11.0)));
             });
+        }
+    }
+
+    /// Settings → Posts (PO1–PO5): the posts machines use, with the machines
+    /// that use each, then the others, each on or off.
+    fn settings_posts(&mut self, ui: &mut egui::Ui) {
+        use crate::engine::posts::{self, Post, POSTS};
+        let t = th();
+        ui.label(RichText::new("Posts").size(18.0).strong().color(t.text_strong));
+        ui.label(RichText::new("Each machine writes its programs with one of these. A machine can use a post that is on.").size(11.5).color(t.text_dim));
+        ui.add_space(10.0);
+        let version = crate::updates::VERSION;
+        let new = |p: &Post| posts::is_new(p, version).then(|| format!("New in {}", p.since));
+        let mut open_machine = None;
+        let mut switch: Option<(&'static str, bool)> = None;
+        let mut add: Option<Output> = None;
+        let (used, free): (Vec<&'static Post>, Vec<&'static Post>) = POSTS.iter().partition(|p| !posts::users(&self.cfg, p).is_empty());
+        let lost = posts::unknown(&self.cfg);
+        if !used.is_empty() || !lost.is_empty() {
+            group_label(ui, "IN USE");
+            for p in used {
+                let users = posts::users(&self.cfg, p);
+                post_row(ui, p.name, new(p), |ui| used_by(ui, &self.cfg, &users, &mut open_machine), |_| {});
+            }
+            // PO5: saved by a newer version with a post this one doesn't have.
+            for (key, users) in &lost {
+                post_row(
+                    ui,
+                    &format!("\"{key}\""),
+                    None,
+                    |ui| {
+                        chip(ui, "Not in this version", t.warn_bg, t.warn_fg);
+                        used_by(ui, &self.cfg, users, &mut open_machine);
+                    },
+                    |_| {},
+                );
+            }
+        }
+        if !free.is_empty() {
+            group_label(ui, "AVAILABLE");
+            for p in free {
+                let on = posts::is_on(&self.cfg, p);
+                post_row(
+                    ui,
+                    p.name,
+                    new(p),
+                    |ui| {
+                        if on {
+                            chip(ui, "On", t.ok_bg, t.ok_fg);
+                        } else {
+                            chip(ui, "Off", t.hover, t.text_dim);
+                        }
+                        ui.label(RichText::new("No machine uses it").size(12.5).color(t.text_dim));
+                    },
+                    |ui| {
+                        if on {
+                            if ui.button("Turn off").clicked() {
+                                switch = Some((p.id, false));
+                            }
+                            if ui.button("Add a machine").clicked() {
+                                add = Some(p.output);
+                            }
+                        } else if ui.button("Turn on").clicked() {
+                            switch = Some((p.id, true));
+                        }
+                    },
+                );
+            }
+        }
+        if let Some((id, on)) = switch {
+            if let Err(e) = posts::set_on(&mut self.cfg, id, on) {
+                self.setui.note = e;
+            }
+        }
+        if let Some(o) = add {
+            self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: o, ..Default::default() });
+            open_machine = Some(self.cfg.machines.len() - 1);
+        }
+        if let Some(i) = open_machine {
+            self.setui.sel_machine = i;
+            self.setui.section = Section::Machines;
         }
     }
 

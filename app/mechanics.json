@@ -8621,6 +8621,48 @@
   "group": "Leads",
   "value": "a part opened from a program keeps a cut's overlap (run past its start by more than 0.01 mm and less than half its length) and its one-move lead-out; none for a copy mirrored the other way",
   "source": "AL19"
+ },
+ {
+  "name": "Posts the program ships",
+  "group": "Posts",
+  "value": "G-code (ISO) as iso, BLM LC5 as blm, OMAX waterjet as omax; a machine is saved with its post's key",
+  "source": "PO1"
+ },
+ {
+  "name": "A post before anyone chooses",
+  "group": "Posts",
+  "value": "on for the first version's posts, off for a post a later version brings; always on while a machine uses it",
+  "source": "PO2"
+ },
+ {
+  "name": "Where post choices are kept",
+  "group": "Posts",
+  "value": "this PC's settings, like its machines",
+  "source": "PO2"
+ },
+ {
+  "name": "Posts a machine can pick",
+  "group": "Posts",
+  "value": "the posts that are on; a new machine starts on the first of them, or on G-code when none is",
+  "source": "PO3"
+ },
+ {
+  "name": "Turning off a post in use",
+  "group": "Posts",
+  "value": "refused, naming the machines that use it; the last post that is on is never turned off",
+  "source": "PO3"
+ },
+ {
+  "name": "New post mark",
+  "group": "Posts",
+  "value": "New in x.y.z while the version running has the post's major and minor number",
+  "source": "PO4"
+ },
+ {
+  "name": "Machine saved with a post this version lacks",
+  "group": "Posts",
+  "value": "kept as saved; its programs are refused until the PC is updated or another post is picked",
+  "source": "PO5"
  }
 ]
 }

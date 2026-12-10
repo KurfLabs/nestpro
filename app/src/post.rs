@@ -43,6 +43,9 @@ pub struct PostConfig {
     /// Post files the machine names that couldn't be read (EXP2). Programs
     /// written without them would take the built-in form, so none are.
     pub missing: Vec<String>,
+    /// PO5: the post the machine is saved with when this version doesn't
+    /// have it; its programs are refused. Empty when it has.
+    pub unknown: String,
 }
 
 impl Default for PostConfig {
@@ -65,6 +68,7 @@ impl Default for PostConfig {
             circles_one_move: false,
             omax: false,
             missing: vec![],
+            unknown: String::new(),
         }
     }
 }
@@ -127,6 +131,13 @@ impl PostConfig {
     /// EXP2: why no program can be written while a post file the machine
     /// names can't be read, or None.
     pub fn refusal(&self) -> Option<String> {
+        // PO5: written with another post, the programs would be wrong for the machine.
+        if !self.unknown.is_empty() {
+            return Some(format!(
+                "The machine is set to the post \"{}\", which this version of the program doesn't have (a newer version saved it). Nothing was written. Update this PC, or pick another post for the machine in Settings → Machines.",
+                self.unknown
+            ));
+        }
         let first = self.missing.first()?;
         let more = match self.missing.len() {
             1 => String::new(),

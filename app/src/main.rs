@@ -1760,8 +1760,8 @@ impl App {
                                 close = true;
                             }
                             ui.end_row();
-                            ui.label(RichText::new("Program format").color(th().text_dim));
-                            ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—", |m| crate::settings_ui::output_name(m.output)));
+                            ui.label(RichText::new("Post").color(th().text_dim));
+                            ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—".to_string(), |m| m.post_name()));
                             ui.end_row();
                             ui.label(RichText::new("Files").color(th().text_dim));
                             ui.label(format!("{shown}{more}, and a parts report (.csv)"));
@@ -1777,7 +1777,7 @@ impl App {
                             for (i, row) in also.iter().enumerate() {
                                 let Some(m) = self.cfg.machines.get(row.machine) else { continue };
                                 let mut on = row.ticked;
-                                let text = format!("{}  ·  {}", m.name, crate::settings_ui::output_name(m.output));
+                                let text = format!("{}  ·  {}", m.name, m.post_name());
                                 let r = ui.add_enabled(row.ready.is_ok(), egui::Checkbox::new(&mut on, text));
                                 if r.changed() {
                                     flip = Some((i, on));
@@ -4040,6 +4040,7 @@ fn main() -> eframe::Result {
                     "about" => About,
                     "connections" => Connections,
                     "machines" | "machines-order" | "machines-qualities" | "machines-sizes" => Machines,
+                    "posts" => Posts,
                     "materials" => Materials,
                     "erp" | "integrations" => Integrations,
                     "agents" | "agents-test" => Agents,
@@ -4744,6 +4745,12 @@ fn main() -> eframe::Result {
                 app.cfg.export_dir = r"\\srv\cnc\Programs".into();
                 app.cfg.active_machine = 0;
                 app.apply_settings(true);
+            }
+            // --post-off=<key> (screenshots): that post turned off (PO2).
+            if app.shot.is_some() {
+                for id in std::env::args().filter_map(|a| a.strip_prefix("--post-off=").map(str::to_string)) {
+                    let _ = crate::engine::posts::set_on(&mut app.cfg, &id, false);
+                }
             }
             if std::env::args().any(|a| a == "--export-review") {
                 app.export_checked();
