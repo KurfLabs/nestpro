@@ -4416,16 +4416,17 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 return Err("Say how to cut the end: top=, side= and/or bevel= in degrees, or square=true.".into());
             }
             let p = &mut job.tube_parts[i];
+            let mut ends = p.ends;
             for &right in sides {
-                let mut e = p.ends[usize::from(right)];
+                let e = &mut ends[usize::from(right)];
                 if square {
-                    e = tube::EndCut::default();
+                    *e = tube::EndCut::default();
                 }
                 e.top = top.unwrap_or(e.top);
                 e.side = side.unwrap_or(e.side);
                 e.bevel = bevel.unwrap_or(e.bevel);
-                p.set_end(right, e)?;
             }
+            p.set_ends(ends)?;
             let p = &job.tube_parts[i];
             let said: Vec<String> = sides.iter().map(|&r| format!("the {} end is {}", if r { "right" } else { "left" }, p.ends[usize::from(r)].label().to_lowercase())).collect();
             let mut m = format!("'{}': {}; {} mm long at the long points, {} mm at its shortest.", p.name, said.join(", "), tube::fmt(p.length), tube::fmt(r1(tube::shortest(p))));
@@ -4466,6 +4467,17 @@ fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), S
         tube::Shape::Square => side.or(w).ok_or("A square tube needs its outside side (side=…).")?,
         tube::Shape::Rectangular => w.ok_or("A rectangular tube needs its outside width and height (width=… height=…).")?,
     };
+    // A size that disagrees with the one used is refused, not dropped.
+    match shape {
+        tube::Shape::Rectangular if d.is_some() || side.is_some() => return Err("A rectangular tube takes width= and height=, not diameter= or side=.".into()),
+        tube::Shape::Round | tube::Shape::Square => {
+            if let Some(v) = [d, side, w, h].into_iter().flatten().find(|v| (v - width).abs() > 1e-9) {
+                let what = if shape == tube::Shape::Round { "diameter" } else { "side" };
+                return Err(format!("A {} tube has one size, its {what}: {} and {} were both given. For two sizes use section=rectangular.", shape.name().to_lowercase(), tube::fmt(width), tube::fmt(v)));
+            }
+        }
+        _ => {}
+    }
     let wall = a.num("wall")?.ok_or("'wall' is needed")?;
     let section = tube::Section::new(shape, width, h, wall, a.num("corner")?)?;
     let material = match a.str("material") {
@@ -4590,7 +4602,6 @@ fn tube_feature_changed(old: &tube::Feature, a: &Args) -> Result<tube::Feature, 
 /// A tube part's cutting run as `tube-info` gives it (TU13–TU15).
 fn tube_run_json(p: &tube::TubePart) -> Value {
     let run = tube::run(p);
-    let s2 = |x: f64| (x * 100.0).round() / 100.0;
     let cuts: Vec<Value> = run
         .cuts
         .iter()
@@ -4599,10 +4610,10 @@ fn tube_run_json(p: &tube::TubePart) -> Value {
                 tube::Cut::Feature(k) => json!(k + 1),
                 _ => Value::Null,
             };
-            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": s2(c.pierce), "from": s2(c.start), "to": s2(c.end) })
+            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": c.pierce, "from": c.start, "to": c.end })
         })
         .collect();
-    json!({ "cuts": cuts, "total": s2(run.total), "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
+    json!({ "cuts": cuts, "total": run.total, "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
 }
 
 /// A tube part as `tube-info` gives it (number `i` from 0).

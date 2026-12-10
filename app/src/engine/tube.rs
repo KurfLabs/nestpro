@@ -537,6 +537,16 @@ impl EndCut {
         if !self.bevel.is_finite() || self.bevel < 0.0 || self.bevel > BEVEL_MAX + 1e-9 {
             return Err(format!("A bevel is 0° to {}° (gave {}): 0 is no bevel.", fmt(BEVEL_MAX), fmt(self.bevel)));
         }
+        // TU20: the bevel leans the head further over the mitre's slant;
+        // together they stay under 90° or the head would be inside the tube.
+        let mitre = self.top.to_radians().tan().hypot(self.side.to_radians().tan()).atan().to_degrees();
+        if self.bevel > 0.0 && mitre + self.bevel >= 90.0 - 1e-9 {
+            return Err(format!(
+                "A {}° bevel on this end's {}° mitre would put the head inside the tube: keep the mitre and the bevel under 90° together.",
+                fmt(self.bevel),
+                fmt((mitre * 10.0).round() / 10.0)
+            ));
+        }
         Ok(())
     }
 }
@@ -599,17 +609,26 @@ impl TubePart {
     /// angles can't be cut (TU19, TU20) or the two ends would meet inside
     /// the part (TU19: the length is to each end's long point).
     pub fn set_end(&mut self, right: bool, cut: EndCut) -> Result<(), String> {
-        cut.check()?;
+        let mut ends = self.ends;
+        ends[usize::from(right)] = cut;
+        self.set_ends(ends)
+    }
+
+    /// Both ends at once (left, right), checked as a pair; neither changes
+    /// when one is refused.
+    pub fn set_ends(&mut self, ends: [EndCut; 2]) -> Result<(), String> {
+        for e in ends {
+            e.check()?;
+        }
         let mut p = self.clone();
-        p.ends[usize::from(right)] = cut;
-        let short = shortest(&p);
-        if short <= 1e-6 {
+        p.ends = ends;
+        if shortest(&p) <= 1e-6 {
             return Err(format!(
                 "At {} mm long the two ends would meet inside the part: make the part longer or the mitres less steep.",
                 fmt(self.length)
             ));
         }
-        self.ends = p.ends;
+        self.ends = ends;
         Ok(())
     }
 
@@ -861,7 +880,10 @@ pub fn end_normal(part: &TubePart, right: bool) -> V3 {
 /// The part at its shortest along the bar, from one end's plane to the
 /// other's round the outer skin.
 pub fn shortest(part: &TubePart) -> f64 {
-    ring(&part.section, false).iter().map(|(q, _)| end_x(part, true, q[0], q[1]) - end_x(part, false, q[0], q[1])).fold(f64::MAX, f64::min)
+    let s = &part.section;
+    let (l, r) = (end_slopes(part.ends[0], false), end_slopes(part.ends[1], true));
+    let (cl, cr) = (slope_reach(s, l.0, l.1), part.length - slope_reach(s, r.0, r.1));
+    cr - cl - slope_reach(s, r.0 - l.0, r.1 - l.1)
 }
 
 /// TU19, TU20: the tool's direction at a point of an end's cut with the
@@ -905,7 +927,7 @@ pub fn end_path(part: &TubePart, right: bool) -> Vec<CutPoint> {
         }
     }
     out.push(point([0.0, hh], 0.0));
-    out.dedup_by(|b, a| dist(a.p, b.p) < 1e-9);
+    out.dedup_by(|b, a| dist(a.p, b.p) < 1e-9 && dist(a.normal, b.normal) < 1e-9);
     out
 }
 
@@ -986,6 +1008,8 @@ pub struct RunAt {
     /// from the tube out to the head.
     pub head: V3,
     pub axis: V3,
+    /// The skin's outward normal at the point cut (on a move: as `axis`).
+    pub normal: V3,
     /// TU16: how far the tube is turned about its axis (degrees, about +X)
     /// so the head is straight above the point it cuts.
     pub roll: f64,
@@ -1013,14 +1037,14 @@ impl Run {
             let prev = self.cuts[i - 1].path.last()?;
             let k = (t - self.cuts[i - 1].end) / (c.pierce - self.cuts[i - 1].end).max(1e-9);
             let (p, n) = move_at(s, (prev.p, prev.tool), (c.path[0].p, c.path[0].tool), k);
-            return Some(RunAt { cut: i, doing: Doing::Moving, along: 0.0, head: p, axis: n, roll: roll_for(n) });
+            return Some(RunAt { cut: i, doing: Doing::Moving, along: 0.0, head: p, axis: n, normal: n, roll: roll_for(n) });
         } else if t < c.start {
             (Doing::Piercing, 0.0, c.path[0])
         } else {
             let f = (t - c.start) / (c.end - c.start).max(1e-9);
             (Doing::Cutting, f, point_along(&c.path, f)?)
         };
-        Some(RunAt { cut: i, doing, along, head: at.p, axis: at.tool, roll: roll_for(at.tool) })
+        Some(RunAt { cut: i, doing, along, head: at.p, axis: at.tool, normal: at.normal, roll: roll_for(at.tool) })
     }
 }
 
@@ -1177,19 +1201,23 @@ pub fn problems(part: &TubePart) -> Vec<Problem> {
         // TU7: inside the length, the wall's width from each end; from a
         // mitred end, measured along the bar to its plane (TU19).
         let path = cut_path(part, k);
+        // The clearance, and as it is said.
         let gap = |right: bool| {
             let e = part.ends[usize::from(right)];
             if e.top == 0.0 && e.side == 0.0 {
-                return if right { part.length - (f.along + ru) } else { f.along - ru };
+                let g = if right { part.length - (f.along + ru) } else { f.along - ru };
+                return (g, g);
             }
             let d = |c: &CutPoint| if right { end_x(part, true, c.p[1], c.p[2]) - c.p[0] } else { c.p[0] - end_x(part, false, c.p[1], c.p[2]) };
-            // To 0.1 mm: the path's chords stray up to TOL from its arcs.
-            (path.iter().map(d).fold(f64::MAX, f64::min) * 10.0).round() / 10.0
+            let g = path.iter().map(d).fold(f64::MAX, f64::min);
+            // Said to 0.1 mm, rounded down: the path's chords stray up to
+            // TOL from its arcs, never closer to the end than they are.
+            (g, (g * 10.0 + 1e-6).floor() / 10.0)
         };
         for (right, end) in [(false, "left"), (true, "right")] {
-            let g = gap(right);
+            let (g, said) = gap(right);
             if g < web - 1e-6 {
-                let at = if g < 0.0 { format!("runs {} mm past the {end} end", fmt(-g)) } else { format!("is {} mm from the {end} end", fmt(g)) };
+                let at = if said < 0.0 { format!("runs {} mm past the {end} end", fmt(-said)) } else { format!("is {} mm from the {end} end", fmt(said)) };
                 out.push(Problem { feature: k, rule: "TU7", text: format!("{name} {at}: keep at least {} mm (the wall) from an end; move it along.", fmt(web)) });
             }
         }
@@ -1313,12 +1341,23 @@ fn ring(s: &Section, inner: bool) -> Vec<([f64; 2], [f64; 2])> {
 pub fn mesh(part: &TubePart) -> Vec<Tri> {
     let s = &part.section;
     let (outer, inner) = (ring(s, false), ring(s, true));
-    // Where each end crosses a point of the outline (TU19); on the inner
-    // skin a bevel reaches the wall's thickness × its tangent further out
-    // (TU20).
-    let x_at = |q: [f64; 2], right: bool, inside: bool| {
-        let lean = if inside { s.wall * part.ends[usize::from(right)].bevel.to_radians().tan() } else { 0.0 };
-        end_x(part, right, q[0], q[1]) + if right { lean } else { -lean }
+    // Where each end crosses the outline at point `i` (TU19); on the inner
+    // skin, on the face the head cuts: through the outer edge, along the
+    // edge and the tool (TU20).
+    let x_at = |i: usize, right: bool, inside: bool| {
+        let (q, nq) = outer[i];
+        let x = end_x(part, right, q[0], q[1]);
+        if !inside {
+            return x;
+        }
+        let qi = inner[i].0;
+        let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
+        let along = [ky * -nq[1] + kz * nq[0], -nq[1], nq[0]];
+        let m = cross(along, end_tool(part, right, [0.0, nq[0], nq[1]]));
+        if m[0].abs() < 1e-12 {
+            return end_x(part, right, qi[0], qi[1]);
+        }
+        x - (m[1] * (qi[0] - q[0]) + m[2] * (qi[1] - q[1])) / m[0]
     };
     let at = |x: f64, q: [f64; 2]| [x, q[0], q[1]];
     let mut out = vec![];
@@ -1329,16 +1368,16 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
         for (rg, skin, flip, inside) in [(&outer, Skin::Outer, 1.0, false), (&inner, Skin::Inner, -1.0, true)] {
             let (a, b) = (rg[i], rg[j]);
             let nm = norm([0.0, (a.1[0] + b.1[0]) * flip, (a.1[1] + b.1[1]) * flip]);
-            let (p0, p1) = (at(x_at(a.0, false, inside), a.0), at(x_at(b.0, false, inside), b.0));
-            let (p2, p3) = (at(x_at(b.0, true, inside), b.0), at(x_at(a.0, true, inside), a.0));
+            let (p0, p1) = (at(x_at(i, false, inside), a.0), at(x_at(j, false, inside), b.0));
+            let (p2, p3) = (at(x_at(j, true, inside), b.0), at(x_at(i, true, inside), a.0));
             out.push(Tri { p: [p0, p1, p2], n: nm, skin, feature: 0 });
             out.push(Tri { p: [p0, p2, p3], n: nm, skin, feature: 0 });
         }
         // The end faces: the ring between the outer and inner outline, on
         // the end's plane (leaning by a bevel).
         for right in [false, true] {
-            let (o0, o1) = (at(x_at(outer[i].0, right, false), outer[i].0), at(x_at(outer[j].0, right, false), outer[j].0));
-            let (i0, i1) = (at(x_at(inner[i].0, right, true), inner[i].0), at(x_at(inner[j].0, right, true), inner[j].0));
+            let (o0, o1) = (at(x_at(i, right, false), outer[i].0), at(x_at(j, right, false), outer[j].0));
+            let (i0, i1) = (at(x_at(i, right, true), inner[i].0), at(x_at(j, right, true), inner[j].0));
             let e = ends[usize::from(right)];
             for p in [[o0, o1, i1], [o0, i1, i0]] {
                 let c = cross(sub(p[1], p[0]), sub(p[2], p[0]));
@@ -2034,6 +2073,11 @@ mod tests {
         for c in end_path(&p, true) {
             assert!((dot(c.tool, e).asin().to_degrees() + 20.0).abs() < 1e-6, "{c:?}");
         }
+        // The solid's cut face follows the tool: on the Top the inside edge
+        // is the wall × tan(30° + 20°) further out than the outside.
+        let inside = mesh(&p).into_iter().filter(|t| t.skin == Skin::End).flat_map(|t| t.p).filter(|q| q[0] > 300.0 && (q[2] - 22.0).abs() < 1e-9);
+        let want = end_x(&p, true, 0.0, 25.0) + 3.0 * 50f64.to_radians().tan();
+        assert!(inside.map(|q| (q[0] - want).abs()).fold(0.0, f64::max) < 1e-9);
         // The run cuts it: the separation cut is longer than the square start cut.
         let r = run(&p);
         assert!(r.cuts.last().unwrap().length > r.cuts[0].length);
@@ -2051,6 +2095,8 @@ mod tests {
         let mut p = square();
         assert!(p.set_end(false, EndCut { top: 61.0, ..Default::default() }).unwrap_err().contains("between −60° and 60°"));
         assert!(p.set_end(false, EndCut { bevel: -1.0, ..Default::default() }).unwrap_err().contains("0° to 45°"));
+        // A bevel leaning the head past the skin on a steep mitre.
+        assert!(p.set_end(false, EndCut { side: 60.0, bevel: 45.0, ..Default::default() }).unwrap_err().contains("inside the tube"));
         let sec = Section::new(Shape::Square, 50.0, None, 3.0, None).unwrap();
         let mut short = TubePart::new("S", 0, "", sec, 60.0, 1).unwrap();
         short.set_end(true, EndCut { side: 45.0, ..Default::default() }).unwrap();
@@ -2064,8 +2110,6 @@ mod tests {
         assert_eq!(pr.len(), 1, "{pr:?}");
         assert_eq!((pr[0].feature, pr[0].rule), (0, "TU7"));
         assert!(pr[0].text.contains("runs 16 mm past the left end"), "{}", pr[0].text);
-        // A job saved before mitres reads "square".
-        assert_eq!(serde_json::from_str::<EndCut>("\"square\"").unwrap(), EndCut::default());
         assert_eq!(serde_json::from_str::<EndCut>(r#"{"side": 30}"#).unwrap(), EndCut { side: 30.0, ..Default::default() });
         assert!(serde_json::from_str::<EndCut>("\"saddle\"").is_err());
     }

@@ -500,7 +500,7 @@ fn unrolled_scene(part: &super::tube::TubePart, width_px: u32, run: Option<&(sup
     let bands = super::tube::unrolled(part);
     // TU15: during the run, a feature not cut yet is its outline alone.
     let open = |k: usize| run.is_none_or(|(r, t)| r.feature_done(k, *t));
-    let head = run.and_then(|(r, t)| r.at(&part.section, *t)).map(|a| super::tube::flat_at(part, a.head, a.axis));
+    let head = run.and_then(|(r, t)| r.at(&part.section, *t)).map(|a| super::tube::flat_at(part, a.head, a.normal));
     let round = part.section.shape == super::tube::Shape::Round;
     let m = (part.length * 0.02).max(4.0);
     // Pixels per mm as Scene::new will make it, so the names fit between bands.

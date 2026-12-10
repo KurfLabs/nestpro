@@ -613,7 +613,7 @@ impl Session {
         };
         let colours = if given("tube") {
             if given("run") {
-                "Colours: the tube in grey, turned so the head is above the point it cuts; dark = a cut-out already cut; grey line = a cut made; orange = the cut being made, as far as the head has gone; red = a cut still to make; the head in dark grey, its beam orange while it pierces or cuts. Unrolled: each face's flat, cut features filled, the rest outlined, the head an orange dot."
+                "Colours: the tube in grey, turned so the head is above the point it cuts; dark = a cut-out already cut; grey line = a cut made; orange = the cut being made, as far as the head has gone; red = a cut still to make; the head in silver with a blue band and a copper nozzle (TU18), its beam orange while it pierces or cuts. Unrolled: each face's flat, cut features filled, the rest outlined, the head an orange dot."
             } else {
                 "Colours: the tube in grey, lit from the upper left; dark = a cut-out; red = a feature's cut path; face names on their faces (a round tube's angles). Unrolled: each face's flat, its features numbered as tube-info lists them."
             }

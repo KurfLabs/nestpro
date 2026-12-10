@@ -8955,7 +8955,7 @@
  {
   "name": "Bevelled tube ends",
   "group": "Tube parts",
-  "value": "0–45° (estimate), the tool leant back over the part, the outside shorter; length measured at the outside",
+  "value": "0–45° (estimate), the tool leant back over the part, the outside shorter; length measured at the outside; with a mitre, the two together under 90°",
   "source": "TU20"
  }
 ]

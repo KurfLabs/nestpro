@@ -3836,7 +3836,11 @@ impl App {
             .show(ui, |ui| self.ribbon_tabs(ui));
         // One fixed height for every tab, so the drawing never jumps when
         // switching tabs. Tube cutting's full view hides it (Panels or Esc
-        // brings it back).
+        // brings it back). With no tube part to show it ends, so the New
+        // tube part form is back.
+        if self.tube.full && self.tube_parts().is_empty() {
+            self.tube.full = false;
+        }
         let full_view = self.screen == Screen::Part3D && self.tube.full;
         if !full_view {
             egui::Panel::top("ribbon")

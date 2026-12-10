@@ -529,18 +529,13 @@ impl App {
             }
         });
         if ends != p.ends {
-            if !self.tube.editing_ends {
-                self.checkpoint();
-                self.tube.editing_ends = true;
-            }
-            let res = self.change_tubes_quiet(|list| {
-                let part = list.get_mut(i).ok_or_else(String::new)?;
-                for (right, e) in [(false, ends[0]), (true, ends[1])] {
-                    if part.ends[usize::from(right)] != e {
-                        part.set_end(right, e)?;
-                    }
+            // A refused change leaves no undo step.
+            let res = p.clone().set_ends(ends).and_then(|()| {
+                if !self.tube.editing_ends {
+                    self.checkpoint();
+                    self.tube.editing_ends = true;
                 }
-                Ok(())
+                self.change_tubes_quiet(|list| list.get_mut(i).ok_or_else(String::new)?.set_ends(ends))
             });
             match res {
                 Ok(()) => {
@@ -605,7 +600,8 @@ impl App {
                     track(ui.add(size(width)));
                     ui.end_row();
                     ui.label("Angle");
-                    track(ui.add(egui::DragValue::new(angle).speed(1.0).range(-360.0..=360.0).max_decimals(2).suffix("°")));
+                    // An agent's angle past a turn is kept as given until edited.
+                    track(ui.add(egui::DragValue::new(angle).speed(1.0).range(-360.0..=360.0).clamp_existing_to_range(false).max_decimals(2).suffix("°")));
                     ui.end_row();
                 }
                 Kind::Rectangle { width, height, corner } => {
@@ -622,11 +618,15 @@ impl App {
             }
         });
         if f != before {
-            if !self.tube.editing {
-                self.checkpoint();
-                self.tube.editing = true;
-            }
-            match self.change_tubes_quiet(|list| list.get_mut(i).ok_or_else(String::new)?.change_feature(k, f)) {
+            // A refused change leaves no undo step.
+            let res = p.clone().change_feature(k, f.clone()).and_then(|()| {
+                if !self.tube.editing {
+                    self.checkpoint();
+                    self.tube.editing = true;
+                }
+                self.change_tubes_quiet(|list| list.get_mut(i).ok_or_else(String::new)?.change_feature(k, f))
+            });
+            match res {
                 Ok(()) => {
                     if matches!(self.tube.said, Some((Form::Edit, _))) {
                         self.tube.said = None;
@@ -891,7 +891,7 @@ impl App {
             }
             painter.add(egui::Shape::closed_line(b.outline().into_iter().map(|q| map(q, 0.0)).collect(), Stroke::new(1.0, th().control_edge)));
             if let Some(a) = at {
-                let (hb, q) = tube::flat_at(&part, a.head, a.axis);
+                let (hb, q) = tube::flat_at(&part, a.head, a.normal);
                 if hb == bi {
                     let p = map([q[0], q[1].clamp(b.lo, b.hi)], 0.0);
                     painter.circle_filled(p, 7.0, with_alpha(GLOW, 70));

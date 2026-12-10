@@ -16298,6 +16298,7 @@ fn an_agent_programs_a_tube_part_feature_by_feature() {
     // Refusals say what to change; nothing is added.
     let e = err(&mut s, "tube-add", json!({"name": "DEMO-TUBE-1", "section": "round", "diameter": 48.3, "wall": 3, "length": 400}));
     assert!(e.contains("already has a tube part named 'DEMO-TUBE-1'") && e.contains("Tube 1"), "{e}");
+    assert!(err(&mut s, "tube-add", json!({"section": "square", "width": 50, "height": 30, "wall": 3, "length": 400})).contains("one size"));
     let e = err(&mut s, "tube-add", json!({"section": "square", "side": 20, "wall": 12, "length": 400}));
     assert!(e.contains("thinner wall"), "{e}");
     let e = err(&mut s, "tube-add", json!({"section": "rectangular", "width": 80, "wall": 3, "length": 400}));
@@ -16477,6 +16478,9 @@ fn an_agent_mitres_and_bevels_a_tube_parts_ends() {
     // Ends that would meet inside a short part are refused.
     call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-2", "section": "square", "side": 50, "wall": 3, "length": 60}));
     assert!(err(&mut s, "tube-end", json!({"part": 2, "end": "both", "side": 45})).contains("would meet"));
+    // Both ends are checked as a pair: the left at 20° alone would meet the right at 45°.
+    call(&mut s, "tube-end", None, json!({"part": 2, "end": "right", "side": 45}));
+    call(&mut s, "tube-end", None, json!({"part": 2, "end": "both", "side": 20}));
     // The run: the separation cut goes round the slanted end, longer than
     // the square start cut; drawn halfway round it.
     let r = call(&mut s, "tube-info", None, json!({"part": 1}));
