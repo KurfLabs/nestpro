@@ -554,7 +554,40 @@ impl Session {
         let path = a.bool("path")?.unwrap_or(true);
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
-        let (scene, what, default_out) = if args.get("part").is_some_and(|v| !v.is_null()) {
+        let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+        if !given("tube") && (given("view") || given("run")) {
+            return Err("view= and run= are for a tube part: name it with tube=… (its number or name).".into());
+        }
+        let (scene, what, default_out) = if given("tube") {
+            if given("part") || given("sheet") {
+                return Err("Give tube (a tube part) or part / sheet (the sheet work), not both.".into());
+            }
+            let i = super::tube::find_part(&job.tube_parts, &a.str("tube").unwrap_or_default())?;
+            let view = render::TubeView::parse(a.str("view").as_deref())?;
+            let p = &job.tube_parts[i];
+            let run_at = a.num("run")?;
+            let mut what = format!("tube part {} '{}' ({})", i + 1, p.name, view.says());
+            if let Some(t) = run_at {
+                if view == render::TubeView::Back {
+                    return Err("run= draws the head above the tube: use view=front (the default) or view=unrolled.".into());
+                }
+                let run = super::tube::run(p);
+                if !t.is_finite() || t < 0.0 {
+                    return Err(format!("run= is seconds into the cutting run: 0 to {:.2} for this part.", run.total));
+                }
+                let doing = match run.at(&p.section, t) {
+                    Some(s) => match s.doing {
+                        super::tube::Doing::Done => "every cut made".to_string(),
+                        super::tube::Doing::Moving => format!("moving to {}", run.cuts[s.cut].cut.name(p)),
+                        super::tube::Doing::Piercing => format!("piercing for {}", run.cuts[s.cut].cut.name(p)),
+                        super::tube::Doing::Cutting => format!("cutting {}, {:.0}% round", run.cuts[s.cut].cut.name(p), s.along * 100.0),
+                    },
+                    None => "no cuts".into(),
+                };
+                what += &format!(" at {:.2} s of its {:.2} s cutting run: {doing}, {} of {} cuts made", t.min(run.total), run.total, run.done(t), run.cuts.len());
+            }
+            (render::tube_scene(p, view, width, run_at), what, dir.join(format!("{stem}-tube{}.png", i + 1)))
+        } else if given("part") {
             let v = ops::parts_sel(&job.parts, args.get("part"), false)?;
             let i = *v.first().ok_or("name one part")?;
             (render::part_scene(job, i, width, path), format!("part {} '{}'", i + 1, job.parts[i].name), dir.join(format!("{stem}-part{}.png", i + 1)))
@@ -578,8 +611,17 @@ impl Session {
                 None
             }
         };
+        let colours = if given("tube") {
+            if given("run") {
+                "Colours: the tube in grey, turned so the head is above the point it cuts; dark = a cut-out already cut; grey line = a cut made; orange = the cut being made, as far as the head has gone; red = a cut still to make; the head in silver with a blue band and a copper nozzle (TU18), its beam orange while it pierces or cuts. Unrolled: each face's flat, cut features filled, the rest outlined, the head an orange dot."
+            } else {
+                "Colours: the tube in grey, lit from the upper left; dark = a cut-out; red = a feature's cut path; face names on their faces (a round tube's angles). Unrolled: each face's flat, its features numbered as tube-info lists them."
+            }
+        } else {
+            "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
+        };
         let o = Outcome {
-            message: format!("Drew {what} to {}. Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements.", out.display()),
+            message: format!("Drew {what} to {}. {colours}", out.display()),
             data: Value::Null,
             changed: false,
             files: vec![out],

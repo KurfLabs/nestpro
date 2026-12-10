@@ -539,7 +539,7 @@ impl App {
     fn pattern_can_follow(&self) -> bool {
         let Some((c, r)) = self.carry.as_ref().and_then(|c| Some((c, c.repeat.as_ref()?))) else { return false };
         self.cur_sheet < self.result.sheets.len()
-            && self.workspace == crate::Workspace::Nesting
+            && self.screen == crate::Screen::Nesting
             && self.ghost.is_none()
             && self.cut_tool.is_none()
             && !self.manual_mode
@@ -560,7 +560,7 @@ impl App {
                 && self.result.sheets.get(c.sheet) == Some(&c.base)
                 && self.sheet_limits() == c.limits
                 && c.copies.iter().all(|p| p.part < self.parts.len())
-                && self.workspace == crate::Workspace::Nesting
+                && self.screen == crate::Screen::Nesting
                 && self.ghost.is_none()
                 && self.cut_tool.is_none()
                 && !self.manual_mode
@@ -1238,10 +1238,10 @@ mod quick_ring_tests {
         assert!(a.carry.is_none(), "undo changed the sheet");
         a.set_selection(vec![0, 1]);
         a.start_carry_copy([150.0, 150.0]);
-        a.workspace = crate::Workspace::Jobs;
+        a.screen = crate::Screen::Jobs;
         a.check_carry();
         assert!(a.carry.is_none(), "another screen");
-        a.workspace = crate::Workspace::Nesting;
+        a.screen = crate::Screen::Nesting;
         a.start_carry_copy([150.0, 150.0]);
         a.start_ghost(0, false);
         a.check_carry();
@@ -1305,7 +1305,7 @@ mod pattern_tests {
         let at = |x: f64, y: f64| Placed { part: 0, x, y, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         a.result = NestResult { sheets: vec![vec![at(100.0, 100.0), at(300.0, 100.0)]], formats: vec![SheetFormat::rect(2000.0, 1000.0)], method: String::new(), tried: 0 };
         a.cur_sheet = 0;
-        a.workspace = crate::Workspace::Nesting;
+        a.screen = crate::Screen::Nesting;
         a.refresh();
         a
     }
@@ -1458,11 +1458,11 @@ mod pattern_tests {
         a.set_selection(vec![0]);
         a.start_pattern(None);
         assert!(a.pattern_on());
-        a.workspace = crate::Workspace::Jobs;
+        a.screen = crate::Screen::Jobs;
         a.check_carry();
         assert!(!a.pattern_on(), "another screen");
         // Another job's parts: it doesn't follow.
-        a.workspace = crate::Workspace::Nesting;
+        a.screen = crate::Screen::Nesting;
         a.set_selection(vec![0]);
         a.start_pattern(None);
         a.parts[0].name = "B".into();

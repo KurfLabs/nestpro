@@ -179,7 +179,7 @@ impl App {
     /// The handle and the bar belong on the sheet: parts are selected and no
     /// other tool or move has the pointer.
     pub fn turn_tools_on(&self) -> bool {
-        self.workspace == crate::Workspace::Nesting
+        self.screen == crate::Screen::Nesting
             && self.ghost.is_none()
             && self.cut_tool.is_none()
             && self.cut_drag.is_none()
@@ -537,7 +537,7 @@ mod tests {
         let at = |x| Placed { part: 0, x, y: 200.0, w: 100.0, h: 40.0, turns: 0, mirror: false, spin: Default::default() };
         a.result = NestResult { sheets: vec![vec![at(300.0), at(600.0)]], formats: vec![SheetFormat::rect(2000.0, 1000.0)], method: String::new(), tried: 0 };
         a.cur_sheet = 0;
-        a.workspace = crate::Workspace::Nesting;
+        a.screen = crate::Screen::Nesting;
         a.refresh();
         a
     }

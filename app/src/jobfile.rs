@@ -110,6 +110,11 @@ pub struct JobFile {
     /// None once a programmer marked it reviewed, and for a job a person made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Review>,
+    /// The job's tube parts (TUB-3), programmed in the Tube cutting
+    /// workspace. Older jobs have none; a job without any is written as
+    /// before, so older program versions read it unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tube_parts: Vec<crate::engine::tube::TubePart>,
 }
 
 /// The layout a job needs: 2 only when a part sits at a free angle.
@@ -131,10 +136,20 @@ pub fn to_text_on(job: &JobFile, version: &str) -> Result<String, String> {
     // MA31: an unresolved material is saved with the file's own number.
     let id = crate::engine::material::file_id(job.spec.material);
     let stamp = Some(version.to_string());
-    if job.version == v && job.material_name == name && id == job.spec.material && job.program_version == stamp {
+    // MA17: each tube part with its own material's number and name too.
+    let tubes = || {
+        job.tube_parts.iter().map(|t| {
+            let mut t = t.clone();
+            t.material_name = crate::engine::material::stored_name(t.material, &t.material_name);
+            t.material = crate::engine::material::file_id(t.material);
+            t
+        })
+    };
+    let tubes_as_read = tubes().eq(job.tube_parts.iter().cloned());
+    if job.version == v && job.material_name == name && id == job.spec.material && job.program_version == stamp && tubes_as_read {
         return serde_json::to_string_pretty(job).map_err(|e| e.to_string());
     }
-    let mut out = JobFile { version: v, material_name: name, program_version: stamp, ..job.clone() };
+    let mut out = JobFile { version: v, material_name: name, program_version: stamp, tube_parts: tubes().collect(), ..job.clone() };
     out.spec.material = id;
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
@@ -233,9 +248,13 @@ fn from_bytes(bytes: &[u8]) -> Result<JobFile, String> {
 }
 
 /// MA17: the job's material as the list has it: by id, else by the name it
-/// was saved with. The file itself is left as it is until it is saved.
+/// was saved with; each tube part's the same way. The file itself is left
+/// as it is until it is saved.
 pub fn with_material(mut j: JobFile) -> JobFile {
     j.spec.material = crate::engine::material::read_material(j.spec.material, &j.material_name);
+    for t in &mut j.tube_parts {
+        t.material = crate::engine::material::read_material(t.material, &t.material_name);
+    }
     j
 }
 
@@ -259,7 +278,7 @@ mod jobfile_tests {
         // The sheet is an L-shaped remnant from stock.
         let outline = crate::stock::Outline { outer: vec![[0.0, 0.0], [2000.0, 0.0], [2000.0, 1000.0], [800.0, 1000.0], [800.0, 400.0], [0.0, 400.0]], holes: vec![] };
         let formats = vec![crate::nest::SheetFormat { w: 2000.0, h: 1000.0, outline: Some(outline), stock_ref: "2-16".into(), remnant: true, ..Default::default() }];
-        let j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "Frames".into(), week: "W12".into(), parts, spec, sheets, formats, held: Default::default(), cut_lines: cuts, method: "Modules".into(), manual_cuts: vec![vec![crate::cnc::ManualCut { placed: 0, contour: 0, start: [5.0, 5.0], reverse: true, whole: None }]], stale: true, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None };
+        let j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "Frames".into(), week: "W12".into(), parts, spec, sheets, formats, held: Default::default(), cut_lines: cuts, method: "Modules".into(), manual_cuts: vec![vec![crate::cnc::ManualCut { placed: 0, contour: 0, start: [5.0, 5.0], reverse: true, whole: None }]], stale: true, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![] };
         let d = crate::testdir::TestDir::made("test_job");
         let path = d.join("test_job.snjob");
         save(&path, &j).unwrap();
@@ -294,7 +313,7 @@ mod jobfile_tests {
         let part = Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let quarter = Placed { x: 10.0, y: 10.0, ..crate::nest::oriented(&part, 0, 90.0, false) };
-        let mut j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "DEMO-001".into(), week: String::new(), parts: vec![part.clone()], spec, sheets: vec![vec![quarter]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None };
+        let mut j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "DEMO-001".into(), week: String::new(), parts: vec![part.clone()], spec, sheets: vec![vec![quarter]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![] };
         let version = |j: &JobFile| serde_json::from_str::<serde_json::Value>(&to_text(j).unwrap()).unwrap()["version"].as_u64();
         assert_eq!(version(&j), Some(1));
         j.sheets[0].push(Placed { x: 300.0, y: 10.0, ..crate::nest::oriented(&part, 0, 30.0, false) });

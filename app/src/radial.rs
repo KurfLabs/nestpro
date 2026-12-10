@@ -12,7 +12,7 @@
 use crate::nest::P;
 use crate::theme::th;
 use crate::ui_parts::{draw_icon_with, with_alpha, Icon};
-use crate::{App, Workspace};
+use crate::{App, Screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, PointerButton, Pos2, Rect, Sense, Shape as EShape, Stroke, Vec2};
 
@@ -210,7 +210,7 @@ impl App {
     }
 
     pub(crate) fn radial_enabled(&self, a: Act) -> bool {
-        let in_part = self.workspace == Workspace::Part;
+        let in_part = self.screen == Screen::Part;
         let has_sel = !in_part && !self.selection().is_empty();
         match a {
             Act::FitView | Act::Stock => true,
@@ -275,7 +275,7 @@ impl App {
             Act::Undo => self.undo(),
             Act::Redo => self.redo(),
             Act::FitView => {
-                if self.workspace == Workspace::Part {
+                if self.screen == Screen::Part {
                     self.part_zoom = 1.0;
                     self.part_pan = Vec2::ZERO;
                 } else {

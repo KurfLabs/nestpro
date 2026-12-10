@@ -413,6 +413,7 @@ impl App {
             library: self.job_lib_id.map(|id| Record { id, revision: self.lib_read.revision, restore: self.lib_read.restore }),
             library_parts: self.lib_read.parts.clone(),
             material_name: crate::engine::material::read_name(self.spec.material, &self.job_material_names),
+            tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
         }
     }
 
@@ -1631,7 +1632,7 @@ pub(crate) fn job_from_library(id: u64, name: String, j: crate::jobfile::JobFile
     result.normalise(&j.spec);
     let (folder, week) = place;
     let material_names = crate::engine::material::names_read(j.spec.material, &j.material_name);
-    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, cam_changed: None, held: j.held, erp: j.erp, review: j.review, file: None, saved: None, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()) }
+    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, cam_changed: None, held: j.held, erp: j.erp, review: j.review, file: None, saved: None, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()), tube_parts: j.tube_parts }
 }
 
 #[cfg(test)]

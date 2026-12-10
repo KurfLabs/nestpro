@@ -16272,3 +16272,310 @@ fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
     assert_eq!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["texts"], json!([]), "nothing was added by a refusal");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Tube parts (Tube cutting, TUB-3, TUB-6, TUB-19): made, fitted with features,
+// checked and drawn through the agent operations.
+// ---------------------------------------------------------------------------
+
+/// TUB-19: an agent makes a square tube part (TU2's corner), puts holes,
+/// a slot and a rectangle on its faces, reads their cut paths back (TU1,
+/// TU5), is told where one is wrong (TU6–TU8), takes features and the part
+/// off again, and draws it; refusals say what to do instead.
+#[test]
+fn an_agent_programs_a_tube_part_feature_by_feature() {
+    let d = dir("tube_ops");
+    let job = d.join("DEMO-001.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"thickness": 3}));
+    let r = call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-1", "section": "square", "side": 50, "wall": 3, "length": 600, "qty": 4}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("Tube part 1 'DEMO-TUBE-1': square tube 50 × 50 × 3, corners R6 (2 × the wall), 600 mm long × 4"), "{m}");
+    assert_eq!(r["data"]["section"]["corner"], 6.0);
+    assert_eq!(r["data"]["section"]["corner_given"], false);
+
+    // Refusals say what to change; nothing is added.
+    let e = err(&mut s, "tube-add", json!({"name": "DEMO-TUBE-1", "section": "round", "diameter": 48.3, "wall": 3, "length": 400}));
+    assert!(e.contains("already has a tube part named 'DEMO-TUBE-1'") && e.contains("Tube 1"), "{e}");
+    assert!(err(&mut s, "tube-add", json!({"section": "square", "width": 50, "height": 30, "wall": 3, "length": 400})).contains("one size"));
+    let e = err(&mut s, "tube-add", json!({"section": "square", "side": 20, "wall": 12, "length": 400}));
+    assert!(e.contains("thinner wall"), "{e}");
+    let e = err(&mut s, "tube-add", json!({"section": "rectangular", "width": 80, "wall": 3, "length": 400}));
+    assert!(e.contains("height=…"), "{e}");
+    let e = err(&mut s, "tube-add", json!({"section": "square", "side": 50, "wall": 3, "length": 0}));
+    assert!(e.contains("length must be more than 0"), "{e}");
+
+    // Two holes on Top, a slot on the Side, a rectangle on the Bottom.
+    let r = call(&mut s, "tube-feature", None, json!({"part": "DEMO-TUBE-1", "kind": "hole", "face": "top", "along": 120, "diameter": 12}));
+    assert!(r["message"].as_str().unwrap().starts_with("Feature 1 on 'DEMO-TUBE-1': Ø12 hole on Top at 120 along"), "{r}");
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 480, "across": 5, "diameter": 12}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "slot", "face": "side", "along": 300, "length": 60, "width": 14}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "rectangle", "face": "bottom", "along": 300, "width": 40, "height": 24, "corner": 4}));
+    let r = call(&mut s, "tube-info", None, json!({"part": 1, "points": true}));
+    let p = &r["data"]["tube_parts"][0];
+    assert_eq!(p["problems"].as_array().unwrap().len(), 0, "{p}");
+    let f = p["features"].as_array().unwrap();
+    assert_eq!(f.len(), 4);
+    // The hole's path: π × 12 round the top skin, square to it.
+    assert!((f[0]["cut_length"].as_f64().unwrap() - 37.7).abs() < 0.11, "{}", f[0]["cut_length"]);
+    let pts = f[0]["path"].as_array().unwrap();
+    assert!(pts.iter().all(|c| c["p"][2] == 25.0 && c["normal"] == json!([0.0, 0.0, 1.0]) && c["tool"] == c["normal"]), "{}", pts[0]);
+    // The slot: two straights and two half circles on the Side (−Y).
+    let slot = 2.0 * (60.0 - 14.0) + std::f64::consts::PI * 14.0;
+    assert!((f[2]["cut_length"].as_f64().unwrap() - slot).abs() < 0.2);
+    assert!(f[2]["path"].as_array().unwrap().iter().all(|c| c["p"][1] == -25.0 && c["normal"] == json!([0.0, -1.0, 0.0])));
+    // The part's cut length is its features'.
+    let sum: f64 = f.iter().map(|x| x["cut_length"].as_f64().unwrap()).sum();
+    assert!((p["cut_length"].as_f64().unwrap() - sum).abs() < 0.2);
+
+    // A feature in the wrong place is kept, and the reply says what's wrong.
+    let r = call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 126, "diameter": 10}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("Problem: Feature 5 (Ø10 hole) overlaps feature 1 (Ø12 hole): move one of them."), "{m}");
+    let r = call(&mut s, "tube-info", None, json!({}));
+    assert_eq!(r["data"]["tube_parts"][0]["problems"][0]["rule"], "TU8");
+    assert!(r["message"].as_str().unwrap().contains("1 tube part(s), 1 problem(s)"), "{r}");
+    let r = call(&mut s, "tube-feature-remove", None, json!({"part": "demo-tube-1", "feature": 5}));
+    assert!(r["message"].as_str().unwrap().contains("Took feature 5 (Ø10 hole) off 'DEMO-TUBE-1'; 4 left."), "{r}");
+    let e = err(&mut s, "tube-feature-remove", json!({"part": 1, "feature": 9}));
+    assert!(e.contains("features 1 to 4"), "{e}");
+
+    // A feature's arguments must fit its kind and the section.
+    let e = err(&mut s, "tube-feature", json!({"part": 1, "kind": "hole", "around": 90, "along": 50, "diameter": 8}));
+    assert!(e.contains("face=top"), "{e}");
+    let e = err(&mut s, "tube-feature", json!({"part": 1, "kind": "hole", "face": "top", "along": 50, "diameter": 8, "width": 3}));
+    assert!(e.contains("doesn't take width"), "{e}");
+    let e = err(&mut s, "tube-feature", json!({"part": 1, "kind": "slot", "face": "top", "along": 50, "length": 8, "width": 10}));
+    assert!(e.contains("angle=90"), "{e}");
+    let e = err(&mut s, "tube-feature", json!({"part": 3, "kind": "hole", "face": "top", "along": 50, "diameter": 8}));
+    assert!(e.contains("number (1 to 1)") && e.contains("DEMO-TUBE-1"), "{e}");
+
+    // A round tube: a face name is its angle; across is refused.
+    call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-2", "section": "round", "diameter": 48.3, "wall": 3, "length": 400, "material": "steel"}));
+    let r = call(&mut s, "tube-feature", None, json!({"part": "DEMO-TUBE-2", "kind": "hole", "face": "side", "along": 80, "diameter": 16}));
+    assert_eq!(r["data"]["features"][0]["on"], json!({"around": 90.0}));
+    let e = err(&mut s, "tube-feature", json!({"part": 2, "kind": "hole", "around": 0, "across": 4, "along": 200, "diameter": 8}));
+    assert!(e.contains("leave across out"), "{e}");
+    let e = err(&mut s, "tube-feature", json!({"part": 2, "kind": "hole", "along": 200, "diameter": 8}));
+    assert!(e.contains("around=…"), "{e}");
+
+    // Pictures: the solid from the front and the back, and laid out flat.
+    let svg = d.join("tube.svg");
+    let r = call(&mut s, "render", None, json!({"tube": 1, "out": svg.to_str().unwrap()}));
+    assert!(r["message"].as_str().unwrap().contains("Top, Side and the left end"), "{r}");
+    let text = std::fs::read_to_string(&svg).unwrap();
+    assert!(text.starts_with("<svg") && text.contains("rgb(220,38,38)"), "the cut paths are drawn");
+    let r = s.call("render", None, &json!({"tube": "DEMO-TUBE-2", "view": "back"})).unwrap();
+    assert_eq!(&r.image.unwrap()[1..4], b"PNG");
+    call(&mut s, "render", None, json!({"tube": 1, "view": "unrolled", "out": d.join("flat.svg").to_str().unwrap()}));
+    let e = err(&mut s, "render", json!({"tube": 1, "part": 1}));
+    assert!(e.contains("not both"), "{e}");
+    let e = err(&mut s, "render", json!({"view": "back"}));
+    assert!(e.contains("tube=…"), "{e}");
+
+    // Saved in the job file; taking a part off takes its features too.
+    let saved = jobfile::load(&job).unwrap();
+    assert_eq!(saved.tube_parts.len(), 2);
+    assert_eq!(saved.tube_parts[0].features.len(), 4);
+    let r = call(&mut s, "tube-remove", None, json!({"part": "DEMO-TUBE-1"}));
+    assert!(r["message"].as_str().unwrap().contains("Removed tube part 'DEMO-TUBE-1' and its 4 feature(s)."), "{r}");
+    assert_eq!(jobfile::load(&job).unwrap().tube_parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["DEMO-TUBE-2"]);
+    // Undo brings it back.
+    call(&mut s, "undo", None, json!({}));
+    assert_eq!(jobfile::load(&job).unwrap().tube_parts.len(), 2);
+}
+
+/// TUB-3: a job saved before tube parts opens unchanged with none, and is
+/// written without the field until it has one; a job with tube parts keeps
+/// them, section, features and all.
+#[test]
+fn older_jobs_open_unchanged_and_tube_parts_are_kept() {
+    let d = dir("tube_job_file");
+    let job = d.join("DEMO-002.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"thickness": 3}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 2, "name": "DEMO-P1"}));
+    let before = std::fs::read_to_string(&job).unwrap();
+    assert!(!before.contains("tube_parts"), "a job without tube parts is written as before");
+    // An older program's job: no tube_parts at all.
+    let old: Value = serde_json::from_str(&before).unwrap();
+    assert!(old.get("tube_parts").is_none());
+    let j = jobfile::load(&job).unwrap();
+    assert!(j.tube_parts.is_empty());
+    assert_eq!(serde_json::to_value(&j).unwrap()["parts"], old["parts"]);
+    let r = call(&mut s, "tube-info", None, json!({}));
+    assert_eq!(r["data"]["tube_parts"], json!([]));
+    // Reading it changes nothing in the file.
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), before);
+
+    call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-3", "section": "rectangular", "width": 80, "height": 40, "wall": 3, "corner": 5, "length": 500}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "slot", "face": "other-side", "along": 250, "across": -3, "length": 30, "width": 8, "angle": 30}));
+    let text = std::fs::read_to_string(&job).unwrap();
+    assert!(text.contains("\"tube_parts\""));
+    let j = jobfile::load(&job).unwrap();
+    let p = &j.tube_parts[0];
+    assert_eq!((p.section.shape, p.section.width, p.section.height, p.section.wall, p.section.corner), (tube::Shape::Rectangular, 80.0, 40.0, 3.0, Some(5.0)));
+    assert_eq!(p.features[0], tube::Feature { kind: tube::Kind::Slot { length: 30.0, width: 8.0, angle: 30.0 }, on: tube::On::Face(tube::Face::OtherSide), along: 250.0, across: -3.0 });
+    assert_eq!(p.ends, [tube::EndCut::default(); 2]);
+    // The sheet parts are as they were.
+    assert_eq!(serde_json::to_value(&j).unwrap()["parts"], old["parts"]);
+
+    // MA17: a tube part's material is found by the name it was saved with
+    // when its number is another's (or none), and saved back by that one.
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    v["tube_parts"][0]["material"] = json!(57);
+    v["tube_parts"][0]["material_name"] = json!("Aluminium");
+    std::fs::write(&job, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    assert_eq!(jobfile::load(&job).unwrap().tube_parts[0].material, 2);
+    let r = call(&mut s, "tube-info", Some(jp), json!({}));
+    assert_eq!(r["data"]["tube_parts"][0]["material"], "Aluminium", "{r}");
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 100, "diameter": 10}));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    assert_eq!((v["tube_parts"][0]["material"].as_u64(), v["tube_parts"][0]["material_name"].as_str()), (Some(2), Some("Aluminium")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// TU13–TU17: an agent changes a feature's place and size, moves one in
+/// the cut order, reads the cutting run's cuts and times from tube-info and
+/// draws the part partway through its run; refusals say what to do instead.
+/// TUB-7, TU19, TU20: an agent mitres and bevels a tube part's ends, as
+/// the inspector's Ends fields do; the run's end cuts follow them.
+#[test]
+fn an_agent_mitres_and_bevels_a_tube_parts_ends() {
+    let d = dir("tube_ends");
+    let job = d.join("DEMO-001.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"thickness": 3}));
+    call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-1", "section": "square", "side": 50, "wall": 3, "length": 600}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 40, "diameter": 12}));
+    let r = call(&mut s, "tube-end", None, json!({"part": 1, "end": "both", "side": 45}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.starts_with("'DEMO-TUBE-1': the left end is mitre 45° seen from the side, the right end is mitre 45° seen from the side; 600 mm long at the long points, 500 mm at its shortest."), "{m}");
+    // TU7 from the slanted end: the Top is the short side at the left end.
+    assert!(m.contains("Problem: Feature 1 (Ø12 hole) runs 16 mm past the left end"), "{m}");
+    assert_eq!((r["data"]["ends"][1]["side"].as_f64(), r["data"]["shortest"].as_f64()), (Some(45.0), Some(500.0)));
+    // The values given change, the rest stay; square=true squares it again.
+    let r = call(&mut s, "tube-end", None, json!({"part": "DEMO-TUBE-1", "end": "right", "bevel": 30}));
+    assert_eq!(r["data"]["ends"][1]["label"], "Mitre 45° seen from the Side · bevel 30°");
+    let r = call(&mut s, "tube-end", None, json!({"part": 1, "end": "left", "square": true}));
+    assert_eq!(r["data"]["ends"][0]["label"], "Square");
+    assert!(!r["message"].as_str().unwrap().contains("Problem"), "{r}");
+    for (args, says) in [
+        (json!({"part": 1, "end": "left", "top": 70}), "between −60° and 60°"),
+        (json!({"part": 1, "end": "left", "bevel": 50}), "0° to 45°"),
+        (json!({"part": 1, "end": "left"}), "Say how to cut the end"),
+        (json!({"part": 1, "end": "left", "square": true, "top": 5}), "square=true alone"),
+        (json!({"part": 1, "end": "middle", "top": 5}), "middle"),
+    ] {
+        let e = err(&mut s, "tube-end", args);
+        assert!(e.contains(says), "{e}");
+    }
+    let j = jobfile::load(&job).unwrap();
+    assert_eq!(j.tube_parts[0].ends, [tube::EndCut::default(), tube::EndCut { top: 0.0, side: 45.0, bevel: 30.0 }]);
+    // Ends that would meet inside a short part are refused.
+    call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-2", "section": "square", "side": 50, "wall": 3, "length": 60}));
+    assert!(err(&mut s, "tube-end", json!({"part": 2, "end": "both", "side": 45})).contains("would meet"));
+    // Both ends are checked as a pair: the left at 20° alone would meet the right at 45°.
+    call(&mut s, "tube-end", None, json!({"part": 2, "end": "right", "side": 45}));
+    call(&mut s, "tube-end", None, json!({"part": 2, "end": "both", "side": 20}));
+    // The run: the separation cut goes round the slanted end, longer than
+    // the square start cut; drawn halfway round it.
+    let r = call(&mut s, "tube-info", None, json!({"part": 1}));
+    let cuts = r["data"]["tube_parts"][0]["run"]["cuts"].as_array().unwrap().clone();
+    let sep = cuts.last().unwrap();
+    assert!(sep["length"].as_f64().unwrap() > cuts[0]["length"].as_f64().unwrap() + 30.0, "{sep}");
+    let t = (sep["from"].as_f64().unwrap() + sep["to"].as_f64().unwrap()) / 2.0;
+    let out = d.join("mitre.png");
+    let r = call(&mut s, "render", None, json!({"tube": 1, "run": t, "out": out.to_str().unwrap(), "size": 600}));
+    assert!(r["message"].as_str().unwrap().contains("cutting Separation cut, 50% round"), "{r}");
+    assert!(out.exists());
+    // A job saved before mitres has "square" ends and still opens.
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    v["tube_parts"][0]["ends"] = json!(["square", "square"]);
+    std::fs::write(&job, v.to_string()).unwrap();
+    assert!(jobfile::load(&job).unwrap().tube_parts[0].ends.iter().all(|e| e.is_square()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_agent_orders_a_tube_parts_cuts_and_draws_its_run() {
+    let d = dir("tube_run");
+    let job = d.join("DEMO-001.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"thickness": 3}));
+    call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-1", "section": "square", "side": 50, "wall": 3, "length": 600}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 120, "diameter": 12}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "slot", "face": "side", "along": 300, "length": 60, "width": 14}));
+    call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "bottom", "along": 480, "diameter": 16}));
+
+    // TU17: the values given change, the rest stay.
+    let r = call(&mut s, "tube-feature-change", None, json!({"part": 1, "feature": 1, "along": 150, "diameter": 14}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.starts_with("Feature 1 on 'DEMO-TUBE-1' is now Ø14 hole on Top at 150 along"), "{m}");
+    assert_eq!(r["data"]["features"][0]["along"], 150.0);
+    // Where it lands is said, not refused (TU7: 2 mm from the left end).
+    let r = call(&mut s, "tube-feature-change", None, json!({"part": 1, "feature": 1, "along": 9}));
+    assert!(r["message"].as_str().unwrap().contains("Problem:"), "{r}");
+    call(&mut s, "tube-feature-change", None, json!({"part": 1, "feature": 1, "along": 150}));
+    for (args, says) in [
+        (json!({"part": 1, "feature": 1, "kind": "slot"}), "doesn't take 'kind'"),
+        (json!({"part": 1, "feature": 1, "width": 4}), "doesn't take width"),
+        (json!({"part": 1, "feature": 1, "diameter": 0}), "more than 0"),
+        (json!({"part": 1, "feature": 1, "face": "top", "around": 10}), "not both"),
+        (json!({"part": 1, "feature": 1}), "Say what to change"),
+        (json!({"part": 1, "feature": 7, "along": 100}), "features 1 to 3"),
+    ] {
+        let e = err(&mut s, "tube-feature-change", args);
+        assert!(e.contains(says), "{e}");
+    }
+    let j = jobfile::load(&job).unwrap();
+    assert_eq!((&j.tube_parts[0].features[0].kind, j.tube_parts[0].features[0].along), (&tube::Kind::Hole { diameter: 14.0 }, 150.0));
+
+    // TU13: the bottom hole first; the others keep their order.
+    let r = call(&mut s, "tube-order", None, json!({"part": "DEMO-TUBE-1", "feature": 3, "to": 1}));
+    assert_eq!(r["message"], "'DEMO-TUBE-1' is cut in this order now: start cut, 1 Ø16 hole, 2 Ø14 hole, 3 60 × 14 slot, separation cut.");
+    assert!(err(&mut s, "tube-order", json!({"part": 1, "feature": 1, "to": 4})).contains("1 to 3"));
+    assert!(err(&mut s, "tube-order", json!({"part": 1, "feature": 1, "to": 0})).contains("from 1"));
+    let j = jobfile::load(&job).unwrap();
+    assert_eq!(j.tube_parts[0].features[0].kind, tube::Kind::Hole { diameter: 16.0 });
+
+    // TU14, TU15: the run's cuts in order, one after the other.
+    let r = call(&mut s, "tube-info", None, json!({"part": 1}));
+    let run = &r["data"]["tube_parts"][0]["run"];
+    let cuts = run["cuts"].as_array().unwrap();
+    let names: Vec<&str> = cuts.iter().map(|c| c["cut"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Start cut", "Feature 1 (Ø16 hole)", "Feature 2 (Ø14 hole)", "Feature 3 (60 × 14 slot)", "Separation cut"]);
+    assert_eq!((cuts[0]["feature"].clone(), cuts[1]["feature"].clone()), (Value::Null, json!(1)));
+    assert_eq!(cuts[0]["pierce"], 0.0);
+    let mut last = 0.0;
+    for c in cuts {
+        let (p, f, t) = (c["pierce"].as_f64().unwrap(), c["from"].as_f64().unwrap(), c["to"].as_f64().unwrap());
+        assert!(p >= last && f > p && t > f, "{c}");
+        last = t;
+    }
+    assert_eq!(run["total"].as_f64(), Some(last));
+    // The start cut goes round the whole outside: four flats of 38 mm and
+    // four quarter circles of R6.
+    let outside = 4.0 * 38.0 + std::f64::consts::TAU * 6.0;
+    assert!((cuts[0]["length"].as_f64().unwrap() - outside).abs() < 0.2, "{}", cuts[0]["length"]);
+
+    // TU16: drawn halfway round the bottom hole, the tube turned under the head.
+    let t = (cuts[1]["from"].as_f64().unwrap() + cuts[1]["to"].as_f64().unwrap()) / 2.0;
+    let out = d.join("run.png");
+    let r = call(&mut s, "render", None, json!({"tube": 1, "run": t, "out": out.to_str().unwrap(), "size": 600}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("cutting Feature 1 (Ø16 hole), 50% round") && m.contains("1 of 5 cuts made"), "{m}");
+    assert!(out.exists());
+    let flat = d.join("run-flat.png");
+    let r = call(&mut s, "render", None, json!({"tube": 1, "run": 999, "view": "unrolled", "out": flat.to_str().unwrap(), "size": 600}));
+    assert!(r["message"].as_str().unwrap().contains("every cut made, 5 of 5 cuts made"), "{r}");
+    assert!(flat.exists());
+    assert!(err(&mut s, "render", json!({"tube": 1, "run": t, "view": "back"})).contains("view=front"));
+    assert!(err(&mut s, "render", json!({"run": 3})).contains("tube=…"));
+    assert!(err(&mut s, "render", json!({"tube": 1, "run": -1})).contains("0 to"));
+    let _ = std::fs::remove_dir_all(&d);
+}

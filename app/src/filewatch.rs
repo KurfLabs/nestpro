@@ -93,6 +93,7 @@ impl App {
         let newer = self.versions().at(path).newer(j.program_version.as_deref());
         if let Some(job) = self.jobs.get_mut(self.cur_job) {
             job.read_only = newer.map(|n| n.message());
+            job.tube_parts = j.tube_parts.clone();
         }
         self.job_name = j.name;
         self.parts = j.parts;

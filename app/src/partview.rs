@@ -11,7 +11,7 @@ use crate::engine::selection::{Take, Window};
 use crate::nest::P;
 use crate::theme::th;
 use crate::ui_parts::*;
-use crate::{cnc, App, OpenScope, Tab, Workspace};
+use crate::{cnc, App, OpenScope, Tab, Screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape as EShape, Stroke, Vec2};
 
@@ -311,7 +311,7 @@ impl App {
         self.open_set = self.open_set_for(idx, self.open_scope);
         self.open_idx = self.open_set.iter().position(|&i| i == idx).unwrap_or(0);
         self.sel_part = Some(idx);
-        self.workspace = Workspace::Part;
+        self.screen = Screen::Part;
         self.tab = Tab::Home;
         self.dv.sim = None;
         self.dv.sim_run = false;
@@ -401,7 +401,7 @@ impl App {
 
     pub fn part_workspace(&mut self, ui: &mut egui::Ui) {
         if self.shown_part().is_none() {
-            self.workspace = Workspace::Nesting;
+            self.screen = Screen::Nesting;
             return;
         }
         if self.tab == Tab::Utilities && !crate::drawing::utility_tab_shown(&self.dv) {

@@ -115,6 +115,20 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 | Semi-automatic remnant and rotate/flip remnant sheet for agents | Missing (`todo:` in GUI_MAP) | ★ |
 | True-shape nesting, automatic leads and micro-joints for agents | Have — `nest`, `leads` (default type: the machine's tables), `joints` (`every=`) run the window's code (`nest::nest_plan`, `engine::TechEdit`, `cnc::plan`); the joint size classes are the machine's (FEATURES TEC-9) | |
 
+## Tube cutting (ADR 0009; FEATURES TUB, MECHANICS TU)
+
+| Feature | Rebuild | Pri |
+|---|---|---|
+| Workspace switcher: 2D cutting · Tube cutting in front of the screen tabs | Have (Tube: Jobs, Part 3D; the Bars tab is still to do) | |
+| Tube parts in a job: round, square and rectangular tube, wall, corner radius, length, quantity, material | Part — typed per part, no section library yet (TUB-2, TUB-3) | ★★★ |
+| Holes, slots and rectangles on faces, checked on the flat, from the ends and for overlaps | Part — no drawn shapes, text or both-wall cuts yet (TUB-6) | ★★★ |
+| Part 3D workbench: the cut list, the inspector, turn, zoom, pan, named views, face names, cut paths, Full view, the faces unrolled under the solid | Part — faces not picked on the solid, nothing drawn on the unrolled faces yet (TUB-4, TUB-5) | ★★★ |
+| Cut order by hand; a feature's place and sizes changed in place | Part — no automatic order, leads or joints (TUB-9); a part's own sizes can't change yet (TUB-27) | ★★★ |
+| The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head | Part — one speed for every part; no bar, chucks or collisions (TUB-16, TUB-30) | ★★ |
+| Agents: `tube-add`, `tube-feature`, `tube-feature-change`, `tube-order`, `tube-end`, `tube-info` (with the run), `render tube=… view=front/back/unrolled run=…` | Part — saddles, notches, bars and the program to come (TUB-19) | ★★★ |
+| End cuts: square, mitres seen from the Top and the Side, bevels for a weld; the head tilted along them in the run, silver or graphite with the light or night view | Part — no saddles or notches yet; the angle limits are guesses (TUB-7, TUB-31) | ★★★ |
+| Bars, tube technology, the BLM LT8 post | Missing (TUB-10, TUB-12, TUB-13) | ★★★ |
+
 ## What this means for the next steps
 
 For day-to-day laser work the most valuable gaps are, in order:

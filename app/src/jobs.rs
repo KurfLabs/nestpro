@@ -6,7 +6,7 @@
 use crate::nest::Part;
 use crate::theme::th;
 use crate::ui_parts::*;
-use crate::{cnc, App, SheetTab, Workspace};
+use crate::{cnc, App, SheetTab, Screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
@@ -760,7 +760,7 @@ impl App {
             }
         }
         if open {
-            self.workspace = Workspace::Nesting;
+            self.screen = Screen::Nesting;
         }
     }
 

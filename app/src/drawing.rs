@@ -9,7 +9,7 @@ use crate::nest::{self, Part, TextKind, P};
 use crate::orderpick::ContoursItem;
 use crate::theme::th;
 use crate::ui_parts::*;
-use crate::{cnc, App, Tab, Workspace};
+use crate::{cnc, App, Tab, Screen};
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -748,7 +748,7 @@ impl App {
         let many = self.open_set.len() > 1;
         ribbon_group(ui, "Parts", |ui| {
             if ribbon_button(ui, Icon::Prev, "Back to\nnesting", false, true).clicked() {
-                self.workspace = Workspace::Nesting;
+                self.screen = Screen::Nesting;
                 self.tab = Tab::Home;
             }
             if ribbon_button(ui, Icon::Prev, "Previous\npart", false, many).clicked() {
@@ -1292,7 +1292,7 @@ impl App {
                 Some(2) => self.show_program = !self.show_program,
                 Some(3) => self.dv.full_screen = !self.dv.full_screen,
                 Some(4) => {
-                    self.dock.reset(Workspace::Part);
+                    self.dock.reset(Screen::Part);
                     self.dv.full_screen = false;
                 }
                 _ => {}
