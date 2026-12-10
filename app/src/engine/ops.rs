@@ -297,7 +297,7 @@ pub static OPS: &[Op] = &[
     Op { name: "tube-order", group: "Tube", kind: Kind::Write, help: "Change the order a tube part's features are cut in (TU13): move one feature to another place; the others keep their order and are numbered again, so a feature's number is its place in the cut order. The part's cutting run is the left end first (the start cut), the features in their order, the right end last (the separation cut, TU14); tube-info gives the run with each cut's times.", args: &[
         TUBE, r("feature", Ty::Int, "The feature to move: its number on the part, from 1"), r("to", Ty::Int, "Its new place in the cut order, from 1 (1: first after the start cut)"),
     ] },
-    Op { name: "tube-end", group: "Tube", kind: Kind::Write, help: "Cut a tube part's end (TUB-7): square, a mitre and a bevel. A mitre is the end's plane turned seen from the Top (top=, degrees: + makes the Side the short side at that end) and/or seen from the Side (side=: + makes the Top the short side), each within ±60° (TU19); the part's length stays end to end at each end's long point, and the reply gives it at its shortest. A bevel (bevel=, 0–45°) leans the cut back from the end's plane for a weld, the outside shorter than the inside (TU20). The head cuts a mitre with its tool in the end's plane and tilts further by the bevel; tube-info's run and the 3D view show it. Each value given replaces the one the end had, the rest stay; square=true sets all three to 0. end=both gives both ends the same angles (+ side at both ends: the Top shorter than the Bottom, like a frame's side). Refused when the two ends would meet inside the part. Features are checked against the slanted ends (TU7) and any problem is in the reply.", args: &[
+    Op { name: "tube-end", group: "Tube", kind: Kind::Write, help: "Cut a tube part's end (TUB-7): square, a mitre and a bevel. A mitre is the end's plane turned seen from the Top (top=, degrees: + makes the Side the short side at that end) and/or seen from the Side (side=: + makes the Top the short side), each within ±60° (TU19); the part's length stays end to end at each end's long point, and the reply gives it at its shortest. A bevel (bevel=, 0–45°) leans the cut back from the end's plane for a weld, the outside shorter than the inside (TU20). The head cuts a mitre with its tool in the end's plane and tilts further by the bevel; tube-info's run and the 3D view show it. Each value given replaces the one the end had, the rest stay; square=true sets all three to 0. end=both gives both ends the same angles (+ side at both ends: the Top shorter than the Bottom, like a frame's side). Refused when the two ends would meet inside the part, or when a bevel and its mitre together reach 90° (the head would be inside the tube). Features are checked against the slanted ends (TU7) and any problem is in the reply.", args: &[
         TUBE, Arg { name: "end", ty: Ty::Str, required: true, help: "Which end: left (the start cut), right (the separation cut) or both", choices: &["left", "right", "both"] },
         a("top", Ty::Num, "The mitre seen from the Top, degrees (−60 … 60; 0 square)"), a("side", Ty::Num, "The mitre seen from the Side, degrees (−60 … 60; 0 square)"),
         a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "true: the end cut square again (top, side and bevel 0)"),
@@ -4468,12 +4468,16 @@ fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), S
         tube::Shape::Rectangular => w.ok_or("A rectangular tube needs its outside width and height (width=… height=…).")?,
     };
     // A size that disagrees with the one used is refused, not dropped.
+    let given = [("diameter", d), ("side", side), ("width", w), ("height", h)];
     match shape {
         tube::Shape::Rectangular if d.is_some() || side.is_some() => return Err("A rectangular tube takes width= and height=, not diameter= or side=.".into()),
         tube::Shape::Round | tube::Shape::Square => {
-            if let Some(v) = [d, side, w, h].into_iter().flatten().find(|v| (v - width).abs() > 1e-9) {
-                let what = if shape == tube::Shape::Round { "diameter" } else { "side" };
-                return Err(format!("A {} tube has one size, its {what}: {} and {} were both given. For two sizes use section=rectangular.", shape.name().to_lowercase(), tube::fmt(width), tube::fmt(v)));
+            let mut sizes = given.iter().filter_map(|(k, v)| v.map(|v| (*k, v)));
+            if let Some((k0, v0)) = sizes.next() {
+                if let Some((k, v)) = sizes.find(|(_, v)| (v - v0).abs() > 1e-9) {
+                    let one = if shape == tube::Shape::Round { "diameter" } else { "side" };
+                    return Err(format!("A {} has one size, its {one}: {k0}={v0} and {k}={v} differ. Give one of them, or section=rectangular for two sizes.", shape.name().to_lowercase()));
+                }
             }
         }
         _ => {}

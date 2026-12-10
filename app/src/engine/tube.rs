@@ -1008,7 +1008,8 @@ pub struct RunAt {
     /// from the tube out to the head.
     pub head: V3,
     pub axis: V3,
-    /// The skin's outward normal at the point cut (on a move: as `axis`).
+    /// The skin's outward normal at the point cut (on a move: turning from
+    /// one cut's to the next's).
     pub normal: V3,
     /// TU16: how far the tube is turned about its axis (degrees, about +X)
     /// so the head is straight above the point it cuts.
@@ -1037,7 +1038,8 @@ impl Run {
             let prev = self.cuts[i - 1].path.last()?;
             let k = (t - self.cuts[i - 1].end) / (c.pierce - self.cuts[i - 1].end).max(1e-9);
             let (p, n) = move_at(s, (prev.p, prev.tool), (c.path[0].p, c.path[0].tool), k);
-            return Some(RunAt { cut: i, doing: Doing::Moving, along: 0.0, head: p, axis: n, normal: n, roll: roll_for(n) });
+            let (_, normal) = move_at(s, (prev.p, prev.normal), (c.path[0].p, c.path[0].normal), k);
+            return Some(RunAt { cut: i, doing: Doing::Moving, along: 0.0, head: p, axis: n, normal, roll: roll_for(n) });
         } else if t < c.start {
             (Doing::Piercing, 0.0, c.path[0])
         } else {
@@ -1342,22 +1344,21 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
     let s = &part.section;
     let (outer, inner) = (ring(s, false), ring(s, true));
     // Where each end crosses the outline at point `i` (TU19); on the inner
-    // skin, on the face the head cuts: through the outer edge, along the
-    // edge and the tool (TU20).
+    // skin, the wall's depth in, on the face the head cuts: through the
+    // outer edge, along the edge and the tool (TU20).
     let x_at = |i: usize, right: bool, inside: bool| {
         let (q, nq) = outer[i];
         let x = end_x(part, right, q[0], q[1]);
         if !inside {
             return x;
         }
-        let qi = inner[i].0;
         let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
         let along = [ky * -nq[1] + kz * nq[0], -nq[1], nq[0]];
         let m = cross(along, end_tool(part, right, [0.0, nq[0], nq[1]]));
         if m[0].abs() < 1e-12 {
-            return end_x(part, right, qi[0], qi[1]);
+            return x;
         }
-        x - (m[1] * (qi[0] - q[0]) + m[2] * (qi[1] - q[1])) / m[0]
+        x + s.wall * (m[1] * nq[0] + m[2] * nq[1]) / m[0]
     };
     let at = |x: f64, q: [f64; 2]| [x, q[0], q[1]];
     let mut out = vec![];
