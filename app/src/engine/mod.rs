@@ -2576,8 +2576,9 @@ fn remove_programs_note(dir: &Path, job_name: &str, post: &crate::post::PostConf
 
 /// BL39: every sheet's LC5 set (sheet k's marks from `marks_at`), each read
 /// back against its plan; the first that wouldn't cut the plan is refused.
+/// `keep`: give the sets back (export); a check only reads each one back.
 #[allow(clippy::too_many_arguments)]
-fn blm_sets<'m>(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks_at: impl Fn(usize) -> &'m [Vec<P>], b: &crate::blm::BlmSettings) -> Result<Vec<crate::blm::BlmSet>, String> {
+fn blm_sets<'m>(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks_at: impl Fn(usize) -> &'m [Vec<P>], b: &crate::blm::BlmSettings, keep: bool) -> Result<Vec<crate::blm::BlmSet>, String> {
     let mut sets = vec![];
     for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
         let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
@@ -2589,7 +2590,9 @@ fn blm_sets<'m>(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat],
         if !issues.is_empty() {
             return Err(readback::refusal(k + 1, &issues));
         }
-        sets.push(set);
+        if keep {
+            sets.push(set);
+        }
     }
     Ok(sets)
 }
@@ -2644,7 +2647,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     // wouldn't cut the plan stops the whole export, and the job's earlier
     // programs go too, so they can't be run by mistake.
     let sets = match blm.filter(|b| b.on) {
-        Some(b) => blm_sets(parts, sheets, formats, plans, job_spec, cuts, |k| marks.get(k).map_or(&[][..], |v| v.as_slice()), b).map_err(|e| format!("{e}{}", remove_programs_note(&dir, job_name, post, blm)))?,
+        Some(b) => blm_sets(parts, sheets, formats, plans, job_spec, cuts, |k| marks.get(k).map_or(&[][..], |v| v.as_slice()), b, true).map_err(|e| format!("{e}{}", remove_programs_note(&dir, job_name, post, blm)))?,
         None => vec![],
     };
     // OM1, OM3: an OMAX file is checked the same way before anything is written.

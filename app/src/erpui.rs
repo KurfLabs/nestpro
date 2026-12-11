@@ -32,7 +32,6 @@ pub enum ErpTab {
     Waiting,
 }
 
-#[derive(Default)]
 pub struct ErpUi {
     pub open: bool,
     pub provider: Provider,
@@ -64,6 +63,37 @@ pub struct ErpUi {
     pub msg_ok: bool,
     /// Details of the last import or send.
     pub notes: Vec<String>,
+}
+
+impl Default for ErpUi {
+    fn default() -> Self {
+        ErpUi {
+            open: false,
+            provider: Provider::Fulcrum,
+            tab: ErpTab::WorkOrders,
+            machine_filter: String::new(),
+            show_finished: false,
+            station_info: vec![],
+            stations_task: None,
+            stations_msg: String::new(),
+            session_token: String::new(),
+            token_input: String::new(),
+            check: None,
+            check_msg: String::new(),
+            // Everything on sheet and plate: each tab picks what it lists.
+            filter: GroupFilter { need_nesting: false, flat_only: true, search: String::new() },
+            groups: vec![],
+            loaded: false,
+            load: None,
+            sel_group: 0,
+            picked: BTreeSet::new(),
+            import: None,
+            send: None,
+            msg: String::new(),
+            msg_ok: true,
+            notes: vec![],
+        }
+    }
 }
 
 impl App {

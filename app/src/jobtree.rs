@@ -459,7 +459,7 @@ pub fn cam_date_label(t: Option<u64>) -> String {
 
 /// "2026-11-01" for a time in seconds since 1970 (UTC).
 pub fn civil_date(t: u64) -> String {
-    let (y, m, d, ..) = crate::shared::civil(t as i64);
+    let (y, m, d) = crate::shared::civil_from_days((t / 86400) as i64);
     format!("{y}-{m:02}-{d:02}")
 }
 
@@ -737,6 +737,9 @@ mod jobtree_tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         assert!(cam_date_label(Some(now)).starts_with("today "));
         assert!(cam_date_label(Some(now - 86400)).starts_with("yesterday "));
+        assert_eq!(civil_date(0), "1970-01-01");
+        // A file time far past 2262 still reads forward, never 1969.
+        assert!(!civil_date(u64::MAX).starts_with("1969"), "{}", civil_date(u64::MAX));
     }
 
     #[test]

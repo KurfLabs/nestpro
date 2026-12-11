@@ -134,7 +134,7 @@ pub fn check(cfg: &AppSettings, k: usize, job: JobRef, marks: &dyn Fn() -> Vec<V
     // BL39: what an LC5's writer would refuse shows here, not only at export.
     if on.blm.on {
         let blm = blm_for(job.spec, &on.blm, job.name);
-        blm_sets(&parts, job.sheets, job.formats, &plans, job.spec, job.cuts, |s| job.formats.get(s).map_or(&[][..], |f| f.marks.as_slice()), &blm)?;
+        blm_sets(&parts, job.sheets, job.formats, &plans, job.spec, job.cuts, |s| job.formats.get(s).map_or(&[][..], |f| f.marks.as_slice()), &blm, false)?;
     }
     // BV60: what a ByStar Fiber laser's writer would refuse, likewise, with
     // the marks the write takes (the remnant marks too, BV73).

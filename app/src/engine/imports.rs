@@ -498,7 +498,7 @@ pub fn drawing_preview(cfg: &AppSettings, spec: &SheetSpec, path: &Path) -> Resu
         .iter()
         .map(|inc| {
             let pieces = inc.part.drawing.pieces.iter().map(|p| (roles.get(&p.layer).copied().unwrap_or(dxf::LayerRole::Cut), p.pts.clone(), p.closed)).collect();
-            let b = crate::nest::bbox_of(&inc.part.drawing.pieces.iter().flat_map(|p| p.pts.iter().copied()).collect::<Vec<P>>());
+            let b = crate::nest::bbox_of(inc.part.drawing.pieces.iter().flat_map(|p| &p.pts));
             let (min, max) = if b[0] > b[2] { ([0.0; 2], [0.0; 2]) } else { ([b[0], b[1]], [b[2], b[3]]) };
             let part = part_from_read(cfg, spec, &inc.file, &inc.name, &inc.part.drawing, &inc.part.meta, &roles, 0);
             PreviewPart { name: inc.name.clone(), pieces, min, max, layers: inc.part.drawing.layers().len(), part }

@@ -181,10 +181,16 @@ impl Clock {
     }
 }
 
-/// Year, month, day, hour and minute of `t` seconds since 1970 (Howard
-/// Hinnant's civil-from-days).
+/// Year, month, day, hour and minute of `t` seconds since 1970.
 pub(crate) fn civil(t: i64) -> (i64, u32, u32, u32, u32) {
     let (day, s) = (t.div_euclid(86400), t.rem_euclid(86400));
+    let (y, m, d) = civil_from_days(day);
+    (y, m, d, (s / 3600) as u32, (s % 3600 / 60) as u32)
+}
+
+/// Year, month and day of `day` days since 1970 (Howard Hinnant's
+/// civil-from-days).
+pub(crate) fn civil_from_days(day: i64) -> (i64, u32, u32) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -194,7 +200,7 @@ pub(crate) fn civil(t: i64) -> (i64, u32, u32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d, (s / 3600) as u32, (s % 3600 / 60) as u32)
+    (y, m, d)
 }
 
 /// Days since 1970 of a civil date (Howard Hinnant's days-from-civil).

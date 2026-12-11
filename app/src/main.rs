@@ -784,10 +784,6 @@ impl App {
             round_edge: true,
             ..Default::default()
         };
-        // The ERP window lists everything on sheet and plate: each tab picks
-        // what it lists.
-        a.erp.filter.flat_only = true;
-        a.erp.msg_ok = true;
         // --library-dir=<folder> (screenshots, scripts): the Library this run
         // works on, set before anything reads one, so the configured Library
         // is never read or joined (MA28) in its place.
