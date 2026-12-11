@@ -18806,6 +18806,16 @@ fn the_part_check_lines_the_drawing_up_by_any_angle_and_finds_it_turned_over() {
     let r = ag17(&mut s, &d, "turned", &part, &[], &ag17_file("", &ents), roles.clone());
     assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
     assert!((r["data"]["transform"]["turn_deg"].as_f64().unwrap() - 150.0).abs() < 0.1, "{r}");
+    // E1 drawn with a corner every 1 mm, the part turned 23° and etched
+    // 9 mm short: the drawing's line is judged to its end however it is turned.
+    let fine: Vec<[f64; 2]> = (0..=100).map(|k| [20.0 + k as f64, 70.0]).collect();
+    let mut ents23 = ents.clone();
+    ents23[n] = ag17_poly("0", e, &fine, false);
+    let turn23 = |v: &[[f64; 2]]| v.iter().map(|p| { let (sn, cs) = 23f64.to_radians().sin_cos(); [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs] }).collect::<Vec<_>>();
+    let part = ag17_file("", &[ag17_poly("CUT", "", &turn23(&AG17_OUTLINE), true), ag17_poly("MARK", "", &turn23(&fine[..92]), false), ag17_poly("MARK", "", &turn23(&AG17_E3), false)]);
+    let r = ag17(&mut s, &d, "turned-fine", &part, &[], &ag17_file("", &ents23), roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert!(ag17_found(&r).iter().any(|f| f.0 == "etch-missing" && f.1 > 8.0), "{r}");
     // A round plate with one etch line off the middle, turned 23.17°: only
     // the etch line can tell the turn.
     let (o, etch) = ([60.0, 60.0], [[40.0, 70.0], [80.0, 75.0]]);
@@ -18821,6 +18831,11 @@ fn the_part_check_lines_the_drawing_up_by_any_angle_and_finds_it_turned_over() {
     let bx = [[70.0, 65.0], [90.0, 65.0], [90.0, 75.0], [70.0, 75.0]];
     let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &bx.map(rot), true)]);
     let r = ag17(&mut s, &d, "round-box", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &bx, true)]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    // And with the box in the middle: its edges give the turn.
+    let bx = [[50.0, 55.0], [70.0, 55.0], [70.0, 65.0], [50.0, 65.0]];
+    let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &bx.map(rot), true)]);
+    let r = ag17(&mut s, &d, "round-mid", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &bx, true)]), roles.clone());
     assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
     // The part is the drawing mirrored: it fits only turned over (etch and burr on the other face).
     let m = |v: &[[f64; 2]]| v.iter().map(|p| [-p[0], p[1]]).collect::<Vec<_>>();

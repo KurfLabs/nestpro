@@ -623,8 +623,16 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
         if !matches!(r.class, Class::Cut | Class::Etch) {
             continue;
         }
+        // Sampled once, and those samples laid on the part (sampling the laid
+        // line again may give another count of samples).
         let orig = samples(&r.path());
-        let placed = samples(&rp[k]);
+        let placed: Vec<(P, P, f64)> = orig
+            .iter()
+            .map(|(p, d, w)| {
+                let (a, b) = (t.apply(*p), t.apply([p[0] + d[0], p[1] + d[1]]));
+                (a, [b[0] - a[0], b[1] - a[1]], *w)
+            })
+            .collect();
         // What runs along each 0.25 mm: the part's nearest line only.
         let mut got: Vec<(Option<usize>, Class)> = placed.iter().map(|(p, d, _)| pi.nearest(*p, Some(*d), tol, |_| true).map_or((None, Class::Unknown), |(j, _)| (Some(j), parts[j].class))).collect();
         if r.class == Class::Etch {
@@ -961,6 +969,27 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
         let pe = long_edges(&pc[po].pts, 4);
         for mirror in [false, true] {
             for (lr, ar) in long_edges(&rc[ro].pts, 3) {
+                let ar = if mirror { 180.0 - ar } else { ar };
+                for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
+                    for turn in [0.0, 180.0] {
+                        tries.push(Place { mirror, deg: ap - ar + turn, ..first });
+                    }
+                }
+            }
+        }
+    }
+    // And those that lay the longest edges of the drawing's closed lines on
+    // the part's (a round part with an etched box in its middle).
+    let closed_edges = |runs: &[Run], n: usize| -> Vec<(f64, f64)> {
+        let mut v: Vec<(f64, f64)> = runs.iter().filter(|r| r.closed && r.class != Class::Ignore).flat_map(|r| long_edges(&r.pts, n)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.truncate(n);
+        v
+    };
+    if let Some(first) = tries.first().copied() {
+        let pe = closed_edges(&parts, 8);
+        for mirror in [false, true] {
+            for (lr, ar) in closed_edges(&refs, 3) {
                 let ar = if mirror { 180.0 - ar } else { ar };
                 for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
                     for turn in [0.0, 180.0] {

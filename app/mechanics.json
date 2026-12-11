@@ -8881,9 +8881,9 @@
   "source": "MECHANICS AG17"
  },
  {
-  "name": "part check: angles also tried from open lines: the drawing's longest, the part's longest, ends at least this far apart, lengths matching within",
+  "name": "part check: angles also tried from open lines (ends at least 5 mm apart) and from edges of closed lines: the drawing's longest, the part's longest, lengths matching within",
   "group": "agents",
-  "value": "3, 8, 5 mm, 2 % (at least 1 mm)",
+  "value": "3, 8, 2 % (at least 1 mm)",
   "source": "MECHANICS AG17; estimate"
  },
  {
