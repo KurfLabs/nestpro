@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "nestpro"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "eframe",
