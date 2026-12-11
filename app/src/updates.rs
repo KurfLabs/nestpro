@@ -8,7 +8,13 @@
 
 /// The program's version: the package version, which a release tag must match
 /// (UP4). Settings → About shows it (UP3).
+#[cfg(not(test))]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Tests run as a made-up 0.4.0, older than the made-up releases they compare
+/// against (0.5.0, 0.6.0, …), so bumping the package version for a release
+/// never changes what they test.
+#[cfg(test)]
+pub const VERSION: &str = "0.4.0";
 
 /// UP2: the installer's start-up hook. It runs first in `main`, before any
 /// window or command line, because the installer starts the program with its
