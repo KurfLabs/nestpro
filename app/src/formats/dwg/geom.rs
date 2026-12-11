@@ -2,7 +2,7 @@
 //! coordinate systems, block inserts, ellipses and splines.
 
 use super::objects::{Kind, Obj, Spline, V3};
-use crate::dxf::{arc_segments, Drawing, Piece, ARC_CHORD_ERR};
+use crate::dxf::{arc_segments, Colour, Drawing, Dropped, Piece, ARC_CHORD_ERR};
 use crate::nest::P;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -480,6 +480,13 @@ pub struct Db {
     /// line type table; `None` when it has none (every type but CONTINUOUS
     /// then counts as broken).
     pub broken: Option<std::collections::HashSet<String>>,
+    /// Object handle → its own colour as written (DX5): the colour number
+    /// (0 = BYBLOCK, 256 = BYLAYER, the default) and a true colour if any.
+    /// Only the DXF reader fills it; an object not listed is BYLAYER.
+    pub colours: HashMap<u64, (i64, Option<u32>)>,
+    /// Object handle → its name in the file (DX6): the DXF's handle, else
+    /// `#<n>`. An object not listed is named by its handle in hex (DWG).
+    pub names: HashMap<u64, String>,
 }
 
 /// A layer as the drawing's layer table has it (DX3).
@@ -488,6 +495,8 @@ pub struct LayerInfo {
     pub frozen: bool,
     pub off: bool,
     pub ltype: String,
+    /// The layer's colour (DX5), for its BYLAYER objects.
+    pub colour: Colour,
 }
 
 /// Why the objects of a layer row start as "Leave out" (DX3): the drawing
@@ -528,6 +537,14 @@ pub struct Ctx<'a> {
     in_ltype: Option<String>,
     in_frozen: bool,
     in_invisible: bool,
+    /// Inside a block insert: the insert's colour, for BYBLOCK objects (DX5),
+    /// and the inserts' names so far, `<insert>/` (DX6).
+    in_colour: Colour,
+    in_path: String,
+    /// The object being drawn: its layer row, colour and name, for what is
+    /// dropped (DX7).
+    cur: (String, Colour, String),
+    drop_index: HashMap<(String, String, Colour), usize>,
 }
 
 /// Most bytes of text and layer names one drawing may make.
@@ -540,7 +557,7 @@ fn short_name(n: &str) -> String {
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a Db, explode: bool, skip_invisible: bool) -> Ctx<'a> {
-        Ctx { db, d: Drawing::default(), explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false }
+        Ctx { db, d: Drawing::default(), explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false, in_colour: Colour::default(), in_path: String::new(), cur: Default::default(), drop_index: HashMap::new() }
     }
 
     /// Why the drawing can't be imported whole, if it can't.
@@ -585,6 +602,40 @@ impl<'a> Ctx<'a> {
             None | Some("BYLAYER") | Some("") => self.info(layer).map(|l| l.ltype.to_ascii_uppercase()).unwrap_or_default(),
             Some("BYBLOCK") => self.in_ltype.clone().unwrap_or_default(),
             Some(t) => t.to_string(),
+        }
+    }
+
+    /// The object's colour as the drawing shows it (DX5): its own, else its
+    /// layer's (BYLAYER, the default), else the enclosing insert's (BYBLOCK).
+    fn colour_of(&self, o: &Obj, layer: &str) -> Colour {
+        let (aci, rgb) = self.db.colours.get(&o.handle).copied().unwrap_or((256, None));
+        let own = u8::try_from(aci).ok().filter(|a| *a >= 1);
+        if rgb.is_some() {
+            return Colour { aci: own, rgb };
+        }
+        match aci {
+            1..=255 => Colour { aci: own, rgb: None },
+            0 => self.in_colour,
+            _ => self.info(layer).map(|l| l.colour).unwrap_or_default(),
+        }
+    }
+
+    /// Count an object read but not drawn (DX7), by kind, layer row and colour.
+    fn dropped(&mut self, what: &str) {
+        let (layer, colour, id) = self.cur.clone();
+        let key = (what.to_string(), layer.clone(), colour);
+        let i = match self.drop_index.get(&key) {
+            Some(&i) => i,
+            None => {
+                self.d.dropped.push(Dropped { what: what.to_string(), layer, colour, count: 0, ids: vec![] });
+                self.drop_index.insert(key, self.d.dropped.len() - 1);
+                self.d.dropped.len() - 1
+            }
+        };
+        let e = &mut self.d.dropped[i];
+        e.count += 1;
+        if e.ids.len() < 10 {
+            e.ids.push(id);
         }
     }
 
@@ -646,19 +697,23 @@ impl<'a> Ctx<'a> {
             return;
         }
         if pts.len() < 2 {
+            self.dropped("objects with fewer than two points");
             return;
         }
         self.points += pts.len();
         let pts: Vec<P> = pts.into_iter().map(|p| xy(m.apply(p))).collect();
         if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            self.dropped("objects with a point that isn't a number");
             return;
         }
-        self.d.pieces.push(Piece { layer, pts, closed });
+        let (colour, id) = (self.cur.1, self.cur.2.clone());
+        self.d.pieces.push(Piece { layer, pts, closed, colour, id });
     }
 
     /// Name a kind of object left out, once. Past 50 kinds the rest are only
     /// counted (a file full of made-up object names can't slow the import).
     fn skipped(&mut self, name: &str) {
+        self.dropped(name);
         if self.skip_seen.contains(name) {
             return;
         }
@@ -744,6 +799,17 @@ impl<'a> Ctx<'a> {
         }
         let lname = self.layer_name(o, inherit);
         let layer = self.row(o, &lname);
+        // DX5, DX6: its colour, and its name through the inserts it is in
+        // (the names' bytes count toward the text budget, as layer names do).
+        let colour = self.colour_of(o, &lname);
+        let own = self.db.names.get(&o.handle).cloned().unwrap_or_else(|| format!("{:X}", o.handle));
+        let id = format!("{}{own}", self.in_path);
+        self.text_bytes = self.text_bytes.saturating_add(id.len());
+        if self.text_bytes > MAX_TEXT_BYTES {
+            self.over = true;
+            return;
+        }
+        self.cur = (layer.clone(), colour, id);
         let sc = m.scale();
         let mut counted = true;
         match &o.kind {
@@ -857,6 +923,8 @@ impl<'a> Ctx<'a> {
                 // DX3: what the insert hides or draws in its line type, its contents do.
                 let ins_lt = self.ltype_of(o, &lname);
                 let saved = (self.in_ltype.replace(ins_lt), self.in_frozen, self.in_invisible);
+                let saved_meta = (std::mem::replace(&mut self.in_colour, colour), self.in_path.clone());
+                let ins_name = self.cur.2.clone();
                 self.in_frozen |= self.info(&lname).is_some_and(|l| l.frozen);
                 self.in_invisible |= o.invisible;
                 for ri in 0..rows {
@@ -875,6 +943,7 @@ impl<'a> Ctx<'a> {
                             o: o2,
                         };
                         let shift = Mat { o: [-base[0], -base[1], -base[2]], ..Mat::ID };
+                        self.in_path = if cols * rows > 1 { format!("{ins_name}[{ri},{ci}]/") } else { format!("{ins_name}/") };
                         let mm = m.then(&Mat::ocs(*ext)).then(&local).then(&shift);
                         for h in &list {
                             if self.over {
@@ -890,11 +959,15 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 (self.in_ltype, self.in_frozen, self.in_invisible) = saved;
+                (self.in_colour, self.in_path) = saved_meta;
             }
             Kind::Skip { name, annotation } => {
                 counted = false;
-                if !annotation {
-                    let n = name.clone();
+                let n = name.clone();
+                if *annotation {
+                    // Left out of the import without a note (DW11), but counted (DX7).
+                    self.dropped(&n);
+                } else {
                     self.skipped(&n);
                 }
             }
@@ -935,6 +1008,9 @@ impl<'a> Ctx<'a> {
         let ang = d[1].atan2(d[0]).to_degrees();
         if p[0].is_finite() && p[1].is_finite() {
             self.d.texts.push((layer, s, [p[0], p[1]], if h.is_finite() { h } else { 5.0 }, if ang.is_finite() { ang } else { 0.0 }));
+            self.d.text_meta.push((self.cur.1, self.cur.2.clone()));
+        } else {
+            self.dropped("texts with a point that isn't a number");
         }
     }
 }

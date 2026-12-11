@@ -1891,7 +1891,7 @@ impl<'d, 'a> Painter<'d, 'a> {
                 self.over = true;
                 return;
             }
-            self.out.pieces.push(Piece { layer: layer.clone(), pts, closed });
+            self.out.pieces.push(Piece { layer: layer.clone(), pts, closed, ..Default::default() });
         }
     }
 

@@ -5684,6 +5684,24 @@
   "source": "MECHANICS DX4"
  },
  {
+  "name": "each object keeps its colour as drawn (its own 62 / 420, else its layer's, else the block insert's)",
+  "group": "dxf",
+  "value": true,
+  "source": "MECHANICS DX5"
+ },
+ {
+  "name": "each object keeps its name (the DXF handle, else #<place in the file>; copies through inserts <insert>/<object>)",
+  "group": "dxf",
+  "value": true,
+  "source": "MECHANICS DX6"
+ },
+ {
+  "name": "what is read but not drawn is counted by kind, layer row and colour (names kept per row)",
+  "group": "dxf",
+  "value": 10,
+  "source": "MECHANICS DX7"
+ },
+ {
   "name": "contour states",
   "group": "contours",
   "value": ["cut", "mark", "no-cut", "bend-line", "leave-out"],

@@ -1014,7 +1014,7 @@ impl File {
                     }
                     if q.len() >= 2 {
                         let closed = closed && q.len() > 2;
-                        d.pieces.push(Piece { layer, pts: q, closed });
+                        d.pieces.push(Piece { layer, pts: q, closed, ..Default::default() });
                     }
                 }
                 Item::Note { text, at, dir, up, layer } => {

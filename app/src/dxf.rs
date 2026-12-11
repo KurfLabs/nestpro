@@ -387,12 +387,57 @@ pub struct ImportReport {
     pub hidden_left_out: Vec<(String, usize)>,
 }
 
+/// An object's colour as the drawing shows it (DX5): its own, its layer's
+/// (BYLAYER, the default) or its block insert's (BYBLOCK). `aci` is the
+/// AutoCAD colour number (1–255), `rgb` a true colour (0xRRGGBB) when the
+/// object has one. Both `None`: the drawing doesn't say (a DWG, a file
+/// without a layer table, BYBLOCK outside a block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Colour {
+    pub aci: Option<u8>,
+    pub rgb: Option<u32>,
+}
+
+impl std::fmt::Display for Colour {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.aci, self.rgb) {
+            (_, Some(c)) => write!(f, "rgb:{c:06X}"),
+            (Some(a), None) => write!(f, "aci:{a}"),
+            (None, None) => write!(f, "unknown"),
+        }
+    }
+}
+
 /// One drawn object, already turned into points.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Piece {
     pub layer: String,
     pub pts: Vec<P>,
     pub closed: bool,
+    /// Its colour (DX5); `Colour::default()` where the reader doesn't keep one.
+    pub colour: Colour,
+    /// Which object of the file it is (DX6): the DXF's own handle (code 5),
+    /// else `#<n>`, its place among the file's objects; an object copied by a
+    /// block insert is named through the inserts, `<insert>/<object>`, a
+    /// grid copy `<insert>[row,col]/<object>`. Empty where the reader doesn't
+    /// name objects.
+    pub id: String,
+}
+
+/// Objects the reader read but didn't draw (DX7), counted per kind, layer
+/// row and colour: annotations (dimensions, hatches, attributes, points…),
+/// damaged objects, objects with fewer than two points or a point that
+/// isn't a number, and lines of the file that aren't group codes. The
+/// import leaves annotations out without a note as before (DW11); a check
+/// that must account for every object (`check-part`) reads this list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Dropped {
+    pub what: String,
+    pub layer: String,
+    pub colour: Colour,
+    pub count: usize,
+    /// The first few objects' ids (DX6).
+    pub ids: Vec<String>,
 }
 
 /// A drawing as read, before layer roles are applied.
@@ -406,6 +451,11 @@ pub struct Drawing {
     /// or turned-off layer, invisible objects, and objects in a centre, hidden
     /// or other dashed line type ("0 [CENTER]", "HOLES [frozen]"…).
     pub hidden: BTreeMap<String, String>,
+    /// Each text's colour and id (DX5, DX6), in the order of `texts`, where
+    /// the reader keeps them (DXF); empty otherwise.
+    pub text_meta: Vec<(Colour, String)>,
+    /// What was read but not drawn (DX7).
+    pub dropped: Vec<Dropped>,
 }
 
 impl Drawing {
@@ -786,14 +836,27 @@ pub fn read_in(text: &str, unit_mm: f64) -> Result<Drawing, String> {
 pub fn read_with(text: &str, opts: &crate::formats::dxfread::Options) -> Result<Drawing, String> {
     let lines: Vec<&str> = text_lines(text).map(|l| l.trim()).collect();
     let mut pairs: Vec<(i32, &str)> = Vec::with_capacity(lines.len() / 2);
+    let mut bad: Vec<String> = vec![];
+    let mut nbad = 0;
     let mut i = 0;
     while i + 1 < lines.len() {
         if let Ok(code) = lines[i].parse::<i32>() {
             pairs.push((code, lines[i + 1]));
+        } else {
+            // DX7: a line where a group code belongs that isn't one: it and
+            // the value after it are skipped, and counted.
+            nbad += 1;
+            if bad.len() < 10 {
+                bad.push(format!("line {}", i + 1));
+            }
         }
         i += 2;
     }
-    crate::formats::dxfread::read(&pairs, opts)
+    let mut d = crate::formats::dxfread::read(&pairs, opts)?;
+    if nbad > 0 {
+        d.dropped.push(Dropped { what: "lines where a group code belongs that aren't one (skipped with the value after them)".into(), count: nbad, ids: bad, ..Default::default() });
+    }
+    Ok(d)
 }
 
 /// A text file's lines after a UTF-8 byte-order mark, if any: ended by LF
@@ -1433,6 +1496,12 @@ fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Ve
 
 /// Turn a read drawing into one part, using a role per layer (missing = Cut).
 pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(CustomGeo, ImportReport), String> {
+    build_shifted(d, roles).map(|(g, r, _)| (g, r))
+}
+
+/// `build`, and how far the part was moved so its outline's lower left is at
+/// 0,0 (subtract it from the drawing's points to get the part's).
+pub fn build_shifted(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(CustomGeo, ImportReport, P), String> {
     let role = |l: &str| roles.get(l).copied().unwrap_or_else(|| d.default_role(l));
     let mut report = d.report.clone();
     let mut loops: Vec<Vec<P>> = vec![];
@@ -1588,7 +1657,7 @@ pub fn build(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result<(Custom
         .collect();
     let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts, w: mx - ox, h: my - oy, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
     g.apply_states();
-    Ok((g, report))
+    Ok((g, report, [ox, oy]))
 }
 
 /// Read a DXF and build it with every layer cut.
@@ -1904,11 +1973,11 @@ mod tests {
         }).collect();
         assert_eq!(triangulate(&ring).len(), n - 2);
         let mut d = Drawing::default();
-        d.pieces.push(Piece { layer: "0".into(), pts: ring, closed: true });
+        d.pieces.push(Piece { layer: "0".into(), pts: ring, closed: true, ..Default::default() });
         for k in 0..5_000 {
             let (x, y) = (300.0 + (k % 70) as f64 * 6.0, 300.0 + (k / 70) as f64 * 6.0);
-            d.pieces.push(Piece { layer: "0".into(), pts: vec![[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]], closed: true });
-            d.pieces.push(Piece { layer: "0".into(), pts: vec![[2000.0 + k as f64 * 3.0, 0.0], [2001.0 + k as f64 * 3.0, 0.0]], closed: false });
+            d.pieces.push(Piece { layer: "0".into(), pts: vec![[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]], closed: true, ..Default::default() });
+            d.pieces.push(Piece { layer: "0".into(), pts: vec![[2000.0 + k as f64 * 3.0, 0.0], [2001.0 + k as f64 * 3.0, 0.0]], closed: false, ..Default::default() });
         }
         let (g, rep) = build(&d, &BTreeMap::new()).unwrap();
         assert_eq!((g.holes.len(), rep.open_pieces), (5_000, 5_000));

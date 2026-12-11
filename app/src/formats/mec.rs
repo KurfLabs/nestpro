@@ -853,7 +853,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
             let mut d = Drawing::default();
             for &e in &g {
                 let el = &pl.elems[e];
-                d.pieces.push(Piece { layer: layer_for(el.side, pl.any_side), pts: el.pts.clone(), closed: el.closed });
+                d.pieces.push(Piece { layer: layer_for(el.side, pl.any_side), pts: el.pts.clone(), closed: el.closed, ..Default::default() });
             }
             d.report.entities = d.pieces.len();
             d.report.skipped = skipped.clone();

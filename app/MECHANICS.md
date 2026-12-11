@@ -178,6 +178,23 @@ How the rebuild uses them:
   other's edges, the same area), such as an outline drawn once as a polyline and again as lines,
   or a hole as a circle and again as two arcs, is cut once and counted in the same note; contours
   that only touch or share an edge stay two. Estimated (own design).
+- **Each object keeps its colour (DX5)**: the DXF reader keeps every object's colour as the drawing
+  shows it: its own colour number (62, 1–255) or true colour (420), else its layer's (BYLAYER, the
+  default: the layer table's number, without the minus that turns a layer off), else the block
+  insert's (BYBLOCK). An object on layer 0 in a block takes the insert's layer, and so its colour.
+  Where the drawing doesn't say (no layer table, BYBLOCK outside a block, a DWG) the colour is
+  unknown. Texts keep theirs too. The import doesn't use colours yet (FEATURES JOB-104); the part
+  check does (AG17). Estimated (own design).
+- **Each object keeps its name (DX6)**: the DXF's own handle (code 5), else `#<n>`, its place among
+  the file's objects (the BLOCKS section's objects come first); an object copied by a block insert is
+  named through the inserts, `<insert>/<object>`, and a grid copy `<insert>[row,col]/<object>`. The
+  names count toward the text budget (DW15). Own design.
+- **What is read but not drawn is counted (DX7)**: annotations (dimensions, hatches, attributes,
+  points…) are still left out of the import without a note, and damaged objects named in its notes
+  (DW5), as before; but every such object, every object with fewer than two points or a point that
+  isn't a number, and every line of the file where a group code belongs that isn't one (skipped with
+  the value after it) is also counted by kind, layer row and colour, with the first ten objects'
+  names, for a check that must account for every object (the part check, AG17). Own design.
 - **At least 24 pieces to the full circle (DX2)**: however small the arc, so small holes stay round,
   are recognised as round and reach the LC5 as arcs. Each bend is then 15° or less, under the 20°
   that makes a corner, so a small hole is one circle and a small corner radius one arc when picking
