@@ -58,7 +58,7 @@ use crate::cnc::{self, ManualCut, SheetPlan};
 use crate::cutoff::{self, CutKind, CutLine};
 use crate::dxf;
 use crate::jobfile::{self, JobFile};
-use crate::nest::{self, NestResult, Part, PartTech, Placed, SheetFormat, Shape, SheetSpec, P};
+use crate::nest::{self, dist, NestResult, Part, PartTech, Placed, SheetFormat, Shape, SheetSpec, P};
 use crate::settings::{self, AppSettings};
 use crate::stock::Stock;
 use std::collections::BTreeMap;
@@ -274,7 +274,7 @@ impl CallMachine {
             if ctx.post.missing.is_empty() {
                 return Ok(CallMachine { post: ctx.post.clone(), blm: ctx.blm.clone(), note: String::new(), _tech: None });
             }
-            return Ok(Self::load(ctx, &ctx.cfg.machine(), String::new()));
+            return Ok(Self::load_in(&ctx.cfg.lantek_dir, &ctx.cfg.machine(), String::new()));
         };
         let k = find_machine(&ctx.cfg, which)?;
         let m = &ctx.cfg.machines[k];
@@ -294,21 +294,24 @@ impl CallMachine {
         if k == ctx.cfg.active_machine && ctx.post.missing.is_empty() {
             return Ok(CallMachine { post: ctx.post.clone(), blm: ctx.blm.clone(), note, _tech: None });
         }
-        Ok(Self::load(ctx, m, note))
-    }
-
-    /// `m`'s post and technology files, read now, for this call only.
-    fn load(ctx: &Ctx, m: &settings::Machine, note: String) -> CallMachine {
-        Self::load_in(&ctx.cfg.lantek_dir, m, note)
+        Ok(Self::load_in(&ctx.cfg.lantek_dir, m, note))
     }
 
     /// EXP4: machine `m` of the settings (Lantek folder `lantek_dir`) in use
-    /// until this is dropped: its post, BLM post values and technology file.
+    /// until this is dropped: its post, BLM post values and technology file,
+    /// read now.
     pub fn load_in(lantek_dir: &str, m: &settings::Machine, note: String) -> CallMachine {
         let back = AdiBack(crate::blm::adi());
         crate::blm::set_adi(crate::blm::AdiParams::from_files(&m.blm_ps1, &m.blm_cf1));
         let tech = crate::ct1::use_for_now(crate::ct1::MachineTech::for_machine(m, lantek_dir));
         CallMachine { post: load_post(m), blm: blm_base(m), note, _tech: Some((tech, back)) }
+    }
+}
+
+/// BLM output before a machine is applied (the window starting).
+impl Default for crate::blm::BlmSettings {
+    fn default() -> Self {
+        crate::blm::BlmSettings::for_machine("")
     }
 }
 
@@ -335,14 +338,6 @@ pub fn blm_for(spec: &SheetSpec, base: &crate::blm::BlmSettings, job_name: &str)
 /// `blm_base`), even a number and name that aren't the list's pair.
 pub fn job_gas(spec: &SheetSpec, base: &crate::blm::BlmSettings) -> crate::gas::JobGas {
     crate::gas::JobGas::of(spec.gas, base.gas_id, &base.gas_name)
-}
-
-/// The gas a new job starts with (GS12): that of the machine `m` it's made
-/// for (Settings → Machines) when its saved number and name are one of the
-/// list's pairs; otherwise none of its own, so the job is cut with the
-/// machine's as saved (GS11; our choice, FEATURES MAC-69).
-pub fn new_job_gas(m: &settings::Machine) -> Option<crate::gas::Gas> {
-    m.gas()
 }
 
 /// What picking a job's gas changed, in words (GS14): the gas, the machine
@@ -574,13 +569,6 @@ pub fn next_color(parts: &[Part]) -> usize {
     parts.iter().map(|p| p.color + 1).max().unwrap_or(0)
 }
 
-/// The app material a material text names: its name, code or an alias; then a
-/// grade that starts with an alias holding a digit ("S355J2" → the material
-/// with alias S355); then a look-alike name (as the XML import does).
-pub fn material_like(text: &str) -> Option<usize> {
-    material::like(text)
-}
-
 /// PK1: one library part per reference. Two of the parts being saved with
 /// one name (numbered from 1) would make two library parts of it, or save
 /// over each other: refused, naming the first two (LIB-4).
@@ -602,23 +590,18 @@ pub fn import_notes(name: &str, rep: &dxf::ImportReport) -> Vec<String> {
     if !rep.skipped.is_empty() {
         notes.push(format!("{name}: ignored {}", rep.skipped.join(", ")));
     }
-    if rep.open_pieces > 0 {
-        notes.push(format!("{name}: {} open piece(s) off the part left out", rep.open_pieces));
-    }
-    if rep.open_kept > 0 {
-        notes.push(format!("{name}: {} open line(s) kept on the part as Bend line or No cut, never cut; set them in Cut technology", rep.open_kept));
-    }
-    if rep.gaps_closed > 0 {
-        notes.push(format!("{name}: {} gap(s) up to 0.5 mm closed", rep.gaps_closed));
-    }
-    if rep.outside_loops > 0 {
-        notes.push(format!("{name}: {} outline(s) outside the part left out", rep.outside_loops));
-    }
-    if rep.crossings_split > 0 {
-        notes.push(format!("{name}: lines ran past each other at {} place(s); split there so the outline closes, the ends sticking out left off (Fix lines → Trim overhang cuts back any left inside)", rep.crossings_split));
-    }
-    if rep.duplicates > 0 {
-        notes.push(format!("{name}: {} object(s) drawn twice in the same place, cut once", rep.duplicates));
+    // Each count's note: the words before and after the number.
+    for (n, pre, post) in [
+        (rep.open_pieces, "", " open piece(s) off the part left out"),
+        (rep.open_kept, "", " open line(s) kept on the part as Bend line or No cut, never cut; set them in Cut technology"),
+        (rep.gaps_closed, "", " gap(s) up to 0.5 mm closed"),
+        (rep.outside_loops, "", " outline(s) outside the part left out"),
+        (rep.crossings_split, "lines ran past each other at ", " place(s); split there so the outline closes, the ends sticking out left off (Fix lines → Trim overhang cuts back any left inside)"),
+        (rep.duplicates, "", " object(s) drawn twice in the same place, cut once"),
+    ] {
+        if n > 0 {
+            notes.push(format!("{name}: {pre}{n}{post}"));
+        }
     }
     if !rep.hidden_left_out.is_empty() {
         let rows: Vec<String> = rep.hidden_left_out.iter().map(|(l, n)| format!("{n} on '{l}'")).collect();
@@ -632,7 +615,7 @@ pub fn import_notes(name: &str, rep: &dxf::ImportReport) -> Vec<String> {
 fn spec_mismatch(spec: &SheetSpec, material: Option<&str>, thickness: Option<f64>) -> Option<String> {
     let mut info = vec![];
     if let Some(m) = material.filter(|m| !m.trim().is_empty()) {
-        if material_like(m) != Some(spec.material) {
+        if material::like(m) != Some(spec.material) {
             info.push(format!("material {}", m.trim()));
         }
     }
@@ -676,22 +659,7 @@ pub fn part_from_read(cfg: &AppSettings, spec: &SheetSpec, file: &str, name: &st
     }
     // Prefix + name + suffix, at most 40 characters (FN5).
     let reference = crate::filename::part_reference(&cfg.ref_prefix, &reference, &cfg.ref_suffix);
-    let part = Part {
-        name: reference,
-        shape: Shape::Custom,
-        w: g.w,
-        h: g.h,
-        qty,
-        rotate: true,
-        color,
-        tech: None,
-        texts: g.texts.clone(),
-        group: String::new(),
-        erp: vec![],
-        custom: Some(std::sync::Arc::new(g)),
-        rots: Default::default(),
-    };
-    Ok((part, notes))
+    Ok((Part::from_geo(reference, g, qty, color), notes))
 }
 
 /// Take part `idx` out of the job; placed copies go with it and later parts
@@ -728,6 +696,22 @@ pub fn refit_placed(parts: &[Part], sheets: &mut [Vec<Placed>], idx: usize) {
     for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == idx) {
         *pl = Placed { x: pl.x, y: pl.y, ..nest::oriented(p, idx, pl.angle(), pl.mirror) };
     }
+}
+
+/// Part `i`'s drawing changed to `p`: its copies on the sheets keep their
+/// place, each placed again at `angle` of it and moved so the new drawing's
+/// point `new` lands where the old one's `old` was. Whether any was nested.
+pub fn keep_in_place(sheets: &mut [Vec<Placed>], p: &Part, i: usize, angle: impl Fn(&Placed) -> f64, old: P, new: P) -> bool {
+    let mut nested = false;
+    for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == i) {
+        nested = true;
+        let mut np = nest::oriented(p, i, angle(pl), pl.mirror);
+        let (want, got) = (pl.map(old), np.map(new));
+        np.x += want[0] - got[0];
+        np.y += want[1] - got[1];
+        *pl = np;
+    }
+    nested
 }
 
 /// Name for a copy of a part with technology: "Name (1)", "(2)"…
@@ -797,9 +781,7 @@ pub fn set_cycles(formats: &mut Vec<SheetFormat>, spec: &SheetSpec, n_sheets: us
     if let Some(why) = limit.refusal(k, n) {
         return Err(why);
     }
-    while formats.len() < n_sheets {
-        formats.push(SheetFormat::rect(spec.w, spec.h));
-    }
+    formats.resize(formats.len().max(n_sheets), SheetFormat::rect(spec.w, spec.h));
     let was = formats[k].runs();
     formats[k].cycles = n as u32;
     Ok(if n == was {
@@ -828,10 +810,42 @@ pub fn sheets_text(formats: &[SheetFormat], n_sheets: usize) -> String {
     format!("{cut} sheets ({n_sheets} nesting{}: {})", if n_sheets == 1 { "" } else { "s" }, many.join(", "))
 }
 
-/// How many of a part are nested: on every sheet, each sheet as often as it
-/// is cut (SR1).
-pub fn placed_count(sheets: &[Vec<Placed>], formats: &[SheetFormat], part: usize) -> usize {
-    nest::placed_on(sheets, formats, part)
+/// "a", "a and b", "a, b and c"; "" for none.
+pub fn and_list(v: &[String]) -> String {
+    match v.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => v.join(""),
+    }
+}
+
+/// Numbers from 1 as the shop writes a list ("3,1,2", "2-4"), split at
+/// `seps` and checked against 1–`n`: from 0, in the order written and with
+/// any repeats, a range the way it runs ("4-2" is 4, 3, 2). `hash`: a
+/// number may start with '#'. `bad`, `out` and `none` word the refusals: a
+/// word that isn't a number or range, a number that isn't one of 1–`n`, no
+/// number at all.
+pub fn numbers_in_order(s: &str, seps: &[char], hash: bool, n: usize, bad: impl Fn(&str) -> String, out: impl Fn(usize) -> String, none: &str) -> Result<Vec<usize>, String> {
+    let mut v = vec![];
+    for tok in s.split(seps).map(str::trim).filter(|t| !t.is_empty()) {
+        let tok = if hash { tok.trim_start_matches('#') } else { tok };
+        let (a, b) = match tok.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
+            None => (tok.parse::<usize>(), tok.parse::<usize>()),
+        };
+        let (Ok(a), Ok(b)) = (a, b) else { return Err(bad(tok)) };
+        if let Some(k) = [a, b].into_iter().find(|&k| k == 0 || k > n) {
+            return Err(out(k));
+        }
+        if a <= b {
+            v.extend((a..=b).map(|k| k - 1));
+        } else {
+            v.extend((b..=a).rev().map(|k| k - 1));
+        }
+    }
+    if v.is_empty() {
+        return Err(none.into());
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -898,11 +912,7 @@ impl KeptSheets {
     pub fn note(&self) -> String {
         let nos = |v: &[usize]| {
             let n: Vec<String> = v.iter().map(|k| (k + 1).to_string()).collect();
-            match n.len() {
-                0 => String::new(),
-                1 => format!("Sheet {}", n[0]),
-                _ => format!("Sheets {} and {}", n[..n.len() - 1].join(", "), n[n.len() - 1]),
-            }
+            format!("Sheet{} {}", if n.len() == 1 { "" } else { "s" }, and_list(&n))
         };
         let mut s = String::new();
         if !self.kept.is_empty() {
@@ -1324,7 +1334,7 @@ impl TechEdit {
     pub fn apply(&self, t: &mut Option<PartTech>, holes: usize) {
         match self {
             TechEdit::AutoLeads { lead_type, position, scope: nest::LeadScope::All } => {
-                let mut x = t.unwrap_or_default();
+                let x = t.get_or_insert_with(PartTech::default);
                 x.corner_start = true;
                 x.lead_type = *lead_type;
                 x.position = *position;
@@ -1333,27 +1343,24 @@ impl TechEdit {
                 }
                 x.hole_leads = nest::SideLeads::default();
                 x.outline_leads = nest::SideLeads::default();
-                *t = Some(x);
             }
             TechEdit::AutoLeads { lead_type, position, scope } => {
                 // One side alone (LE12): it takes the shape and position as its
                 // own; the other side's leads stay as they are cut now. A part
                 // without its own technology starts from the machine's (LE4).
                 let inner = *scope == nest::LeadScope::Holes;
-                let mut x = t.unwrap_or_else(cnc::auto_tech);
+                let x = t.get_or_insert_with(cnc::auto_tech);
                 // The part's lengths are 0 (its leads were deleted): this side
                 // takes a length of its own, so the other side stays bare.
                 let lead_in = (x.lead_in <= 0.0 && *lead_type != nest::LeadType::Machine).then_some(PartTech::default().lead_in);
                 *x.side_mut(inner) = nest::SideLeads { off: false, auto: Some((*lead_type, *position)), lead_in };
-                *t = Some(x);
             }
             TechEdit::MachineLeads(mt) => {
-                let mut x = t.unwrap_or_default();
+                let x = t.get_or_insert_with(PartTech::default);
                 x.lead_in = mt.lead_in;
                 x.lead_out = mt.lead_out;
                 x.overlap = mt.overlap;
                 x.position = mt.zone;
-                *t = Some(x);
             }
             TechEdit::DeleteLeads(nest::LeadScope::All) => {
                 if let Some(x) = t.as_mut() {
@@ -1374,7 +1381,7 @@ impl TechEdit {
                 // One side alone (LE12): its leads go, those picked, moved or
                 // added by hand too; the other side keeps what it has.
                 let inner = *scope == nest::LeadScope::Holes;
-                let mut x = t.unwrap_or_else(cnc::auto_tech);
+                let x = t.get_or_insert_with(cnc::auto_tech);
                 *x.side_mut(inner) = nest::SideLeads { off: true, ..Default::default() };
                 let on_side = |ci: u8| ((ci as usize) < holes) == inner;
                 for st in x.starts.iter_mut() {
@@ -1387,17 +1394,16 @@ impl TechEdit {
                 for (sl, e) in x.lead_edits.iter_mut().zip(kept) {
                     *sl = Some(e);
                 }
-                *t = Some(x);
             }
             TechEdit::AutoJoints { dist, gap, every, gap_wins } => {
-                let mut x = t.unwrap_or_default();
+                let x = t.get_or_insert_with(PartTech::default);
                 // What it takes from the machine is kept as the machine's,
                 // so a gas change can bring it up to date (GS14).
                 if let Some(e) = every {
                     x.joint_every = e.max(0.0);
                     x.joint_every_machine = None;
                 } else if x.joint_every <= 0.0 {
-                    x.joint_every = auto_joint_every(&x, dist);
+                    x.joint_every = auto_joint_every(x, dist);
                     x.joint_every_machine = Some(x.joint_every);
                 }
                 x.micro_joints = 0;
@@ -1405,7 +1411,6 @@ impl TechEdit {
                     x.joint_width = *gap;
                     x.joint_width_machine = Some(*gap);
                 }
-                *t = Some(x);
             }
             TechEdit::DeleteJoints => {
                 if let Some(x) = t.as_mut() {
@@ -1418,18 +1423,12 @@ impl TechEdit {
             }
             TechEdit::Loops(on) => {
                 if *on {
-                    let mut x = t.unwrap_or_default();
-                    x.loops = true;
-                    *t = Some(x);
+                    t.get_or_insert_with(PartTech::default).loops = true;
                 } else if let Some(x) = t.as_mut() {
                     x.loops = false;
                 }
             }
-            TechEdit::Own => {
-                if t.is_none() {
-                    *t = Some(PartTech::default());
-                }
-            }
+            TechEdit::Own => _ = t.get_or_insert_with(PartTech::default),
             TechEdit::Delete => *t = None,
         }
     }
@@ -1725,27 +1724,13 @@ pub fn set_lead_end(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize,
 
 #[allow(clippy::too_many_arguments)]
 fn place_lead_end(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, end: LeadEnd, same: bool, unit: crate::units::LenUnit, pick: impl FnOnce((P, P, P), f64, Option<(f64, f64)>) -> Result<(f64, f64), String>) -> Result<String, String> {
-    let part = parts.get(idx).ok_or("No such part.")?;
+    let c = own_lead_contour(parts, idx, spec, ci, "drag that joint's lead instead, or delete the joints first")?;
+    let part = &parts[idx];
     let no = contour_number(part, ci);
-    let plan = cnc::plan_part(parts, idx, spec);
-    let Some(c) = plan.contours.iter().find(|c| c.contour == ci) else {
-        return Err(format!("Contour {no} isn't cut (see part-info for the cut contours), so it has no lead."));
-    };
-    if c.punch.is_some() {
-        return Err(format!("Contour {no} is punched on this machine: it has no leads."));
-    }
-    if c.closing {
-        return Err(format!("Contour {no} starts at its first micro-joint's lead-in: drag that joint's lead instead, or delete the joints first."));
-    }
     // Measured on the drawn contour, not the offset path (KC8).
     let spot = c.lead_spots[usize::from(end == LeadEnd::Out)];
     let (len, ang) = pick(spot.frame, spot.open, spot.end)?;
-    // The lead it is cut with now (its own, or the one its look-alikes share,
-    // LE8), else a new one with its foot at the drawn contour's start.
-    let mut e = hand_lead(part, ci).map(|(e, _)| e).unwrap_or_else(|| {
-        let own = cut_contour(part, ci).unwrap_or_default();
-        nest::LeadEdit { contour: ci as u8, at: cnc::start_at_point(own, c.lead_spots[0].frame.0)[0], rec: c.lead_rec as u8, lead_in: None, lead_out: None, same: false, kind: None, off: false }
-    });
+    let mut e = lead_now(part, ci, &c);
     match end {
         LeadEnd::In => e.lead_in = Some((len, ang)),
         LeadEnd::Out => e.lead_out = Some((len, ang)),
@@ -1767,22 +1752,10 @@ fn place_lead_end(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, e
 /// how far it reaches; ends moved by hand go, so the new shape shows. With
 /// `same`, every hole of its shape takes it too (LE8).
 pub fn set_lead_type(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, kind: nest::LeadType, same: bool) -> Result<String, String> {
-    let part = parts.get(idx).ok_or("No such part.")?;
+    let c = own_lead_contour(parts, idx, spec, ci, "delete the joints first to give it a lead of its own")?;
+    let part = &parts[idx];
     let no = contour_number(part, ci);
-    let plan = cnc::plan_part(parts, idx, spec);
-    let Some(c) = plan.contours.iter().find(|c| c.contour == ci) else {
-        return Err(format!("Contour {no} isn't cut (see part-info for the cut contours), so it has no lead."));
-    };
-    if c.punch.is_some() {
-        return Err(format!("Contour {no} is punched on this machine: it has no leads."));
-    }
-    if c.closing {
-        return Err(format!("Contour {no} starts at its first micro-joint's lead-in: delete the joints first to give it a lead of its own."));
-    }
-    let mut e = hand_lead(part, ci).map(|(e, _)| e).unwrap_or_else(|| {
-        let own = cut_contour(part, ci).unwrap_or_default();
-        nest::LeadEdit { contour: ci as u8, at: cnc::start_at_point(own, c.lead_spots[0].frame.0)[0], rec: c.lead_rec as u8, lead_in: None, lead_out: None, same: false, kind: None, off: false }
-    });
+    let mut e = lead_now(part, ci, &c);
     e.kind = Some(kind);
     e.lead_in = None;
     e.lead_out = None;
@@ -1793,8 +1766,9 @@ pub fn set_lead_type(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize
 }
 
 /// Contour `ci` as planned on the part alone, refused (with what to do
-/// instead) when it isn't cut, is punched, or starts at a micro-joint (MJ5).
-fn own_lead_contour(parts: &[Part], idx: usize, spec: &SheetSpec, ci: usize) -> Result<cnc::Contour, String> {
+/// instead) when it isn't cut, is punched, or starts at a micro-joint (MJ5;
+/// `joints` says what to do then).
+fn own_lead_contour(parts: &[Part], idx: usize, spec: &SheetSpec, ci: usize, joints: &str) -> Result<cnc::Contour, String> {
     let part = parts.get(idx).ok_or("No such part.")?;
     let no = contour_number(part, ci);
     let plan = cnc::plan_part(parts, idx, spec);
@@ -1805,10 +1779,14 @@ fn own_lead_contour(parts: &[Part], idx: usize, spec: &SheetSpec, ci: usize) -> 
         return Err(format!("Contour {no} is punched on this machine: it has no leads."));
     }
     if c.closing {
-        return Err(format!("Contour {no} starts at its first micro-joint's lead-in: delete the joints first to place its lead by hand."));
+        return Err(format!("Contour {no} starts at its first micro-joint's lead-in: {joints}."));
     }
     Ok(c)
 }
+
+/// What `own_lead_contour` says to do about the joints when a lead's start
+/// is placed or removed by hand.
+const BY_HAND: &str = "delete the joints first to place its lead by hand";
 
 /// Where on cut contour `ci` a pointer at `p` (part mm) puts the start: the
 /// nearest point of the drawn contour, or a corner within `snap` mm (LE10).
@@ -1819,10 +1797,6 @@ fn start_on(part: &Part, ci: usize, p: P, snap: f64) -> Option<P> {
         return Some(q);
     }
     Some(cnc::project_on(&pts, p).1)
-}
-
-fn dist(a: P, b: P) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
 /// The inside angle of the contour at its point `q` (180 = no corner).
@@ -1873,7 +1847,7 @@ fn fit_ends(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, mut e: 
 /// there. With `same`, every hole of its shape takes it too (LE8).
 #[allow(clippy::too_many_arguments)]
 pub fn move_lead_start(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, pointer: P, snap: f64, same: bool, unit: crate::units::LenUnit) -> Result<String, String> {
-    let c = own_lead_contour(parts, idx, spec, ci)?;
+    let c = own_lead_contour(parts, idx, spec, ci, BY_HAND)?;
     let part = &parts[idx];
     let no = contour_number(part, ci);
     let at = start_on(part, ci, pointer, snap).ok_or_else(|| format!("Contour {no} has no points to start on."))?;
@@ -1894,7 +1868,7 @@ pub fn move_lead_start(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usi
 /// leads deleted, removed, or 0 mm long) gets the part's shape for it, at
 /// the machine table's length. With `same`, every hole of its shape too.
 pub fn add_lead_at(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, at: P, same: bool, unit: crate::units::LenUnit) -> Result<String, String> {
-    let c = own_lead_contour(parts, idx, spec, ci)?;
+    let c = own_lead_contour(parts, idx, spec, ci, BY_HAND)?;
     let part = &parts[idx];
     let no = contour_number(part, ci);
     let at = start_on(part, ci, at, 0.0).ok_or_else(|| format!("Contour {no} has no points to start on."))?;
@@ -1931,7 +1905,7 @@ pub fn add_lead_at(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, 
 /// it starts. The Part view's *Remove this lead* (and Delete on a picked
 /// lead), and `lead-edit mode=remove`. With `same`, every hole of its shape.
 pub fn remove_lead(parts: &mut [Part], idx: usize, spec: &SheetSpec, ci: usize, same: bool) -> Result<String, String> {
-    let c = own_lead_contour(parts, idx, spec, ci)?;
+    let c = own_lead_contour(parts, idx, spec, ci, BY_HAND)?;
     let part = &parts[idx];
     let no = contour_number(part, ci);
     let mut e = lead_now(part, ci, &c);
@@ -2188,7 +2162,7 @@ pub fn reset_lead_edits(part: &mut Part, ci: Option<usize>, same: bool) -> usize
 
 /// A micro-joint in the middle of each element listed; returns how many fitted.
 pub fn joints_on_elements(part: &mut Part, picks: &[(usize, P)]) -> usize {
-    let mut t = part.tech.unwrap_or_default();
+    let t = part.tech.get_or_insert_with(PartTech::default);
     let mut placed = 0;
     for &(ci, mid) in picks {
         if let Some(slot) = t.joint_picks.iter_mut().find(|s| s.is_none()) {
@@ -2196,7 +2170,6 @@ pub fn joints_on_elements(part: &mut Part, picks: &[(usize, P)]) -> usize {
             placed += 1;
         }
     }
-    part.tech = Some(t);
     placed
 }
 
@@ -2601,6 +2574,26 @@ fn remove_programs_note(dir: &Path, job_name: &str, post: &crate::post::PostConf
     }
 }
 
+/// BL39: every sheet's LC5 set (sheet k's marks from `marks_at`), each read
+/// back against its plan; the first that wouldn't cut the plan is refused.
+#[allow(clippy::too_many_arguments)]
+fn blm_sets<'m>(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks_at: impl Fn(usize) -> &'m [Vec<P>], b: &crate::blm::BlmSettings) -> Result<Vec<crate::blm::BlmSet>, String> {
+    let mut sets = vec![];
+    for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
+        let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
+        let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
+        let m = marks_at(k);
+        let layout = formats.get(k).map(|f| f.layout_in(s)).unwrap_or_default();
+        let set = crate::blm::sheet_set(k + 1, parts, s, spec, pl, c, m, &layout, b, nest::runs_at(formats, k));
+        let issues = readback::check_set(&set, parts, s, pl, c, m);
+        if !issues.is_empty() {
+            return Err(readback::refusal(k + 1, &issues));
+        }
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
 /// Write every sheet's machine program (G-code, or BLM LC5 sets) and the CSV
 /// parts report into `base\<job>`.
 #[allow(clippy::too_many_arguments)]
@@ -2650,21 +2643,10 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
     // BL39: every LC5 set is read back before anything is written; a set that
     // wouldn't cut the plan stops the whole export, and the job's earlier
     // programs go too, so they can't be run by mistake.
-    let mut sets = vec![];
-    if let Some(b) = blm.filter(|b| b.on) {
-        for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
-            let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
-            let c = cuts.get(k).map_or(&[][..], |v| v.as_slice());
-            let m = marks.get(k).map_or(&[][..], |v| v.as_slice());
-            let layout = formats.get(k).map(|f| f.layout_in(s)).unwrap_or_default();
-            let set = crate::blm::sheet_set(k + 1, parts, s, spec, pl, c, m, &layout, b, nest::runs_at(formats, k));
-            let issues = readback::check_set(&set, parts, s, pl, c, m);
-            if !issues.is_empty() {
-                return Err(format!("{}{}", readback::refusal(k + 1, &issues), remove_programs_note(&dir, job_name, post, blm)));
-            }
-            sets.push(set);
-        }
-    }
+    let sets = match blm.filter(|b| b.on) {
+        Some(b) => blm_sets(parts, sheets, formats, plans, job_spec, cuts, |k| marks.get(k).map_or(&[][..], |v| v.as_slice()), b).map_err(|e| format!("{e}{}", remove_programs_note(&dir, job_name, post, blm)))?,
+        None => vec![],
+    };
     // OM1, OM3: an OMAX file is checked the same way before anything is written.
     if post.omax {
         for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
@@ -2715,7 +2697,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         remove_stale_programs(&dir, job_name, post, blm, &files)?;
         let mut csv = String::from("reference,shape,width_mm,height_mm,quantity,nested\n");
         for (i, p) in parts.iter().enumerate() {
-            csv.push_str(&format!("{},{},{:.1},{:.1},{},{}\n", p.name.replace(',', " "), p.shape.label(), p.w, p.h, p.qty, placed_count(sheets, formats, i)));
+            csv.push_str(&format!("{},{},{:.1},{:.1},{},{}\n", p.name.replace(',', " "), p.shape.label(), p.w, p.h, p.qty, nest::placed_on(sheets, formats, i)));
         }
         let f = dir.join("parts.csv");
         std::fs::write(&f, csv)?;
@@ -2865,10 +2847,7 @@ pub fn drop_empty_sheets(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetF
             ok
         });
     }
-    formats.truncate(sheets.len());
-    while formats.len() < sheets.len() {
-        formats.push(SheetFormat::rect(spec.w, spec.h));
-    }
+    formats.resize(sheets.len(), SheetFormat::rect(spec.w, spec.h));
     filt(formats, &mask);
     filt(sheets, &mask);
     filt(cuts, &mask);
@@ -2879,18 +2858,15 @@ pub fn drop_empty_sheets(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetF
 /// Take sheet `k` out with its format, cut lines and hand cuts (its parts
 /// are no longer nested).
 pub fn remove_sheet_at(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>, k: usize) {
-    if k < sheets.len() {
-        sheets.remove(k);
+    fn rm<T>(v: &mut Vec<T>, k: usize) {
+        if k < v.len() {
+            v.remove(k);
+        }
     }
-    if k < formats.len() {
-        formats.remove(k);
-    }
-    if k < cuts.len() {
-        cuts.remove(k);
-    }
-    if k < manual.len() {
-        manual.remove(k);
-    }
+    rm(sheets, k);
+    rm(formats, k);
+    rm(cuts, k);
+    rm(manual, k);
 }
 
 /// Take every part off sheet `k` (JS9), with its cut lines and hand-picked
@@ -2902,10 +2878,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
     if k >= sheets.len() {
         return (0, false);
     }
-    formats.truncate(sheets.len());
-    while formats.len() < sheets.len() {
-        formats.push(SheetFormat::rect(spec.w, spec.h));
-    }
+    formats.resize(sheets.len(), SheetFormat::rect(spec.w, spec.h));
     let n = sheets[k].len() * formats[k].runs();
     if formats[k].own {
         sheets[k].clear();
@@ -2963,10 +2936,7 @@ impl JobFile {
 
     /// One format per sheet (older files have none: the job's sheet size).
     pub fn normalise_formats(&mut self) {
-        self.formats.truncate(self.sheets.len());
-        while self.formats.len() < self.sheets.len() {
-            self.formats.push(SheetFormat::rect(self.spec.w, self.spec.h));
-        }
+        self.formats.resize(self.sheets.len(), SheetFormat::rect(self.spec.w, self.spec.h));
     }
 
     /// Add an empty sheet of this format; returns its index.
@@ -3028,16 +2998,12 @@ impl JobFile {
     }
 
     pub fn cuts_mut(&mut self, k: usize) -> &mut Vec<CutLine> {
-        if self.cut_lines.len() <= k {
-            self.cut_lines.resize(k + 1, vec![]);
-        }
+        self.cut_lines.resize(self.cut_lines.len().max(k + 1), vec![]);
         &mut self.cut_lines[k]
     }
 
     pub fn manual_mut(&mut self, k: usize) -> &mut Vec<ManualCut> {
-        if self.manual_cuts.len() <= k {
-            self.manual_cuts.resize(k + 1, vec![]);
-        }
+        self.manual_cuts.resize(self.manual_cuts.len().max(k + 1), vec![]);
         &mut self.manual_cuts[k]
     }
 
@@ -3100,8 +3066,12 @@ pub fn with_prefs(spec: &SheetSpec, cfg: &AppSettings) -> SheetSpec {
 /// once the job is made: the ERP link's work runs on the machine its step is
 /// scheduled on (F21), and the job starts with that machine's gas (GS12).
 pub fn with_prefs_for(spec: &SheetSpec, cfg: &AppSettings, m: &settings::Machine) -> SheetSpec {
-    // JS1: the sheets listed for one job aren't another's.
-    SheetSpec { gap: cfg.nesting.part_gap, margin: cfg.nesting.edge_margin, gas: new_job_gas(m), pick: crate::nest::SheetPick::Stock, sheet_list: vec![], ..spec.clone() }
+    // JS1: the sheets listed for one job aren't another's. The gas a new job
+    // starts with (GS12): that of the machine `m` it's made for (Settings →
+    // Machines) when its saved number and name are one of the list's pairs;
+    // otherwise none of its own, so the job is cut with the machine's as
+    // saved (GS11; our choice, FEATURES MAC-69).
+    SheetSpec { gap: cfg.nesting.part_gap, margin: cfg.nesting.edge_margin, gas: m.gas(), pick: crate::nest::SheetPick::Stock, sheet_list: vec![], ..spec.clone() }
 }
 
 /// The default sheet of a new job: 2000 × 1000 mm, 3 mm mild steel, level 3.

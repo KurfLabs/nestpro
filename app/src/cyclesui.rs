@@ -6,6 +6,7 @@
 
 use crate::engine::{self, stockflow, CyclesLimit};
 use crate::theme::th;
+use crate::widgets::grid_row;
 use crate::App;
 use eframe::egui;
 use egui::{Key, RichText};
@@ -102,30 +103,18 @@ impl App {
                 ui.add_space(4.0);
                 egui::Grid::new("cycles_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                     if let Some(free) = d.in_stock {
-                        ui.label(RichText::new("Free in stock").color(th().text_dim));
-                        ui.label(format!("{free}"));
-                        ui.end_row();
+                        grid_row(ui, RichText::new("Free in stock").color(th().text_dim), |ui| ui.label(format!("{free}")));
                     }
-                    ui.label(RichText::new("Cut now").color(th().text_dim));
-                    ui.label(format!("{}", d.limit.now));
-                    ui.end_row();
-                    ui.label(RichText::new("Most").color(th().text_dim));
-                    ui.label(format!("{most}")).on_hover_text(self.cycles_most_why(&d.limit));
-                    ui.end_row();
-                    ui.label(RichText::new("Cut").strong());
+                    grid_row(ui, RichText::new("Cut now").color(th().text_dim), |ui| ui.label(format!("{}", d.limit.now)));
+                    grid_row(ui, RichText::new("Most").color(th().text_dim), |ui| ui.label(format!("{most}")).on_hover_text(self.cycles_most_why(&d.limit)));
                     // SR7: more than the most can't be typed.
-                    ui.add(egui::DragValue::new(&mut d.n).range(1..=most).speed(0.1).suffix(" time(s)"));
-                    ui.end_row();
+                    grid_row(ui, RichText::new("Cut").strong(), |ui| ui.add(egui::DragValue::new(&mut d.n).range(1..=most).speed(0.1).suffix(" time(s)")));
                 });
                 ui.label(RichText::new(self.cycles_most_why(&d.limit)).size(11.5).color(th().text_dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                        ok = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
+                    ok |= ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                    cancel |= ui.button("Cancel").clicked();
                 });
             });
         if ok {

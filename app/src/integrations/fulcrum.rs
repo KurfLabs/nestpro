@@ -48,11 +48,224 @@ impl Fulcrum {
 
 // ---- Fulcrum's JSON (only the fields used; everything optional) ----
 
-#[derive(Deserialize, Default, Debug, Clone)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RefDto {
-    pub id: Option<String>,
-    pub name: Option<String>,
+/// Puts the derive and serde lines that open a block on each struct in it.
+macro_rules! dto {
+    (#[$d:meta] #[$s:meta] $($(#[$m:meta])* pub struct $n:ident $(<$t:ident>)? { $($body:tt)* })*) => {$(
+        $(#[$m])*
+        #[$d]
+        #[$s]
+        pub struct $n $(<$t>)? { $($body)* }
+    )*};
+}
+
+dto! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(rename_all = "camelCase", default)]
+
+    #[derive(Clone)]
+    pub struct RefDto {
+        pub id: Option<String>,
+        pub name: Option<String>,
+    }
+
+    pub struct Paged<T> {
+        pub data: Vec<T>,
+        pub has_next_page: bool,
+        pub total_count: i64,
+    }
+
+    pub struct ValidateDto {
+        pub name: String,
+        pub domain: String,
+        pub expiration_utc: String,
+    }
+
+    pub struct GroupDto {
+        #[serde(deserialize_with = "ref_or_null")]
+        pub material: RefDto,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub operation: RefDto,
+        pub earliest_scheduled_start_utc: Option<String>,
+        pub job_operations: Vec<GroupJobOpDto>,
+        pub work_order_operations: Vec<GroupWoOpDto>,
+    }
+
+    pub struct GroupJobOpDto {
+        pub job_operation_id: String,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub job: RefDto,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub item: RefDto,
+        pub item_to_make_id: Option<String>,
+        pub quantity_to_make: f64,
+        pub customer_name: Option<String>,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub sales_order: RefDto,
+        pub production_due_date_utc: Option<String>,
+        pub scheduled_start_utc: Option<String>,
+        pub is_rework: bool,
+        pub has_multiple_materials: bool,
+    }
+
+    pub struct GroupWoOpDto {
+        pub work_order_operation_id: String,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub work_order: RefDto,
+        pub status: Option<String>,
+        pub operation_status: Option<String>,
+        pub sheet_count: u32,
+        pub part_count: u32,
+        pub machine_time_seconds: f64,
+        pub is_nested: bool,
+    }
+
+    pub struct ManifestDto {
+        pub parts: Vec<ManifestPartDto>,
+        pub skipped: Vec<SkippedDto>,
+    }
+
+    pub struct ManifestPartDto {
+        pub job_operation_id: String,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub job: RefDto,
+        pub customer_name: Option<String>,
+        pub production_due_date_utc: Option<String>,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub item: RefDto,
+        pub item_number: Option<String>,
+        pub item_revision: Option<String>,
+        pub item_to_make_id: String,
+        pub quantity_to_make: f64,
+        pub work_order_operation_id: Option<String>,
+        pub is_rework: bool,
+        pub has_multiple_materials: bool,
+        pub material: Option<MaterialDto>,
+        pub drawings: Vec<DrawingDto>,
+    }
+
+    pub struct MaterialDto {
+        pub material_shape_id: String,
+        pub name: String,
+        pub form: Option<String>,
+        pub material_name: Option<String>,
+        pub grade: Option<String>,
+        pub thickness: Option<f64>,
+        pub thickness_description: Option<String>,
+        pub dimension_units: Option<String>,
+    }
+
+    pub struct DrawingDto {
+        pub attachment_id: String,
+        pub file_name: String,
+        pub owner_type: Option<String>,
+        pub is_operation_specific: bool,
+    }
+
+    pub struct SkippedDto {
+        pub job_id: String,
+        pub job_operation_id: String,
+        pub reason: String,
+    }
+
+    pub struct CreatedDto {
+        pub id: String,
+    }
+
+    pub struct WorkOrderDto {
+        pub id: String,
+        pub number: Option<i64>,
+        pub name: Option<String>,
+    }
+
+    pub struct WoOpDto {
+        pub id: String,
+        pub order: i32,
+        pub status: Option<String>,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub operation: RefDto,
+        #[serde(deserialize_with = "ref_or_null")]
+        pub scheduled_equipment: RefDto,
+        pub scheduled_start_utc: Option<String>,
+        pub is_nested: bool,
+        pub job_operations: Vec<WoOpJobOpDto>,
+    }
+
+    pub struct WoOpJobOpDto {
+        pub job_id: String,
+        pub job_number: Option<i64>,
+        pub job_name: Option<String>,
+        pub item_to_make_id: Option<String>,
+        pub job_operation_id: String,
+    }
+
+    pub struct OperationDto {
+        pub id: String,
+        pub name: String,
+        pub is_nestable: bool,
+        pub work_centers: Vec<RefDto>,
+        pub equipment: Vec<RefDto>,
+    }
+
+    pub struct SaveResultDto {
+        pub validation_issues: Vec<IssueDto>,
+    }
+
+    pub struct IssueDto {
+        #[serde(rename = "type")]
+        pub kind: String,
+        pub severity: String,
+        pub index: i32,
+        pub message: String,
+    }
+
+    pub struct ItemListDto {
+        pub id: String,
+        pub number: String,
+    }
+
+    /// A file kept for an item or a job (F39).
+    pub struct AttachmentDto {
+        pub id: String,
+        /// The stored file: an item's file listed again under its job has
+        /// another id and this same one.
+        pub file_id: Option<String>,
+        pub name: Option<String>,
+        pub size: Option<u64>,
+    }
+
+    /// One operation of an order line's routing, with its instructions (F38).
+    pub struct LineOpDto {
+        pub id: String,
+        pub name: Option<String>,
+        pub order: Option<f64>,
+        pub instructions: Option<String>,
+    }
+
+    /// A job's own notes and its sales order (F38).
+    pub struct JobDto {
+        pub notes: Option<String>,
+        pub sales_order_id: Option<String>,
+        pub sales_order_line_item_id: Option<String>,
+    }
+
+    /// The sales order's line for a part (F38): its notes for the shop, the
+    /// customer's own part number and the shop's own fields.
+    pub struct PartLineDto {
+        pub internal_notes: Option<String>,
+        pub customer_part_number: Option<String>,
+        pub custom_fields: Option<serde_json::Value>,
+    }
+
+    /// One item the job makes, with its routing notes (F38).
+    pub struct ItemToMakeDto {
+        pub id: String,
+        pub routing_notes: Option<String>,
+    }
+
+    pub struct SalesOrderDto {
+        pub number: Option<serde_json::Value>,
+        pub customer_po_number: Option<String>,
+    }
 }
 
 /// A reference Fulcrum may send as `null` (a job with no sales order, a step
@@ -68,180 +281,12 @@ impl RefDto {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Paged<T> {
-    pub data: Vec<T>,
-    pub has_next_page: bool,
-    pub total_count: i64,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ValidateDto {
-    pub name: String,
-    pub domain: String,
-    pub expiration_utc: String,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GroupDto {
-    #[serde(deserialize_with = "ref_or_null")]
-    pub material: RefDto,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub operation: RefDto,
-    pub earliest_scheduled_start_utc: Option<String>,
-    pub job_operations: Vec<GroupJobOpDto>,
-    pub work_order_operations: Vec<GroupWoOpDto>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GroupJobOpDto {
-    pub job_operation_id: String,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub job: RefDto,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub item: RefDto,
-    pub item_to_make_id: Option<String>,
-    pub quantity_to_make: f64,
-    pub customer_name: Option<String>,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub sales_order: RefDto,
-    pub production_due_date_utc: Option<String>,
-    pub scheduled_start_utc: Option<String>,
-    pub is_rework: bool,
-    pub has_multiple_materials: bool,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GroupWoOpDto {
-    pub work_order_operation_id: String,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub work_order: RefDto,
-    pub status: Option<String>,
-    pub operation_status: Option<String>,
-    pub sheet_count: u32,
-    pub part_count: u32,
-    pub machine_time_seconds: f64,
-    pub is_nested: bool,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ManifestDto {
-    pub parts: Vec<ManifestPartDto>,
-    pub skipped: Vec<SkippedDto>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ManifestPartDto {
-    pub job_operation_id: String,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub job: RefDto,
-    pub customer_name: Option<String>,
-    pub production_due_date_utc: Option<String>,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub item: RefDto,
-    pub item_number: Option<String>,
-    pub item_revision: Option<String>,
-    pub item_to_make_id: String,
-    pub quantity_to_make: f64,
-    pub work_order_operation_id: Option<String>,
-    pub is_rework: bool,
-    pub has_multiple_materials: bool,
-    pub material: Option<MaterialDto>,
-    pub drawings: Vec<DrawingDto>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct MaterialDto {
-    pub material_shape_id: String,
-    pub name: String,
-    pub form: Option<String>,
-    pub material_name: Option<String>,
-    pub grade: Option<String>,
-    pub thickness: Option<f64>,
-    pub thickness_description: Option<String>,
-    pub dimension_units: Option<String>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DrawingDto {
-    pub attachment_id: String,
-    pub file_name: String,
-    pub owner_type: Option<String>,
-    pub is_operation_specific: bool,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SkippedDto {
-    pub job_id: String,
-    pub job_operation_id: String,
-    pub reason: String,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CreatedDto {
-    pub id: String,
-}
-
 /// A list answer, paged or a bare array.
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
 pub enum PagedOrBare<T: Default> {
     Paged(Paged<T>),
     Bare(Vec<T>),
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WorkOrderDto {
-    pub id: String,
-    pub number: Option<i64>,
-    pub name: Option<String>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WoOpDto {
-    pub id: String,
-    pub order: i32,
-    pub status: Option<String>,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub operation: RefDto,
-    #[serde(deserialize_with = "ref_or_null")]
-    pub scheduled_equipment: RefDto,
-    pub scheduled_start_utc: Option<String>,
-    pub is_nested: bool,
-    pub job_operations: Vec<WoOpJobOpDto>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WoOpJobOpDto {
-    pub job_id: String,
-    pub job_number: Option<i64>,
-    pub job_name: Option<String>,
-    pub item_to_make_id: Option<String>,
-    pub job_operation_id: String,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct OperationDto {
-    pub id: String,
-    pub name: String,
-    pub is_nestable: bool,
-    pub work_centers: Vec<RefDto>,
-    pub equipment: Vec<RefDto>,
 }
 
 pub fn step_from(o: WoOpDto) -> WorkOrderStep {
@@ -264,70 +309,6 @@ pub fn step_from(o: WoOpDto) -> WorkOrderStep {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SaveResultDto {
-    pub validation_issues: Vec<IssueDto>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct IssueDto {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub severity: String,
-    pub index: i32,
-    pub message: String,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ItemListDto {
-    pub id: String,
-    pub number: String,
-}
-
-/// A file kept for an item or a job (F39).
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AttachmentDto {
-    pub id: String,
-    /// The stored file: an item's file listed again under its job has
-    /// another id and this same one.
-    pub file_id: Option<String>,
-    pub name: Option<String>,
-    pub size: Option<u64>,
-}
-
-/// One operation of an order line's routing, with its instructions (F38).
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct LineOpDto {
-    pub id: String,
-    pub name: Option<String>,
-    pub order: Option<f64>,
-    pub instructions: Option<String>,
-}
-
-/// A job's own notes and its sales order (F38).
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct JobDto {
-    pub notes: Option<String>,
-    pub sales_order_id: Option<String>,
-    pub sales_order_line_item_id: Option<String>,
-}
-
-/// The sales order's line for a part (F38): its notes for the shop, the
-/// customer's own part number and the shop's own fields.
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PartLineDto {
-    pub internal_notes: Option<String>,
-    pub customer_part_number: Option<String>,
-    pub custom_fields: Option<serde_json::Value>,
-}
-
 /// The shop's own fields that hold something, as text by name.
 fn fields_from(v: Option<serde_json::Value>) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
@@ -347,21 +328,6 @@ fn fields_from(v: Option<serde_json::Value>) -> std::collections::BTreeMap<Strin
     out
 }
 
-/// One item the job makes, with its routing notes (F38).
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ItemToMakeDto {
-    pub id: String,
-    pub routing_notes: Option<String>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SalesOrderDto {
-    pub number: Option<serde_json::Value>,
-    pub customer_po_number: Option<String>,
-}
-
 /// Fulcrum's ids are 24 letters and digits; anything else never goes into a path.
 fn is_id(id: &str) -> bool {
     id.len() == 24 && id.chars().all(|c| c.is_ascii_alphanumeric())
@@ -369,65 +335,58 @@ fn is_id(id: &str) -> bool {
 
 // ---- What is sent ----
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct NestingSetupSave {
-    pub nesting_software: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_name: Option<String>,
-    pub parts: Vec<SavePart>,
-    pub plates: Vec<SavePlate>,
-    pub unplaced_parts: Vec<SaveUnplaced>,
-}
+dto! {
+    #[derive(Serialize, Debug, PartialEq)]
+    #[serde(rename_all = "camelCase")]
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SavePart {
-    pub part_number: String,
-    pub quantity: u32,
-    pub surface_area: f64,
-    pub contours_length: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<String>,
-    pub job_operation_quantities: Vec<SaveOpQty>,
-}
+    pub struct NestingSetupSave {
+        pub nesting_software: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub machine_name: Option<String>,
+        pub parts: Vec<SavePart>,
+        pub plates: Vec<SavePlate>,
+        pub unplaced_parts: Vec<SaveUnplaced>,
+    }
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveOpQty {
-    pub job_operation_id: String,
-    pub quantity: u32,
-}
+    pub struct SavePart {
+        pub part_number: String,
+        pub quantity: u32,
+        pub surface_area: f64,
+        pub contours_length: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub item_id: Option<String>,
+        pub job_operation_quantities: Vec<SaveOpQty>,
+    }
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SavePlate {
-    pub dimension_x: f64,
-    pub dimension_y: f64,
-    pub runtime_seconds: f64,
-    pub count: u32,
-    pub page_number: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<String>,
-    pub sheet_name: String,
-    pub parts: Vec<SavePlatePart>,
-}
+    pub struct SaveOpQty {
+        pub job_operation_id: String,
+        pub quantity: u32,
+    }
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SavePlatePart {
-    pub part_number: String,
-    pub quantity: u32,
-}
+    pub struct SavePlate {
+        pub dimension_x: f64,
+        pub dimension_y: f64,
+        pub runtime_seconds: f64,
+        pub count: u32,
+        pub page_number: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub item_id: Option<String>,
+        pub sheet_name: String,
+        pub parts: Vec<SavePlatePart>,
+    }
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveUnplaced {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub file_id: String,
-    pub file_name: String,
-    pub quantity: u32,
-    pub reason: String,
+    pub struct SavePlatePart {
+        pub part_number: String,
+        pub quantity: u32,
+    }
+
+    pub struct SaveUnplaced {
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub file_id: String,
+        pub file_name: String,
+        pub quantity: u32,
+        pub reason: String,
+    }
 }
 
 /// Round to 4 decimals (Fulcrum shows what it is sent).

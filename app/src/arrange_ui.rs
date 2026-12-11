@@ -189,50 +189,50 @@ impl App {
         self.drag.is_some() || self.turn_drag.is_some()
     }
 
-    /// Turn the selection by quarter turns about its centre (HM5).
-    pub fn turn_selected(&mut self, quarters: u8) {
+    /// Change the selection on the current sheet by `how` (an `arrange` turn
+    /// or mirror of the parts, the sheet, the selection, the job's sheet, its
+    /// format and collision): one undo step, the parts written back and the
+    /// screen refreshed, and the selection given back for the status line.
+    /// None with nothing selected; a refusal goes on the status line.
+    pub(crate) fn change_selection(&mut self, how: impl FnOnce(&[nest::Part], &[Placed], &[usize], &nest::SheetSpec, &nest::SheetFormat, bool) -> Result<Vec<Placed>, String>) -> Option<Vec<usize>> {
         let sel = self.selection();
         let si = self.cur_sheet;
         if sel.is_empty() || si >= self.result.sheets.len() {
-            return;
+            return None;
         }
         let f = self.result.format(si, &self.spec);
-        match arrange::turn(&self.parts, &self.result.sheets[si], &sel, quarters, &self.spec, &f, self.collision) {
+        match how(&self.parts, &self.result.sheets[si], &sel, &self.spec, &f, self.collision) {
             Ok(new) => {
                 self.checkpoint();
                 for (k, &i) in sel.iter().enumerate() {
                     self.result.sheets[si][i] = new[k];
                 }
                 self.refresh();
-                let ang = match quarters % 4 {
-                    1 => "90° left",
-                    2 => "180°",
-                    _ => "90° right",
-                };
-                self.status = format!("Turned {} {ang}.", self.sel_label(&sel));
+                Some(sel)
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.status = e;
+                None
+            }
+        }
+    }
+
+    /// Turn the selection by quarter turns about its centre (HM5).
+    pub fn turn_selected(&mut self, quarters: u8) {
+        if let Some(sel) = self.change_selection(|p, sh, sel, spec, f, c| arrange::turn(p, sh, sel, quarters, spec, f, c)) {
+            let ang = match quarters % 4 {
+                1 => "90° left",
+                2 => "180°",
+                _ => "90° right",
+            };
+            self.status = format!("Turned {} {ang}.", self.sel_label(&sel));
         }
     }
 
     /// Mirror the selection left↔right (`vertical`) or top↔bottom (HM6).
     pub fn mirror_selected(&mut self, vertical: bool) {
-        let sel = self.selection();
-        let si = self.cur_sheet;
-        if sel.is_empty() || si >= self.result.sheets.len() {
-            return;
-        }
-        let f = self.result.format(si, &self.spec);
-        match arrange::mirror(&self.parts, &self.result.sheets[si], &sel, vertical, &self.spec, &f, self.collision) {
-            Ok(new) => {
-                self.checkpoint();
-                for (k, &i) in sel.iter().enumerate() {
-                    self.result.sheets[si][i] = new[k];
-                }
-                self.refresh();
-                self.status = format!("Mirrored {} {}.", self.sel_label(&sel), if vertical { "left↔right" } else { "top↔bottom" });
-            }
-            Err(e) => self.status = e,
+        if let Some(sel) = self.change_selection(|p, sh, sel, spec, f, c| arrange::mirror(p, sh, sel, vertical, spec, f, c)) {
+            self.status = format!("Mirrored {} {}.", self.sel_label(&sel), if vertical { "left↔right" } else { "top↔bottom" });
         }
     }
 
@@ -282,23 +282,15 @@ impl App {
                 }
             }
             // Ctrl+T: type an angle (HM1, the turn bar's angle box).
-            if i.consume_key(Modifiers::COMMAND, Key::T) {
-                typed = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::E) || i.consume_key(Modifiers::COMMAND, Key::A) {
-                all = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::R) {
-                step = true;
-            }
+            typed |= i.consume_key(Modifiers::COMMAND, Key::T);
+            all |= i.consume_key(Modifiers::COMMAND, Key::E) || i.consume_key(Modifiers::COMMAND, Key::A);
+            step |= i.consume_key(Modifiers::COMMAND, Key::R);
             if i.consume_key(Modifiers::SHIFT, Key::M) {
                 mirror = Some(false);
             } else if i.consume_key(Modifiers::NONE, Key::M) {
                 mirror = Some(true);
             }
-            if has && i.key_pressed(Key::Escape) {
-                esc = true;
-            }
+            esc |= has && i.key_pressed(Key::Escape);
             // Ctrl+C: the selection as a pattern on the pointer (HM18). The
             // window system sends it as a Copy event rather than a key; with
             // no part selected it is left for copying text.
@@ -333,9 +325,7 @@ impl App {
         if all {
             self.select_all_on_sheet();
         }
-        if step {
-            self.step_popup = true;
-        }
+        self.step_popup |= step;
         if copy {
             self.start_pattern(self.cursor_mm);
         }
@@ -546,7 +536,7 @@ impl App {
             && c.copies.len() == r.names.len()
             && c.copies.iter().zip(&r.names).all(|(p, n)| {
                 self.parts.get(p.part).is_some_and(|q| {
-                    let (w, h) = crate::ghost::footprint(q, p.turns);
+                    let (w, h) = crate::engine::footprint(q, p.turns);
                     &q.name == n && (w - p.w).abs() < 1e-3 && (h - p.h).abs() < 1e-3
                 })
             })
@@ -1113,9 +1103,7 @@ impl App {
                     }
                 });
                 ui.label(egui::RichText::new("Ctrl + arrow keys slide the parts all the way to the next part (at the part gap) or the margin.").size(11.5).color(th().text_dim));
-                if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                    done = true;
-                }
+                done |= ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
             });
         if !open || done || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.step_popup = false;

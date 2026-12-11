@@ -3,6 +3,7 @@
 
 use crate::engine::smooth::{self, Smooth};
 use crate::theme::th;
+use crate::widgets::grid_row;
 use crate::units::LenUnit;
 use crate::App;
 use eframe::egui;
@@ -17,19 +18,8 @@ pub(crate) fn tol_drag(mm: &mut f64, unit: LenUnit) -> egui::DragValue<'_> {
     egui::DragValue::new(mm)
         .range(0.001..=smooth::MAX_TOL)
         .speed(speed)
-        .custom_formatter(move |v, _| match unit {
-            LenUnit::Mm => format!("{} mm", trim(format!("{v:.3}"))),
-            LenUnit::Inch => format!("{} in", trim(format!("{:.4}", v / crate::units::MM_PER_INCH))),
-        })
+        .custom_formatter(move |v, _| unit.len(v, 3))
         .custom_parser(move |s| unit.parse(s))
-}
-
-fn trim(s: String) -> String {
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
-    }
 }
 
 impl App {
@@ -54,9 +44,7 @@ impl App {
                     self.sel_elems.clear();
                     self.sel_elem_info.clear();
                     self.sel_pick = None;
-                    if done.nested {
-                        self.stale = true;
-                    }
+                    self.stale |= done.nested;
                     self.refresh();
                 }
                 self.status = done.message;
@@ -108,24 +96,14 @@ impl App {
                 ui.label(RichText::new("Runs of short straight lines that lie on one circle become true arcs, each less than a half circle and ending on the drawing's own points. Every line, its middle included, must stay within the tolerance of its arc.").size(12.5).color(th().text_dim));
                 ui.add_space(6.0);
                 egui::Grid::new("smooth_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Tolerance");
-                    ui.add(tol_drag(&mut o.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc. The drawing's lines sag between their points; a coarse radius needs more.");
-                    ui.end_row();
-                    ui.label("Largest radius");
-                    ui.add(crate::units::len_drag(&mut o.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines.");
-                    ui.end_row();
-                    ui.label("Fewest lines per arc");
-                    ui.add(egui::DragValue::new(&mut o.min_lines).range(0..=smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2).");
-                    ui.end_row();
+                    grid_row(ui, "Tolerance", |ui| ui.add(tol_drag(&mut o.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc. The drawing's lines sag between their points; a coarse radius needs more."));
+                    grid_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut o.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines."));
+                    grid_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut o.min_lines).range(0..=smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)."));
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Smooth the part").on_hover_text("Smooth every contour of the open part (Ctrl+Z takes it back)").clicked() {
-                        run = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
+                    run |= ui.button("Smooth the part").on_hover_text("Smooth every contour of the open part (Ctrl+Z takes it back)").clicked();
+                    close |= ui.button("Close").clicked();
                 });
             });
         self.dv.smooth = (open && !close).then_some(o);

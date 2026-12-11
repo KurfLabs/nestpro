@@ -112,43 +112,47 @@ pub fn runs(text: &str) -> Vec<Run> {
         let Some((part, cmds)) = subs.get(&get(&a, "SubProgramName").unwrap_or("").to_lowercase()) else { continue };
         let (s, c) = r.to_radians().sin_cos();
         let place = |p: P| [(x + p[0] * c - p[1] * s) * k, (y + p[0] * s + p[1] * c) * k];
-        let mut lo = [f64::MAX; 2];
-        let mut hi = [f64::MIN; 2];
-        let mut inside = false;
-        let mut here: Option<P> = None;
         let mut v = vec![];
         for (name, at) in cmds {
             let xy = match (get(at, "X").and_then(|v| v.parse::<f64>().ok()), get(at, "Y").and_then(|v| v.parse::<f64>().ok())) {
                 (Some(px), Some(py)) => Some(place([px, py])),
                 _ => None,
             };
-            match name.as_str() {
-                // A cut-out starts where the head is.
-                "BeginCutOut" => {
-                    inside = true;
-                    if let Some(p) = here {
-                        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-                    }
-                }
-                "EndCutOut" => inside = false,
-                _ => {}
-            }
-            if let (true, Some(p)) = (inside, xy) {
-                let sweep = get(at, "SweepAngle").and_then(|v| v.parse::<f64>().ok());
-                for q in along(here, p, sweep) {
-                    lo = [lo[0].min(q[0]), lo[1].min(q[1])];
-                    hi = [hi[0].max(q[0]), hi[1].max(q[1])];
-                }
-            }
-            here = xy.or(here);
             let word = get(at, "Value").or(get(at, "Contour")).unwrap_or("").to_string();
             v.push(Cmd { name: name.clone(), word, xy, sweep: get(at, "SweepAngle").and_then(|v| v.parse().ok()) });
         }
-        let at = if lo[0] <= hi[0] { [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0] } else { [0.0, 0.0] };
+        let at = middle(&v).unwrap_or([0.0, 0.0]);
         out.push(Run { cutoff: !*part, cmds: v, at });
     }
     out
+}
+
+/// The middle of the extent of the cut-outs among `cmds`, if there are any.
+fn middle(cmds: &[Cmd]) -> Option<P> {
+    let (mut lo, mut hi, mut inside) = ([f64::MAX; 2], [f64::MIN; 2], false);
+    let mut here: Option<P> = None;
+    for c in cmds {
+        match c.name.as_str() {
+            // A cut-out starts where the head is.
+            "BeginCutOut" => {
+                inside = true;
+                if let Some(p) = here {
+                    lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                    hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+                }
+            }
+            "EndCutOut" => inside = false,
+            _ => {}
+        }
+        if let (true, Some(p)) = (inside, c.xy) {
+            for q in along(here, p, c.sweep) {
+                lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+                hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+            }
+        }
+        here = c.xy.or(here);
+    }
+    (lo[0] <= hi[0]).then(|| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
 }
 
 /// The commands of `a` and `b` that the other doesn't have, by an in-order
@@ -243,32 +247,8 @@ fn contours(cmds: &[Cmd]) -> Vec<(P, Vec<Cmd>)> {
     for (k, &s) in starts.iter().enumerate() {
         let e = starts.get(k + 1).copied().unwrap_or(cmds.len());
         let block = cmds[s..e].to_vec();
-        let (mut lo, mut hi, mut inside) = ([f64::MAX; 2], [f64::MIN; 2], false);
-        let mut rapid = None;
-        let mut here: Option<P> = None;
-        for c in &block {
-            match c.name.as_str() {
-                // A cut-out starts where the head is.
-                "BeginCutOut" => {
-                    inside = true;
-                    if let Some(p) = here {
-                        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-                    }
-                }
-                "EndCutOut" => inside = false,
-                "MoveLineTo" => rapid = rapid.or(c.xy),
-                _ => {}
-            }
-            if let (true, Some(p)) = (inside, c.xy) {
-                for q in along(here, p, c.sweep) {
-                    lo = [lo[0].min(q[0]), lo[1].min(q[1])];
-                    hi = [hi[0].max(q[0]), hi[1].max(q[1])];
-                }
-            }
-            here = c.xy.or(here);
-        }
-        let at = if lo[0] <= hi[0] { [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0] } else { rapid.unwrap_or([0.0, 0.0]) };
+        let rapid = block.iter().filter(|c| c.name == "MoveLineTo").find_map(|c| c.xy);
+        let at = middle(&block).or(rapid).unwrap_or([0.0, 0.0]);
         if !block.is_empty() {
             out.push((at, block));
         }
@@ -305,26 +285,36 @@ fn by_place<T>(a: &[(P, T)], b: &[(P, T)], tol: f64) -> (Vec<(usize, Option<usiz
     (pairs, (0..b.len()).filter(|&j| !used[j]).collect())
 }
 
-/// Compare two runs' commands contour by contour: each contour matched with
-/// the other's on the same place, compared command by command in order.
-fn compare_contours(d: &mut Diff, a: &[Cmd], b: &[Cmd]) {
-    let (ca, cb) = (contours(a), contours(b));
-    let (pairs, left) = by_place(&ca, &cb, 0.5);
+/// Match `a`'s command lists with `b`'s on the same place (within `tol` mm),
+/// compare each pair with `same` and count the unmatched ones as only one
+/// side's commands: how many pairs are out of `b`'s order.
+fn match_places<T: AsRef<[Cmd]>>(d: &mut Diff, a: &[(P, T)], b: &[(P, T)], tol: f64, same: fn(&mut Diff, &[Cmd], &[Cmd])) -> usize {
+    let names = |t: &T| t.as_ref().iter().map(|c| c.name.clone()).collect();
+    let (pairs, left) = by_place(a, b, tol);
     let mut order = vec![];
     for (i, j) in pairs {
         match j {
             Some(j) => {
                 order.push(j);
-                let (x, y) = unmatched(&ca[i].1, &cb[j].1);
-                d.add(x, y);
+                same(d, a[i].1.as_ref(), b[j].1.as_ref());
             }
-            None => d.add(ca[i].1.iter().map(|c| c.name.clone()).collect(), vec![]),
+            None => d.add(names(&a[i].1), vec![]),
         }
     }
     for j in left {
-        d.add(vec![], cb[j].1.iter().map(|c| c.name.clone()).collect());
+        d.add(vec![], names(&b[j].1));
     }
-    d.contour_order += out_of_order(&order);
+    out_of_order(&order)
+}
+
+/// Compare two runs' commands contour by contour: each contour matched with
+/// the other's on the same place, compared command by command in order.
+fn compare_contours(d: &mut Diff, a: &[Cmd], b: &[Cmd]) {
+    let n = match_places(d, &contours(a), &contours(b), 0.5, |d, x, y| {
+        let (x, y) = unmatched(x, y);
+        d.add(x, y);
+    });
+    d.contour_order += n;
 }
 
 /// Compare the CAM's cut program `theirs` with ours, command by command:
@@ -335,23 +325,9 @@ pub fn compare(theirs: &str, ours: &str) -> Diff {
     let mut d = Diff::default();
     let flat = |r: &[Run], off: bool| -> Vec<Cmd> { r.iter().filter(|x| x.cutoff == off).flat_map(|x| x.cmds.clone()).collect() };
     compare_contours(&mut d, &flat(&a, true), &flat(&b, true));
-    let pa: Vec<(P, &Run)> = a.iter().filter(|r| !r.cutoff).map(|r| (r.at, r)).collect();
-    let pb: Vec<(P, &Run)> = b.iter().filter(|r| !r.cutoff).map(|r| (r.at, r)).collect();
-    let (pairs, left) = by_place(&pa, &pb, 1.0);
-    let mut order = vec![];
-    for (i, j) in pairs {
-        match j {
-            Some(j) => {
-                order.push(j);
-                compare_contours(&mut d, &pa[i].1.cmds, &pb[j].1.cmds);
-            }
-            None => d.add(pa[i].1.cmds.iter().map(|c| c.name.clone()).collect(), vec![]),
-        }
-    }
-    for j in left {
-        d.add(vec![], pb[j].1.cmds.iter().map(|c| c.name.clone()).collect());
-    }
-    d.order = out_of_order(&order);
+    let pa: Vec<(P, &[Cmd])> = a.iter().filter(|r| !r.cutoff).map(|r| (r.at, &r.cmds[..])).collect();
+    let pb: Vec<(P, &[Cmd])> = b.iter().filter(|r| !r.cutoff).map(|r| (r.at, &r.cmds[..])).collect();
+    d.order = match_places(&mut d, &pa, &pb, 1.0, compare_contours);
     d
 }
 
@@ -397,9 +373,7 @@ pub fn run(folder: &Path, values: &Path) -> String {
     let mut total = Diff::default();
     let mut differing = 0usize;
     for (n, f) in files.iter().enumerate() {
-        let mut s = Session::new(Ctx::builtin());
-        s.ctx.cfg = bystar_settings(&d, true);
-        use_machine(&mut s, 1);
+        let mut s = bystar_session(&d);
         call(&mut s, "machine-switches", None, args.clone());
         let bytes = std::fs::read(f).unwrap();
         let Ok(theirs) = crate::bvc::read(&bytes) else {
@@ -448,7 +422,6 @@ pub fn run(folder: &Path, values: &Path) -> String {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&d);
     let mut out = String::new();
     let _ = writeln!(out, "Nests in the CAM's files: {}", nests + not_opened);
     let _ = writeln!(out, "Nests compared: {}", nests - refused.values().sum::<usize>());

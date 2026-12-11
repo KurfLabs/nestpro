@@ -55,16 +55,7 @@ impl Row {
     /// drawn in (CS7). Cut at the size bands' quality has none of its own:
     /// each contour takes the colour of the quality its band gives.
     pub fn swatch(self, names: &CutQualities) -> Option<Color32> {
-        Some(look_colour(
-            match self {
-                Row::Cut(q) => Look::Cut(q?),
-                Row::Mark => Look::Mark,
-                Row::NoCut => Look::NoCut,
-                Row::BendLine => Look::BendLine,
-                Row::LeaveOut => Look::LeaveOut,
-            },
-            names,
-        ))
+        Some(look_colour(if let Row::Cut(q) = self { Look::Cut(q?) } else { look_of(self) }, names))
     }
 
     /// What the engine sets on a contour painted with this row.
@@ -193,24 +184,10 @@ pub fn contours_along_stroke(list: &[Contour], a: P, b: P, half: f64) -> Vec<usi
     met.into_iter().map(|m| m.1).collect()
 }
 
-/// What a drag with a row chosen does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Drag {
-    /// Paint every contour the pointer passes over.
-    Sweep,
-    /// Draw a box; the contours it takes (wholly inside it, or touched by
-    /// it when dragged to the left, SW1) are painted when it is let go.
-    Box,
-}
-
 /// A drag that starts on a contour sweeps; one that starts off the contours
 /// draws a box (CS6).
-pub fn drag_kind(list: &[Contour], start: P, half: f64) -> Drag {
-    if contour_at(list, start, half).is_some() {
-        Drag::Sweep
-    } else {
-        Drag::Box
-    }
+pub fn drag_sweeps(list: &[Contour], start: P, half: f64) -> bool {
+    contour_at(list, start, half).is_some()
 }
 
 /// What the pointer did over the part's drawing in one frame while contours
@@ -249,12 +226,14 @@ pub fn gestures(ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, l
         if let Some(w) = resp.interact_pointer_pos().map(to_w) {
             // Where the button went down, not where the drag was noticed.
             let from = ui.input(|i| i.pointer.press_origin()).map(to_w).unwrap_or(w);
-            match drag_kind(list, from, half) {
-                Drag::Sweep => {
-                    out.extend([Gesture::SweepStart(from), Gesture::SweepTo(w)]);
-                    sweeping = true;
-                }
-                Drag::Box => *box_from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()),
+            // A sweep paints every contour the pointer passes over; a box's
+            // contours (wholly inside it, or touched by it when dragged to the
+            // left, SW1) are painted when it is let go.
+            if drag_sweeps(list, from, half) {
+                out.extend([Gesture::SweepStart(from), Gesture::SweepTo(w)]);
+                sweeping = true;
+            } else {
+                *box_from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
             }
         }
     }
@@ -715,9 +694,7 @@ impl App {
         }
         let hand_picks = self.manual_cuts.clone();
         let done = contours::paint(&mut self.parts, &self.result.sheets, &mut self.manual_cuts, part, picks, row.paint(), same)?;
-        if done.nest_changed {
-            self.stale = true;
-        }
+        self.stale |= done.nest_changed;
         // The sheets' hand-picked cut order followed the contours (CS4).
         if self.manual_cuts != hand_picks {
             self.mark_cam_changed();
@@ -740,23 +717,6 @@ impl App {
     /// it did, or why not. True when something changed.
     pub fn paint_contours(&mut self, part: usize, picks: &[usize], row: Row, same: bool) -> bool {
         paint_contours(&mut JobPart { app: self, part }, picks, row, same)
-    }
-
-    /// Paint the contours of part `part` a box gathered (`paint_gathered`).
-    pub fn paint_gathered(&mut self, part: usize, picks: &[usize], row: Row, same: bool) -> bool {
-        paint_gathered(&mut JobPart { app: self, part }, picks, row, same)
-    }
-
-    /// Start a sweep of part `part` at `at` (part mm).
-    pub fn sweep_start(&mut self, part: usize, at: P, row: Row, same: bool, half: f64) {
-        self.with_panel(part, |t, p| sweep_start(t, p, part, at, row, same, half));
-    }
-
-    /// The pointer moved to `at` with the button held.
-    pub fn sweep_to(&mut self, at: P, half: f64) {
-        if let Some(part) = self.cut_panel.sweeping() {
-            self.with_panel(part, |t, p| sweep_to(t, p, at, half));
-        }
     }
 
     /// The button was let go: the sweep is one undo step.
@@ -1078,7 +1038,7 @@ pub(crate) mod tests {
     }
 
     /// The contour of the plate whose box is centred on `c` (±0.5 mm).
-    fn at(list: &[crate::dxf::Contour], c: [f64; 2]) -> usize {
+    pub(crate) fn at(list: &[crate::dxf::Contour], c: [f64; 2]) -> usize {
         list.iter()
             .position(|k| {
                 let b = crate::nest::bbox_of(&k.pts);
@@ -1140,9 +1100,9 @@ pub(crate) mod tests {
     #[test]
     fn a_drag_from_a_contour_sweeps_and_from_open_space_draws_a_box() {
         let list = contours::list(&bend_plate());
-        assert_eq!(drag_kind(&list, [210.4, 60.0], 1.0), Drag::Sweep);
-        assert_eq!(drag_kind(&list, [150.0, 120.0], 1.0), Drag::Box);
-        assert_eq!(drag_kind(&list, [-40.0, 80.0], 1.0), Drag::Box);
+        assert!(drag_sweeps(&list, [210.4, 60.0], 1.0));
+        assert!(!drag_sweeps(&list, [150.0, 120.0], 1.0));
+        assert!(!drag_sweeps(&list, [-40.0, 80.0], 1.0));
     }
 
     const ROWS: [Row; 6] = [Row::Cut(None), Row::Cut(Some(CutQuality::FALLBACK)), Row::Mark, Row::NoCut, Row::BendLine, Row::LeaveOut];
@@ -1168,18 +1128,18 @@ pub(crate) mod tests {
     fn a_box_or_sweep_paints_what_can_take_the_row_and_names_the_rest() {
         let mut a = app_with_plate();
         // A box round the whole plate with Mark: the outline stays cut.
-        assert!(a.paint_gathered(0, &(0..8).collect::<Vec<_>>(), Row::Mark, false));
+        assert!(paint_gathered(&mut JobPart { app: &mut a, part: 0 }, &(0..8).collect::<Vec<_>>(), Row::Mark, false));
         assert_eq!(states(&a), ["mark", "mark", "mark", "mark", "mark", "cut", "mark", "mark"]);
         assert!(a.status.contains("Contour 6 left as it is") && a.status.contains("outline"), "{}", a.status);
         // With Cut over the holes and the open lines: the stray line inside
         // the plate is cut through; the bend line runs from edge to edge, so
         // cut it would split the part, and it stays as it is (CS9).
-        assert!(a.paint_gathered(0, &[0, 1, 6, 7], Row::Cut(None), false));
+        assert!(paint_gathered(&mut JobPart { app: &mut a, part: 0 }, &[0, 1, 6, 7], Row::Cut(None), false));
         assert_eq!(states(&a), ["cut", "cut", "mark", "mark", "mark", "cut", "mark", "cut"]);
         assert!(a.status.contains("Contour 7 left as it is") && a.status.contains("open line"), "{}", a.status);
         // Nothing in it can take the row: nothing changes, nothing to undo.
         let steps = a.undo.len();
-        assert!(!a.paint_gathered(0, &[5], Row::Mark, false));
+        assert!(!paint_gathered(&mut JobPart { app: &mut a, part: 0 }, &[5], Row::Mark, false));
         assert_eq!(a.undo.len(), steps);
         assert!(a.status.contains("outline"), "{}", a.status);
         // A click on the outline with Mark says why, too.
@@ -1224,11 +1184,11 @@ pub(crate) mod tests {
         let start = states(&a);
         // From the bend line, on along y = 35 over the two lower small holes
         // and off the right edge (the outline can't be a mark).
-        a.sweep_start(0, [210.0, 35.0], Row::Mark, false, 1.0);
+        a.with_panel(0, |t, p| sweep_start(t, p, 0, [210.0, 35.0], Row::Mark, false, 1.0));
         assert_eq!(states(&a)[6], "mark", "painted as soon as the pointer is on it");
-        a.sweep_to([260.0, 35.0], 1.0);
+        a.with_panel(0, |t, p| sweep_to(t, p, [260.0, 35.0], 1.0));
         assert_eq!(states(&a)[at(&contours::list(&a.parts[0]), [250.0, 35.0])], "mark");
-        a.sweep_to([330.0, 35.0], 1.0);
+        a.with_panel(0, |t, p| sweep_to(t, p, [330.0, 35.0], 1.0));
         a.sweep_end();
         let list = contours::list(&a.parts[0]);
         let marked: Vec<usize> = (0..8).filter(|&k| list[k].state == ContourState::Mark).collect();

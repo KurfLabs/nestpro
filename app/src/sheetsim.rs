@@ -251,9 +251,8 @@ impl App {
     fn sheet_ops_total(&self) -> (std::rc::Rc<Vec<Op>>, f64) {
         let sheet = self.result.sheets.get(self.cur_sheet).map_or(&[][..], |s| s.as_slice());
         let Some(plan) = self.plans.get(self.cur_sheet) else {
-            let none: Vec<Op> = vec![];
-            let total: f64 = none.iter().map(|o| o.secs).sum();
-            return (std::rc::Rc::new(none), total);
+            // No steps; their time is the empty sum, -0.0.
+            return (std::rc::Rc::default(), -0.0);
         };
         let kept = self.sheet_sim_ops.0.borrow();
         if let Some(k) = kept.as_ref().filter(|k| std::sync::Arc::ptr_eq(&k.plan, plan) && k.names.len() == sheet.len() && k.names.iter().zip(sheet).all(|(n, p)| *n == self.parts[p.part].name)) {
@@ -323,9 +322,7 @@ impl App {
         self.ribbon_manual(ui);
         self.ribbon_verify(ui);
         ribbon_group(ui, "CNC", |ui| {
-            if ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, has).on_hover_text("The sheet's machine program").clicked() {
-                self.show_program = !self.show_program;
-            }
+            self.show_program ^= ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, has).on_hover_text("The sheet's machine program").clicked();
             let on = self.setui.open && self.setui.section == crate::settings_ui::Section::Machines;
             if ribbon_button(ui, Icon::Gear, "Machine\n& output", on, true).on_hover_text("Which machine, and how its programs are written").clicked() {
                 self.open_settings(crate::settings_ui::Section::Machines);
@@ -507,14 +504,9 @@ pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op
     egui::Area::new(egui::Id::unique(id)).fixed_pos(at.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(at.width() - 20.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Simulation Window").strong().color(th().text_strong));
-                ui.label(RichText::new(format!("{:.1} / {:.1} s", *t, total)).color(th().text_dim));
-            });
+            crate::widgets::hrow(ui, RichText::new("Simulation Window").strong().color(th().text_strong), |ui| ui.label(RichText::new(format!("{:.1} / {:.1} s", *t, total)).color(th().text_dim)));
             ui.spacing_mut().slider_width = at.width() - 40.0;
-            if ui.add(egui::Slider::new(t, 0.0..=total).show_value(false)).changed() {
-                moved = true;
-            }
+            moved |= ui.add(egui::Slider::new(t, 0.0..=total).show_value(false)).changed();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Operation:").strong());
                 ui.label(&op.label);
@@ -542,6 +534,7 @@ pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op
 #[cfg(test)]
 mod sim_tests {
     use super::*;
+    use crate::nest::dist;
 
     /// The kept steps and time are those made afresh from the job as it is.
     fn same_as_fresh(a: &App, what: &str) {
@@ -622,10 +615,6 @@ mod sim_tests {
         let _ = &mut a;
     }
 
-    fn d(a: P, b: P) -> f64 {
-        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
-    }
-
     /// Distance from `q` to a polyline.
     fn off_path(q: P, path: &[P]) -> f64 {
         path.windows(2)
@@ -634,7 +623,7 @@ mod sim_tests {
                 let ab = [b[0] - a[0], b[1] - a[1]];
                 let l2 = (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-12);
                 let t = (((q[0] - a[0]) * ab[0] + (q[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0);
-                d(q, [a[0] + ab[0] * t, a[1] + ab[1] * t])
+                dist(q, [a[0] + ab[0] * t, a[1] + ab[1] * t])
             })
             .fold(f64::MAX, f64::min)
     }
@@ -665,7 +654,7 @@ mod sim_tests {
             // The head starts each step where the last one left it.
             for w in ops.windows(2) {
                 let (e, s) = (*w[0].path.last().unwrap(), w[1].path[0]);
-                assert!(d(e, s) < 1e-6, "{names:?}: '{}' ends at {e:?}, '{}' starts at {s:?}", w[0].label, w[1].label);
+                assert!(dist(e, s) < 1e-6, "{names:?}: '{}' ends at {e:?}, '{}' starts at {s:?}", w[0].label, w[1].label);
             }
             for (k, c) in plan.contours.iter().enumerate().filter(|(_, c)| c.punch.is_none()) {
                 let cuts: Vec<&Op> = ops.iter().filter(|o| o.contour == Some(k) && o.kind == OpKind::Cut).collect();
@@ -682,7 +671,7 @@ mod sim_tests {
                 if c.lead_path.len() >= 2 {
                     assert_eq!(&cuts[0].path[..c.lead_path.len()], &c.lead_path[..]);
                 }
-                assert!(cuts[0].path.iter().any(|&q| d(q, c.points[0]) < 1e-6));
+                assert!(cuts[0].path.iter().any(|&q| dist(q, c.points[0]) < 1e-6));
                 // No cut crosses a micro-joint.
                 for &(ja, jb) in &c.joints {
                     let mid = crate::cnc::point_at(&c.points, (ja + jb) / 2.0);

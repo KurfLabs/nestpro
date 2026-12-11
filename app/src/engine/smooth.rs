@@ -13,8 +13,9 @@
 //! smoothed arc is split the same way, so the posts that write arcs (BLM, OMAX)
 //! find it again as one arc.
 
+use super::measure::dist;
 use crate::dxf::{Contour, CustomGeo};
-use crate::nest::{oriented, Part, Placed, Shape, P};
+use crate::nest::{bbox_of, Part, Placed, Shape, P};
 
 /// How closely lines must follow a circle to become an arc (SM14–SM16).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -145,10 +146,6 @@ struct Arc {
     c: P,
     r: f64,
     ccw: bool,
-}
-
-fn dist(a: P, b: P) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// Distance from `p` to the segment a–b.
@@ -463,15 +460,9 @@ pub fn smooth_geo(g: &mut CustomGeo, picks: Option<&[usize]>, o: &Smooth) -> Smo
     g.contours = list;
     g.apply_states();
     // The part's box is its outline's.
-    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    for p in &g.outline {
-        for i in 0..2 {
-            lo[i] = lo[i].min(p[i]);
-            hi[i] = hi[i].max(p[i]);
-        }
-    }
-    if lo[0] <= hi[0] {
-        let d = lo;
+    let b = bbox_of(&g.outline);
+    if b[0] <= b[2] {
+        let d = [b[0], b[1]];
         if d != [0.0, 0.0] {
             let mv = |p: &mut P| {
                 p[0] -= d[0];
@@ -481,7 +472,7 @@ pub fn smooth_geo(g: &mut CustomGeo, picks: Option<&[usize]>, o: &Smooth) -> Smo
             g.texts.iter_mut().for_each(|t| mv(&mut t.at));
             g.apply_states();
         }
-        (g.w, g.h) = (hi[0] - lo[0], hi[1] - lo[1]);
+        (g.w, g.h) = (b[2] - b[0], b[3] - b[1]);
         done.shift = d;
     }
     done
@@ -551,22 +542,12 @@ pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, pic
     };
     p.texts.iter_mut().for_each(|t| mv(&mut t.at));
     if let Some(tech) = p.tech.as_mut() {
-        tech.starts.iter_mut().flatten().for_each(|s| mv(&mut s.1));
-        tech.joint_picks.iter_mut().flatten().for_each(|s| mv(&mut s.1));
-        tech.lead_edits.iter_mut().flatten().for_each(|e| mv(&mut e.at));
+        tech.map_points(|q| [q[0] - d[0], q[1] - d[1]]);
     }
     (p.w, p.h) = (geo.w, geo.h);
     p.custom = Some(std::sync::Arc::new(geo));
     // Nested copies stay put: the same drawing points land on the same spots.
-    let mut nested = false;
-    for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == i) {
-        nested = true;
-        let mut np = oriented(&p, i, pl.angle(), pl.mirror);
-        let (want, got) = (pl.map([0.0, 0.0]), np.map([-d[0], -d[1]]));
-        np.x += want[0] - got[0];
-        np.y += want[1] - got[1];
-        *pl = np;
-    }
+    let nested = super::keep_in_place(sheets, &p, i, Placed::angle, [0.0, 0.0], [-d[0], -d[1]]);
     let mut message = what(&p);
     // LE8: a lead set for All the same contours stays on the holes still of
     // its shape; a hole smoothed differently (its points start elsewhere) is
@@ -851,7 +832,7 @@ mod tests {
         let hi = g.outline.iter().fold([f64::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         (g.w, g.h) = (hi[0], hi[1]);
         let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
-        let pl = oriented(&parts[0], 0, 90.0, false);
+        let pl = crate::nest::oriented(&parts[0], 0, 90.0, false);
         let pl = Placed { x: 200.0, y: 300.0, ..pl };
         let mut sheets = vec![vec![pl]];
         // A corner of the drawing, on the sheet before.

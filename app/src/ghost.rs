@@ -27,12 +27,6 @@ pub struct Ghost {
     pub at: Option<P>,
 }
 
-/// Footprint (w, h) of a part turned `turns` × 90°.
-pub fn footprint(part: &Part, turns: u8) -> (f64, f64) {
-    let (w, h) = part.bbox();
-    if turns % 2 == 1 { (h, w) } else { (w, h) }
-}
-
 /// First orientation the part may take: plain turns first, then mirrored
 /// (whether the dragged part may turn is limited as in the original, G4).
 pub fn first_orientation(part: &Part) -> (u8, bool) {
@@ -188,24 +182,20 @@ impl App {
         }
     }
 
-    fn ghost_others(&self) -> &[Placed] {
-        self.result.sheets.get(self.cur_sheet).map_or(&[][..], |v| v.as_slice())
-    }
-
     /// Inside the sheet's margin and (with collision checking on) clear of every
     /// other part by the part gap.
     pub fn ghost_ok(&self, c: &Placed) -> bool {
-        self.fits_sheet(c, self.cur_sheet) && (!self.collision || self.ghost_others().iter().all(|o| !nest::clash_exact(&self.parts, c, o, self.spec.gap - 1e-6)))
+        self.fits_sheet(c, self.cur_sheet) && (!self.collision || self.sheet_now().iter().all(|o| !nest::clash_exact(&self.parts, c, o, self.spec.gap - 1e-6)))
     }
 
     /// Where the ghost goes for the pointer at `w` (mm): centred on the pointer,
     /// clamped into the sheet, then approach-snapped. Returns (box, snapped, ok).
     pub fn ghost_candidate(&self, g: &Ghost, w: P, reach: f64) -> (Placed, bool, bool) {
-        let (fw, fh) = footprint(&self.parts[g.part], g.turns);
+        let (fw, fh) = crate::engine::footprint(&self.parts[g.part], g.turns);
         let mut c = Placed { part: g.part, x: (w[0] - fw / 2.0).round(), y: (w[1] - fh / 2.0).round(), w: fw, h: fh, turns: g.turns, mirror: g.mirror, spin: Default::default() };
         clamp_to_limits(&mut c, &self.cur_spec());
         if let Some(circle) = nest::part_circle(&self.parts[g.part]) {
-            let rings: Vec<(P, f64)> = self.ghost_others().iter().filter_map(|o| nest::placed_circle(&self.parts, o)).collect();
+            let rings: Vec<(P, f64)> = self.sheet_now().iter().filter_map(|o| nest::placed_circle(&self.parts, o)).collect();
             if let Some(s) = circle_snap(c, circle, &rings, self.spec.gap, reach, |q| self.ghost_ok(q)) {
                 return (s, true, true);
             }
@@ -216,7 +206,7 @@ impl App {
             }
         }
         // Overlapping, or nothing within reach: the box snap (it can push it clear).
-        let (c, snapped) = approach_snap(c, self.ghost_others(), &self.cur_spec(), reach, |q| self.ghost_ok(q));
+        let (c, snapped) = approach_snap(c, self.sheet_now(), &self.cur_spec(), reach, |q| self.ghost_ok(q));
         (c, snapped, self.ghost_ok(&c))
     }
 
@@ -224,7 +214,7 @@ impl App {
     /// contour within reach (left, right, down or up) until it is exactly one gap
     /// away, then the same once across, so it settles into corners and notches.
     pub fn contour_snap(&self, c: Placed, reach: f64) -> Option<Placed> {
-        let others = self.ghost_others();
+        let others = self.sheet_now();
         let dirs = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]];
         // The other parts stay put: their outlines are worked out once for all six slides.
         let memo = std::cell::RefCell::new(nest::ShapeMemo::new(&self.parts));
@@ -291,7 +281,7 @@ impl App {
     /// First free spot for the ghost, lowest then leftmost.
     pub fn ghost_free_spot(&self) -> Option<Placed> {
         let g = self.ghost?;
-        crate::engine::free_spot(&self.parts, self.ghost_others(), &self.spec, &self.result.format(self.cur_sheet, &self.spec), g.part, g.turns, g.mirror, self.collision)
+        crate::engine::free_spot(&self.parts, self.sheet_now(), &self.spec, &self.result.format(self.cur_sheet, &self.spec), g.part, g.turns, g.mirror, self.collision)
     }
 
     /// Keys, pointer and drawing of the ghost on the sheet canvas.
@@ -526,6 +516,6 @@ mod ghost_tests {
         assert_eq!(next_turn(&p, 0, false), Some(2));
         p.rots.plain = [true, false, false, false];
         assert_eq!(next_turn(&p, 0, false), None);
-        assert_eq!(footprint(&part(), 1), (40.0, 100.0));
+        assert_eq!(crate::engine::footprint(&part(), 1), (40.0, 100.0));
     }
 }

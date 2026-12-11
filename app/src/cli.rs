@@ -3,7 +3,7 @@
 //! starts the window. Answers are JSON on stdout (`--text` for plain lines);
 //! exit code 0 = done, 1 = the operation refused or failed, 2 = bad command.
 
-use crate::engine::ops::{self, Kind};
+use crate::engine::ops::{self, refuse_if, Kind};
 use crate::engine::session::Session;
 use crate::engine::Ctx;
 use serde_json::{json, Map, Value};
@@ -197,9 +197,7 @@ fn parse(op: &ops::Op, rest: &[String]) -> Result<(Option<String>, Value, bool),
     if job.is_none() && op.kind != Kind::Global {
         job = std::env::var("NESTPRO_JOB").ok().filter(|s| !s.is_empty());
     }
-    if job.is_none() && op.kind != Kind::Global {
-        return Err("give the job file first, e.g. `nestpro info jobs/frames.snjob` (or set NESTPRO_JOB)".into());
-    }
+    refuse_if!(job.is_none() && op.kind != Kind::Global, "give the job file first, e.g. `nestpro info jobs/frames.snjob` (or set NESTPRO_JOB)");
     Ok((job, Value::Object(m), text))
 }
 

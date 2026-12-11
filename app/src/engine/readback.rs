@@ -30,6 +30,14 @@ fn dist(a: P, b: P) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// The point of the segment `a`–`b` nearest `p`.
+fn closest(p: P, a: P, b: P) -> P {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l = dx * dx + dy * dy;
+    let t = if l == 0.0 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) };
+    [a[0] + t * dx, a[1] + t * dy]
+}
+
 fn inside<'a>(line: &'a str, head: &str) -> Option<&'a str> {
     line.strip_prefix(head)?.split(')').next()
 }
@@ -270,11 +278,7 @@ impl<'a> Near<'a> {
     }
 
     fn seg(&self, p: P, k: usize) -> f64 {
-        let (a, b) = (self.pts[k], self.pts[k + 1]);
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let l = dx * dx + dy * dy;
-        let t = if l == 0.0 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) };
-        dist(p, [a[0] + t * dx, a[1] + t * dy])
+        dist(p, closest(p, self.pts[k], self.pts[k + 1]))
     }
 
     fn within(&self, p: P, tol: f64) -> bool {
@@ -370,12 +374,27 @@ fn compare(w: &Cut, e: &Cut, tol: f64) -> Option<String> {
     None
 }
 
+/// Two points of a path that are one (within 0.000001 mm).
+fn same(a: &P, b: &P) -> bool {
+    (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+}
+
+/// A closed contour's own path, back to its first point, each point once in
+/// a row: None when that isn't a line.
+fn closed_body(c: &crate::cnc::Contour) -> Option<Vec<P>> {
+    let mut body = c.points.clone();
+    if body.len() > 1 {
+        body.push(c.points[0]);
+    }
+    body.dedup_by(|a, b| same(a, b));
+    (body.len() >= 2).then_some(body)
+}
+
 /// What a part should cut, absolute on the sheet, in the writer's order: its
 /// marks and contours in its cut order (CO9; with no order set by hand, the
 /// marks first), each contour from the pierce, closed. A path the writer has to
 /// leave out (no length) isn't expected.
 fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
-    let same = |a: &P, b: &P| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
     let mut out: Vec<Cut> = vec![];
     // Where the last path started when it is a marking stroke another can
     // run on from (BL79, BL89).
@@ -425,14 +444,7 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
             }
             continue;
         }
-        let mut body = c.points.clone();
-        if body.len() > 1 {
-            body.push(c.points[0]);
-        }
-        body.dedup_by(|a, b| same(a, b));
-        if body.len() < 2 {
-            continue;
-        }
+        let Some(body) = closed_body(c) else { continue };
         let mut p = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![] };
         p.extend(body);
         // BL94: on past its start (its overlap) and out along its lead-out.
@@ -502,9 +514,8 @@ fn adi_reach() -> f64 {
     p.trim_pos.max(p.trim_neg) + crate::blm::CUT_OFF_PAST
 }
 
-/// The sheet's size as the set's sheet program states it (`R21`, `R22`).
-fn sheet_size(set: &BlmSet) -> (f64, f64) {
-    let main = set.spf.iter().find(|f| f.0.eq_ignore_ascii_case(&format!("{}.SPF", set.nest))).map_or("", |f| f.1.as_str());
+/// The sheet's size as the set's sheet program `main` states it (`R21`, `R22`).
+fn sheet_size(main: &str) -> (f64, f64) {
     let val = |k: &str| main.lines().find_map(|l| l.trim().strip_prefix(k)).and_then(|v| v.trim().parse::<f64>().ok());
     (val("R21=").unwrap_or(f64::MAX), val("R22=").unwrap_or(f64::MAX))
 }
@@ -642,7 +653,7 @@ pub fn check_set(set: &BlmSet, parts: &[Part], sheet: &[Placed], plan: &SheetPla
         // end (BL40) — or as far before it as a straight cut-off runs past the
         // sheet edge (BL84). Each cut written in it is one planned line.
         let near = START_TOL + crate::blm::CUT_OFF_PAST;
-        let size = sheet_size(set);
+        let size = sheet_size(main);
         let placed = |e: &CutLine| dist(e.pts[0], orig.0) <= near || (e.pts.len() == 2 && dist(e.pts[1], orig.0) <= near);
         // BL87: or at the start of the sheet's first own mark, written first.
         let at_mark = sheet_marks.first().copied().flatten().is_some_and(|m| dist(m[0], orig.0) <= START_TOL);
@@ -738,7 +749,6 @@ fn circle(c: P, r: f64) -> Vec<P> {
 /// ByStar Fiber rules say they are written.
 fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -> Vec<Want> {
     use crate::bvc::Side;
-    let same = |a: &P, b: &P| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
     let b036 = post.whole("B036");
     let mut out = vec![];
     for made in plan.part_order(part_no) {
@@ -778,14 +788,7 @@ fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -
             }
             Made::Contour(k) if plan.contours[k].punch.is_none() => {
                 let c = &plan.contours[k];
-                let mut body = c.points.clone();
-                if body.len() > 1 {
-                    body.push(c.points[0]);
-                }
-                body.dedup_by(|a, b| same(a, b));
-                if body.len() < 2 {
-                    continue;
-                }
+                let Some(body) = closed_body(c) else { continue };
                 let lead = c.lead_path.len() >= 2;
                 let marking = post.is_marking(c.quality);
                 let left = c.comp.word().is_some_and(|w| w.0 == crate::kerf::Side::Left);
@@ -957,12 +960,7 @@ fn merge(mut v: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 /// come near are one pass only when the point they share is near too: a cut
 /// that leaves the gap and comes back through it passes it again (S1).
 fn passes(path: &[P], g: P, r: f64) -> usize {
-    let near = |a: P, b: P| {
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let l = dx * dx + dy * dy;
-        let t = if l == 0.0 { 0.0 } else { (((g[0] - a[0]) * dx + (g[1] - a[1]) * dy) / l).clamp(0.0, 1.0) };
-        dist(g, [a[0] + t * dx, a[1] + t * dy]) <= r
-    };
+    let near = |a: P, b: P| dist(g, closest(g, a, b)) <= r;
     let mut n = 0;
     let mut was = false;
     for w in path.windows(2) {
@@ -1235,10 +1233,7 @@ fn same_ring(shape: &[P], ring: &[P], tol: f64) -> bool {
         let s0 = shape[0];
         let (mut best, mut at, mut q) = (f64::MAX, 0, c[0]);
         for (i, w) in c.windows(2).enumerate() {
-            let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
-            let l = dx * dx + dy * dy;
-            let t = if l == 0.0 { 0.0 } else { (((s0[0] - w[0][0]) * dx + (s0[1] - w[0][1]) * dy) / l).clamp(0.0, 1.0) };
-            let p = [w[0][0] + t * dx, w[0][1] + t * dy];
+            let p = closest(s0, w[0], w[1]);
             if dist(p, s0) < best {
                 (best, at, q) = (dist(p, s0), i, p);
             }
@@ -1297,10 +1292,8 @@ fn full_job_file(file: &str, job: &crate::bvc::JobInfo, in_it: &[usize], nests: 
         let mut left: Vec<[f64; 4]> = plan.remnants.clone();
         let mut same = left.len() == s.remnants.len();
         for o in s.remnants.iter() {
-            let (lo, hi) = (
-                [o.outer.iter().map(|p| p[0]).fold(f64::MAX, f64::min), o.outer.iter().map(|p| p[1]).fold(f64::MAX, f64::min)],
-                [o.outer.iter().map(|p| p[0]).fold(f64::MIN, f64::max), o.outer.iter().map(|p| p[1]).fold(f64::MIN, f64::max)],
-            );
+            let b = crate::nest::bbox_of(&o.outer);
+            let (lo, hi) = ([b[0], b[1]], [b[2], b[3]]);
             // The listed rectangle is the stored remnant's box, and the
             // remnant fills it: every point of its outline on the box's edges
             // and as much area (BV71, 0.01 mm).
@@ -1478,13 +1471,9 @@ pub fn check_bvc(files: &[(String, Vec<u8>, Vec<usize>)], nests: &[(String, Vec<
                                     return Some(format!("it is written in operation mode {} where {} is planned", raw.mode.map_or("none".into(), |m| m.to_string()), e.mode));
                                 }
                                 // S3: what is in force while the cut-out's moves run.
-                                let want = match e.cut.comp {
-                                    Some("Left") => crate::bvc::Correction::Left,
-                                    Some("Right") => crate::bvc::Correction::Right,
-                                    _ => crate::bvc::Correction::None,
-                                };
-                                if let Some(c) = raw.corrections.iter().find(|c| **c != want) {
-                                    return Some(format!("its cut-out runs with compensation {c:?} where {want:?} is planned"));
+                                let want = e.cut.comp.unwrap_or("None");
+                                if let Some(c) = raw.corrections.iter().find(|c| format!("{c:?}") != want) {
+                                    return Some(format!("its cut-out runs with compensation {c:?} where {want} is planned"));
                                 }
                                 if let Some(m) = raw.modes.iter().find(|m| **m != Some(e.mode)) {
                                     return Some(format!("its cut-out runs in operation mode {} where {} is planned", m.map_or("none".into(), |m| m.to_string()), e.mode));
@@ -1510,14 +1499,9 @@ pub fn check_bvc(files: &[(String, Vec<u8>, Vec<usize>)], nests: &[(String, Vec<
                                 if raw.side != e.side {
                                     return Some(format!("its cut-out is written {:?} where {:?} is planned", raw.side, e.side));
                                 }
-                                let got = raw.pierce.map(|p| match p.1 {
-                                    Piercing::Normal => "Normal",
-                                    Piercing::Fine => "Fine",
-                                    Piercing::Drilled => "Drilled",
-                                    Piercing::NoTime => "NoTime",
-                                });
-                                if got != e.pierce.as_deref() {
-                                    return Some(format!("it is pierced {} where {} is planned", got.unwrap_or("not at all"), e.pierce.as_deref().unwrap_or("no pierce")));
+                                let got = raw.pierce.map(|p| format!("{:?}", p.1));
+                                if got != e.pierce {
+                                    return Some(format!("it is pierced {} where {} is planned", got.as_deref().unwrap_or("not at all"), e.pierce.as_deref().unwrap_or("no pierce")));
                                 }
                                 // S9: as many pierces as planned, each where planned.
                                 let planned_n = usize::from(e.pierce.is_some());

@@ -168,24 +168,23 @@ pub fn part_reference(prefix: &str, name: &str, suffix: &str) -> String {
     format!("{prefix}{base}{suffix}")
 }
 
-/// Is the part still named after its file? (FN6: the file's name without
-/// folder and extension, compared exactly.)
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn name_is_file_name(part_name: &str, path: &std::path::Path) -> bool {
-    // Split on both separators: paths from Lantek files are Windows-style
-    // even when the rebuild runs on Linux.
-    let p = path.to_string_lossy();
-    let file = p.rsplit(['/', '\\']).next().unwrap_or("");
-    let stem = match file.rfind('.') {
-        Some(i) if i > 0 => &file[..i],
-        _ => file,
-    };
-    stem == part_name
-}
-
 #[cfg(test)]
 mod reference_tests {
     use super::*;
+
+    /// Is the part still named after its file? (FN6: the file's name without
+    /// folder and extension, compared exactly.)
+    fn name_is_file_name(part_name: &str, path: &std::path::Path) -> bool {
+        // Split on both separators: paths from Lantek files are Windows-style
+        // even when the rebuild runs on Linux.
+        let p = path.to_string_lossy();
+        let file = p.rsplit(['/', '\\']).next().unwrap_or("");
+        let stem = match file.rfind('.') {
+            Some(i) if i > 0 => &file[..i],
+            _ => file,
+        };
+        stem == part_name
+    }
 
     #[test]
     fn references_are_prefix_name_suffix_cut_to_forty() {

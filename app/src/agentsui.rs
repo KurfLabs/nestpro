@@ -28,12 +28,8 @@ pub struct AgentsUi {
 impl AgentsUi {
     /// AG7: start the check of the MCP server in the background.
     pub fn start_check(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel();
         let exe = this_program();
-        std::thread::spawn(move || {
-            let _ = tx.send(agents::check_server(&exe, CHECK_WAIT));
-        });
-        self.checking = Some(rx);
+        self.checking = Some(crate::shared::in_background(move || agents::check_server(&exe, CHECK_WAIT)));
         self.checked = None;
     }
 }
@@ -81,30 +77,9 @@ struct Badge {
 /// Claude's terracotta.
 const CLAUDE: Color32 = Color32::from_rgb(217, 119, 87);
 
-impl Badge {
-    fn this_program() -> Badge {
-        Badge { fill: th().accent, sign: "🔌", ink: Color32::WHITE, mono: false }
-    }
-    fn claude_desktop() -> Badge {
-        Badge { fill: CLAUDE, sign: "✳", ink: Color32::WHITE, mono: false }
-    }
-    fn claude_code() -> Badge {
-        Badge { fill: CLAUDE, sign: ">_", ink: Color32::WHITE, mono: true }
-    }
-    fn codex() -> Badge {
-        // Black on a light page, white on a dark one.
-        if crate::theme::is_dark() {
-            Badge { fill: Color32::from_rgb(236, 236, 236), sign: ">_", ink: Color32::from_rgb(16, 16, 16), mono: true }
-        } else {
-            Badge { fill: Color32::from_rgb(16, 16, 16), sign: ">_", ink: Color32::WHITE, mono: true }
-        }
-    }
-    fn others() -> Badge {
-        Badge { fill: Color32::from_rgb(13, 148, 136), sign: "{ }", ink: Color32::WHITE, mono: true }
-    }
-    fn scripts() -> Badge {
-        Badge { fill: Color32::from_rgb(100, 116, 139), sign: "$", ink: Color32::WHITE, mono: true }
-    }
+/// A badge with its sign in white (`mono`: in a fixed-width font).
+fn badge(fill: Color32, sign: &'static str, mono: bool) -> Badge {
+    Badge { fill, sign, ink: Color32::WHITE, mono }
 }
 
 /// A card as Settings draws them, with a coloured badge and a strip of its
@@ -172,17 +147,12 @@ impl App {
         ui.add_space(8.0);
 
         // AG8: the server, and a check that it answers.
-        if let Some(rx) = &self.setui.agents.checking {
-            match rx.try_recv() {
-                Ok(r) => {
-                    self.setui.agents.checked = Some(r);
-                    self.setui.agents.checking = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
-                Err(_) => self.setui.agents.checking = None,
-            }
+        if let Some(Ok(r)) = crate::shared::take_done(&mut self.setui.agents.checking) {
+            self.setui.agents.checked = Some(r);
+        } else if self.setui.agents.checking.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
-        agent_card(ui, Badge::this_program(), "This program", None, "Every agent below starts it with mcp and talks to it over its input and output: nothing listens on the network.", |ui| {
+        agent_card(ui, badge(th().accent, "🔌", false), "This program", None, "Every agent below starts it with mcp and talks to it over its input and output: nothing listens on the network.", |ui| {
             row(ui, "Program", |ui| {
                 // Long paths are cut short (all of it on hover), so Copy stays in view.
                 let w = (ui.available_width() - 70.0).max(120.0);
@@ -214,7 +184,7 @@ impl App {
             self.setui.agents.desktop = Some((file, st));
         }
         let (file, st) = self.setui.agents.desktop.clone().unwrap_or((None, Desktop::NotInstalled));
-        agent_card(ui, Badge::claude_desktop(), "Claude Desktop", Some("One click"), "Adds nestpro to Claude Desktop's own list of servers on this PC (for this Windows user).", |ui| {
+        agent_card(ui, badge(CLAUDE, "✳", false), "Claude Desktop", Some("One click"), "Adds nestpro to Claude Desktop's own list of servers on this PC (for this Windows user).", |ui| {
             let (ok, text) = match &st {
                 Desktop::NotInstalled => (false, "Claude Desktop isn't on this PC for this user. Install it, open it once, then come back here.".to_string()),
                 Desktop::NotAdded(_) => (false, "Not added yet.".to_string()),
@@ -235,13 +205,13 @@ impl App {
                     .clicked()
                 {
                     if let Some(f) = &file {
-                        self.setui.agents.note = Some(done(agents::desktop_add(f, &exe)));
+                        self.setui.agents.note = Some(agents::desktop_add(f, &exe).map_or_else(|e| (false, e), |m| (true, m)));
                         self.setui.agents.desktop = None;
                     }
                 }
                 if page_button(ui, "Agents", "Remove from Claude Desktop", added).clicked() {
                     if let Some(f) = &file {
-                        self.setui.agents.note = Some(done(agents::desktop_remove(f)));
+                        self.setui.agents.note = Some(agents::desktop_remove(f).map_or_else(|e| (false, e), |m| (true, m)));
                         self.setui.agents.desktop = None;
                     }
                 }
@@ -262,31 +232,30 @@ impl App {
         ui.add_space(10.0);
 
         // AG5: the others, to copy and paste.
-        agent_card(ui, Badge::claude_code(), "Claude Code", Some("Terminal"), "Run this once in a terminal (Command Prompt, PowerShell or a shell). Then /mcp in Claude Code lists nestpro, in every project.", |ui| {
+        agent_card(ui, badge(CLAUDE, ">_", true), "Claude Code", Some("Terminal"), "Run this once in a terminal (Command Prompt, PowerShell or a shell). Then /mcp in Claude Code lists nestpro, in every project.", |ui| {
             paste_block(ui, &agents::claude_code_command(&exe));
         });
         ui.add_space(10.0);
-        agent_card(ui, Badge::codex(), "Codex", Some("OpenAI"), "Put this in Codex's settings file, config.toml in the .codex folder of your user folder.", |ui| {
+        // Black on a light page, white on a dark one.
+        let codex = if crate::theme::is_dark() {
+            Badge { fill: Color32::from_rgb(236, 236, 236), sign: ">_", ink: Color32::from_rgb(16, 16, 16), mono: true }
+        } else {
+            badge(Color32::from_rgb(16, 16, 16), ">_", true)
+        };
+        agent_card(ui, codex, "Codex", Some("OpenAI"), "Put this in Codex's settings file, config.toml in the .codex folder of your user folder.", |ui| {
             paste_block(ui, &agents::codex_toml(&exe));
         });
         ui.add_space(10.0);
-        agent_card(ui, Badge::others(), "Other agents", None, "Cursor, VS Code, Windsurf and most other agents read a block like this in their MCP settings. Any agent that can start a program can use the command on its own.", |ui| {
+        agent_card(ui, badge(Color32::from_rgb(13, 148, 136), "{ }", true), "Other agents", None, "Cursor, VS Code, Windsurf and most other agents read a block like this in their MCP settings. Any agent that can start a program can use the command on its own.", |ui| {
             paste_block(ui, &agents::mcp_servers_json(&exe));
             ui.add_space(6.0);
             ui.label(RichText::new("Or the command on its own:").size(11.5).color(th().text_dim));
             paste_block(ui, &agents::server_line(&exe));
         });
         ui.add_space(10.0);
-        agent_card(ui, Badge::scripts(), "Scripts", Some("Command line"), "The same operations also run from a command line, one per call, with answers as JSON.", |ui| {
+        agent_card(ui, badge(Color32::from_rgb(100, 116, 139), "$", true), "Scripts", Some("Command line"), "The same operations also run from a command line, one per call, with answers as JSON.", |ui| {
             paste_block(ui, &format!("\"{}\" ops", exe.display()));
             ui.label(RichText::new("Lists every operation; help <operation> explains one.").size(11.5).color(th().text_dim));
         });
-    }
-}
-
-fn done(r: Result<String, String>) -> (bool, String) {
-    match r {
-        Ok(m) => (true, m),
-        Err(e) => (false, e),
     }
 }

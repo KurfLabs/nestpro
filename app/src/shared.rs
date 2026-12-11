@@ -86,7 +86,7 @@ const MAX_MARKS: usize = 16;
 /// Linux), and whether it's an agent (the command line or the MCP server)
 /// working for that user (LB5). The window and the agents give the engine
 /// their own; it never reads them itself, so a test can be two PCs at once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Who {
     pub user: String,
     pub pc: String,
@@ -153,7 +153,7 @@ impl Clock {
     }
 
     /// `t` in local time: year, month, day, hour, minute.
-    fn local(&self, t: u64) -> (i64, u32, u32, u32, u32) {
+    pub(crate) fn local(&self, t: u64) -> (i64, u32, u32, u32, u32) {
         let zone = if self.0.is_some() { 0 } else { local_offset(t) };
         civil(t as i64 + zone)
     }
@@ -183,7 +183,7 @@ impl Clock {
 
 /// Year, month, day, hour and minute of `t` seconds since 1970 (Howard
 /// Hinnant's civil-from-days).
-fn civil(t: i64) -> (i64, u32, u32, u32, u32) {
+pub(crate) fn civil(t: i64) -> (i64, u32, u32, u32, u32) {
     let (day, s) = (t.div_euclid(86400), t.rem_euclid(86400));
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
@@ -197,9 +197,8 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32) {
     (y, m, d, (s / 3600) as u32, (s % 3600 / 60) as u32)
 }
 
-/// Seconds since 1970 of a civil date (Howard Hinnant's days-from-civil).
-#[cfg(windows)]
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+/// Days since 1970 of a civil date (Howard Hinnant's days-from-civil).
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -314,8 +313,23 @@ pub fn writer_tag() -> String {
     format!("{}-{}-{}", file_safe(&pc_name()), std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `s` with its first letter a capital: "lower left" → "Lower left".
+pub(crate) fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// How every web call starts: Windows' own TLS (schannel) on Windows and
+/// rustls elsewhere (Cargo.toml), named as this program and version.
+pub(crate) fn web_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let provider = if cfg!(windows) { ureq::tls::TlsProvider::NativeTls } else { ureq::tls::TlsProvider::Rustls };
+    ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().provider(provider).build())
+        .user_agent(concat!("nestpro/", env!("CARGO_PKG_VERSION")))
 }
 
 /// "30 s", or "200 ms" for the short times tests use.
@@ -465,12 +479,6 @@ impl WriteLock {
         Self::take_for(dir, ABANDONED_AFTER, HOLD_FOR, LONGEST_WAIT)
     }
 
-    /// `take` with other times (tests). The lock replaces files for a third
-    /// of `abandoned_after`, as HOLD_FOR is of ABANDONED_AFTER.
-    pub fn take_with(dir: &Path, abandoned_after: Duration, longest_wait: Duration) -> Result<WriteLock, String> {
-        Self::take_for(dir, abandoned_after, abandoned_after / 3, longest_wait)
-    }
-
     /// `take` with its own times to be abandoned after and to write in
     /// (tests).
     #[cfg(test)]
@@ -598,6 +606,13 @@ impl WriteLock {
         } else {
             Ok(())
         }
+    }
+
+    /// `renew_if_due`, then `still_held`: a long job's check before it
+    /// writes or reads on.
+    pub fn fence(&mut self) -> Result<(), String> {
+        self.renew_if_due()?;
+        self.still_held()
     }
 }
 
@@ -817,26 +832,19 @@ fn version_numbers(v: &str) -> Option<Vec<u64>> {
     core.split('.').map(|p| p.parse::<u64>().ok()).collect()
 }
 
-/// UP6: `a` is newer than `b`, part by part as numbers, a missing part
+/// UP6: how `a` stands to `b`, part by part as numbers, a missing part
 /// counting as 0 (0.10.0 is newer than 0.9.0, and 0.5 is 0.5.0).
-fn is_newer(a: &[u64], b: &[u64]) -> bool {
+fn cmp_versions(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
     let n = a.len().max(b.len());
     let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
-    (0..n).map(|i| at(a, i).cmp(&at(b, i))).find(|o| o.is_ne()) == Some(std::cmp::Ordering::Greater)
+    (0..n).map(|i| at(a, i).cmp(&at(b, i))).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// UP6: how version `a` stands to `b` (0.10.0 is newer than 0.9.0), as
 /// joining a shop compares this PC's with the shop's (SH12); None when
 /// either isn't numbers.
 pub fn version_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    let (a, b) = (version_numbers(a)?, version_numbers(b)?);
-    Some(if is_newer(&a, &b) {
-        std::cmp::Ordering::Greater
-    } else if is_newer(&b, &a) {
-        std::cmp::Ordering::Less
-    } else {
-        std::cmp::Ordering::Equal
-    })
+    Some(cmp_versions(&version_numbers(a)?, &version_numbers(b)?))
 }
 
 /// The program versions a Library file is judged by (UP7): this program's,
@@ -909,14 +917,14 @@ impl Versions {
         // version, but never as newer than it is (once the shop rolls out a
         // later release, what it wrote is simply older).
         let counts_as = match &shop {
-            Some(s) if is_newer(&file, s) && self.rolled_back_from.iter().filter_map(|r| version_numbers(r)).any(|r| !is_newer(&r, &file) && !is_newer(&file, &r)) => s.clone(),
+            Some(s) if cmp_versions(&file, s).is_gt() && self.rolled_back_from.iter().filter_map(|r| version_numbers(r)).any(|r| cmp_versions(&r, &file).is_eq()) => s.clone(),
             _ => file.clone(),
         };
-        if !is_newer(&counts_as, &this) {
+        if cmp_versions(&counts_as, &this).is_le() {
             return None;
         }
         // UP8: the shop's version is named when updating to it is enough.
-        let shop = shop.filter(|s| !is_newer(&counts_as, s)).and(self.shop.clone());
+        let shop = shop.filter(|s| cmp_versions(&counts_as, s).is_le()).and(self.shop.clone());
         Some(Newer { written: w.to_string(), shop, back_to: None })
     }
 
@@ -1017,28 +1025,32 @@ pub fn trial_may_write(path: &Path, shop: &Path, what: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// `p` as the file system names it: written out in full from the working
+/// folder, with links and `..` resolved for the deepest part that is there
+/// and the rest added back as written.
+pub(crate) fn real_path(p: &Path) -> PathBuf {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut rest = vec![];
+    let mut at = p.as_path();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(c, |acc: PathBuf, n: &&std::ffi::OsStr| acc.join(n));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(n)) => {
+                rest.push(n);
+                at = up;
+            }
+            _ => return p.clone(),
+        }
+    }
+}
+
 /// `path` is `dir` or inside it, as the file system names them (links and
 /// `..` resolved for the part of `path` that is there; without case on
 /// Windows).
 pub fn inside(path: &Path, dir: &Path) -> bool {
-    fn real(p: &Path) -> PathBuf {
-        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut rest = vec![];
-        let mut at = p.as_path();
-        loop {
-            if let Ok(c) = std::fs::canonicalize(at) {
-                return rest.iter().rev().fold(c, |acc: PathBuf, n: &&std::ffi::OsStr| acc.join(n));
-            }
-            match (at.parent(), at.file_name()) {
-                (Some(up), Some(n)) => {
-                    rest.push(n);
-                    at = up;
-                }
-                _ => return p.clone(),
-            }
-        }
-    }
-    let (p, d) = (real(path), real(dir));
+    let (p, d) = (real_path(path), real_path(dir));
     if cfg!(windows) {
         let low = |x: &Path| PathBuf::from(x.to_string_lossy().to_lowercase());
         low(&p).starts_with(low(&d))
@@ -1052,15 +1064,10 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
 pub fn recorded_version(bytes: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Recorded {
-        #[serde(default)]
-        program_version: Option<serde_json::Value>,
+        #[serde(default, deserialize_with = "version_field")]
+        program_version: Option<String>,
     }
-    let r: Recorded = serde_json::from_slice(bytes).ok()?;
-    match r.program_version? {
-        serde_json::Value::String(s) => Some(s),
-        serde_json::Value::Null => None,
-        v => Some(v.to_string()),
-    }
+    serde_json::from_slice::<Recorded>(bytes).ok()?.program_version
 }
 
 /// UP5: a file's `program_version` as read into a struct: a version that
@@ -1103,13 +1110,33 @@ pub fn may_write_over(path: &Path, versions: &Versions, what: &str) -> Result<()
     }
 }
 
+/// `f` on a thread of its own: its answer comes on the receiver.
+pub fn in_background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+
+/// The answer of the work in the background in `slot` once it has come,
+/// emptying the slot; `Err`: the work stopped before it answered. None
+/// while it runs, or with nothing in the slot.
+pub fn take_done<T>(slot: &mut Option<std::sync::mpsc::Receiver<T>>) -> Option<Result<T, ()>> {
+    let r = match slot.as_ref()?.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+        r => r.map_err(|_| ()),
+    };
+    *slot = None;
+    Some(r)
+}
+
 #[cfg(test)]
 mod shared_tests {
     use super::*;
 
     fn scratch(tag: &str) -> crate::testdir::TestDir {
-        let dir = crate::testdir::TestDir::made(&format!("lock_{tag}"));
-        dir
+        crate::testdir::TestDir::made(&format!("lock_{tag}"))
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -1180,7 +1207,6 @@ mod shared_tests {
         assert!(got.unwrap(), "the other PC got the lock before it was let go");
         // Released: no lock file, mark or temporary file is left.
         assert!(names(&dir).is_empty(), "{:?}", names(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1204,7 +1230,6 @@ mod shared_tests {
         // The other PC's lock is left alone, and no temporary file stays.
         assert!(std::fs::read_to_string(dir.join(LOCK_FILE)).unwrap().contains("PROG-2"));
         assert_eq!(names(&dir).len(), 3, "{:?}", names(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1212,13 +1237,12 @@ mod shared_tests {
         let dir = scratch("reentrant");
         let outer = WriteLock::take(&dir).unwrap();
         let t = Instant::now();
-        let inner = WriteLock::take_with(&dir, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        let inner = WriteLock::take_holding(&dir, Duration::from_secs(5), Duration::from_secs(5) / 3, Duration::from_secs(1)).unwrap();
         assert!(t.elapsed() < Duration::from_millis(100));
         drop(inner);
         outer.still_held().unwrap();
         drop(outer);
         assert!(!dir.join(LOCK_FILE).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB2: a PC that stopped halfway through taking over a crashed PC's
@@ -1244,7 +1268,6 @@ mod shared_tests {
         assert_eq!(names(&dir), vec![LOCK_FILE.to_string()], "marks left behind");
         drop(held);
         assert!(names(&dir).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB2's bound. A writer replaces files only for a third of the abandon
@@ -1261,7 +1284,7 @@ mod shared_tests {
         std::fs::write(&file, "before").unwrap();
         // PROG-1 took the lock, then stalled before it wrote: past its time,
         // it replaces nothing and leaves its lock to be taken over.
-        let lock = WriteLock::take_with(&dir, abandoned, Duration::from_secs(10)).unwrap();
+        let lock = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(10)).unwrap();
         std::thread::sleep(Duration::from_millis(700));
         let e = write_file(&file, b"PROG-1, late", Some(&lock)).unwrap_err();
         assert!(e.contains("took longer than 600 ms") && e.contains("Nothing was saved"), "{e}");
@@ -1274,12 +1297,12 @@ mod shared_tests {
         // after its last check for 1.0 s, under the 1.2 s between. PROG-2
         // waits meanwhile and takes the lock over (PROG-1 is past its time
         // when it lets go), then saves.
-        let lock = WriteLock::take_with(&dir, abandoned, Duration::from_secs(10)).unwrap();
+        let lock = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(10)).unwrap();
         let t0 = Instant::now();
         let prog2 = {
             let (dir, file) = (dir.to_path_buf(), file.clone());
             std::thread::spawn(move || {
-                let l = WriteLock::take_with(&dir, abandoned, Duration::from_secs(10)).unwrap();
+                let l = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(10)).unwrap();
                 let got = t0.elapsed();
                 write_file(&file, b"PROG-2", Some(&l)).unwrap();
                 got
@@ -1298,7 +1321,6 @@ mod shared_tests {
         assert!(got >= abandoned, "PROG-2 took the lock over after {got:?}, before it had stayed unchanged for {abandoned:?}");
         // PROG-1's held-up rename landed first; PROG-2's save is the one kept.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "PROG-2");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB2: the time is checked again after reading the lock, not only
@@ -1311,7 +1333,7 @@ mod shared_tests {
         let dir = scratch("slow_check");
         let file = dir.join("index.json");
         std::fs::write(&file, "before").unwrap();
-        let lock = WriteLock::take_with(&dir, abandoned, Duration::from_secs(10)).unwrap();
+        let lock = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(10)).unwrap();
         hooks::set(|s| {
             if s == "lock read" {
                 std::thread::sleep(Duration::from_millis(700));
@@ -1324,7 +1346,6 @@ mod shared_tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
         drop(lock);
         let _ = std::fs::remove_file(dir.join(LOCK_FILE));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB2: two waiting PCs judge one crashed PC's lock abandoned at the
@@ -1367,7 +1388,7 @@ mod shared_tests {
                             let _ = pc2_there_rx.recv_timeout(Duration::from_secs(3));
                         }
                     });
-                    let lock = WriteLock::take_with(&dir, abandoned, Duration::from_secs(20));
+                    let lock = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(20));
                     hooks::clear();
                     hold(lock.unwrap(), &holding, &both, Some(pc1_holds));
                 })
@@ -1383,7 +1404,7 @@ mod shared_tests {
                             let _ = pc1_holds_rx.recv_timeout(Duration::from_secs(3));
                         }
                     });
-                    let lock = WriteLock::take_with(&dir, abandoned, Duration::from_secs(20));
+                    let lock = WriteLock::take_holding(&dir, abandoned, abandoned / 3, Duration::from_secs(20));
                     hooks::clear();
                     hold(lock.unwrap(), &holding, &both, None);
                 })
@@ -1393,7 +1414,6 @@ mod shared_tests {
             assert_eq!(both.load(SeqCst), 0, "with PROG-2 stopped at '{step}', PROG-1 and PROG-2 both held the write lock at once");
             let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".taken")).collect();
             assert!(left.is_empty(), "takeover marks left behind: {left:?}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -1414,7 +1434,7 @@ mod shared_tests {
         let waiter = {
             let (dir, let_go) = (dir.to_path_buf(), let_go.clone());
             std::thread::spawn(move || {
-                let got = WriteLock::take_with(&dir, short, Duration::from_secs(30)).unwrap();
+                let got = WriteLock::take_holding(&dir, short, short / 3, Duration::from_secs(30)).unwrap();
                 let at = Instant::now();
                 drop(got);
                 (at, *let_go.lock().unwrap())
@@ -1432,7 +1452,6 @@ mod shared_tests {
         drop(lock);
         let (got_at, let_go_at) = waiter.join().unwrap();
         assert!(got_at >= let_go_at.unwrap(), "the waiting PC took the lock over while it was being renewed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1540,7 +1559,6 @@ mod version_tests {
         assert!(v.at(&d.join("shop").join("Jobs").join("x.json")).newer(Some("0.4.0")).is_some());
         // Without the mark (a trial copy, or the same version) nothing changes.
         assert!(Versions { back_to: None, ..v }.newer(Some("0.4.0")).is_none());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP16: a PC on a trial copy writes nothing inside the real shop
@@ -1553,7 +1571,6 @@ mod version_tests {
         let e = may_write_over(&d.join("shop").join("Jobs").join("..").join("a.snjob"), &v, "The job file a.snjob").unwrap_err();
         assert!(e.contains("this PC is trying a release on a copy of the shop") && e.contains("Nothing was saved."), "{e}");
         may_write_over(&d.join("copy").join("a.snjob"), &v, "The job file a.snjob").unwrap();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1583,6 +1600,5 @@ mod version_tests {
         std::fs::write(&f, r#"{"program_version":"0.10.0"}"#).unwrap();
         let e = may_write_over(&f, &v, "The sheet stock").unwrap_err();
         assert_eq!(e, "The sheet stock is read-only on this PC. Made by version 0.10.0. Update this PC to 0.10.0 or later. Nothing was saved.");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

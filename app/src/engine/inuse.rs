@@ -224,20 +224,10 @@ fn read(dir: &Path, job: u64) -> Result<Found, String> {
     }
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
-}
-
-/// Is `h` this PC's own: the same user on the same PC (CU3: the same user on
-/// another PC is someone else)? An agent never holds a job (CU12).
-pub fn is_mine(h: &Hold, who: &Who) -> bool {
-    same_pc(&h.by, who)
-}
-
 /// Are `a` and `b` the same user on the same PC (capitals aside), neither an
 /// agent (CU3, CU12)?
 fn same_pc(a: &Who, b: &Who) -> bool {
-    !a.agent && !b.agent && same(&a.user, &b.user) && same(&a.pc, &b.pc)
+    !a.agent && !b.agent && crate::folders::same(&a.user, &b.user) && crate::folders::same(&a.pc, &b.pc)
 }
 
 /// What a hold is to this PC.
@@ -250,15 +240,15 @@ enum Seen {
 
 /// Judge what was found against who is looking, its clock and what it has
 /// seen of the hold before (CU7). `name`: the job's name, for a hold that
-/// can't be read.
-fn judge(lib: &Library, job: u64, name: &str, f: Found) -> Seen {
+/// can't be read (None: as the Library's list names it).
+fn judge(lib: &Library, job: u64, name: Option<&str>, f: Found) -> Seen {
     let now = lib.clock.now();
     match f {
         Found::Free => {
             lib.watch.forget(job);
             Seen::Free
         }
-        Found::Hold(h, _) if is_mine(&h, &lib.who) => Seen::Mine(h),
+        Found::Hold(h, _) if same_pc(&h.by, &lib.who) => Seen::Mine(h),
         Found::Hold(h, b) => {
             let unchanged = lib.watch.unchanged_for(job, fingerprint(&b), now);
             let old = now.saturating_sub(h.renewed) >= OLD_AT_SIGHT.as_secs();
@@ -272,7 +262,7 @@ fn judge(lib: &Library, job: u64, name: &str, f: Found) -> Seen {
             if lib.watch.unchanged_for(job, fingerprint(&b), now) >= GONE_AFTER.as_secs() {
                 Seen::Free
             } else {
-                Seen::Other(InUse { job, name: name.to_string(), ..Default::default() })
+                Seen::Other(InUse { job, name: name.map_or_else(|| job_name(lib, job), str::to_string), ..Default::default() })
             }
         }
     }
@@ -332,7 +322,7 @@ pub fn take(lib: &Library, job: u64, name: &str) -> Result<Hold, NotTaken> {
     let lock = lib.lock().map_err(NotTaken::Failed)?;
     let f = read(&lib.dir, job).map_err(NotTaken::Failed)?;
     let beat = next_beat(&f);
-    let before = match judge(lib, job, name, f) {
+    let before = match judge(lib, job, Some(name), f) {
         Seen::Other(u) => return Err(NotTaken::InUse(u)),
         Seen::Mine(h) => Some(h),
         Seen::Free => None,
@@ -385,7 +375,7 @@ pub fn renew(lib: &Library, wants: &[Want]) -> Result<Vec<(u64, Renewed)>, Strin
         if !lib.path(Kind::Job, w.job).exists() && !listed.iter().any(|e| e.kind == Kind::Job && e.id == w.job) {
             // Deleted: a hold of this PC's left on it goes too.
             if let Ok(Found::Hold(h, _)) = read(&lib.dir, w.job) {
-                if is_mine(&h, &lib.who) && lock.still_held().is_ok() {
+                if same_pc(&h.by, &lib.who) && lock.still_held().is_ok() {
                     let _ = std::fs::remove_file(path(&lib.dir, w.job));
                 }
             }
@@ -411,8 +401,8 @@ pub fn renew(lib: &Library, wants: &[Want]) -> Result<Vec<(u64, Renewed)>, Strin
             }
         }
         let beat = next_beat(&f);
-        let someone_else = matches!(&f, Found::Hold(h, _) if !is_mine(h, &lib.who));
-        let r = match judge(lib, w.job, &w.name, f) {
+        let someone_else = matches!(&f, Found::Hold(h, _) if !same_pc(&h.by, &lib.who));
+        let r = match judge(lib, w.job, Some(&w.name), f) {
             // Held here, and now someone else's (live or not): lost (CU9).
             Seen::Free if w.held && someone_else => Renewed::Lost(lost_to(lib, w)?),
             Seen::Other(u) if w.held => Renewed::Lost(u),
@@ -451,7 +441,7 @@ pub fn release(lib: &Library, jobs: &[u64]) -> Result<(), String> {
     let lock = lib.lock()?;
     for &job in jobs {
         if let Found::Hold(h, _) = read(&lib.dir, job)? {
-            if is_mine(&h, &lib.who) {
+            if same_pc(&h.by, &lib.who) {
                 lock.still_held()?;
                 // Taken over from PCs not told yet: kept, so they are (CU9).
                 if !h.taken_from.is_empty() {
@@ -487,7 +477,7 @@ pub fn take_over(lib: &Library, job: u64, name: &str) -> Result<Option<Hold>, St
     let f = read(&lib.dir, job)?;
     let beat = next_beat(&f);
     let (before, keep) = match f {
-        Found::Hold(h, _) if is_mine(&h, &lib.who) => (None, Some(h)),
+        Found::Hold(h, _) if same_pc(&h.by, &lib.who) => (None, Some(h)),
         Found::Hold(h, _) => (Some(h), None),
         _ => (None, None),
     };
@@ -507,11 +497,7 @@ pub fn take_over(lib: &Library, job: u64, name: &str) -> Result<Option<Hold>, St
 /// without the write lock (to ask before anything else is done).
 pub fn in_use(lib: &Library, job: u64) -> Result<Option<InUse>, String> {
     let f = read(&lib.dir, job)?;
-    let name = match &f {
-        Found::Damaged(_) => job_name(lib, job),
-        _ => String::new(),
-    };
-    Ok(match judge(lib, job, &name, f) {
+    Ok(match judge(lib, job, None, f) {
         Seen::Other(u) => Some(u),
         Seen::Mine(_) | Seen::Free => None,
     })
@@ -531,21 +517,13 @@ pub fn look(lib: &Library) -> Result<BTreeMap<u64, InUse>, String> {
         }
         Err(e) => return Err(format!("the holds in the Library can't be read ({e})")),
     };
-    let mut names: Option<Vec<crate::library::Entry>> = None;
     for f in files.flatten() {
         let n = f.file_name().to_string_lossy().into_owned();
         let Some(job) = n.strip_suffix(".json").and_then(|s| s.parse::<u64>().ok()) else { continue };
         // A hold that can't be read now: whether its job is in use isn't
         // known, so no change may go past it (CU11).
         let found = read(&lib.dir, job).map_err(|e| format!("The holds in the Library can't be read now ({e}), so nothing was changed. Try again."))?;
-        let name = match &found {
-            Found::Damaged(_) => {
-                let es = names.get_or_insert_with(|| lib.entries());
-                es.iter().find(|e| e.kind == Kind::Job && e.id == job).map_or_else(|| crate::library::auto_ref(Kind::Job, job), |e| e.name.clone())
-            }
-            _ => String::new(),
-        };
-        if let Seen::Other(u) = judge(lib, job, &name, found) {
+        if let Seen::Other(u) = judge(lib, job, None, found) {
             out.insert(job, u);
         }
     }
@@ -559,11 +537,7 @@ pub fn look(lib: &Library) -> Result<BTreeMap<u64, InUse>, String> {
 pub fn may_change(lib: &Library, job: u64) -> Result<(), InUse> {
     // A hold that can't be read now (the share): not known, so refused.
     let f = read(&lib.dir, job).map_err(|e| InUse { job, name: job_name(lib, job), unreadable: Some(e), ..Default::default() })?;
-    let name = match &f {
-        Found::Damaged(_) => job_name(lib, job),
-        _ => String::new(),
-    };
-    match judge(lib, job, &name, f) {
+    match judge(lib, job, None, f) {
         Seen::Other(u) => Err(u),
         Seen::Mine(h) if lib.who.agent => Err(InUse { job, name: h.name.clone(), hold: Some(h), ..Default::default() }),
         _ => Ok(()),
@@ -619,6 +593,13 @@ mod inuse_tests {
         dir
     }
 
+    /// A new Library with job DEMO-7 in it, and a test clock at 09:14.
+    fn setup(tag: &str) -> (crate::testdir::TestDir, u64, Clock) {
+        let dir = new_library(tag);
+        let id = job(&dir, "DEMO-7");
+        (dir, id, Clock::at(NOV_9_0914))
+    }
+
     /// `user` on PC `pc`, on the Library in `dir`, going by `clock`, with
     /// what this PC has seen of the holds.
     fn pc(dir: &Path, user: &str, pc: &str, clock: &Clock) -> Library {
@@ -651,9 +632,7 @@ mod inuse_tests {
     /// 1's user and PC since when, and can't take it; released, it's free.
     #[test]
     fn a_hold_names_who_and_since_when_and_keeps_others_off_until_released() {
-        let dir = new_library("basic");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("basic");
         let (p1, p2) = (pc(&dir, "Sam", "PROG-2", &clock), pc(&dir, "sam", "PROG-1", &clock));
         let h = take(&p1, id, "DEMO-7").unwrap();
         assert_eq!((h.by.label().as_str(), h.since), ("Sam on PROG-2", NOV_9_0914));
@@ -672,7 +651,6 @@ mod inuse_tests {
         // Released by someone it isn't theirs: left alone.
         release(&p1, &[id]).unwrap();
         assert!(path(&dir, id).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU3: the same user on another PC is someone else; the same user on
@@ -680,16 +658,13 @@ mod inuse_tests {
     /// it, since kept, as after a crash and a restart.
     #[test]
     fn the_same_user_on_another_pc_is_someone_else() {
-        let dir = new_library("same_user");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("same_user");
         take(&pc(&dir, "sam", "PROG-1", &clock), id, "DEMO-7").unwrap();
         let u = holder(take(&pc(&dir, "sam", "PROG-2", &clock), id, "DEMO-7"));
         assert_eq!(u.by().map(Who::label).as_deref(), Some("sam on PROG-1"));
         clock.advance(Duration::from_secs(300));
         let again = take(&pc(&dir, "SAM", "prog-1", &clock), id, "DEMO-7").unwrap();
         assert_eq!(again.since, NOV_9_0914, "this PC's own hold goes on");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU5: two PCs opening one job at the same moment end with one holder,
@@ -724,7 +699,6 @@ mod inuse_tests {
             assert_eq!(on_disk.by.pc, won[0]);
             release(&pc(&dir, won[0], won[0], &clock), &[id]).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU6, CU7: a holder renewing every 30 s stays in use however long PC 2
@@ -732,9 +706,7 @@ mod inuse_tests {
     /// and takes the job freely.
     #[test]
     fn a_hold_no_longer_renewed_is_gone_two_minutes_later() {
-        let dir = new_library("expiry");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("expiry");
         let (p1, p2) = (pc(&dir, "sam", "PROG-1", &clock), pc(&dir, "Sam", "PROG-2", &clock));
         take(&p1, id, "DEMO-7").unwrap();
         let want = [Want { job: id, name: "DEMO-7".into(), held: true }];
@@ -750,7 +722,6 @@ mod inuse_tests {
         assert_eq!(h.by.pc, "PROG-2");
         // PROG-1 comes back: it's told someone else has the job now.
         assert!(matches!(&renew(&p1, &want).unwrap()[0].1, Renewed::Lost(u) if u.by().is_some_and(|w| w.pc == "PROG-2")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU7: clocks a few minutes apart. A live hold whose PC's clock is 5
@@ -794,7 +765,6 @@ mod inuse_tests {
         let older = Clock::at(mid.now() - 11 * 60);
         take_over(&pc(&dir, "lee", "PROG-5", &older), c, "DEMO-9").unwrap();
         assert!(in_use(&pc(&dir, "kim", "PROG-7", &mid), c).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU7: a damaged or half-written hold counts as in use, by nobody it
@@ -802,9 +772,7 @@ mod inuse_tests {
     /// free and the next hold is written over it.
     #[test]
     fn a_damaged_or_half_written_hold_is_in_use_until_unchanged_for_two_minutes() {
-        let dir = new_library("damaged");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("damaged");
         let p2 = pc(&dir, "Sam", "PROG-2", &clock);
         for bad in [&b"{\"format\":\"nestpro-hold\",\"job\":"[..], b""] {
             std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
@@ -818,7 +786,6 @@ mod inuse_tests {
             assert_eq!(take(&p2, id, "DEMO-7").unwrap().by.pc, "PROG-2");
             release(&p2, &[id]).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11, CU6: the Library can't be reached while PROG-1 holds DEMO-7:
@@ -853,7 +820,6 @@ mod inuse_tests {
         // Lost: the hold stays PROG-2's.
         let on_disk: Hold = serde_json::from_slice(&std::fs::read(path(&dir, a)).unwrap()).unwrap();
         assert_eq!(on_disk.by.pc, "PROG-2");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU9: Take over moves the hold to this PC whatever it says, and says
@@ -861,9 +827,7 @@ mod inuse_tests {
     /// is refused a change to the job while the other PC has it.
     #[test]
     fn take_over_moves_the_hold_and_the_loser_is_told_at_its_next_renewal() {
-        let dir = new_library("take_over");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("take_over");
         let (p1, p2) = (pc(&dir, "sam", "PROG-1", &clock), pc(&dir, "Sam", "PROG-2", &clock));
         take(&p1, id, "DEMO-7").unwrap();
         clock.advance(Duration::from_secs(6 * 60));
@@ -880,7 +844,6 @@ mod inuse_tests {
         // Not for a job that's gone, nor for agents.
         assert!(take_over(&p1, 999, "DEMO-404").unwrap_err().contains("no longer in the Library"));
         assert!(take_over(&Library::at(&dir, &Who::new("sam", "PROG-1").as_agent(), &clock), id, "DEMO-7").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU9, LB1: Take over while the holder is saving waits for the save to
@@ -890,9 +853,7 @@ mod inuse_tests {
     /// new job (a copy) it goes through.
     #[test]
     fn take_over_while_the_holder_saves_waits_and_the_holder_is_then_refused() {
-        let dir = new_library("take_over_saving");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("take_over_saving");
         let p1 = pc(&dir, "sam", "PROG-1", &clock);
         take(&p1, id, "DEMO-7").unwrap();
         let mut mine = p1.load_job(id).unwrap();
@@ -939,7 +900,6 @@ mod inuse_tests {
         let copy = p1.save_job(&again, SaveTo::New).unwrap();
         assert_ne!(copy.id, id);
         assert_eq!(std::fs::read(p1.path(Kind::Job, id)).unwrap(), record);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU3, CU9, CU11: a PC that didn't take the job (opened anyway, or warn
@@ -949,9 +909,7 @@ mod inuse_tests {
     /// it: refused. The PC it was taken over from is refused; so are agents.
     #[test]
     fn a_pc_that_didnt_take_a_job_saves_over_it_and_the_one_it_was_taken_from_cant() {
-        let dir = new_library("save_held");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("save_held");
         let (p1, p2) = (pc(&dir, "Sam", "PROG-2", &clock), pc(&dir, "sam", "PROG-1", &clock));
         take(&p1, id, "DEMO-7").unwrap();
         let read = p1.load_job(id).unwrap();
@@ -982,7 +940,6 @@ mod inuse_tests {
         // Done with it (saved as a copy, or closed): PROG-2 is like any PC again.
         p1.watch.done_with(id);
         assert!(p1.save_job(&now, SaveTo::Read(now.library.unwrap())).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// S2 (CU9): PROG-2 takes DEMO-7 over from PROG-1 and lets it go again
@@ -992,9 +949,7 @@ mod inuse_tests {
     /// that hold instead.
     #[test]
     fn a_takeover_let_go_before_the_next_renewal_is_still_told() {
-        let dir = new_library("takeover_let_go");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("takeover_let_go");
         let (p1, p2) = (pc(&dir, "sam", "PROG-1", &clock), pc(&dir, "Sam", "PROG-2", &clock));
         let want = [Want { job: id, name: "DEMO-7".into(), held: true }];
         for third in [false, true] {
@@ -1017,7 +972,6 @@ mod inuse_tests {
             release(&pc(&dir, "kim", "PROG-3", &clock), &[id]).unwrap();
             p1.watch.done_with(id);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// S4 (CU11, CU12): a hold that can't be read now (an I/O error, not a
@@ -1026,9 +980,7 @@ mod inuse_tests {
     /// Nothing is written, and the refusal says so in plain words.
     #[test]
     fn a_hold_that_cant_be_read_now_refuses_the_change() {
-        let dir = new_library("unreadable");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("unreadable");
         // A hold file the share won't give back (here: a folder in its place).
         std::fs::create_dir_all(path(&dir, id)).unwrap();
         let record = std::fs::read(Library::at(&dir, &Who::new("kim", "PROG-3"), &clock).path(Kind::Job, id)).unwrap();
@@ -1043,16 +995,13 @@ mod inuse_tests {
         assert!(e.contains("can't be read now"), "{e}");
         assert_eq!(std::fs::read(window.path(Kind::Job, id)).unwrap(), record);
         assert!(window.load_job(id).is_ok(), "the job was deleted");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU12: agents never take a hold, and are refused a change to a job
     /// anyone holds, their own user's included.
     #[test]
     fn agents_never_hold_and_are_refused_a_job_anyone_holds() {
-        let dir = new_library("agents");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("agents");
         let agent = Library::at(&dir, &Who::new("sam", "PROG-1").as_agent(), &clock);
         assert!(matches!(take(&agent, id, "DEMO-7"), Err(NotTaken::Failed(_))));
         assert!(renew(&agent, &[Want { job: id, name: "DEMO-7".into(), held: false }]).unwrap().is_empty());
@@ -1061,7 +1010,6 @@ mod inuse_tests {
         take(&pc(&dir, "sam", "PROG-1", &clock), id, "DEMO-7").unwrap();
         let u = may_change(&agent, id).unwrap_err();
         assert_eq!(agent_refusal(&u, &clock, "Nothing was changed."), "DEMO-7 is in use by sam on PROG-1 since 09:14. Try again later. Nothing was changed.");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU6: a job this PC wanted while someone else had it (opened anyway)
@@ -1069,9 +1017,7 @@ mod inuse_tests {
     /// A job deleted from the Library is said gone, and nothing is held.
     #[test]
     fn a_renewal_takes_a_wanted_job_once_free_and_says_when_a_job_is_gone() {
-        let dir = new_library("wanted");
-        let id = job(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = setup("wanted");
         let (p1, p2) = (pc(&dir, "sam", "PROG-1", &clock), pc(&dir, "Sam", "PROG-2", &clock));
         take(&p1, id, "DEMO-7").unwrap();
         let want = [Want { job: id, name: "DEMO-7".into(), held: false }];
@@ -1079,6 +1025,5 @@ mod inuse_tests {
         release(&p1, &[id]).unwrap();
         assert!(matches!(&renew(&p2, &want).unwrap()[0].1, Renewed::Held(h) if h.by.pc == "PROG-2"));
         assert!(matches!(renew(&p2, &[Want { job: 999, name: "DEMO-404".into(), held: true }]).unwrap()[0].1, Renewed::JobGone));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

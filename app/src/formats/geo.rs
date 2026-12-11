@@ -154,9 +154,7 @@ fn read_trumpf(lines: &[&str], o: &Options) -> Result<ReadPart, String> {
                 let attr = first_int(line(i + 1));
                 let c = point(&pts, refs(line(i + 2), 1).ok_or_else(|| damaged(i + 3, "a circle's centre point number"))?[0])?;
                 let r = coords(line(i + 3), 1).filter(|v| v[0] > 0.0).ok_or_else(|| damaged(i + 4, "a circle radius"))?[0] * scale;
-                {
-                    add(&mut pen, attr, crate::dxf::arc_points(c, r, 0.0, std::f64::consts::TAU), true, o);
-                }
+                add(&mut pen, attr, crate::dxf::arc_points(c, r, 0.0, std::f64::consts::TAU), true, o);
                 i += 3;
             }
             "PKT" => {
@@ -202,13 +200,7 @@ fn read_trumpf(lines: &[&str], o: &Options) -> Result<ReadPart, String> {
         }
         i += 1;
     }
-    if let Some(e) = pen.refusal() {
-        return Err(e);
-    }
-    if pen.d.pieces.is_empty() {
-        return Err("No lines, arcs or circles were found in this GEO file.".into());
-    }
-    Ok(ReadPart { drawing: pen.d, meta, mark_layers: vec![MARK.into()] })
+    Ok(ReadPart { drawing: pen.finish("No lines, arcs or circles were found in this GEO file.")?, meta, mark_layers: vec![MARK.into()] })
 }
 
 fn add(pen: &mut Pen, attr: i64, pts: Vec<P>, full: bool, o: &Options) {
@@ -298,13 +290,7 @@ fn read_pen_code(lines: &[&str], o: &Options) -> Result<ReadPart, String> {
             _ => {}
         }
     }
-    if let Some(e) = pen.refusal() {
-        return Err(e);
-    }
-    if pen.d.pieces.is_empty() {
-        return Err("No cut or marking lines were found in this GEO file.".into());
-    }
-    Ok(ReadPart { drawing: pen.d, meta: Meta::default(), mark_layers: vec![MARK.into()] })
+    Ok(ReadPart { drawing: pen.finish("No cut or marking lines were found in this GEO file.")?, meta: Meta::default(), mark_layers: vec![MARK.into()] })
 }
 
 /// Read a GEO file: one part.
@@ -335,10 +321,6 @@ P\n6\n90.0 50.0 0.0\n|~\nP\n7\n30.0 30.0 0.0\n|~\nP\n8\n60.0 20.0 0.0\n|~\nP\n9\
 #~33\n#~331\nLIN\n1 0\n1 2\n|~\nLIN\n1 0\n2 3\n|~\nARC\n1 0\n6 3 4\n1\n|~\nLIN\n1 0\n4 5\n|~\nLIN\n1 0\n5 1\n|~\n\
 CIR\n1 0\n7\n10.0\n1\n|~\nLIN\n3 0\n8 9\n|~\nLIN\n4 0\n10 11\n|~\nTXT\n1 0\n0\n5.0 1.0\n0 0\n8 0 1\nDEMO-001\n|~\n##~~\n#~END\n";
 
-    fn roles(p: &ReadPart) -> BTreeMap<String, crate::dxf::LayerRole> {
-        p.mark_layers.iter().map(|l| (l.clone(), crate::dxf::LayerRole::Mark)).collect()
-    }
-
     #[test]
     fn trumpf_plate_reads_with_header_data() {
         let parts = read(TRUMPF.as_bytes(), &Options::default()).unwrap();
@@ -347,7 +329,7 @@ CIR\n1 0\n7\n10.0\n1\n|~\nLIN\n3 0\n8 9\n|~\nLIN\n4 0\n10 11\n|~\nTXT\n1 0\n0\n5
         assert_eq!(p.meta.thickness, Some(4.0));
         // The bend line is left out by default.
         assert!(p.drawing.layers().get(BEND).is_none());
-        let (g, _) = crate::dxf::build(&p.drawing, &roles(p)).unwrap();
+        let (g, _) = crate::dxf::build(&p.drawing, &crate::formats::roles(p)).unwrap();
         assert!((g.w - 100.0).abs() < 1e-6 && (g.h - 60.0).abs() < 1e-6);
         assert_eq!(g.holes.len(), 1);
         assert_eq!(g.marks.len(), 1);
@@ -407,7 +389,7 @@ CIR\n1 0\n7\n10.0\n1\n|~\nLIN\n3 0\n8 9\n|~\nLIN\n4 0\n10 11\n|~\nTXT\n1 0\n0\n5
     fn pen_code_geo_square_with_a_circle_and_a_mark() {
         let geo = "0 0 200 200\n7\n10 10\n110 10\n110 60\n10 60\n10 10\n8\n7\n50 35\n50 35 60 35 10\n8\n-5\n20 20\n40 20\n99\n";
         let p = &read(geo.as_bytes(), &Options::default()).unwrap()[0];
-        let (g, _) = crate::dxf::build(&p.drawing, &roles(p)).unwrap();
+        let (g, _) = crate::dxf::build(&p.drawing, &crate::formats::roles(p)).unwrap();
         assert!((g.w - 100.0).abs() < 1e-6 && (g.h - 50.0).abs() < 1e-6);
         assert_eq!(g.holes.len(), 1);
         assert_eq!(g.marks.len(), 1);

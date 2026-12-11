@@ -3,7 +3,6 @@
 //! as thumbnails (Sheet View) or as a table (Sheet list). Double-clicking a
 //! sheet opens it on the nesting screen.
 
-use crate::nest::Part;
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::{cnc, App, SheetTab, Screen};
@@ -37,21 +36,6 @@ struct TreeCx<'a> {
     needle: &'a str,
     edit: &'a Option<crate::jobtree::TreeEdit>,
     tips: &'a [String],
-}
-
-/// Draw a small picture of a part inside `r`.
-fn part_thumb(p: &egui::Painter, part: &Part, r: Rect) {
-    let (w, h) = part.bbox();
-    let s = (r.width() / w as f32).min(r.height() / h as f32);
-    let o = r.center() + Vec2::new(-(w as f32) * s / 2.0, h as f32 * s / 2.0);
-    paint_part(
-        p,
-        part,
-        |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s),
-        part_color(part.color),
-        Stroke::new(1.0, darker(part_color(part.color), 0.5)),
-        th().card,
-    );
 }
 
 impl App {
@@ -135,9 +119,7 @@ impl App {
             if ribbon_button(ui, Icon::Export, "Export\nCNC", false, has_sheets).on_hover_text(crate::export_tip(self)).clicked() {
                 self.export_checked();
             }
-            if ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).clicked() {
-                self.show_times = !self.show_times;
-            }
+            self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).clicked();
         });
     }
 
@@ -175,16 +157,12 @@ impl App {
         // Folder name being typed (New folder / Change name).
         if let Some(crate::jobtree::TreeEdit::Folder { old, text }) = cx.edit {
             if old == week {
-                let mut t = text.clone();
-                let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(160.0));
-                r.request_focus();
-                if r.changed() {
+                let (t, changed, key) = crate::libtree::name_box(ui, text);
+                if changed {
                     self.tree_edit = Some(crate::jobtree::TreeEdit::Folder { old: old.clone(), text: t.clone() });
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    *act = Some(Act::CommitFolder(old.clone(), t));
-                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    *act = Some(Act::CancelEdit);
+                if let Some(enter) = key {
+                    *act = Some(if enter { Act::CommitFolder(old.clone(), t) } else { Act::CancelEdit });
                 }
                 return;
             }
@@ -199,24 +177,12 @@ impl App {
         let n = self.jobs.iter().filter(|j| j.week == week || j.week.starts_with(&inside)).count();
         resp.header_response.on_hover_text(format!("{n} job(s) — right-click for New job, New folder, Change name, Delete")).context_menu(|ui| {
             ui.menu_button("New", |ui| {
-                if ui.button("📁 Folder").clicked() {
-                    *act = Some(Act::NewFolder);
-                    ui.close();
-                }
-                if ui.button("Job").clicked() {
-                    *act = Some(Act::NewJob(week.to_string()));
-                    ui.close();
-                }
+                menu_pick(ui.button("📁 Folder").clicked(), ui, act, || Act::NewFolder);
+                menu_pick(ui.button("Job").clicked(), ui, act, || Act::NewJob(week.to_string()));
             });
             ui.separator();
-            if ui.button("Change name").clicked() {
-                *act = Some(Act::EditFolder(week.to_string()));
-                ui.close();
-            }
-            if ui.button("Delete").on_hover_text("Only an empty folder can be deleted").clicked() {
-                *act = Some(Act::DeleteFolder(week.to_string()));
-                ui.close();
-            }
+            menu_pick(ui.button("Change name").clicked(), ui, act, || Act::EditFolder(week.to_string()));
+            menu_pick(ui.button("Delete").on_hover_text("Only an empty folder can be deleted").clicked(), ui, act, || Act::DeleteFolder(week.to_string()));
         });
     }
 
@@ -231,16 +197,12 @@ impl App {
             let sheets = if i == self.cur_job { self.sheets_cut() } else { crate::nest::sheets_cut(&j.result.formats, j.result.sheets.len()) };
             if let Some(crate::jobtree::TreeEdit::Job { index, text }) = cx.edit {
                 if *index == i {
-                    let mut t = text.clone();
-                    let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(160.0));
-                    r.request_focus();
-                    if r.changed() {
+                    let (t, changed, key) = crate::libtree::name_box(ui, text);
+                    if changed {
                         self.tree_edit = Some(crate::jobtree::TreeEdit::Job { index: i, text: t.clone() });
                     }
-                    if ui.input(|inp| inp.key_pressed(egui::Key::Enter)) {
-                        *act = Some(Act::CommitJob(i, t));
-                    } else if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
-                        *act = Some(Act::CancelEdit);
+                    if let Some(enter) = key {
+                        *act = Some(if enter { Act::CommitJob(i, t) } else { Act::CancelEdit });
                     }
                     continue;
                 }
@@ -255,36 +217,15 @@ impl App {
                     *act = Some(Act::EditJob(i));
                 }
                 row.context_menu(|ui| {
-                    if ui.button("Open").clicked() {
-                        *act = Some(Act::Open(i));
-                        ui.close();
-                    }
-                    if ui.button("➕ Add nesting (new sheet)").on_hover_text("Open the job in Nesting on a new empty sheet").clicked() {
-                        *act = Some(Act::AddNesting(i));
-                        ui.close();
-                    }
-                    if ui.button("💾 Save to library").on_hover_text("Keep this job in the Library, under Saved jobs").clicked() {
-                        *act = Some(Act::SaveToLib(i));
-                        ui.close();
-                    }
+                    menu_pick(ui.button("Open").clicked(), ui, act, || Act::Open(i));
+                    menu_pick(ui.button("➕ Add nesting (new sheet)").on_hover_text("Open the job in Nesting on a new empty sheet").clicked(), ui, act, || Act::AddNesting(i));
+                    menu_pick(ui.button("💾 Save to library").on_hover_text("Keep this job in the Library, under Saved jobs").clicked(), ui, act, || Act::SaveToLib(i));
                     ui.separator();
-                    if ui.button("Copy").clicked() {
-                        *act = Some(Act::CopyJob(i));
-                        ui.close();
-                    }
-                    if ui.button("Change name").clicked() {
-                        *act = Some(Act::EditJob(i));
-                        ui.close();
-                    }
+                    menu_pick(ui.button("Copy").clicked(), ui, act, || Act::CopyJob(i));
+                    menu_pick(ui.button("Change name").clicked(), ui, act, || Act::EditJob(i));
                     let saved = if i == self.cur_job { self.job_lib_id.is_some() } else { j.lib_id.is_some() };
-                    if ui.add_enabled(saved, egui::Button::new("Close")).on_hover_text("Take it out of Open jobs; it stays in Saved jobs").on_disabled_hover_text("Save it to the library first — or Delete it").clicked() {
-                        *act = Some(Act::CloseJob(i));
-                        ui.close();
-                    }
-                    if ui.button("Delete…").clicked() {
-                        *act = Some(Act::DeleteJob(i));
-                        ui.close();
-                    }
+                    menu_pick(ui.add_enabled(saved, egui::Button::new("Close")).on_hover_text("Take it out of Open jobs; it stays in Saved jobs").on_disabled_hover_text("Save it to the library first — or Delete it").clicked(), ui, act, || Act::CloseJob(i));
+                    menu_pick(ui.button("Delete…").clicked(), ui, act, || Act::DeleteJob(i));
                 });
                 // A new job has no sheets yet: nothing to count.
                 if sheets > 0 {
@@ -313,13 +254,10 @@ impl App {
         let mut tops: Vec<(String, Vec<String>)> = vec![];
         for w in &weeks {
             let top = crate::jobtree::folder_parent(w).unwrap_or(w).to_string();
-            let k = match tops.iter().position(|t| t.0 == top) {
-                Some(k) => k,
-                None => {
-                    tops.push((top.clone(), vec![]));
-                    tops.len() - 1
-                }
-            };
+            let k = tops.iter().position(|t| t.0 == top).unwrap_or_else(|| {
+                tops.push((top.clone(), vec![]));
+                tops.len() - 1
+            });
             if &top != w {
                 tops[k].1.push(w.clone());
             }
@@ -338,15 +276,9 @@ impl App {
             });
             root.header_response.on_hover_text("Open jobs: the jobs loaded in this window now (examples, new jobs, opened files and programs, jobs opened from the library). ✔ = saved in the library; others are lost when the app closes unless you Save job or Save to library.\nRight-click: New ▸ Folder / Job").context_menu(|ui| {
                 ui.menu_button("New", |ui| {
-                    if ui.button("📁 Folder").clicked() {
-                        act = Some(Act::NewFolder);
-                        ui.close();
-                    }
-                    if ui.button("Job").clicked() {
-                        // Open jobs' own New ▸ Job: a job in no folder, right under it.
-                        act = Some(Act::NewJob(String::new()));
-                        ui.close();
-                    }
+                    menu_pick(ui.button("📁 Folder").clicked(), ui, &mut act, || Act::NewFolder);
+                    // Open jobs' own New ▸ Job: a job in no folder, right under it.
+                    menu_pick(ui.button("Job").clicked(), ui, &mut act, || Act::NewJob(String::new()));
                 });
             });
         });
@@ -422,7 +354,6 @@ impl App {
         let loading = self.dbb.pending.is_some();
         let failed = self.dbb.status.starts_with('✖');
         let mut connect = false;
-        let mut settings = false;
         let mut show: Option<String> = None;
         let title = format!("{} database", conn.database);
         let needle = self.job_search.to_lowercase();
@@ -432,9 +363,7 @@ impl App {
                 if loading {
                     ui.spinner();
                 } else {
-                    if ui.small_button("Connect").on_hover_text(format!("Sign in to {} on {} and list its jobs here", conn.database, conn.server)).clicked() {
-                        connect = true;
-                    }
+                    connect |= ui.small_button("Connect").on_hover_text(format!("Sign in to {} on {} and list its jobs here", conn.database, conn.server)).clicked();
                     if failed {
                         ui.label(RichText::new("⚠").color(th().warn_fg)).on_hover_text(format!("{}\n{}", self.dbb.status.trim_start_matches("✖ "), dbquery_advice(&self.dbb.status)));
                     }
@@ -447,7 +376,6 @@ impl App {
                     self.open_db_browser();
                 }
             }
-            let _ = &mut settings;
             return;
         }
         ui.scope(|ui| {
@@ -455,25 +383,6 @@ impl App {
             let server_tip = format!("The jobs in {} on {}", conn.database, conn.server);
             egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("db_jobs_root").default_open(true).show(ui, |ui| {
                 let t = &self.dbb.jobs;
-                if t.rows.is_empty() {
-                    ui.horizontal(|ui| {
-                        if loading {
-                            ui.spinner();
-                            ui.label(RichText::new("Loading…").size(11.5).color(th().text_dim));
-                        } else {
-                            if ui.small_button("Connect").on_hover_text(format!("Sign in to {} on {}", conn.database, conn.server)).clicked() {
-                                connect = true;
-                            }
-                            if ui.small_button("Settings…").clicked() {
-                                settings = true;
-                            }
-                        }
-                    });
-                    if failed && !loading {
-                        ui.label(RichText::new(self.dbb.status.trim_start_matches("✖ ")).size(10.5).color(th().warn_fg)).on_hover_text(dbquery_advice(&self.dbb.status));
-                    }
-                    return;
-                }
                 let row = |ui: &mut egui::Ui, k: usize, show: &mut Option<String>| {
                     let r = &t.rows[k];
                     let job = r.first().cloned().unwrap_or_default();
@@ -527,16 +436,6 @@ impl App {
             .header_response
             .on_hover_text(server_tip);
         });
-        if connect {
-            if self.db_ready() {
-                self.db_open_now();
-            } else {
-                self.open_db_browser();
-            }
-        }
-        if settings {
-            self.open_settings(crate::settings_ui::Section::Connections);
-        }
         if let Some(job) = show {
             self.db_show_job(job);
         }
@@ -558,12 +457,10 @@ impl App {
             let value_w = (ui.available_width() - label_w - 12.0).max(60.0);
             egui::Grid::new("job_sum").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                    ui.label(RichText::new(k).color(th().text_dim));
-                    ui.scope(|ui| {
+                    crate::widgets::grid_row(ui, RichText::new(k).color(th().text_dim), |ui| ui.scope(|ui| {
                         ui.set_max_width(value_w);
                         ui.add(egui::Label::new(RichText::new(&v).strong()).wrap());
-                    });
-                    ui.end_row();
+                    }));
                 };
                 row(ui, "Job", self.job_name.clone());
                 // GS16: the gas beside the material and thickness.
@@ -600,13 +497,10 @@ impl App {
         egui::ScrollArea::both().id_salt("products").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                 egui::Grid::new("product_grid").striped(true).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
-                    for h in ["", "Reference", "Machine", "Material", "Thickness", "Quantity", "Labor ticket", "Priority", "Pending quantity", "Nested", "Technology"] {
-                        ui.label(RichText::new(h).strong().color(th().text_dim).size(12.0));
-                    }
-                    ui.end_row();
+                    crate::widgets::grid_head(ui, ["", "Reference", "Machine", "Material", "Thickness", "Quantity", "Labor ticket", "Priority", "Pending quantity", "Nested", "Technology"], |h| RichText::new(h).strong().color(th().text_dim).size(12.0));
                     for (i, p) in self.parts.iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::click());
-                        part_thumb(ui.painter(), p, r.shrink(2.0));
+                        part_thumb(ui.painter(), p, r.shrink(2.0), 0.5, th().card);
                         let sel = self.sel_part == Some(i);
                         let name = ui.selectable_label(sel, RichText::new(&p.name).strong());
                         if name.clicked() || resp.clicked() {
@@ -774,10 +668,7 @@ impl App {
                 egui::Grid::new("sheet_grid").striped(true).num_columns(14).spacing([20.0, 5.0]).show(ui, |ui| {
                     let sfx = un.suffix();
                     let heads = [format!("Thickness {sfx}"), format!("Length {sfx}"), format!("Width {sfx}"), format!("Max X {sfx}"), format!("Max Y {sfx}")];
-                    for h in ["Nesting", "Sheet", "Material", &heads[0], &heads[1], &heads[2], "Parts", "Quantity", "Usage %", "Remnant %", &heads[3], &heads[4], "Weight kg", "Machine"] {
-                        ui.label(RichText::new(h).strong().color(th().text_dim).size(12.0));
-                    }
-                    ui.end_row();
+                    crate::widgets::grid_head(ui, ["Nesting", "Sheet", "Material", &heads[0], &heads[1], &heads[2], "Parts", "Quantity", "Usage %", "Remnant %", &heads[3], &heads[4], "Weight kg", "Machine"], |h| RichText::new(h).strong().color(th().text_dim).size(12.0));
                     for (i, copies) in self.sheet_groups() {
                         let (u, rem, _) = self.sheet_usage(i);
                         let (mx, my) = self.sheet_extent(i);

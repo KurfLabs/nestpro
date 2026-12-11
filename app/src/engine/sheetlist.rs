@@ -68,10 +68,7 @@ pub fn add_sheets(spec: &mut SheetSpec, sheets: &mut Vec<Vec<crate::nest::Placed
             f => format!("Only {f} of '{}' are free in stock for this job — ask for {f} or fewer.", line.stock_ref),
         });
     }
-    formats.truncate(sheets.len());
-    while formats.len() < sheets.len() {
-        formats.push(SheetFormat::rect(spec.w, spec.h));
-    }
+    formats.resize(sheets.len(), SheetFormat::rect(spec.w, spec.h));
     let first = sheets.len();
     for _ in 0..n {
         sheets.push(vec![]);

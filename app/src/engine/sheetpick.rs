@@ -151,12 +151,7 @@ pub fn listed(done: &[bool], ids: &[usize]) -> Gathered {
 
 /// "#4, #2 and #1": placed parts by their numbers on the sheet.
 fn numbers(ids: &[usize]) -> String {
-    let v: Vec<String> = ids.iter().map(|i| format!("#{}", i + 1)).collect();
-    match v.len() {
-        0 => String::new(),
-        1 => v[0].clone(),
-        n => format!("{} and {}", v[..n - 1].join(", "), v[n - 1]),
-    }
+    super::and_list(&ids.iter().map(|i| format!("#{}", i + 1)).collect::<Vec<_>>())
 }
 
 /// Take the parts `g` gathered whole, as one command at the end of the

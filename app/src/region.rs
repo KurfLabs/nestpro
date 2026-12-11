@@ -61,20 +61,21 @@ pub fn outlines(mp: &MultiPolygon<f64>) -> Vec<Outline> {
 /// The shape moved in by `d` (out for negative `d`), keeping square corners
 /// square (mitred joins).
 pub fn offset(o: &Outline, d: f64) -> Vec<Outline> {
-    if d.abs() < 1e-9 {
-        return vec![o.clone()];
-    }
-    let style = BufferStyle::new(-d).line_join(LineJoin::Miter(0.1));
-    outlines(&to_polygon(o).buffer_with_style(style))
+    buffered(o, d, LineJoin::Miter(0.1))
 }
 
 /// The shape moved in by `d` (out for negative `d`) at a constant distance:
 /// corners become arcs (a true offset, like the original's compensation).
 pub fn offset_round(o: &Outline, d: f64) -> Vec<Outline> {
+    buffered(o, d, LineJoin::Round(0.1))
+}
+
+/// The shape moved in by `d` (out for negative `d`) with these corner joins.
+fn buffered(o: &Outline, d: f64, join: LineJoin<f64>) -> Vec<Outline> {
     if d.abs() < 1e-9 {
         return vec![o.clone()];
     }
-    let style = BufferStyle::new(-d).line_join(LineJoin::Round(0.1));
+    let style = BufferStyle::new(-d).line_join(join);
     outlines(&to_polygon(o).buffer_with_style(style))
 }
 
@@ -213,22 +214,33 @@ pub fn inner_rects(o: &Outline, margin: f64) -> Vec<Rect> {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     margin.to_bits().hash(&mut h);
-    for p in o.outer.iter().chain(o.holes.iter().flatten()) {
-        p[0].to_bits().hash(&mut h);
-        p[1].to_bits().hash(&mut h);
-    }
+    hash_points(o.outer.iter().chain(o.holes.iter().flatten()), &mut h);
     o.holes.len().hash(&mut h);
-    let key = h.finish();
-    if let Some(r) = CACHE.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone())) {
-        return r;
+    cached(&CACHE, h.finish(), 4, || offset(o, margin).iter().flat_map(free_rects).collect())
+}
+
+/// The answer kept in `cache` under `key`, or else `make`'s, kept as the
+/// newest of the last `cap` answers.
+pub(crate) fn cached<T: Clone>(cache: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(u64, T)>>>, key: u64, cap: usize, make: impl FnOnce() -> T) -> T {
+    if let Some(v) = cache.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return v;
     }
-    let rects: Vec<Rect> = offset(o, margin).iter().flat_map(free_rects).collect();
-    CACHE.with(|c| {
+    let v = make();
+    cache.with(|c| {
         let mut c = c.borrow_mut();
-        c.insert(0, (key, rects.clone()));
-        c.truncate(4);
+        c.insert(0, (key, v.clone()));
+        c.truncate(cap);
     });
-    rects
+    v
+}
+
+/// Hashes the points' coordinates, bit for bit (for the caches' keys).
+pub(crate) fn hash_points<'a>(pts: impl Iterator<Item = &'a P>, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for p in pts {
+        p[0].to_bits().hash(h);
+        p[1].to_bits().hash(h);
+    }
 }
 
 /// Does a polygon (a part's real outline, sheet mm) lie inside the shape, at

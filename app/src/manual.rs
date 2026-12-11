@@ -27,14 +27,13 @@ impl App {
         &mut self.manual_cuts[s]
     }
 
-    /// Pick the contour nearest `p` (sheet mm) as the next manual cut.
-    pub fn manual_pick(&mut self, p: P, tol: f64) {
-        let s = self.cur_sheet;
-        let Some(sheet) = self.result.sheets.get(s).cloned() else { return };
-        let (parts, reverse) = (self.parts.clone(), self.manual_reverse);
-        // Each pick is its own undo step (undo restores the cut order, RN5).
+    /// The current sheet's manual cuts changed by `f`, as one undo step,
+    /// with its answer on the status line; nothing without a sheet.
+    fn manual_apply(&mut self, f: impl FnOnce(&[crate::nest::Part], &[crate::nest::Placed], &mut Vec<ManualCut>) -> Result<String, String>) {
+        let Some(sheet) = self.result.sheets.get(self.cur_sheet).cloned() else { return };
+        let parts = self.parts.clone();
         let before = self.snapshot();
-        match crate::engine::manual_pick(&parts, &sheet, self.manual_list(), p, tol, reverse) {
+        match f(&parts, &sheet, self.manual_list()) {
             Ok(msg) => {
                 self.push_undo(before);
                 self.refresh();
@@ -44,20 +43,16 @@ impl App {
         }
     }
 
+    /// Pick the contour nearest `p` (sheet mm) as the next manual cut.
+    pub fn manual_pick(&mut self, p: P, tol: f64) {
+        let reverse = self.manual_reverse;
+        // Each pick is its own undo step (undo restores the cut order, RN5).
+        self.manual_apply(|parts, sheet, list| crate::engine::manual_pick(parts, sheet, list, p, tol, reverse));
+    }
+
     /// Take the parts a sweep or box gathered whole, as one undo step (MM8, MM9).
     fn manual_take(&mut self, got: &Gathered) {
-        let s = self.cur_sheet;
-        let Some(sheet) = self.result.sheets.get(s).cloned() else { return };
-        let parts = self.parts.clone();
-        let before = self.snapshot();
-        match sheetpick::take(&parts, &sheet, self.manual_list(), got) {
-            Ok(msg) => {
-                self.push_undo(before);
-                self.refresh();
-                self.status = msg;
-            }
-            Err(e) => self.status = e,
-        }
+        self.manual_apply(|parts, sheet, list| sheetpick::take(parts, sheet, list, got));
     }
 
     /// The sweep in progress goes in (MM8): when the button is let go, or on Esc.
@@ -160,13 +155,9 @@ impl App {
             }
             if resp.clicked() {
                 let shift = ui.input(|i| i.modifiers.shift);
-                if shift {
-                    self.manual_reverse = !self.manual_reverse;
-                }
+                self.manual_reverse ^= shift;
                 self.manual_pick(to_w(hp), tol);
-                if shift {
-                    self.manual_reverse = !self.manual_reverse;
-                }
+                self.manual_reverse ^= shift;
             }
         }
         self.manual_gestures(ui, painter, resp, to_s, to_w, tol);

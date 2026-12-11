@@ -10,6 +10,7 @@
 //! Y across, horizontal, Z up; the origin on the tube's axis, the centre of
 //! the section's bounding box. All sizes in mm, angles in degrees.
 
+use crate::formats::dwg::geom::cross;
 use serde::{Deserialize, Serialize};
 
 /// A point or a direction in the part's frame.
@@ -26,9 +27,6 @@ fn mul(a: V3, k: f64) -> V3 {
 }
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 fn norm(a: V3) -> V3 {
     let l = dot(a, a).sqrt();
@@ -182,6 +180,14 @@ impl Section {
         side / 2.0 - self.corner_radius()
     }
 
+    /// How far out from the axis a face is.
+    fn face_out(&self, face: Face) -> f64 {
+        match face {
+            Face::Top | Face::Bottom => self.height / 2.0,
+            Face::Side | Face::OtherSide => self.width / 2.0,
+        }
+    }
+
     /// The outside length round the section.
     pub fn perimeter(&self) -> f64 {
         let r = self.corner_radius();
@@ -217,21 +223,17 @@ pub enum Face {
 
 impl Face {
     pub const ALL: [Face; 4] = [Face::Top, Face::Side, Face::Bottom, Face::OtherSide];
-    pub fn name(self) -> &'static str {
+    /// The face's name, normal, across and angle (below).
+    fn info(self) -> (&'static str, V3, V3, f64) {
         match self {
-            Face::Top => "Top",
-            Face::Side => "Side",
-            Face::Bottom => "Bottom",
-            Face::OtherSide => "Other side",
+            Face::Top => ("Top", [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.0),
+            Face::Side => ("Side", [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], 90.0),
+            Face::Bottom => ("Bottom", [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], 180.0),
+            Face::OtherSide => ("Other side", [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 270.0),
         }
     }
-    pub fn key(self) -> &'static str {
-        match self {
-            Face::Top => "top",
-            Face::Side => "side",
-            Face::Bottom => "bottom",
-            Face::OtherSide => "other-side",
-        }
+    pub fn name(self) -> &'static str {
+        self.info().0
     }
     pub fn parse(s: &str) -> Result<Face, String> {
         match s.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
@@ -244,32 +246,17 @@ impl Face {
     }
     /// TU1: the face's outward normal.
     pub fn normal(self) -> V3 {
-        match self {
-            Face::Top => [0.0, 0.0, 1.0],
-            Face::Side => [0.0, -1.0, 0.0],
-            Face::Bottom => [0.0, 0.0, -1.0],
-            Face::OtherSide => [0.0, 1.0, 0.0],
-        }
+        self.info().1
     }
     /// TU4: "across" on the face: up the face seen from outside with the
     /// bar running left to right.
     pub fn across(self) -> V3 {
-        match self {
-            Face::Top => [0.0, 1.0, 0.0],
-            Face::Side => [0.0, 0.0, 1.0],
-            Face::Bottom => [0.0, -1.0, 0.0],
-            Face::OtherSide => [0.0, 0.0, -1.0],
-        }
+        self.info().2
     }
     /// TU1: the angle round the tube the face looks out at (0 top, 90 side,
     /// 180 bottom, 270 other side), the same angles a round tube uses.
     pub fn angle(self) -> f64 {
-        match self {
-            Face::Top => 0.0,
-            Face::Side => 90.0,
-            Face::Bottom => 180.0,
-            Face::OtherSide => 270.0,
-        }
+        self.info().3
     }
 }
 
@@ -747,10 +734,7 @@ fn place(s: &Section, f: &Feature, uv: [f64; 2]) -> (V3, V3) {
     match f.on {
         On::Face(face) => {
             let n = face.normal();
-            let half = match face {
-                Face::Top | Face::Bottom => s.height / 2.0,
-                Face::Side | Face::OtherSide => s.width / 2.0,
-            };
+            let half = s.face_out(face);
             let p = add(add([x, 0.0, 0.0], mul(n, half)), mul(face.across(), f.across + uv[1]));
             (p, n)
         }
@@ -1485,6 +1469,30 @@ pub struct Picture {
     pub max: [f64; 2],
 }
 
+/// The stretches of `path` that face the eye, on the drawing: a step is seen
+/// when the sum of its two ends' normals faces it (`unit`: made a unit
+/// vector first).
+pub fn seen_runs(cam: &Camera, path: &[CutPoint], unit: bool) -> Vec<Vec<[f64; 2]>> {
+    let (mut runs, mut run) = (vec![], vec![]);
+    for w in path.windows(2) {
+        let n = add(w[0].normal, w[1].normal);
+        if cam.sees(if unit { norm(n) } else { n }) {
+            if run.is_empty() {
+                let q = cam.project(w[0].p);
+                run.push([q[0], q[1]]);
+            }
+            let q = cam.project(w[1].p);
+            run.push([q[0], q[1]]);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs
+}
+
 /// The part seen from `cam`. Only what faces the eye is kept: the outside
 /// of a tube is convex, so its surfaces that face the eye never hide one
 /// another, and the inside shows only through the open ends.
@@ -1512,23 +1520,7 @@ pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
         pic.tris.extend(layer.into_iter().map(|x| x.1));
     }
     for k in 0..part.features.len() {
-        let mut run: Vec<[f64; 2]> = vec![];
-        let path = cut_path(part, k);
-        for w in path.windows(2) {
-            if cam.sees(norm(add(w[0].normal, w[1].normal))) {
-                if run.is_empty() {
-                    let q = cam.project(w[0].p);
-                    run.push([q[0], q[1]]);
-                }
-                let q = cam.project(w[1].p);
-                run.push([q[0], q[1]]);
-            } else if !run.is_empty() {
-                pic.paths.push(PathRun { feature: k, pts: std::mem::take(&mut run) });
-            }
-        }
-        if !run.is_empty() {
-            pic.paths.push(PathRun { feature: k, pts: run });
-        }
+        pic.paths.extend(seen_runs(cam, &cut_path(part, k), true).into_iter().map(|pts| PathRun { feature: k, pts }));
     }
     // The face names, on each face that faces the eye (on a round tube, at
     // its four angles), where its features leave the most room.
@@ -1538,10 +1530,7 @@ pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
         if !cam.sees(n) || dot(n, cam.basis().2) < 0.2 {
             continue;
         }
-        let half = match face {
-            Face::Top | Face::Bottom => s.height / 2.0,
-            Face::Side | Face::OtherSide => s.width / 2.0,
-        };
+        let half = s.face_out(face);
         let near = |f: &Feature| match f.on {
             On::Face(g) => g == face,
             On::Around(b) => (b - a + 540.0).rem_euclid(360.0) - 180.0 < 60.0 && (b - a + 540.0).rem_euclid(360.0) - 180.0 > -60.0,
@@ -1805,10 +1794,7 @@ pub fn unrolled(part: &TubePart) -> Vec<Band> {
         .map(|&face| {
             let half = s.flat_half(face);
             let feats = part.features.iter().enumerate().filter(|(_, f)| f.on == On::Face(face)).map(|(k, f)| (k, flat_outline(s, f))).collect();
-            let out = match face {
-                Face::Top | Face::Bottom => s.height / 2.0,
-                Face::Side | Face::OtherSide => s.width / 2.0,
-            };
+            let out = s.face_out(face);
             let (n, a) = (face.normal(), face.across());
             let at = |v: f64| [n[1] * out + a[1] * v, n[2] * out + a[2] * v];
             Band { name: face.name().into(), length: part.length, lo: -half, hi: half, features: feats, ends: ends(&at, -half, half, 1) }

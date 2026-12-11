@@ -8,6 +8,7 @@ use crate::folders::{self, Folder, Refused, Tree, TOP};
 use crate::library::{auto_ref, Entry, Kind, Library};
 use crate::libui::LibItem;
 use crate::theme::th;
+use crate::ui_parts::menu_pick;
 use crate::App;
 use eframe::egui;
 use std::collections::HashMap;
@@ -138,47 +139,19 @@ impl App {
     /// Read both folder trees again (with the list already read).
     pub(crate) fn lib_reload_tree(&mut self, lib: &Library) {
         for kind in [Kind::Job, Kind::Product] {
-            match folders::load(lib, kind) {
-                Ok(t) => *self.libui.view(kind).tree = t,
-                Err(e) => {
-                    *self.libui.view(kind).tree = Tree::default();
-                    self.libui.status = e;
-                }
-            }
+            self.libui.view(kind).tree = folders::load(lib, kind).unwrap_or_default();
         }
-    }
-
-    /// The Library's saved jobs.
-    pub fn lib_jobs(&self) -> Vec<Entry> {
-        self.lib_records(Kind::Job)
-    }
-
-    /// The Library's saved jobs or library parts.
-    pub fn lib_records(&self, kind: Kind) -> Vec<Entry> {
-        self.libui.entries.iter().filter(|e| e.kind == kind).cloned().collect()
     }
 
     /// Change the Library's job or part folders under its write lock (JX10,
     /// JX18), then show the tree as it is now, other PCs' changes included.
     /// A refusal goes to the status line.
     fn lib_change<T>(&mut self, kind: Kind, f: impl FnOnce(&mut Tree, &[Entry]) -> Result<T, Refused>) -> Option<T> {
-        let lib = match self.library() {
-            Ok(l) => l,
-            Err(e) => {
-                self.status = e;
-                return None;
-            }
-        };
+        let lib = self.library().map_err(|e| self.status = e).ok()?;
         let r = folders::change(&lib, kind, f);
         self.libui.entries = lib.entries();
         self.lib_reload_tree(&lib);
-        match r {
-            Ok(v) => Some(v),
-            Err(e) => {
-                self.status = e.say(kind, false);
-                None
-            }
-        }
+        r.map_err(|e| self.status = e.say(kind, false)).ok()
     }
 
     /// New ▸ Folder in `parent` (TOP: at the top) of the `kind` tree: made
@@ -188,7 +161,7 @@ impl App {
             let n = t.new_name(parent)?;
             t.make(parent, &n).map(|id| (id, n))
         })?;
-        *self.libui.view(kind).edit = Some((id, name));
+        self.libui.view(kind).edit = Some((id, name));
         self.status = "New folder — type its name and press Enter.".into();
         Some(id)
     }
@@ -197,7 +170,7 @@ impl App {
     pub fn lib_rename_folder(&mut self, kind: Kind, id: u64, name: &str) -> bool {
         let done = self.lib_change(kind, |t, _| t.rename(id, name)).is_some();
         if done {
-            *self.libui.view(kind).edit = None;
+            self.libui.view(kind).edit = None;
             self.status = format!("Folder renamed to {}.", name.trim());
         }
         done
@@ -209,8 +182,8 @@ impl App {
         let done = self.lib_change(kind, |t, es| t.delete(id, es)).is_some();
         if done {
             let v = self.libui.view(kind);
-            if *v.cut == Some(LibItem::Folder(id)) {
-                *v.cut = None;
+            if v.cut == Some(LibItem::Folder(id)) {
+                v.cut = None;
             }
             self.status = format!("Folder {name} deleted.");
         }
@@ -229,7 +202,7 @@ impl App {
 
     /// Cut: the job, part or folder waits for Paste (JX14).
     pub fn lib_cut(&mut self, kind: Kind, item: LibItem) {
-        *self.libui.view(kind).cut = Some(item);
+        self.libui.view(kind).cut = Some(item);
         self.status = format!("{} cut — right-click a folder (or the Library) and Paste to move it there.", self.lib_item_name(kind, item));
     }
 
@@ -237,7 +210,7 @@ impl App {
     /// JX14. A refused paste keeps it cut. Pasting it where it already is
     /// changes nothing and says so.
     pub fn lib_paste(&mut self, kind: Kind, to: u64) -> bool {
-        let Some(item) = *self.libui.view(kind).cut else {
+        let Some(item) = self.libui.view(kind).cut else {
             self.status = format!("Nothing is cut — right-click a {} or folder and Cut it first.", if kind == Kind::Job { "job" } else { "part" });
             return false;
         };
@@ -255,7 +228,7 @@ impl App {
             LibItem::Job(_) | LibItem::Part(_) => Err(Refused::Gone(what.clone())),
         });
         let Some(was) = was else { return false };
-        *self.libui.view(kind).cut = None;
+        self.libui.view(kind).cut = None;
         if let LibItem::Job(r) = item {
             // An open copy of it now belongs in that folder (JX15).
             for j in self.jobs.iter_mut().filter(|j| j.lib_id == Some(r)) {
@@ -274,7 +247,7 @@ impl App {
         let reveal_all = self.libui.reveal_all;
         let (cut, edit, reveal) = {
             let v = self.libui.view(kind);
-            (*v.cut, v.edit.clone(), std::mem::take(v.reveal))
+            (v.cut, v.edit.clone(), std::mem::take(&mut v.reveal))
         };
         let act = {
             let shown = Shown { kind, tree: self.libui.tree_of(kind), cut, edit, reveal, reveal_all };
@@ -305,18 +278,18 @@ impl App {
             }
             Some(TreeAct::Rename(id)) => {
                 let name = self.libui.tree_of(kind).get(id).map(|f| (id, f.name.clone()));
-                *self.libui.view(kind).edit = name;
+                self.libui.view(kind).edit = name;
             }
-            Some(TreeAct::Typing(id, t)) => *self.libui.view(kind).edit = Some((id, t)),
+            Some(TreeAct::Typing(id, t)) => self.libui.view(kind).edit = Some((id, t)),
             Some(TreeAct::CommitName(id, t)) => {
                 // Unchanged: nothing to write.
                 if self.libui.tree_of(kind).get(id).is_some_and(|f| f.name == t.trim()) {
-                    *self.libui.view(kind).edit = None;
+                    self.libui.view(kind).edit = None;
                 } else {
                     self.lib_rename_folder(kind, id, &t);
                 }
             }
-            Some(TreeAct::CancelName) => *self.libui.view(kind).edit = None,
+            Some(TreeAct::CancelName) => self.libui.view(kind).edit = None,
             Some(TreeAct::Refresh) => {
                 self.lib_refresh();
                 self.status = "Library read again.".into();
@@ -342,7 +315,7 @@ impl App {
             salt: "lib_jobs_root",
         };
         let open_ids: Vec<u64> = self.jobs.iter().filter_map(|j| j.lib_id).chain(self.job_lib_id).collect();
-        let cut = self.libui.cut;
+        let cut = self.libui.jobs.cut;
         let clock = self.clock.clone();
         let current = self.job_lib_id;
         // The jobs other PCs have in use (CU10).
@@ -371,32 +344,14 @@ impl App {
                 *act = Some(TreeAct::Open(e.id));
             }
             r.context_menu(|ui| {
-                if ui.button("Open").clicked() {
-                    *act = Some(TreeAct::Open(e.id));
-                    ui.close();
-                }
-                if ui.button("Cut").on_hover_text("Then right-click a folder (or the Library) and Paste to move the job there").clicked() {
-                    *act = Some(TreeAct::Cut(LibItem::Job(e.id)));
-                    ui.close();
-                }
+                menu_pick(ui.button("Open").clicked(), ui, act, || TreeAct::Open(e.id));
+                menu_pick(ui.button("Cut").on_hover_text("Then right-click a folder (or the Library) and Paste to move the job there").clicked(), ui, act, || TreeAct::Cut(LibItem::Job(e.id)));
             });
         };
         match self.lib_tree(ui, Kind::Job, needle, &look, &job_row) {
             Some(TreeAct::Open(id)) => Some(id),
             _ => None,
         }
-    }
-
-    /// The Library section opened out, as paths: "Acme/", "Acme/2026-11/",
-    /// "Acme/2026-11/DEMO-001" (folders first in each folder, by name).
-    pub fn library_outline(&self) -> Vec<String> {
-        self.libui.tree.outline(&self.lib_jobs())
-    }
-
-    /// The Library's part folders opened out, as paths: "Acme/",
-    /// "Acme/DEMO-P1" (JX18).
-    pub fn library_parts_outline(&self) -> Vec<String> {
-        self.libui.parts.tree.outline(&self.lib_records(Kind::Product))
     }
 }
 
@@ -409,35 +364,17 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
     // A folder's menu, and the tree's own (`id` TOP): JX1.
     let menu = |ui: &mut egui::Ui, id: u64, act: &mut Option<TreeAct>| {
         ui.menu_button("New", |ui| {
-            if ui.button("📁 Folder").clicked() {
-                *act = Some(TreeAct::NewFolder(id));
-                ui.close();
-            }
+            menu_pick(ui.button("📁 Folder").clicked(), ui, act, || TreeAct::NewFolder(id));
         });
-        if id != TOP && ui.button("Cut").on_hover_text("Then right-click another folder (or the Library) and Paste to move it there").clicked() {
-            *act = Some(TreeAct::Cut(LibItem::Folder(id)));
-            ui.close();
-        }
+        menu_pick(id != TOP && ui.button("Cut").on_hover_text("Then right-click another folder (or the Library) and Paste to move it there").clicked(), ui, act, || TreeAct::Cut(LibItem::Folder(id)));
         let what = if kind == Kind::Job { "Cut a job or folder first" } else { "Cut a part or folder first" };
-        if ui.add_enabled(cut.is_some(), egui::Button::new("Paste")).on_disabled_hover_text(what).clicked() {
-            *act = Some(TreeAct::Paste(id));
-            ui.close();
-        }
+        menu_pick(ui.add_enabled(cut.is_some(), egui::Button::new("Paste")).on_disabled_hover_text(what).clicked(), ui, act, || TreeAct::Paste(id));
         if id != TOP {
-            if ui.button("Delete").on_hover_text("Only an empty folder can be deleted").clicked() {
-                *act = Some(TreeAct::Delete(id));
-                ui.close();
-            }
-            if ui.button("Change name").clicked() {
-                *act = Some(TreeAct::Rename(id));
-                ui.close();
-            }
+            menu_pick(ui.button("Delete").on_hover_text("Only an empty folder can be deleted").clicked(), ui, act, || TreeAct::Delete(id));
+            menu_pick(ui.button("Change name").clicked(), ui, act, || TreeAct::Rename(id));
         }
         ui.separator();
-        if ui.button("Refresh").on_hover_text("Read the Library again: what other PCs saved, made or moved").clicked() {
-            *act = Some(TreeAct::Refresh);
-            ui.close();
-        }
+        menu_pick(ui.button("Refresh").on_hover_text("Read the Library again: what other PCs saved, made or moved").clicked(), ui, act, || TreeAct::Refresh);
     };
     if records.is_empty() && tree.folders.is_empty() {
         // One quiet line until the tree has records or folders.
@@ -445,13 +382,13 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
         return act;
     }
     let root = egui::CollapsingHeader::new(egui::RichText::new(&look.title).strong()).id_salt(look.salt).default_open(true).show(ui, |ui| {
+        let index = TreeIndex::new(tree, records);
         if !needle.is_empty() {
             // Searching: the matching records, each with its folder. Each
             // folder's path is spelt out once.
-            let ids: std::collections::HashSet<u64> = tree.folders.iter().map(|f| f.id).collect();
             let mut paths: HashMap<u64, (String, String)> = HashMap::new();
             let mut path_of = |e: &Entry| {
-                let at = tree.placed.get(&e.id).copied().filter(|f| ids.contains(f)).unwrap_or(TOP);
+                let at = index.folder_of(e.id);
                 paths
                     .entry(at)
                     .or_insert_with(|| {
@@ -482,16 +419,12 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
             for &f in ix.children(id) {
                 // Its name being typed (New folder / Change name).
                 if let Some((eid, text)) = ctx.shown.edit.as_ref().filter(|(e, _)| *e == f.id) {
-                    let mut txt = text.clone();
-                    let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(160.0));
-                    r.request_focus();
-                    if r.changed() {
+                    let (txt, changed, key) = name_box(ui, text);
+                    if changed {
                         ctx.act = Some(TreeAct::Typing(*eid, txt.clone()));
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        ctx.act = Some(TreeAct::CommitName(*eid, txt));
-                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        ctx.act = Some(TreeAct::CancelName);
+                    if let Some(enter) = key {
+                        ctx.act = Some(if enter { TreeAct::CommitName(*eid, txt) } else { TreeAct::CancelName });
                     }
                     continue;
                 }
@@ -504,36 +437,36 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
                 if ctx.shown.reveal_all || ctx.shown.reveal.contains(&f.id) {
                     h = h.open(Some(true));
                 }
-                let mut a = None;
                 let resp = h.show(ui, |ui| {
                     folder(ui, f.id, ctx, row, menu, salt);
                     for &e in ix.records_in(f.id) {
-                        row(ui, e, None, &mut a);
+                        row(ui, e, None, &mut ctx.act);
                     }
                 });
-                if a.is_some() {
-                    ctx.act = a;
-                }
-                let mut a = None;
                 let held = folders::noun(ctx.shown.kind, inside);
-                resp.header_response.on_hover_text(format!("{held} in it and its folders; {} folder(s) in it — right-click for New folder, Cut, Paste, Delete, Change name, Refresh", ix.children(f.id).len())).context_menu(|ui| menu(ui, f.id, &mut a));
-                if a.is_some() {
-                    ctx.act = a;
-                }
+                resp.header_response.on_hover_text(format!("{held} in it and its folders; {} folder(s) in it — right-click for New folder, Cut, Paste, Delete, Change name, Refresh", ix.children(f.id).len())).context_menu(|ui| menu(ui, f.id, &mut ctx.act));
             }
         }
-        let index = TreeIndex::new(tree, records);
         let mut ctx = FolderCtx { shown, index: &index, act: None };
         folder(ui, TOP, &mut ctx, row, &menu, look.salt);
         for &e in index.records_in(TOP) {
             row(ui, e, None, &mut ctx.act);
         }
-        if ctx.act.is_some() {
-            act = ctx.act;
-        }
+        act = ctx.act;
     });
     root.header_response.on_hover_text(&look.tip).context_menu(|ui| menu(ui, TOP, &mut act));
     act
+}
+
+/// The box of a folder's or job's name being typed in a tree (New folder,
+/// Change name), holding `text`: the text as it is now, whether it changed,
+/// and Enter (true) or Escape (false) when one was pressed.
+pub(crate) fn name_box(ui: &mut egui::Ui, text: &str) -> (String, bool, Option<bool>) {
+    let mut t = text.to_string();
+    let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(160.0));
+    r.request_focus();
+    let key = if ui.input(|i| i.key_pressed(egui::Key::Enter)) { Some(true) } else { ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(false) };
+    (t, r.changed(), key)
 }
 
 #[cfg(test)]
@@ -545,12 +478,35 @@ mod libtree_tests {
     use crate::App;
     use std::path::Path;
 
+    impl App {
+        /// The Library's saved jobs.
+        pub(crate) fn lib_jobs(&self) -> Vec<crate::library::Entry> {
+            self.lib_records(Kind::Job)
+        }
+
+        /// The Library's saved jobs or library parts.
+        pub(crate) fn lib_records(&self, kind: Kind) -> Vec<crate::library::Entry> {
+            self.libui.entries.iter().filter(|e| e.kind == kind).cloned().collect()
+        }
+
+        /// The Library section opened out, as paths: "Acme/", "Acme/2026-11/",
+        /// "Acme/2026-11/DEMO-001" (folders first in each folder, by name).
+        pub(crate) fn library_outline(&self) -> Vec<String> {
+            self.libui.jobs.tree.outline(&self.lib_jobs())
+        }
+
+        /// The Library's part folders opened out, as paths: "Acme/",
+        /// "Acme/DEMO-P1" (JX18).
+        pub(crate) fn library_parts_outline(&self) -> Vec<String> {
+            self.libui.parts.tree.outline(&self.lib_records(Kind::Product))
+        }
+    }
+
     /// 2026-11-09 09:20 UTC: a test clock shows UTC.
     const NOV_9_0920: u64 = 1_794_216_000;
 
     fn scratch(tag: &str) -> crate::testdir::TestDir {
-        let dir = crate::testdir::TestDir::new(&format!("libtree_{tag}"));
-        dir
+        crate::testdir::TestDir::new(&format!("libtree_{tag}"))
     }
 
     /// A new, empty Library in a scratch folder: made once, as in Settings
@@ -605,7 +561,6 @@ mod libtree_tests {
         assert!(pc1.lib_delete_folder(Kind::Job, acme), "{}", pc1.status);
         pc2.lib_refresh();
         assert_eq!(pc2.library_outline(), ["Beta/", "Beta/2026-11/"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -618,7 +573,7 @@ mod libtree_tests {
         let b = pc2.lib_new_folder(Kind::Job, TOP).unwrap();
         assert_ne!(a, b);
         assert_eq!(pc2.library_outline(), ["New folder/", "New folder (1)/"]);
-        assert_eq!(pc2.libui.edit.as_ref().map(|e| e.1.as_str()), Some("New folder (1)"), "the name being typed is the one it got");
+        assert_eq!(pc2.libui.jobs.edit.as_ref().map(|e| e.1.as_str()), Some("New folder (1)"), "the name being typed is the one it got");
         // PC 1 names its folder; PC 2, still showing the old name, makes one in it.
         assert!(pc1.lib_rename_folder(Kind::Job, a, "Acme"));
         let inside = folder(&mut pc2, a, "2026-11");
@@ -631,7 +586,6 @@ mod libtree_tests {
         assert!(pc2.status.contains("no longer in the Library") && pc2.status.contains("Refresh"), "{}", pc2.status);
         // A refused change still shows PC 2 the folders as they are now.
         assert_eq!(pc2.library_outline(), ["Acme/", "New folder (1)/"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Save the open job `i` into the Library under `name` (in the Open jobs
@@ -667,7 +621,6 @@ mod libtree_tests {
         after.lib_refresh();
         assert!(after.lib_delete_folder(Kind::Job, acme), "{}", after.status);
         assert_eq!(after.library_outline(), ["Empty/", "W12/"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -689,7 +642,7 @@ mod libtree_tests {
         assert!(!pc1.lib_paste(Kind::Job, acme));
         assert!(!pc1.lib_paste(Kind::Job, week));
         assert!(pc1.status.contains("can't go into itself or one of its own folders"), "{}", pc1.status);
-        assert_eq!(pc1.libui.cut, Some(LibItem::Folder(acme)));
+        assert_eq!(pc1.libui.jobs.cut, Some(LibItem::Folder(acme)));
         // Out to the top instead: it goes with everything in it.
         pc1.lib_cut(Kind::Job, LibItem::Folder(week));
         assert!(pc1.lib_paste(Kind::Job, TOP), "{}", pc1.status);
@@ -699,7 +652,6 @@ mod libtree_tests {
         pc1.lib_cut(Kind::Job, LibItem::Folder(week));
         assert!(!pc1.lib_paste(Kind::Job, nov));
         assert!(pc1.status.contains("error 9"), "{}", pc1.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -732,12 +684,11 @@ mod libtree_tests {
         pc2.copy_job();
         let copy = pc2.cur_job;
         pc2.jobs[copy].week = "W13".into();
-        let w12 = pc2.libui.tree.find("W12").unwrap();
+        let w12 = pc2.libui.jobs.tree.find("W12").unwrap();
         pc2.jobs[copy].lib_folder = Some(w12);
         assert!(pc2.lib_delete_folder(Kind::Job, w12), "{}", pc2.status);
         pc2.save_job_to_library();
         assert_eq!(pc2.library_outline(), ["Acme/", "Acme/2026-11/", "Acme/2026-11/DEMO-001", "Acme/2026-11/DEMO-001 (1)", "W13/", "W13/DEMO-001 (1) (1)"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -771,11 +722,10 @@ mod libtree_tests {
         assert_eq!(after, before);
         // The folders are real ones, the same on another PC: renaming one
         // keeps its jobs.
-        let w12 = pc1.libui.tree.find("W12").unwrap();
+        let w12 = pc1.libui.jobs.tree.find("W12").unwrap();
         assert!(pc1.lib_rename_folder(Kind::Job, w12, "Week 12"));
         let pc2 = pc(&dir, "kim", "PROG-2", &clock);
         assert_eq!(pc2.library_outline(), ["Acme/", "Acme/DEMO-002", "Week 12/", "Week 12/DEMO-001", "Week 12/DEMO-003", "DEMO-004"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX16 with the tree (JX10): a name another job holds is refused
@@ -808,13 +758,12 @@ mod libtree_tests {
         std::fs::write(lib.path(crate::library::Kind::Job, 9), serde_json::to_string(&twin).unwrap()).unwrap();
         lib.rebuild_index().unwrap();
         pc1.lib_refresh();
-        let acme = pc1.libui.tree.find("Acme").unwrap();
+        let acme = pc1.libui.jobs.tree.find("Acme").unwrap();
         pc1.lib_cut(Kind::Job, LibItem::Job(9));
         assert!(pc1.lib_paste(Kind::Job, acme), "{}", pc1.status);
         pc1.lib_cut(Kind::Job, LibItem::Job(job));
         assert!(pc1.lib_paste(Kind::Job, beta), "{}", pc1.status);
         assert_eq!(pc1.library_outline(), ["Acme/", "Acme/demo-001 FRAMES", "Beta/", "Beta/2026-11/", "Beta/DEMO-001 frames"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11 for folders: with the Library's folder gone (the share down),
@@ -847,7 +796,6 @@ mod libtree_tests {
         pc1.lib_retry();
         assert!(pc1.lib_paste(Kind::Job, acme), "{}", pc1.status);
         assert_eq!(pc1.library_outline(), ["Acme/", "Acme/DEMO-001"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -----------------------------------------------------------------------
@@ -888,7 +836,6 @@ mod libtree_tests {
         // Another PC sees the same tree.
         let pc2 = pc(&dir, "kim", "PROG-2", &clock);
         assert_eq!(pc2.library_parts_outline(), ["Acme/", "Acme/DEMO-P1", "Acme/DEMO-P2", "DEMO-P3"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A new part folder in `parent`, named `name`.
@@ -928,7 +875,6 @@ mod libtree_tests {
         assert_eq!(pc2.library_parts_outline(), ["Acme/", "Beta/", "Beta/DEMO-P1"]);
         // The parts' tree is apart from the jobs': no job folder was made.
         assert!(pc2.library_outline().is_empty(), "{:?}", pc2.library_outline());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A part folder another PC renamed, deleted or moved things out of
@@ -968,7 +914,6 @@ mod libtree_tests {
         let acme = pc1.libui.parts.tree.find("Acme").unwrap();
         assert!(pc1.lib_delete_folder(Kind::Product, acme), "{}", pc1.status);
         assert_eq!(pc1.library_parts_outline(), ["Acme Ltd/", "Acme Ltd/DEMO-P1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -992,7 +937,6 @@ mod libtree_tests {
         assert!(pc1.lib_paste(Kind::Product, TOP), "{}", pc1.status);
         assert!(pc1.lib_delete_folder(Kind::Product, acme), "{}", pc1.status);
         assert_eq!(pc1.library_parts_outline(), ["Brackets/", "Brackets/DEMO-P1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX19 with the jobs' tree: a job in the Library goes by its place in
@@ -1034,7 +978,6 @@ mod libtree_tests {
         let k = pc3.parts.len() - 1;
         save_part(&mut pc3, k, "DEMO-P4");
         assert!(pc3.library_parts_outline().contains(&"ACME/2026-11/DEMO-P4".to_string()), "{:?}", pc3.library_parts_outline());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// PK1: a part is found by its name, so saving a part whose name another
@@ -1062,7 +1005,6 @@ mod libtree_tests {
         pc1.add_products_to_library();
         assert!(pc1.status.contains("2 product(s) added in part folder Acme, 1 already there"), "{}", pc1.status);
         assert_eq!(pc1.library_parts_outline(), ["Acme/", "Acme/DEMO-P2", "Acme/DEMO-P3", "Beta/", "Beta/DEMO-P1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1112,7 +1054,6 @@ mod libtree_tests {
         assert!(pc1.lib_rename_folder(Kind::Product, w12, "Week 12"));
         pc2.lib_refresh();
         assert_eq!(pc2.library_parts_outline(), ["Acme/", "Acme/DEMO-P1", "Acme/DEMO-P3", "Acme/DEMO-P5", "Week 12/", "Week 12/DEMO-P2", "DEMO-P4"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11 for part folders: with the Library's folder gone, New folder,
@@ -1148,7 +1089,6 @@ mod libtree_tests {
         pc1.lib_retry();
         assert!(pc1.lib_paste(Kind::Product, TOP), "{}", pc1.status);
         assert_eq!(pc1.library_parts_outline(), ["Acme/", "DEMO-P1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The text a few frames of `f` leave on screen.
@@ -1198,7 +1138,6 @@ mod libtree_tests {
             text = crate::ui_parts::shown_text(&out);
         }
         assert!(text.contains("DEMO-P1") && text.contains("Acme") && !text.contains("DEMO-P2"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9 with JX19: PROG-1 saved DEMO-P1 from its job in folder Acme;
@@ -1246,7 +1185,6 @@ mod libtree_tests {
         prog2.lib_refresh();
         assert_eq!(prog2.library_parts_outline(), ["Acme/", "Beta/", "Beta/DEMO-P1"]);
         assert_eq!(part_saved(&prog2, id), theirs);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1264,7 +1202,6 @@ mod libtree_tests {
         assert!(prog2.status.contains("Saved DEMO-P1 (1)") && prog2.status.contains("in part folder Acme"), "{}", prog2.status);
         assert_eq!(prog2.library_parts_outline(), ["Acme/", "Acme/DEMO-P1 (1)", "Beta/", "Beta/DEMO-P1"]);
         assert_eq!(part_saved(&prog2, id), theirs, "theirs changed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1279,7 +1216,6 @@ mod libtree_tests {
         assert_eq!(prog2.library_parts_outline(), ["Acme/", "Beta/", "Beta/DEMO-P1"]);
         assert_eq!(part_saved(&prog2, id), ("kim on PROG-2".to_string(), prog2.parts[mine].qty));
         assert!(record.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

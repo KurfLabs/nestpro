@@ -20,7 +20,8 @@ const GUIDE: &str = "https://github.com/KurfLabs/nestpro/blob/main/docs/shop-set
 /// The widest the page's column gets.
 const COLUMN: f32 = 780.0;
 
-/// The set-up's state while it is open.
+/// The set-up's state while it is open (a new PC's: at its first screen).
+#[derive(Default)]
 pub struct Wizard {
     pub step: Step,
     /// The Library screen: the way picked (`fr.pick`), the folder and name
@@ -68,11 +69,6 @@ struct Review {
 }
 
 impl Wizard {
-    /// A new PC's set-up, at its first screen.
-    pub fn new() -> Wizard {
-        Wizard { step: Step::Welcome, fr: FirstRun::default(), library_done: false, machine: 0, note: None, homes: HashMap::new(), typing: false, backups: None, review: None, roots: None, closed: false }
-    }
-
     pub fn way(&self) -> Option<Way> {
         self.fr.pick
     }
@@ -84,12 +80,6 @@ impl Wizard {
     /// Where post file `path` is (SH18), looked up the first time it is asked.
     fn home(&mut self, path: &str) -> PostHome {
         self.homes.entry(path.trim().to_string()).or_insert_with(|| setup::post_home(path)).clone()
-    }
-}
-
-impl Default for Wizard {
-    fn default() -> Self {
-        Wizard::new()
     }
 }
 
@@ -106,7 +96,7 @@ impl App {
             Err(_) if lib != crate::library::default_dir() => Way::Join,
             Err(_) => Way::ThisPc,
         };
-        let mut wz = Wizard::new();
+        let mut wz = Wizard::default();
         wz.fr.pick = Some(way);
         wz.fr.done = Some(format!("This PC works in {}.", lib.display()));
         wz.library_done = true;
@@ -119,9 +109,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let Some(mut wz) = self.wizard.take() else { return };
         self.first_run_poll(&mut wz.fr, &ctx);
-        if !wz.library_done && wz.fr.done.is_some() {
-            wz.library_done = true;
-        }
+        wz.library_done |= !wz.library_done && wz.fr.done.is_some();
         self.poll_backups(&mut wz, &ctx);
         wz.typing = false;
         let t = th();
@@ -226,12 +214,7 @@ impl App {
                     self.setup_go(wz, Step::Library);
                 }
             }
-            Step::Library if wz.library_done => {
-                if wiz_primary(ui, "Continue", !busy).clicked() {
-                    self.setup_next(wz);
-                }
-            }
-            Step::Library => match way {
+            Step::Library if !wz.library_done => match way {
                 Some(Way::Start) => {
                     let ready = !busy && !wz.fr.folder.trim().is_empty() && !wz.fr.name.trim().is_empty();
                     if let Some(Asked::MakeLibrary(d)) = wz.fr.asked().cloned() {
@@ -269,7 +252,7 @@ impl App {
                 }
                 None => {}
             },
-            Step::Machines | Step::Programs => {
+            Step::Library | Step::Machines | Step::Programs => {
                 if wiz_primary(ui, "Continue", !busy).clicked() {
                     self.setup_next(wz);
                 }
@@ -305,22 +288,20 @@ impl App {
                     self.cfg.export_dir = setup_documents(wz).join("Programs").display().to_string();
                 }
             }
-            Step::Backups => {
+            Step::Backups | Step::Finish => {
                 let lib = self.library_dir();
                 let shop = crate::shop::read(&lib).ok().flatten();
-                let s = shop.as_ref().map_or_else(|| self.cfg.backups.clone(), |s| s.backups.clone());
-                wz.backups = Some(BackupEdit { folder: crate::backup::folder(&lib, shop.is_some()), shop: shop.is_some(), keep: s.keep(), second: s.second_place, saving: None });
-            }
-            Step::Finish => {
-                let lib = self.library_dir();
-                let shop = crate::shop::read(&lib).ok().flatten();
-                let roots = match &wz.roots {
-                    Some(r) => setup::Roots { library: lib.clone(), shop: shop.is_some(), ..r.clone() },
-                    None => setup::Roots::of(&lib, &crate::feedbackui::pc_dir()),
-                };
                 let backups = shop.as_ref().map_or_else(|| self.cfg.backups.clone(), |s| s.backups.clone());
-                let machines = self.cfg.machines.iter().map(|m| (m.name.clone(), setup::post_files(m).iter().all(|(_, f)| wz.home(f).good()))).collect();
-                wz.review = Some(Review { places: setup::places(&self.cfg, &roots), library: lib, shop, backups, machines });
+                if to == Step::Backups {
+                    wz.backups = Some(BackupEdit { folder: crate::backup::folder(&lib, shop.is_some()), shop: shop.is_some(), keep: backups.keep(), second: backups.second_place, saving: None });
+                } else {
+                    let roots = match &wz.roots {
+                        Some(r) => setup::Roots { library: lib.clone(), shop: shop.is_some(), ..r.clone() },
+                        None => setup::Roots::of(&lib, &crate::feedbackui::pc_dir()),
+                    };
+                    let machines = self.cfg.machines.iter().map(|m| (m.name.clone(), setup::post_files(m).iter().all(|(_, f)| wz.home(f).good()))).collect();
+                    wz.review = Some(Review { places: setup::places(&self.cfg, &roots), library: lib, shop, backups, machines });
+                }
             }
             _ => {}
         }
@@ -619,9 +600,7 @@ impl App {
             }
             if can_remove {
                 ui.add_space(8.0);
-                if wiz_link(ui, "Remove this machine").clicked() {
-                    remove = true;
-                }
+                remove |= wiz_link(ui, "Remove this machine").clicked();
             }
         });
         wz.typing = typing;
@@ -676,14 +655,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 130.0).clamp(160.0, 380.0);
                     ui.add(egui::TextEdit::singleline(&mut m.programs_dir).desired_width(w).hint_text(hint).font(FontId::proportional(13.5)));
-                    if ui.button("Browse…").clicked() {
-                        if let Some(d) = rfd::FileDialog::new().set_title("The folder this machine's programs go in").pick_folder() {
-                            m.programs_dir = d.display().to_string();
-                        }
-                    }
-                    if !m.programs_dir.is_empty() && ui.small_button("✖").on_hover_text("Use the programs folder above").clicked() {
-                        m.programs_dir.clear();
-                    }
+                    crate::settings_ui::browse_clear(ui, &mut m.programs_dir, None, "", "The folder this machine's programs go in", "Use the programs folder above");
                 });
                 let base = crate::engine::overflow::programs_base(&self.cfg, k);
                 example(ui, &base);
@@ -718,10 +690,7 @@ impl App {
             });
             summary(ui, cw, Icon::Machine, "Machines", |ui| {
                 for (name, good) in &r.machines {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(13.0).color(t.text));
-                        tag(ui, if *good { "posts ok" } else { "check posts" }, if *good { Tone::Ok } else { Tone::Warn });
-                    });
+                    crate::widgets::hrow(ui, RichText::new(name).size(13.0).color(t.text), |ui| tag(ui, if *good { "posts ok" } else { "check posts" }, if *good { Tone::Ok } else { Tone::Warn }));
                 }
             });
         });
@@ -774,38 +743,28 @@ impl App {
     /// shop file, or this PC's settings; then the next screen.
     fn save_setup_backups(&mut self, wz: &mut Wizard) {
         let Some(b) = &mut wz.backups else { return };
-        let (tx, rx) = std::sync::mpsc::channel();
         let (dir, who, mut own) = (self.library_dir(), self.who.clone(), self.cfg.backups.clone());
         let new = crate::backup::Settings { keep_days: b.keep, second_place: b.second.trim().to_string() };
-        std::thread::spawn(move || {
+        b.saving = Some(crate::shared::in_background(move || {
             let got = crate::engine::shop::set_backup_settings(&dir, &mut own, &who, &new, crate::updates::VERSION);
-            let _ = tx.send((got, own));
-        });
-        b.saving = Some(rx);
+            (got, own)
+        }));
         wz.note = None;
     }
 
     fn poll_backups(&mut self, wz: &mut Wizard, ctx: &egui::Context) {
         let Some(b) = &mut wz.backups else { return };
-        let Some(rx) = &b.saving else { return };
-        match rx.try_recv() {
-            Ok((got, own)) => {
-                b.saving = None;
-                match got {
-                    Ok(in_shop) => {
-                        if !in_shop {
-                            self.cfg.backups = own;
-                        }
-                        self.setup_next(wz);
-                    }
-                    Err(e) => wz.note = Some((false, e)),
+        match crate::shared::take_done(&mut b.saving) {
+            Some(Ok((Ok(in_shop), own))) => {
+                if !in_shop {
+                    self.cfg.backups = own;
                 }
+                self.setup_next(wz);
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                b.saving = None;
-                wz.note = Some((false, "Saving the backup settings stopped before it answered. Nothing was changed. Try again.".into()));
-            }
+            Some(Ok((Err(e), _))) => wz.note = Some((false, e)),
+            Some(Err(())) => wz.note = Some((false, "Saving the backup settings stopped before it answered. Nothing was changed. Try again.".into())),
+            None if b.saving.is_some() => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+            None => {}
         }
     }
 
@@ -816,14 +775,11 @@ impl App {
     /// backups, finish), on a made-up shop Acme in a temporary folder and
     /// made-up machines. Never a real Library, shop or folder of this PC.
     pub fn demo_setup(&mut self, what: &str) {
-        let mut wz = Wizard::new();
+        let mut wz = Wizard::default();
         // Never this PC's own folders, nor a person's name.
         let home = if cfg!(windows) { PathBuf::from("%USERPROFILE%") } else { PathBuf::from("~") };
-        let (docs, pc) = if cfg!(windows) {
-            (home.join("Documents").join("Sheet Nesting"), home.join("AppData").join("Roaming").join("nestpro"))
-        } else {
-            (home.join("Documents").join("Sheet Nesting"), home.join(".config").join("nestpro"))
-        };
+        let docs = home.join("Documents").join("Sheet Nesting");
+        let pc = if cfg!(windows) { home.join("AppData").join("Roaming").join("nestpro") } else { home.join(".config").join("nestpro") };
         wz.roots = Some(setup::Roots { library: PathBuf::new(), shop: false, trials: pc.join("Trials"), pc_dir: pc, documents: docs });
         self.cfg.lantek_dir.clear();
         self.cfg.export_dir.clear();
@@ -1152,18 +1108,7 @@ fn post_field(ui: &mut egui::Ui, k: usize, label: &str, path: &mut String, exts:
         let r = ui.add(egui::TextEdit::singleline(path).id(post_box(k, label)).desired_width(w).hint_text("built-in values").font(FontId::proportional(13.0)));
         // The box's own focus, kept while the window is in the background.
         typing = ui.memory(|mem| mem.has_focus(r.id));
-        if ui.button("Browse…").clicked() {
-            let mut d = rfd::FileDialog::new().add_filter("Post files", exts);
-            if !start.is_empty() {
-                d = d.set_directory(start);
-            }
-            if let Some(f) = d.pick_file() {
-                *path = f.display().to_string();
-            }
-        }
-        if !path.is_empty() && ui.small_button("✖").on_hover_text("Use the built-in values").clicked() {
-            path.clear();
-        }
+        crate::settings_ui::browse_clear(ui, path, Some(("Post files", exts)), start, "", "Use the built-in values");
     });
     ui.horizontal(|ui| {
         ui.add_space(154.0);
@@ -1191,10 +1136,7 @@ fn post_box(k: usize, label: &str) -> egui::Id {
 
 /// "A job's programs go in …\<job name>".
 fn example(ui: &mut egui::Ui, base: &Path) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("A job's programs go in").size(11.5).color(th().text_dim));
-        ui.label(RichText::new(base.join("<job name>").display().to_string()).monospace().size(11.5).color(th().text));
-    });
+    crate::widgets::hrow(ui, RichText::new("A job's programs go in").size(11.5).color(th().text_dim), |ui| ui.label(RichText::new(base.join("<job name>").display().to_string()).monospace().size(11.5).color(th().text)));
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
@@ -1487,7 +1429,7 @@ mod tests {
     #[test]
     fn the_programs_screen_suggests_a_folder_of_its_own_only_when_none_is_set() {
         let mut a = App::new(None);
-        let mut wz = Wizard::new();
+        let mut wz = Wizard::default();
         a.cfg.export_dir.clear();
         a.setup_go(&mut wz, Step::Programs);
         assert_eq!(PathBuf::from(&a.cfg.export_dir), crate::library::documents_dir().join("Programs"));

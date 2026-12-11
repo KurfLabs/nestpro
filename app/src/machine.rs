@@ -4,7 +4,7 @@
 //! punched with one tool instead of cut. See MECHANICS.md "Machines and
 //! standard shapes".
 
-use crate::nest::P;
+use crate::nest::{dist, seg_point_dist, P};
 
 /// The machine a sheet is programmed for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -24,26 +24,18 @@ pub enum MachineKind {
 /// "0:CUT, 1:CUTPUNCH, 2:PUNCH").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
-    Cut,
-    CutPunch,
-    Punch,
+    Cut = 0,
+    CutPunch = 1,
+    Punch = 2,
 }
 
 impl Family {
     /// The A001 code.
     pub fn code(self) -> u8 {
-        match self {
-            Family::Cut => FAMILY_CUT,
-            Family::CutPunch => FAMILY_CUTPUNCH,
-            Family::Punch => FAMILY_PUNCH,
-        }
+        self as u8
     }
 }
 
-/// A001 codes.
-pub const FAMILY_CUT: u8 = 0;
-pub const FAMILY_CUTPUNCH: u8 = 1;
-pub const FAMILY_PUNCH: u8 = 2;
 /// Machine tolerance (A005 in the installed libraries).
 pub const MACHINE_TOL: f64 = 0.005;
 /// Shape tolerance grows with the shape (imported drawings aren't exact).
@@ -164,17 +156,6 @@ impl StdShape {
     }
 }
 
-fn dist(a: P, b: P) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
-}
-
-fn seg_point(p: P, a: P, b: P) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 < 1e-18 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
-    dist(p, [a[0] + t * dx, a[1] + t * dy])
-}
-
 /// Drop repeated points and points where the outline runs straight on.
 fn corners(pts: &[P]) -> Vec<P> {
     let mut v: Vec<P> = vec![];
@@ -282,7 +263,7 @@ pub fn recognise(pts: &[P]) -> Option<StdShape> {
                 (u[0] * w[1] - u[1] * w[0]).atan2(u[0] * w[0] + u[1] * w[1]).to_degrees().abs()
             };
             let half = (sweep(s0, a1, b2) - OBROUND_ARC_DEG).abs() < 1.0 && (sweep(s1, b1, a2) - OBROUND_ARC_DEG).abs() < 1.0;
-            if half && r > tol && v.iter().all(|&p| (seg_point(p, s0, s1) - r).abs() <= tol) {
+            if half && r > tol && v.iter().all(|&p| (seg_point_dist(p, s0, s1) - r).abs() <= tol) {
                 let c = [(s0[0] + s1[0]) / 2.0, (s0[1] + s1[1]) / 2.0];
                 let angle = crate::nest::norm_angle((s1[1] - s0[1]).atan2(s1[0] - s0[0]).to_degrees() % 180.0);
                 return Some(StdShape::Obround { c, l: dist(s0, s1) + 2.0 * r, w: 2.0 * r, angle });
@@ -319,11 +300,10 @@ pub fn punch_for(kind: MachineKind, pts: &[P], inner: bool) -> Option<Punch> {
     }
     let std = recognise(pts);
     match (kind.family(), std) {
-        (Family::Cut, _) => None,
         (Family::CutPunch, Some(s)) if inner => Some(Punch { tool: Some(s), hits: vec![s.centre()] }),
-        (Family::CutPunch, _) => None,
         (Family::Punch, Some(s)) => Some(Punch { tool: Some(s), hits: vec![s.centre()] }),
         (Family::Punch, None) => Some(Punch { tool: None, hits: nibble(pts) }),
+        _ => None,
     }
 }
 
@@ -388,7 +368,7 @@ mod machine_tests {
     fn machines_punch_what_their_family_allows() {
         let hole = circle(0.0, 0.0, 5.0, 32);
         let tri = vec![[0.0, 0.0], [40.0, 0.0], [0.0, 40.0]];
-        assert_eq!(MachineKind::Laser.family().code(), FAMILY_CUT);
+        assert_eq!(MachineKind::Laser.family().code(), 0);
         assert!(punch_for(MachineKind::Laser, &hole, true).is_none());
         assert!(punch_for(MachineKind::LaserPunch, &hole, true).is_some_and(|p| p.hits.len() == 1));
         assert!(punch_for(MachineKind::LaserPunch, &tri, false).is_none());

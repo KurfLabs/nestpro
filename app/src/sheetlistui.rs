@@ -11,6 +11,8 @@ use crate::nest::ListSheet;
 use crate::stock::{Item, Stock};
 use crate::stockpics;
 use crate::theme::th;
+use crate::ui_parts::menu_pick;
+use crate::widgets::grid_row;
 use crate::App;
 use eframe::egui;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
@@ -156,18 +158,9 @@ fn line_menu(ui: &mut egui::Ui, i: usize, n: usize, l: &ListSheet, u: crate::uni
         act = Some(Act::Qty(if as_needed { None } else { Some(q) }));
     }
     ui.separator();
-    if ui.add_enabled(i > 0, egui::Button::new("⬆  Move up")).clicked() {
-        act = Some(Act::Move(i - 1));
-        ui.close();
-    }
-    if ui.add_enabled(i + 1 < n, egui::Button::new("⬇  Move down")).clicked() {
-        act = Some(Act::Move(i + 1));
-        ui.close();
-    }
-    if ui.button(RichText::new("🗑  Remove from the list").color(th().warn_fg)).clicked() {
-        act = Some(Act::Remove);
-        ui.close();
-    }
+    menu_pick(ui.add_enabled(i > 0, egui::Button::new("⬆  Move up")).clicked(), ui, &mut act, || Act::Move(i - 1));
+    menu_pick(ui.add_enabled(i + 1 < n, egui::Button::new("⬇  Move down")).clicked(), ui, &mut act, || Act::Move(i + 1));
+    menu_pick(ui.button(RichText::new("🗑  Remove from the list").color(th().warn_fg)).clicked(), ui, &mut act, || Act::Remove);
     act
 }
 
@@ -305,9 +298,7 @@ impl App {
         let nested = self.result.sheets.iter().any(|s| !s.is_empty());
         let (m, first) = sheetlist::add_sheets(&mut self.spec, &mut self.result.sheets, &mut self.result.formats, l, free)?;
         self.push_undo(before);
-        if nested {
-            self.stale = true;
-        }
+        self.stale |= nested;
         self.mark_cam_changed();
         self.cur_sheet = first;
         self.sel_placed = None;
@@ -353,9 +344,7 @@ impl App {
         self.sel_placed = None;
         self.sel_cut = None;
         self.ssim = None;
-        if n > 0 {
-            self.stale = true;
-        }
+        self.stale |= n > 0;
         self.mark_cam_changed();
         if self.cur_sheet > i {
             self.cur_sheet -= 1;
@@ -384,21 +373,8 @@ impl App {
         }
     }
 
-    /// Empty the job's sheet list.
-    pub fn clear_sheet_list(&mut self) {
-        if self.spec.sheet_list.is_empty() {
-            return;
-        }
-        self.checkpoint();
-        self.spec.sheet_list.clear();
-        self.sheet_list_changed();
-        self.status = "The job's sheet list is empty: Nest all uses the stock and the job's sheet size again (Ctrl+Z puts it back).".into();
-    }
-
     fn sheet_list_changed(&mut self) {
-        if !self.result.sheets.is_empty() {
-            self.stale = true;
-        }
+        self.stale |= !self.result.sheets.is_empty();
         self.refresh();
     }
 
@@ -424,9 +400,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.visuals_mut().button_frame = false;
                     let b = ui.button(RichText::new("+ Sheet").size(12.0).color(th().accent_fg));
-                    if b.on_hover_text("Add sheets to the job: a size, stock sheet, remnant or drop. They show up empty in the tree; open one to place parts by hand, or Nest all fills them first.").clicked() {
-                        add = true;
-                    }
+                    add |= b.on_hover_text("Add sheets to the job: a size, stock sheet, remnant or drop. They show up empty in the tree; open one to place parts by hand, or Nest all fills them first.").clicked();
                 });
             });
             ui.horizontal_wrapped(|ui| {
@@ -604,17 +578,13 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(left_w);
                                 egui::Grid::new("sheet_list_size").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                                    ui.label("Length X");
-                                    crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0);
-                                    ui.end_row();
-                                    ui.label("Width Y");
-                                    ui.horizontal(|ui| {
+                                    grid_row(ui, "Length X", |ui| crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0));
+                                    grid_row(ui, "Width Y", |ui| ui.horizontal(|ui| {
                                         crate::units::drag_len_in(ui, &mut s.h, u, 1.0, 20000.0);
                                         if ui.small_button("⇄").on_hover_text("Swap length and width").clicked() {
                                             std::mem::swap(&mut s.w, &mut s.h);
                                         }
-                                    });
-                                    ui.end_row();
+                                    }));
                                 });
                                 ui.add_space(6.0);
                                 let mut chips = |ui: &mut egui::Ui, title: &str, sizes: Vec<(f64, f64)>| {
@@ -660,9 +630,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text("One empty sheet now; Nest all adds more of it as long as parts need them");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Done").clicked() {
-                        close = true;
-                    }
+                    close |= ui.button("Done").clicked();
                     let q = (!s.as_needed).then_some(s.qty.max(1));
                     let picked = match s.tab {
                         Tab::Stock => s.pick_ref.as_ref().and_then(|r| s.items.iter().find(|i| &i.reference == r)).map(|it| ListSheet::stock(it, q)),

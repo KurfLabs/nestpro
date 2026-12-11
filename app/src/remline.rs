@@ -57,32 +57,26 @@ impl LineShape {
         LineShape::Optimized,
         LineShape::Exact,
     ];
-    /// The original's internal code for the shape (as stored in its settings).
-    pub fn code(self) -> u8 {
+    /// The original's code for the shape and its label.
+    fn info(self) -> (u8, &'static str) {
         match self {
-            LineShape::VerticalStrip => 1,
-            LineShape::LVerticalFirst => 2,
-            LineShape::LHorizontalFirst => 3,
-            LineShape::LAuto => 4,
-            LineShape::OneStep => 5,
-            LineShape::Staircase => 6,
-            LineShape::HorizontalStrip => 7,
-            LineShape::Exact => 8,
-            LineShape::Optimized => 9,
+            LineShape::VerticalStrip => (1, "Vertical strip"),
+            LineShape::LVerticalFirst => (2, "L, vertical cut first"),
+            LineShape::LHorizontalFirst => (3, "L, horizontal cut first"),
+            LineShape::LAuto => (4, "L, the squarest remnants"),
+            LineShape::OneStep => (5, "One step"),
+            LineShape::Staircase => (6, "Staircase"),
+            LineShape::HorizontalStrip => (7, "Horizontal strip"),
+            LineShape::Exact => (8, "Irregular, at the cut"),
+            LineShape::Optimized => (9, "Irregular, at the offset"),
         }
     }
+    /// The original's internal code for the shape (as stored in its settings).
+    pub fn code(self) -> u8 {
+        self.info().0
+    }
     pub fn label(self) -> &'static str {
-        match self {
-            LineShape::VerticalStrip => "Vertical strip",
-            LineShape::HorizontalStrip => "Horizontal strip",
-            LineShape::LVerticalFirst => "L, vertical cut first",
-            LineShape::LHorizontalFirst => "L, horizontal cut first",
-            LineShape::LAuto => "L, the squarest remnants",
-            LineShape::OneStep => "One step",
-            LineShape::Staircase => "Staircase",
-            LineShape::Optimized => "Irregular, at the offset",
-            LineShape::Exact => "Irregular, at the cut",
-        }
+        self.info().1
     }
     /// Min X / Min Y apply to the first six (manual p. 557).
     pub fn uses_min_xy(self) -> bool {
@@ -132,11 +126,8 @@ struct B {
 /// Which edges nesting started from:
 /// true = from the low side (left / bottom).
 fn directions(boxes: &[B], w: f64, h: f64) -> (bool, bool) {
-    let x0 = boxes.iter().map(|b| b.x0).fold(f64::MAX, f64::min);
-    let x1 = boxes.iter().map(|b| b.x1).fold(f64::MIN, f64::max);
-    let y0 = boxes.iter().map(|b| b.y0).fold(f64::MAX, f64::min);
-    let y1 = boxes.iter().map(|b| b.y1).fold(f64::MIN, f64::max);
-    (x0 <= w - x1, y0 <= h - y1)
+    let u = union_box(boxes);
+    (u.x0 <= w - u.x1, u.y0 <= h - u.y1)
 }
 
 /// The parts' boxes grown by the offset; stretched in X to the origin edge.
@@ -239,28 +230,43 @@ pub fn strip_region(sheet: &[Placed], spec: &SheetSpec, s: &LineSettings, cutter
     }
     let (w, h) = (spec.w, spec.h);
     let off = if s.cutter_radius { cutter_radius } else { s.offset.max(0.0) };
+    let (cut, from_left, from_bottom) = strip_cut(sheet, w, h, s, off)?;
+    let cx = |x: f64| if from_left { x } else { w - x };
+    let cy = |y: f64| if from_bottom { y } else { h - y };
+    Some(match cut {
+        StripCut::V(x, leg) => StripRegion { transpose: false, mirror_x: !from_left, mirror_y: !from_bottom, w, h, x: cx(x), leg_y: leg.map(cy) },
+        StripCut::H(y, leg) => StripRegion { transpose: true, mirror_x: !from_bottom, mirror_y: !from_left, w: h, h: w, x: cy(y), leg_y: leg.map(cx) },
+    })
+}
+
+/// A strip or L shape's automatic cut: vertical at x or horizontal at y, with
+/// an L's leg across it at the other coordinate.
+enum StripCut {
+    V(f64, Option<f64>),
+    H(f64, Option<f64>),
+}
+
+/// The automatic cut for a strip or L shape and the sides nesting started
+/// from (left, bottom), or None for the other shapes or when no remnant fits.
+fn strip_cut(sheet: &[Placed], w: f64, h: f64, s: &LineSettings, off: f64) -> Option<(StripCut, bool, bool)> {
     let (mx, my) = if s.shape.uses_min_xy() { (s.min_x, s.min_y) } else { (0.0, 0.0) };
     let (boxes, from_left, from_bottom) = obstacle_boxes(sheet, off, w, h, true);
     let pb = union_box(&boxes);
     let vx = cut_at(pb.x0, pb.x1, w, from_left, s.min_width, mx);
     let hy = cut_at(pb.y0, pb.y1, h, from_bottom, s.min_width, my);
-    let cx = |x: f64| if from_left { x } else { w - x };
-    let cy = |y: f64| if from_bottom { y } else { h - y };
-    let vert = |x: f64, leg: Option<f64>| StripRegion { transpose: false, mirror_x: !from_left, mirror_y: !from_bottom, w, h, x: cx(x), leg_y: leg.map(cy) };
-    let horiz = |y: f64, leg: Option<f64>| StripRegion { transpose: true, mirror_x: !from_bottom, mirror_y: !from_left, w: h, h: w, x: cy(y), leg_y: leg.map(cx) };
     let l_vert = || match (vx, hy) {
-        (Some(x), y) => Some(vert(x, y)),
-        (None, Some(y)) => Some(horiz(y, None)),
+        (Some(x), y) => Some(StripCut::V(x, y)),
+        (None, Some(y)) => Some(StripCut::H(y, None)),
         _ => None,
     };
     let l_horiz = || match (vx, hy) {
-        (x, Some(y)) => Some(horiz(y, x)),
-        (Some(x), None) => Some(vert(x, None)),
+        (x, Some(y)) => Some(StripCut::H(y, x)),
+        (Some(x), None) => Some(StripCut::V(x, None)),
         _ => None,
     };
-    match s.shape {
-        LineShape::VerticalStrip => vx.map(|x| vert(x, None)),
-        LineShape::HorizontalStrip => hy.map(|y| horiz(y, None)),
+    let cut = match s.shape {
+        LineShape::VerticalStrip => vx.map(|x| StripCut::V(x, None)),
+        LineShape::HorizontalStrip => hy.map(|y| StripCut::H(y, None)),
         LineShape::LVerticalFirst => l_vert(),
         LineShape::LHorizontalFirst => l_horiz(),
         LineShape::LAuto => match (vx, hy) {
@@ -268,7 +274,8 @@ pub fn strip_region(sheet: &[Placed], spec: &SheetSpec, s: &LineSettings, cutter
             _ => l_vert(),
         },
         _ => None,
-    }
+    };
+    Some((cut?, from_left, from_bottom))
 }
 
 /// The automatic remnant line(s) for a sheet. Several lines make an L or the
@@ -280,7 +287,6 @@ pub fn auto_lines(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, s: &LineSe
     let (w, h) = (spec.w, spec.h);
     let off = if s.cutter_radius { cutter_radius } else { s.offset.max(0.0) };
     let e = 2.0 * TOL;
-    let (mx, my) = if s.shape.uses_min_xy() { (s.min_x, s.min_y) } else { (0.0, 0.0) };
     let mut out = match s.shape {
         LineShape::Staircase => staircase(sheet, w, h, off, s.min_width).into_iter().collect(),
         LineShape::Optimized | LineShape::Exact => {
@@ -288,45 +294,20 @@ pub fn auto_lines(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, s: &LineSe
             let v = irregular(parts, sheet, w, h, o, s.min_width);
             if v.is_empty() { staircase(sheet, w, h, o, s.min_width).into_iter().collect() } else { v }
         }
-        _ => {
-            let (boxes, from_left, from_bottom) = obstacle_boxes(sheet, off, w, h, true);
-            let pb = union_box(&boxes);
-            let vx = cut_at(pb.x0, pb.x1, w, from_left, s.min_width, mx);
-            let hy = cut_at(pb.y0, pb.y1, h, from_bottom, s.min_width, my);
-            let xa = if from_left { -e } else { w + e };
-            let ya = if from_bottom { -e } else { h + e };
-            let vert = |x: f64| line(vec![[x, -e], [x, h + e]]);
-            let horiz = |y: f64| line(vec![[-e, y], [w + e, y]]);
+        // One step uses Min Y (`uses_min_xy`).
+        LineShape::OneStep => one_step(sheet, w, h, off, s.min_width, s.min_y).into_iter().collect(),
+        _ => match strip_cut(sheet, w, h, s, off) {
             // A leg over the parts side only, from the origin edge to the other cut.
-            let h_leg = |y: f64, x: f64| line(vec![[xa, y], [x, y]]);
-            let v_leg = |x: f64, y: f64| line(vec![[x, ya], [x, y]]);
-            let l_vertical = || match (vx, hy) {
-                (Some(x), Some(y)) => vec![vert(x), h_leg(y, x)],
-                (Some(x), None) => vec![vert(x)],
-                (None, Some(y)) => vec![horiz(y)],
-                _ => vec![],
-            };
-            let l_horizontal = || match (vx, hy) {
-                (Some(x), Some(y)) => vec![horiz(y), v_leg(x, y)],
-                (None, Some(y)) => vec![horiz(y)],
-                (Some(x), None) => vec![vert(x)],
-                _ => vec![],
-            };
-            match s.shape {
-                LineShape::VerticalStrip => vx.map(vert).into_iter().collect(),
-                LineShape::HorizontalStrip => hy.map(horiz).into_iter().collect(),
-                LineShape::LVerticalFirst => l_vertical(),
-                LineShape::LHorizontalFirst => l_horizontal(),
-                LineShape::LAuto => match (vx, hy) {
-                    (Some(x), Some(y)) => {
-                        if l_auto_vertical(x, y, w, h, from_left, from_bottom) { l_vertical() } else { l_horizontal() }
-                    }
-                    _ => l_vertical(),
-                },
-                LineShape::OneStep => one_step(sheet, w, h, off, s.min_width, my).into_iter().collect(),
-                _ => vec![],
+            Some((StripCut::V(x, leg), from_left, _)) => {
+                let xa = if from_left { -e } else { w + e };
+                [Some(line(vec![[x, -e], [x, h + e]])), leg.map(|y| line(vec![[xa, y], [x, y]]))].into_iter().flatten().collect()
             }
-        }
+            Some((StripCut::H(y, leg), _, from_bottom)) => {
+                let ya = if from_bottom { -e } else { h + e };
+                [Some(line(vec![[-e, y], [w + e, y]])), leg.map(|x| line(vec![[x, ya], [x, y]]))].into_iter().flatten().collect()
+            }
+            None => vec![],
+        },
     };
     if s.round && s.shape != LineShape::Exact {
         for l in out.iter_mut() {

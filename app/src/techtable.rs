@@ -18,17 +18,10 @@ pub struct Record {
     /// A001 / A002: thickness from / to, mm.
     pub t_from: f64,
     pub t_to: f64,
-    /// A003 lens, A004 power, A005 gas number (0 = any).
-    pub lens: f64,
-    pub power: f64,
+    /// A005: gas number (0 = any).
     pub gas: u32,
-    /// A006 / A007: bevel angle from / to.
-    pub angle_from: f64,
-    pub angle_to: f64,
     /// A008 = 1: the default record for its material and thickness.
     pub default: bool,
-    /// A009: configuration alias ("" = none).
-    pub alias: String,
     /// Every B/C/D line of the record, by code; an S line (`S001 index type
     /// value`) by its value.
     pub codes: HashMap<String, f64>,
@@ -170,9 +163,7 @@ impl Table {
             let val = val.trim();
             let num = val.split_whitespace().next().and_then(|v| v.parse::<f64>().ok());
             if code == "W000" {
-                if let Some(r) = cur.take() {
-                    t.records.push(r);
-                }
+                t.records.extend(cur.take());
                 laser = num.is_none_or(|v| v as i64 == 3);
                 continue;
             }
@@ -180,9 +171,7 @@ impl Table {
                 continue;
             }
             if code == "A000" {
-                if let Some(r) = cur.take() {
-                    t.records.push(r);
-                }
+                t.records.extend(cur.take());
                 cur = Some(Record { material: crate::ct1::material_key(val), ..Default::default() });
                 continue;
             }
@@ -195,16 +184,8 @@ impl Table {
                     r.t_to = n;
                 }
                 "A002" => r.t_to = n,
-                "A003" => r.lens = n,
-                "A004" => r.power = n,
                 "A005" => r.gas = n.max(0.0) as u32,
-                "A006" => {
-                    r.angle_from = n;
-                    r.angle_to = n;
-                }
-                "A007" => r.angle_to = n,
                 "A008" => r.default = n as i64 == 1,
-                "A009" => r.alias = val.trim_matches('"').trim().to_string(),
                 _ if matches!(b[0], b'B' | b'C' | b'D') => {
                     if let Some(v) = num {
                         r.codes.insert(code.to_string(), v);
@@ -219,9 +200,7 @@ impl Table {
                 _ => {}
             }
         }
-        if let Some(r) = cur.take() {
-            t.records.push(r);
-        }
+        t.records.extend(cur.take());
         t
     }
 
@@ -316,16 +295,7 @@ fn named_in_cf(cf: &HashMap<String, String>, code: &str, dirs: &[PathBuf]) -> Op
     }
     // Only the file name counts (the original's names are relative).
     let base = name.rsplit(['\\', '/']).next().unwrap_or(&name).to_string();
-    for d in dirs {
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().eq_ignore_ascii_case(&base) {
-                    return Some(e.path());
-                }
-            }
-        }
-    }
-    None
+    dirs.iter().find_map(|d| std::fs::read_dir(d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&base)).map(|e| e.path()))
 }
 
 /// The file beside `ct1` with the same name and extension `TT` / `TM` plus
@@ -346,12 +316,7 @@ impl SpeedFiles {
     pub fn find(ct1: Option<&Path>, cf: Option<&Path>, gas: u32) -> SpeedFiles {
         let cf_text = cf.and_then(|p| std::fs::read(p).ok()).map(|b| b.iter().map(|&c| c as char).collect::<String>());
         let cf_codes = cf_text.as_deref().map(crate::ct1::parse).unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = vec![];
-        for p in [cf, ct1].into_iter().flatten() {
-            if let Some(d) = p.parent() {
-                dirs.push(d.to_path_buf());
-            }
-        }
+        let dirs: Vec<PathBuf> = [cf, ct1].into_iter().flatten().filter_map(Path::parent).map(Path::to_path_buf).collect();
         let tt = named_in_cf(&cf_codes, "A019", &dirs).or_else(|| if cf_codes.contains_key("A019") { None } else { ct1.and_then(|c| beside(c, "TT")) });
         let tm = named_in_cf(&cf_codes, "A026", &dirs).or_else(|| if cf_codes.contains_key("A026") { None } else { ct1.and_then(|c| beside(c, "TM")) });
         SpeedFiles {

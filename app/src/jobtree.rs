@@ -232,50 +232,14 @@ impl App {
         }
         let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
         // Load the job that is now current (open_job skips the current index).
-        self.cur_job = usize::MAX;
         self.open_job_forced(next);
         self.status = format!("Job {name} deleted.");
     }
 
     pub(crate) fn open_job_forced(&mut self, i: usize) {
-        let j = self.jobs[i].clone();
         // JS1: the Add sheets window belongs to the job it was opened for.
         self.sheet_list_ui.open = false;
-        self.cur_job = i;
-        self.job_name = j.name;
-        self.parts = j.parts;
-        self.spec = j.spec;
-        self.result = j.result;
-        self.stale = j.stale;
-        self.job_lib_id = j.lib_id;
-        self.lib_read = j.lib_read;
-        self.cut_lines = j.cut_lines;
-        self.manual_cuts = j.manual_cuts;
-        self.cam_changed = j.cam_changed;
-        self.held = j.held;
-        // The job's own file and work order, not the closed or deleted job's,
-        // or Save would write this job over that one's file.
-        self.job_path = j.file.as_ref().map(|l| l.path.clone());
-        self.job_link = j.file;
-        self.erp_job = j.erp;
-        self.review = j.review;
-        self.job_material_names = j.material_names;
-        self.ghost = None;
-        self.sel_cut = None;
-        self.jobs_reindexed();
-        self.cur_sheet = 0;
-        self.sel_placed = None;
-        self.sel_part = if self.parts.is_empty() { None } else { Some(0) };
-        self.undo.clear();
-        self.redo.clear();
-        // A question waiting about the closed or deleted job goes with it.
-        self.drop_question();
-        // A question about the closed or deleted job's library part goes
-        // with it (LB9), as in open_job.
-        if matches!(self.libui.question, Some(crate::libui::SaveQuestion::Part { .. })) {
-            self.libui.question = None;
-        }
-        self.refresh();
+        self.load_job(i, true);
         // A closed job lets go of its hold; the job now in front takes one (CU5).
         self.sync_holds();
     }
@@ -306,7 +270,6 @@ impl App {
         let name = j.name.clone();
         self.jobs.remove(i);
         let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
-        self.cur_job = usize::MAX;
         self.open_job_forced(next);
         self.status = format!("Closed {name} — it stays in Saved jobs in the Library.");
     }
@@ -338,13 +301,8 @@ impl App {
         }
         let j = &self.jobs[i];
         crate::jobfile::JobFile {
-            program_version: None,
-            format: crate::jobfile::FORMAT.into(),
-            version: crate::jobfile::VERSION,
-            name: j.name.clone(),
             week: j.week.clone(),
             parts: j.parts.clone(),
-            spec: j.spec.clone(),
             sheets: j.result.sheets.clone(),
             formats: j.result.formats.clone(),
             held: j.held.clone(),
@@ -355,11 +313,9 @@ impl App {
             booked: true,
             erp: j.erp.clone(),
             review: j.review.clone(),
-            saved: None,
-            library: None,
-            library_parts: Default::default(),
             material_name: crate::engine::material::read_name(j.spec.material, &j.material_names),
             tube_parts: j.tube_parts.clone(),
+            ..crate::jobfile::JobFile::new_job(&j.name, j.spec.clone())
         }
     }
 
@@ -503,17 +459,7 @@ pub fn cam_date_label(t: Option<u64>) -> String {
 
 /// "2026-11-01" for a time in seconds since 1970 (UTC).
 pub fn civil_date(t: u64) -> String {
-    let day = t / 86400;
-    // Civil date from days since 1970 (Howard Hinnant's algorithm).
-    let z = day as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d, ..) = crate::shared::civil(t as i64);
     format!("{y}-{m:02}-{d:02}")
 }
 
@@ -647,7 +593,6 @@ mod jobtree_tests {
         assert!(a.jobs.iter().all(|j| j.lib_id != Some(id)));
         a.open_library_job(id);
         assert_eq!(a.job_lib_id, Some(id));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -690,7 +635,6 @@ mod jobtree_tests {
         a.save_job_to_library();
         a.library_folder_changed();
         assert!(a.job_lib_id.is_none() && a.jobs.iter().all(|j| j.lib_id.is_none()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

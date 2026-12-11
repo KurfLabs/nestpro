@@ -102,9 +102,6 @@ pub enum Refused {
     Failed(String),
 }
 
-/// The original's error for a folder name that's taken (JX4).
-pub const NAME_TAKEN: i32 = crate::jobtree::FOLDER_NAME_TAKEN;
-
 impl Refused {
     /// The refusal of a change to the `kind` tree in plain words, ending
     /// with what to do instead: in the window (`agent` false) or for an
@@ -113,7 +110,7 @@ impl Refused {
         let again = if agent { format!("`{} mode=list` shows the folders as they are now", op_name(kind)) } else { "Refresh to see the folders as they are now".into() };
         match self {
             Refused::Gone(what) => format!("{what} is no longer in the Library: another PC may have deleted it. {again}."),
-            Refused::Taken { name, place } => format!("A folder called '{name}' is already in {place} (names are compared without case, error {NAME_TAKEN}). Pick another name."),
+            Refused::Taken { name, place } => format!("A folder called '{name}' is already in {place} (names are compared without case, error {}). Pick another name.", crate::jobtree::FOLDER_NAME_TAKEN),
             Refused::NoName => "A folder needs a name.".into(),
             Refused::Slash(name) => format!("A folder name can't hold / or \\ ('{name}'): they separate folders in a path. Pick another name, e.g. with - in their place."),
             Refused::NotEmpty { name, records, folders, .. } => {
@@ -139,7 +136,7 @@ fn no_slash(name: &str) -> Result<(), Refused> {
     if name.contains(['/', '\\']) { Err(Refused::Slash(name.trim().to_string())) } else { Ok(()) }
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
@@ -167,24 +164,9 @@ impl Tree {
         entries.iter().filter(|e| self.folder_of(e.id) == folder).collect()
     }
 
-    /// How many of `entries` are in `folder` or any folder inside it.
-    pub fn records_within(&self, folder: u64, entries: &[Entry]) -> usize {
-        entries.iter().filter(|e| self.is_within(self.folder_of(e.id), folder)).count()
-    }
-
     /// "Acme/2026-11"; "" for the top.
     pub fn path(&self, id: u64) -> String {
-        let mut names = vec![];
-        let mut at = id;
-        while let Some(f) = self.get(at) {
-            names.push(f.name.clone());
-            at = f.parent;
-            if names.len() > self.folders.len() {
-                break;
-            }
-        }
-        names.reverse();
-        names.join("/")
+        self.names(id).join("/")
     }
 
     /// Where a folder is, in words: "the top of the Library" or "'Acme'".
@@ -310,12 +292,6 @@ impl Tree {
         Ok(())
     }
 
-    /// The top-level folder called `name` (without case), made when there is
-    /// none; TOP for no name.
-    pub fn top_folder_named(&mut self, name: &str) -> u64 {
-        self.folder_made(&[name.to_string()]).unwrap_or(TOP)
-    }
-
     /// The names of the folders from the top down to `id` ("Acme",
     /// "2026-11"); none for the top.
     pub fn names(&self, id: u64) -> Vec<String> {
@@ -371,7 +347,9 @@ impl Tree {
         let mut es: Vec<&Entry> = entries.iter().collect();
         es.sort_by_key(|e| e.id);
         for e in es {
-            let f = t.top_folder_named(&e.folder);
+            // The top-level folder called so (without case), made when there
+            // is none; TOP for no name.
+            let f = t.folder_made(&[e.folder.clone()]).unwrap_or(TOP);
             if f != TOP {
                 t.placed.insert(e.id, f);
             }
@@ -561,6 +539,13 @@ pub fn file_part(lib: &Library, record: u64, to: &PartsFolder) -> Result<u64, Re
 mod folders_tests {
     use super::*;
 
+    impl Tree {
+        /// How many of `entries` are in `folder` or any folder inside it.
+        pub(crate) fn records_within(&self, folder: u64, entries: &[Entry]) -> usize {
+            entries.iter().filter(|e| self.is_within(self.folder_of(e.id), folder)).count()
+        }
+    }
+
     fn entry(id: u64, name: &str, folder: &str) -> Entry {
         Entry { kind: Kind::Job, id, name: name.into(), folder: folder.into(), material: 0, material_name: String::new(), thickness: 3.0, w: 2000.0, h: 1000.0, count_a: 1, count_b: 1, updated: 0, tech: false, saved_by: None, gas: None }
     }
@@ -649,6 +634,5 @@ mod folders_tests {
         assert_eq!(load(&lib, Kind::Job).err(), Some(crate::library::no_library(&empty)));
         assert_eq!(change(&lib, Kind::Job, |t, _| t.make(TOP, "Acme")).err().map(|e| e.say(Kind::Job, false)), Some(crate::library::no_library(&empty)));
         assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "a folder change wrote into a folder that holds no Library");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

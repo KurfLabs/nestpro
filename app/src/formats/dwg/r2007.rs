@@ -1,12 +1,8 @@
 //! R2007 (AC1021) file layout (DW2, DW4): pages protected by an error-correcting code
 //! (we read the data bytes and drop the check bytes) and a second kind of compression.
 
-use super::container::cut_short;
+use super::container::{cut_short, u32_at, u64_at};
 use std::collections::HashMap;
-
-fn u64_at(b: &[u8], at: usize) -> Result<u64, String> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap_or([0; 8]))).ok_or_else(cut_short)
-}
 
 /// Undo the interleaving of `blocks` code words of 255 bytes, keeping `k` data bytes of each.
 fn deinterleave(src: &[u8], blocks: usize, k: usize) -> Vec<u8> {
@@ -224,7 +220,7 @@ fn sys_page(bytes: &[u8], at: usize, comp: usize, uncomp: usize, factor: usize) 
 
 /// Read the sections the object reader needs from an R2007 file.
 pub fn sections(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
-    let security = bytes.get(0x18..0x1c).map(|s| u32::from_le_bytes(s.try_into().unwrap_or([0; 4]))).ok_or_else(cut_short)?;
+    let security = u32_at(bytes, 0x18)?;
     if security & 1 != 0 {
         return Err("This DWG is password-protected (encrypted). Open it in AutoCAD and save it without a password, or save it as DXF.".into());
     }

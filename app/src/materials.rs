@@ -44,13 +44,6 @@ impl Home {
         }
     }
 
-    /// The folder whose write lock guards the file.
-    fn lock_dir(&self) -> &Path {
-        match self {
-            Home::Library(d) | Home::Pc(d) => d,
-        }
-    }
-
     /// "the Library's" / "this PC's own" (in replies).
     pub fn label(&self) -> &'static str {
         match self {
@@ -256,7 +249,7 @@ pub fn update<T>(home: &Home, pc_dir: &Path, cfg: &crate::settings::AppSettings,
         }
         Home::Pc(d) => {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            WriteLock::take(home.lock_dir())?
+            WriteLock::take(d)?
         }
     };
     // UP7: not over a list a newer version changed last. A Library's

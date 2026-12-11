@@ -18,6 +18,16 @@ use super::*;
 use crate::nest::{CutQuality, JointType, LeadType, ListSheet, TextKind};
 use serde_json::{json, Map, Value};
 
+/// Refuse with `why` (returned as the error) when `cond` holds.
+macro_rules! refuse_if {
+    ($cond:expr, $why:expr) => {
+        if $cond {
+            return Err($why.into());
+        }
+    };
+}
+pub(crate) use refuse_if;
+
 /// What kind of value an argument takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {
@@ -648,6 +658,13 @@ impl Args<'_> {
     }
 }
 
+/// A whole number that, when given, must be in `range` (`why` refuses it).
+fn int_in(a: &Args, k: &str, range: std::ops::RangeInclusive<i64>, why: &str) -> Result<Option<i64>, String> {
+    let v = a.int(k)?;
+    refuse_if!(v.is_some_and(|v| !range.contains(&v)), why);
+    Ok(v)
+}
+
 /// Look up a choice by its key (case and '-'/'_'/' ' don't matter).
 fn pick<T: Copy>(k: &str, what: &str, list: &[(&str, T)]) -> Result<T, String> {
     let norm = |s: &str| s.to_lowercase().replace(['_', ' '], "-");
@@ -655,32 +672,15 @@ fn pick<T: Copy>(k: &str, what: &str, list: &[(&str, T)]) -> Result<T, String> {
     list.iter().find(|(s, _)| norm(s) == n).map(|x| x.1).ok_or_else(|| format!("{what} '{k}' is not one of: {}", list.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")))
 }
 
-pub fn shape_from(s: &str) -> Result<Shape, String> {
-    pick(s, "shape", &[("rectangle", Shape::Rectangle), ("plate-hole", Shape::PlateHole), ("strip", Shape::Strip), ("l-bracket", Shape::LBracket), ("disc", Shape::Disc), ("flange", Shape::Flange), ("gusset", Shape::Triangle), ("triangle", Shape::Triangle), ("slotted-plate", Shape::SlottedPlate)])
-}
-pub fn machine_from(s: &str) -> Result<crate::machine::MachineKind, String> {
-    use crate::machine::MachineKind::*;
-    pick(s, "machine", &[("laser", Laser), ("plasma", Plasma), ("oxyfuel", Oxyfuel), ("waterjet", Waterjet), ("laserpunch", LaserPunch), ("punch", Punch)])
-}
-fn lead_from(s: &str) -> Result<LeadType, String> {
-    pick(
-        s,
-        "lead type",
-        &[("machine", LeadType::Machine), ("perpendicular", LeadType::Perpendicular), ("line", LeadType::Line), ("arc", LeadType::Arc), ("line-arc", LeadType::LineArc), ("corner", LeadType::Corner)],
-    )
-}
-fn lead_key(t: LeadType) -> &'static str {
-    match t {
-        LeadType::Machine => "machine",
-        LeadType::Perpendicular => "perpendicular",
-        LeadType::Line => "line",
-        LeadType::LineArc => "line-arc",
-        LeadType::Arc => "arc",
-        LeadType::Corner => "corner",
+/// An argument's value into `slot` when the call gives it; else `slot` stays.
+fn set<T>(slot: &mut T, v: Option<T>) {
+    if let Some(v) = v {
+        *slot = v;
     }
 }
-fn joint_from(s: &str) -> Result<JointType, String> {
-    pick(s, "joint type", &[("gap", JointType::Gap), ("leads", JointType::Leads), ("leads-inclined", JointType::LeadsInclined), ("corner", JointType::Corner)])
+
+fn lead_from(s: &str) -> Result<LeadType, String> {
+    pick(s, "lead type", &LeadType::ALL.map(|t| (t.key(), t)))
 }
 /// One of the machine's cut qualities, 1–12.
 fn numbered_quality(s: &str) -> Option<CutQuality> {
@@ -702,12 +702,6 @@ fn range_quality_from(s: &str) -> Result<CutQuality, String> {
     let old = if old_name(s) { "; the old rough / normal / fine are 3 / 2 / 1" } else { "" };
     numbered_quality(s).ok_or_else(|| format!("ranges: quality '{}': a row takes one of the machine's cut qualities, 1 to 12 (machine-tech lists their names){old}", s.trim()))
 }
-fn text_kind_from(s: &str) -> Result<TextKind, String> {
-    pick(s, "text kind", &[("mark", TextKind::Mark), ("special", TextKind::Special), ("note", TextKind::Note)])
-}
-fn layer_role_from(s: &str) -> Result<dxf::LayerRole, String> {
-    pick(s, "layer role", &[("cut", dxf::LayerRole::Cut), ("mark", dxf::LayerRole::Mark), ("ignore", dxf::LayerRole::Ignore)])
-}
 
 /// Layer roles as an agent writes them ("LAYER=cut|mark|ignore,…") over
 /// `roles`, the drawing's layers with the roles they start with.
@@ -716,7 +710,7 @@ fn set_layer_roles(roles: &mut BTreeMap<String, dxf::LayerRole>, spec: &str) -> 
         let (l, role) = kv.split_once('=').ok_or_else(|| format!("layers: '{kv}' is not LAYER=role"))?;
         let l = l.trim();
         let k = roles.keys().find(|x| x.eq_ignore_ascii_case(l)).cloned().ok_or_else(|| format!("layers: no layer '{l}' in the drawing(s) ({})", roles.keys().cloned().collect::<Vec<_>>().join(", ")))?;
-        roles.insert(k, layer_role_from(role.trim())?);
+        roles.insert(k, pick(role.trim(), "layer role", &[("cut", dxf::LayerRole::Cut), ("mark", dxf::LayerRole::Mark), ("ignore", dxf::LayerRole::Ignore)])?);
     }
     Ok(())
 }
@@ -743,9 +737,7 @@ fn contour_choices_from(s: &str, n: usize) -> Result<Vec<imports::ContourChoice>
                 word => state = Some(contour_state_from(word).map_err(|_| format!("contours: '{word}' in '{entry}': {how}."))?),
             }
         }
-        if state.is_none() && quality.is_none() {
-            return Err(format!("contours: '{entry}' says nothing to do: {how}."));
-        }
+        refuse_if!(state.is_none() && quality.is_none(), format!("contours: '{entry}' says nothing to do: {how}."));
         out.push(imports::ContourChoice { contours: picks, paint: contours::Paint { state, quality }, same });
     }
     Ok(out)
@@ -841,17 +833,13 @@ pub fn parts_sel(parts: &[Part], v: Option<&Value>, default_all: bool) -> Result
     }
     out.sort_unstable();
     out.dedup();
-    if out.is_empty() {
-        return Err("no parts chosen".into());
-    }
+    refuse_if!(out.is_empty(), "no parts chosen");
     Ok(out)
 }
 
 fn one_part(job: &JobFile, args: &Args) -> Result<usize, String> {
     let v = parts_sel(&job.parts, args.get("part"), false)?;
-    if v.len() != 1 {
-        return Err("name one part".into());
-    }
+    refuse_if!(v.len() != 1, "name one part");
     Ok(v[0])
 }
 
@@ -871,18 +859,14 @@ fn written_program(job: &JobFile, ctx: &Ctx, s: usize, on: &super::CallMachine) 
     let plan = ctx.plans.plan_of(job, s);
     // JOB-41, MAC-46, VP4: the same stop as export.
     let stops = stop_issues(&job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s));
-    if !stops.is_empty() {
-        return Err(stop_refusal(s + 1, &stops));
-    }
+    refuse_if!(!stops.is_empty(), stop_refusal(s + 1, &stops));
     let marks = stockflow::remnant_marks(&crate::stock::Stock::load_cached(&ctx.library_dir), &job.stock_sheets(), &job.formats, s, &ctx.cfg.stock);
     if on.blm.on {
         let layout = job.formats.get(s).map(|f| f.layout_in(&job.sheets[s])).unwrap_or_default();
         let set = crate::blm::sheet_set(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &layout, &blm_for(&job.spec, &on.blm, &job.name), job.runs(s));
         // BL39: the same refusal as export.
         let issues = readback::check_set(&set, &job.parts, &job.sheets[s], &plan, job.cuts(s), &marks);
-        if !issues.is_empty() {
-            return Err(readback::refusal(s + 1, &issues));
-        }
+        refuse_if!(!issues.is_empty(), readback::refusal(s + 1, &issues));
         Ok(Written::Lc5(set))
     } else if let Some(bp) = on.post.bystar.as_deref() {
         // BV59, BV60: the same refusals as export, read back first.
@@ -892,9 +876,7 @@ fn written_program(job: &JobFile, ctx: &Ctx, s: usize, on: &super::CallMachine) 
     } else {
         // OM1, OM3: the same refusal as export.
         if on.post.omax {
-            if let Some(why) = omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset) {
-                return Err(why);
-            }
+            omax_refusal(s + 1, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, ctx.cfg.stock.line.edge_offset).map_or(Ok(()), Err)?;
         }
         let text = program(s + 1, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &marks, &on.post, ctx.cfg.stock.line.edge_offset, job.runs(s));
         Ok(if on.post.omax { Written::Omax(text) } else { Written::Text(text) })
@@ -902,24 +884,25 @@ fn written_program(job: &JobFile, ctx: &Ctx, s: usize, on: &super::CallMachine) 
 }
 
 fn sheet_idx(job: &JobFile, args: &Args) -> Result<usize, String> {
-    if job.sheets.is_empty() {
-        return Err("No sheets are nested yet — run nest first.".into());
-    }
+    refuse_if!(job.sheets.is_empty(), "No sheets are nested yet — run nest first.");
     let k = args.int("sheet")?.unwrap_or(1);
-    if k < 1 || k as usize > job.sheets.len() {
-        return Err(format!("there is no sheet {k} (the job has {})", job.sheets.len()));
-    }
+    refuse_if!(k < 1 || k as usize > job.sheets.len(), format!("there is no sheet {k} (the job has {})", job.sheets.len()));
     Ok(k as usize - 1)
+}
+
+/// The sheets `sheet=` names (from 1), or every sheet for "all" or none.
+fn sheets_arg(job: &JobFile, a: &Args) -> Result<Vec<usize>, String> {
+    refuse_if!(job.sheets.is_empty(), "No sheets are nested yet — run nest first.");
+    Ok(match a.str("sheet").as_deref().map(str::trim) {
+        None | Some("all") => (0..job.sheets.len()).collect(),
+        Some(_) => vec![sheet_idx(job, a)?],
+    })
 }
 
 /// "#2" or "#1, #3 and #5": placed parts by their numbers on the sheet.
 fn names(sel: &[usize]) -> String {
     let v: Vec<String> = sel.iter().map(|i| format!("#{}", i + 1)).collect();
-    match v.len() {
-        0 => "nothing".into(),
-        1 => v[0].clone(),
-        n => format!("{} and {}", v[..n - 1].join(", "), v[n - 1]),
-    }
+    if v.is_empty() { "nothing".into() } else { and_list(&v) }
 }
 
 /// The placed parts named by `items` ("1,3,5", "2-4") or `item`.
@@ -934,9 +917,7 @@ fn items_idx(job: &JobFile, s: usize, args: &Args) -> Result<Vec<usize>, String>
 fn item_idx(job: &JobFile, s: usize, args: &Args) -> Result<usize, String> {
     let k = args.need_int("item")?;
     let n = job.sheets[s].len();
-    if k < 1 || k as usize > n {
-        return Err(format!("sheet {} has {n} placed part(s); there is no #{k}", s + 1));
-    }
+    refuse_if!(k < 1 || k as usize > n, format!("sheet {} has {n} placed part(s); there is no #{k}", s + 1));
     Ok(k as usize - 1)
 }
 
@@ -1024,7 +1005,7 @@ fn part_measure(part: &nest::Part, pts: &[P], snap: measure::Snap, reach: f64) -
 fn side_json(s: &nest::SideLeads) -> Value {
     match (s.off, s.auto) {
         (true, _) => json!("none"),
-        (false, Some((k, pos))) => json!({"type": lead_key(k), "position": pos}),
+        (false, Some((k, pos))) => json!({"type": k.key(), "position": pos}),
         (false, None) => json!("as the part"),
     }
 }
@@ -1033,7 +1014,7 @@ pub fn tech_json(t: &Option<PartTech>) -> Value {
     match t {
         None => json!("automatic (the sheet's default lead-in, no micro-joints)"),
         Some(t) => json!({
-            "lead_in": t.lead_in, "lead_out": t.lead_out, "lead_type": lead_key(t.lead_type), "position": t.position,
+            "lead_in": t.lead_in, "lead_out": t.lead_out, "lead_type": t.lead_type.key(), "position": t.position,
             "corner_start": t.corner_start, "overlap": t.overlap, "micro_joints": t.micro_joints, "joint_width": t.joint_width,
             "joint_type": format!("{:?}", t.joint_type).to_lowercase(), "joint_every": t.joint_every, "joint_lead": t.joint_lead, "joint_lead_out": t.joint_lead_out.unwrap_or(t.joint_lead), "joint_angle": t.joint_angle,
             "loops": t.loops, "loop_size": t.loop_size, "quality": t.quality.map_or(json!("auto"), |q| json!(q.number())),
@@ -1068,11 +1049,6 @@ fn put_gas(v: &mut Value, g: &crate::gas::JobGas) {
     v["gas"] = json!(g.name);
     v["gas_no"] = json!(g.number);
     v["gas_from"] = json!(if g.own { "job" } else { "machine" });
-}
-
-/// The gas as a job's machine-tech shows it.
-fn gas_json(g: &crate::gas::JobGas) -> Value {
-    json!({"number": g.number, "name": g.name, "program_name": g.program_name, "label": g.label(), "from": if g.own { "job" } else { "machine" }})
 }
 
 /// What `nest` will nest on, before nesting (the window's "Nest on" line):
@@ -1110,7 +1086,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let n = placed_count(&job.sheets, &job.formats, i);
+            let n = nest::placed_on(&job.sheets, &job.formats, i);
             json!({
                 "part": i + 1, "name": p.name, "shape": p.shape.label(), "w": r1(p.bbox().0), "h": r1(p.bbox().1), "qty": p.qty, "nested": n,
                 "missing": (p.qty as usize).saturating_sub(n), "rotate": p.rotate, "mirror": p.rots.mirrored.iter().any(|m| *m), "group": p.group,
@@ -1158,7 +1134,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
         warnings.push("Parts or the sheet changed since the last nest — nest again (or check the sheets).".to_string());
     }
     for (i, p) in job.parts.iter().enumerate() {
-        let n = placed_count(&job.sheets, &job.formats, i);
+        let n = nest::placed_on(&job.sheets, &job.formats, i);
         if (n as u32) < p.qty && !job.sheets.is_empty() {
             let (w, h) = p.bbox();
             let fits = |a: f64, b: f64| a <= job.spec.w - 2.0 * job.spec.margin && b <= job.spec.h - 2.0 * job.spec.margin;
@@ -1276,7 +1252,7 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
                 }
                 // LE9: the lead's shape, and whether it was picked for this lead alone.
                 let (k, own) = lead_shape(p, pc.contour);
-                v["lead_type"] = json!(lead_key(k));
+                v["lead_type"] = json!(k.key());
                 v["lead_type_own"] = json!(own);
                 // LE8: a lead shared by the holes of its shape, by the contour it is set on.
                 if let Some((_, from)) = hand_lead(p, pc.contour).filter(|(h, _)| h.same) {
@@ -1334,6 +1310,23 @@ fn catalog() -> Value {
     })
 }
 
+/// The job's sheet with the material, thickness or gas a call asks about
+/// instead (machine-tech, qualities); the job keeps its own.
+fn looked_at(job: &JobFile, ctx: &Ctx, a: &Args) -> Result<SheetSpec, String> {
+    let mut spec = job.spec.clone();
+    if let Some(v) = a.str("material") {
+        spec.material = material_from(&v, &ctx.cfg)?;
+    }
+    if let Some(v) = a.num("thickness")? {
+        refuse_if!(v <= 0.0, "thickness must be more than 0 mm");
+        spec.thickness = v;
+    }
+    if let Some(v) = a.str("gas") {
+        spec.gas = Some(crate::gas::Gas::parse(&v)?);
+    }
+    Ok(spec)
+}
+
 /// The machine's values for a sheet's material, thickness and gas (MTL1–MTL9,
 /// GS13): which section applies and what it gives, beside the job's own spacing.
 fn machine_tech_report(spec: &SheetSpec, job: &SheetSpec, base: &crate::blm::BlmSettings) -> (String, Value) {
@@ -1360,7 +1353,7 @@ fn machine_tech_report(spec: &SheetSpec, job: &SheetSpec, base: &crate::blm::Blm
         )),
     }
     let data = json!({
-        "material": mat, "material_key": t.picked_for.as_ref().map(|p| p.0.clone()), "thickness": spec.thickness, "gas": gas_json(&gas),
+        "material": mat, "material_key": t.picked_for.as_ref().map(|p| p.0.clone()), "thickness": spec.thickness, "gas": {"number": gas.number, "name": gas.name, "program_name": gas.program_name, "label": gas.label(), "from": if gas.own { "job" } else { "machine" }},
         "table": t.table_label(), "section": section, "sections_in_file": t.file.sections.len(),
         "default_rule": t.default_rule,
         "source": t.source.as_ref().map_or("built-in values".to_string(), |p| p.display().to_string()),
@@ -1691,11 +1684,17 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn msg(m: impl Into<String>) -> Outcome {
+    pub(crate) fn msg(m: impl Into<String>) -> Outcome {
         Outcome { message: m.into(), data: Value::Null, changed: true, files: vec![] }
     }
     pub(crate) fn read(m: impl Into<String>, data: Value) -> Outcome {
         Outcome { message: m.into(), data, changed: false, files: vec![] }
+    }
+    fn with_data(self, data: Value) -> Outcome {
+        Outcome { data, ..self }
+    }
+    pub(crate) fn with_files(self, files: Vec<PathBuf>) -> Outcome {
+        Outcome { files, ..self }
     }
     pub fn to_json(&self) -> Value {
         let mut v = json!({ "ok": true, "message": self.message });
@@ -1713,15 +1712,11 @@ impl Outcome {
 pub fn check_args(op: &Op, args: &Value) -> Result<(), String> {
     if let Value::Object(m) = args {
         for k in m.keys() {
-            if !op.args.iter().any(|x| x.name == k) {
-                return Err(format!("{} doesn't take '{k}' (it takes: {})", op.name, op.args.iter().map(|x| x.name).collect::<Vec<_>>().join(", ")));
-            }
+            refuse_if!(!op.args.iter().any(|x| x.name == k), format!("{} doesn't take '{k}' (it takes: {})", op.name, op.args.iter().map(|x| x.name).collect::<Vec<_>>().join(", ")));
         }
     }
     for x in op.args.iter().filter(|x| x.required) {
-        if args.get(x.name).is_none_or(Value::is_null) {
-            return Err(format!("{} needs '{}' ({})", op.name, x.name, x.help));
-        }
+        refuse_if!(args.get(x.name).is_none_or(Value::is_null), format!("{} needs '{}' ({})", op.name, x.name, x.help));
     }
     Ok(())
 }
@@ -1729,9 +1724,7 @@ pub fn check_args(op: &Op, args: &Value) -> Result<(), String> {
 /// A new job from `new`'s arguments.
 /// A new job for an operation that makes one (`new`, `import-program`), and the
 /// line to say about it.
-pub fn create(ctx: &Ctx, op_name: &str, default_name: &str, args: &Value) -> Result<(JobFile, String), String> {
-    let op = find(op_name).ok_or("no such operation")?;
-    check_args(op, args)?;
+pub fn create(ctx: &Ctx, op: &Op, default_name: &str, args: &Value) -> Result<(JobFile, String), String> {
     let a = Args(args);
     if op.name == "import-program" {
         let path = PathBuf::from(a.need_str("path")?);
@@ -1783,9 +1776,7 @@ fn import_xml(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     let files: Vec<PathBuf> = im.jobs.iter().map(|j| dir.join(format!("{}.{}", safe_name(&j.name), jobfile::EXT))).collect();
     if !force {
         let there: Vec<String> = files.iter().filter(|f| f.exists()).map(|f| f.display().to_string()).collect();
-        if !there.is_empty() {
-            return Err(format!("These job files exist already: {} — use force=true to overwrite, or another dir.", there.join(", ")));
-        }
+        refuse_if!(!there.is_empty(), format!("These job files exist already: {} — use force=true to overwrite, or another dir.", there.join(", ")));
     }
     // UP7: none is written when one of them is a newer version's.
     let versions = ctx.versions();
@@ -1819,12 +1810,11 @@ fn import_xml(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         j.parts = xj.parts;
         jobfile::save_under(f, &j, &versions, lock.as_ref())?;
     }
-    let mut o = Outcome::read(
+    Ok(Outcome::read(
         format!("XML import {}: {} of {} product(s) into {} job file(s). Set the sheet of each, then nest.{}", path.display(), im.added, im.products, files.len(), if notes.is_empty() { String::new() } else { format!(" — {}", notes.join("; ")) }),
         json!({ "jobs": jobs, "notes": notes }),
-    );
-    o.files = files;
-    Ok(o)
+    )
+    .with_files(files))
 }
 
 /// A whole stock sheet put on a sheet by hand becomes the job's sheet, as in
@@ -1857,23 +1847,17 @@ fn set_spec_fields(spec: &mut SheetSpec, a: &Args, ctx: &Ctx) -> Result<(), Stri
     if let Some(v) = a.num("thickness")? {
         spec.thickness = pos("thickness", v, 0.01)?;
     }
-    if let Some(v) = a.int("level")? {
-        if !(1..=5).contains(&v) {
-            return Err("level is 1 to 5".into());
-        }
-        spec.level = v as u8;
-    }
+    set(&mut spec.level, int_in(a, "level", 1..=5, "level is 1 to 5")?.map(|v| v as u8));
     if let Some(v) = a.str("machine") {
-        spec.machine = machine_from(&v)?;
+        use crate::machine::MachineKind::*;
+        spec.machine = pick(&v, "machine", &[("laser", Laser), ("plasma", Plasma), ("oxyfuel", Oxyfuel), ("waterjet", Waterjet), ("laserpunch", LaserPunch), ("punch", Punch)])?;
     }
     Ok(())
 }
 
 /// Run an operation that needs no job. `open`: the job open in the session,
 /// if any (deleting a material it uses is refused, JOB-88).
-pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -> Result<Outcome, String> {
-    let op = find(name).ok_or_else(|| format!("unknown operation '{name}'"))?;
-    check_args(op, args)?;
+pub fn run_global(ctx: &Ctx, op: &Op, args: &Value, open: Option<&JobFile>) -> Result<Outcome, String> {
     let a = Args(args);
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
@@ -1881,13 +1865,6 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
         "machines" => Ok(Outcome::read(format!("Active machine: {}.", ctx.cfg.machine().name), machines(ctx))),
-        "machine-switches" => {
-            if ["set", "mode", "pierce", "ps1", "cf1", "unit"].iter().any(|k| a.str(k).is_some()) {
-                return Err("machine-switches changes the settings only in a session (nestpro mcp, or one nestpro command); here it can only read them.".into());
-            }
-            let mut c = ctx.cfg.clone();
-            machine_switches_on(&mut c, &a).map(|(o, _)| o)
-        }
         "posts" => {
             let (text, data) = super::posts::report(&ctx.cfg, &ctx.version);
             Ok(Outcome::read(text, data))
@@ -1899,7 +1876,6 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
         "part-folders" => super::folderops::run(ctx, &a, crate::library::Kind::Product),
         "shop" => super::shop::run(ctx, &a),
         "feedback" => super::feedback::run(ctx, &a),
-        "setup" => super::shop::setup(ctx, &a),
         "app-folders" => {
             let r = super::setup::Roots::of(&ctx.library_dir, &ctx.pc_dir);
             Ok(Outcome::read(super::setup::lines(&ctx.cfg, &r), super::setup::report(&ctx.cfg, &r)))
@@ -1910,9 +1886,7 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
                 n => n.map(|n| n as u64),
             };
             let minutes = a.num("minutes")?.unwrap_or(1.0);
-            if !(minutes > 0.0) {
-                return Err(format!("minutes {minutes}: above 0"));
-            }
+            refuse_if!(!(minutes > 0.0), format!("minutes {minutes}: above 0"));
             let opt = super::librarycheck::Options { minutes, rounds, pc: a.str("pc").unwrap_or_default() };
             let rep = super::librarycheck::run(Path::new(&a.need_str("folder")?), &ctx.library_dir, &opt)?;
             // The report is the plain text (`--text` prints just it); FAIL is a refusal (exit code 1).
@@ -2101,14 +2075,6 @@ fn edit_tech(job: &mut JobFile, args: &Args, e: TechEdit, what: &str) -> Result<
 // Sheets from the stock, and the stock operation.
 // ---------------------------------------------------------------------------
 
-fn describe_format(f: &SheetFormat) -> String {
-    match (f.stock_ref.is_empty(), f.remnant) {
-        (true, _) => format!("a {:.0} × {:.0} mm sheet", f.w, f.h),
-        (false, true) => format!("remnant {} ({:.0} × {:.0} mm)", f.stock_ref, f.w, f.h),
-        (false, false) => format!("stock sheet {} ({:.0} × {:.0} mm)", f.stock_ref, f.w, f.h),
-    }
-}
-
 /// The sheet `ref=` (from stock, matching the job, one still free for it) or
 /// `w=`/`h=` names; neither = the job's sheet. `replacing`: the sheet being
 /// changed (the stock sheet it is now counts as free).
@@ -2116,19 +2082,15 @@ fn sheet_source(job: &JobFile, ctx: &Ctx, a: &Args, replacing: Option<usize>) ->
     if let Some(r) = a.str("ref") {
         let st = ctx.stock()?;
         let it = st.get(&r).ok_or_else(|| format!("No sheet '{r}' in stock — see stock mode=list."))?;
-        if it.material != job.spec.material || (it.thickness - job.spec.thickness).abs() > crate::stock::TOL {
-            return Err(format!("'{r}' is {} {} mm; the job is {} {} mm.", super::material::name_or(it.material, "?"), it.thickness, super::material::name_or(job.spec.material, "?"), job.spec.thickness));
-        }
-        if !ctx.cfg.stock.allow_no_stock && !stockflow::one_free(it, &job.held, &job.formats, job.sheets.len(), replacing) {
+        refuse_if!(it.material != job.spec.material || (it.thickness - job.spec.thickness).abs() > crate::stock::TOL, format!("'{r}' is {} {} mm; the job is {} {} mm.", super::material::name_or(it.material, "?"), it.thickness, super::material::name_or(job.spec.material, "?"), job.spec.thickness));
+        if !ctx.cfg.stock.allow_no_stock && stockflow::free_beyond(it, &job.held, &job.formats, job.sheets.len(), replacing) <= 0 {
             let used = job.formats.iter().take(job.sheets.len()).filter(|f| f.stock_ref == r).count();
             return Err(format!("'{r}' has no more in stock ({} on the rack, the job already uses {used}).", it.qty));
         }
         // SR4: a sheet cut several times needs a stock sheet for every cycle.
         if let Some(k) = replacing.filter(|_| !ctx.cfg.stock.allow_no_stock) {
             let (runs, free) = (job.runs(k), stockflow::free_beyond(it, &job.held, &job.formats, job.sheets.len(), Some(k)));
-            if free < runs as i32 {
-                return Err(format!("Sheet {} is cut {runs} times, but only {free} of '{r}' are free for it — lower its cycles first (sheet-cycles), or add sheets to stock.", k + 1));
-            }
+            refuse_if!(free < runs as i32, format!("Sheet {} is cut {runs} times, but only {free} of '{r}' are free for it — lower its cycles first (sheet-cycles), or add sheets to stock.", k + 1));
         }
         return Ok(SheetFormat::from_stock(it));
     }
@@ -2142,22 +2104,13 @@ fn sheet_source(job: &JobFile, ctx: &Ctx, a: &Args, replacing: Option<usize>) ->
 /// sheet-list (JS1–JS6): the job's own sheets to nest on.
 fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     use super::sheetlist;
-    let line = |a: &Args| -> Result<usize, String> {
-        let n = a.int("line")?.ok_or("give line= (from 1; see sheet-list mode=list)")?;
-        if n < 1 {
-            return Err("line is from 1".into());
-        }
-        usize::try_from(n - 1).map_err(|_| "line is from 1".to_string())
+    let from1 = |k: &str, missing: &str| -> Result<usize, String> {
+        let n = a.int(k)?.ok_or(missing)?;
+        refuse_if!(n < 1, format!("{k} is from 1"));
+        usize::try_from(n - 1).map_err(|_| format!("{k} is from 1"))
     };
-    let qty = |a: &Args, default: Option<u32>| -> Result<Option<u32>, String> {
-        match (a.bool("as_needed")?.unwrap_or(false), a.int("qty")?) {
-            (true, Some(_)) => Err("give qty= or as_needed=true, not both".into()),
-            (true, None) => Ok(None),
-            (false, Some(n)) if n >= 1 => Ok(Some(n.min(sheetlist::MAX_QTY as i64) as u32)),
-            (false, Some(_)) => Err("qty is 1 or more (or as_needed=true)".into()),
-            (false, None) => Ok(default),
-        }
-    };
+    let line = || from1("line", "give line= (from 1; see sheet-list mode=list)");
+    let qty = |default| sheet_qty(a, default, "qty is 1 or more (or as_needed=true)");
     let mode = a.str("mode").unwrap_or_else(|| "list".into());
     let msg = match mode.as_str() {
         "list" => {
@@ -2170,7 +2123,7 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
             return Ok(Outcome::read(m, json!({ "sheet_list": sheetlist::to_json(&job.spec) })));
         }
         "add" => {
-            let q = qty(a, Some(1))?;
+            let q = qty(Some(1))?;
             let l = match (a.str("ref"), a.num("w")?, a.num("h")?) {
                 (Some(r), None, None) => {
                     let st = ctx.stock()?;
@@ -2185,22 +2138,18 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
             sheetlist::add(&mut job.spec, l)?
         }
         "remove" => {
-            let l = sheetlist::remove(&mut job.spec, line(a)?)?;
+            let l = sheetlist::remove(&mut job.spec, line()?)?;
             format!("Took {} off the job's sheet list.", sheetlist::describe(&l))
         }
         "qty" => {
-            let i = line(a)?;
-            let q = qty(a, None).and_then(|q| if q.is_none() && !a.bool("as_needed")?.unwrap_or(false) { Err("give qty= or as_needed=true".into()) } else { Ok(q) })?;
+            let i = line()?;
+            let q = qty(None).and_then(|q| if q.is_none() && !a.bool("as_needed")?.unwrap_or(false) { Err("give qty= or as_needed=true".into()) } else { Ok(q) })?;
             sheetlist::set_qty(&mut job.spec, i, q)?;
             format!("Line {} is now {}.", i + 1, sheetlist::describe(&job.spec.sheet_list[i]))
         }
         "move" => {
-            let i = line(a)?;
-            let to = a.int("to")?.ok_or("give to= (from 1)")?;
-            if to < 1 {
-                return Err("to is from 1".into());
-            }
-            let to = usize::try_from(to - 1).map_err(|_| "to is from 1".to_string())?;
+            let i = line()?;
+            let to = from1("to", "give to= (from 1)")?;
             sheetlist::move_to(&mut job.spec, i, to)?;
             format!("Moved line {} to {}: nest takes the list in this order.", i + 1, to.min(job.spec.sheet_list.len() - 1) + 1)
         }
@@ -2211,12 +2160,20 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
         }
         m => return Err(format!("mode is list, add, remove, qty, move or clear (not '{m}')")),
     };
-    if !job.sheets.is_empty() {
-        job.stale = true;
+    job.stale |= !job.sheets.is_empty();
+    Ok(Outcome::msg(format!("{msg} Nest again to use it.")).with_data(json!({ "sheet_list": sheetlist::to_json(&job.spec) })))
+}
+
+/// How many of a sheet: qty= (1 or more; `below_one` refuses less), none
+/// (as many as needed) for as_needed=true, or `default` when neither is given.
+fn sheet_qty(a: &Args, default: Option<u32>, below_one: &str) -> Result<Option<u32>, String> {
+    match (a.bool("as_needed")?.unwrap_or(false), a.int("qty")?) {
+        (true, Some(_)) => Err("give qty= or as_needed=true, not both".into()),
+        (true, None) => Ok(None),
+        (false, Some(n)) if n >= 1 => Ok(Some(n.min(super::sheetlist::MAX_QTY as i64) as u32)),
+        (false, Some(_)) => Err(below_one.into()),
+        (false, None) => Ok(default),
     }
-    let mut o = Outcome::msg(format!("{msg} Nest again to use it."));
-    o.data = json!({ "sheet_list": sheetlist::to_json(&job.spec) });
-    Ok(o)
 }
 
 /// Sizes typed as "1524x1219, 610x610" (mm).
@@ -2243,9 +2200,7 @@ fn drops_op(parts: &[Part], sheet: &[Placed], sp: &SheetSpec, ctx: &Ctx, a: &Arg
         Some(t) => parse_sizes(&t)?,
         None => st.drops.sizes.clone(),
     };
-    if sizes.is_empty() {
-        return Err("No standard drop sizes: give sizes=\"1524x1219,610x610\" (mm), or add them in the window's Sheet Remnants options.".into());
-    }
+    refuse_if!(sizes.is_empty(), "No standard drop sizes: give sizes=\"1524x1219,610x610\" (mm), or add them in the window's Sheet Remnants options.");
     let v = super::drops::layouts(parts, sheet, &job.format(s), sp, &st.line, &sizes, st.min_remnant_m2).map_err(|w| match w {
         Why::NotStrip => format!("Standard drops work with the strip and L shapes of the remnant line, and the Sheet Remnants options have {} (set in the window).", st.line.shape.label()),
         Why::NoRoom => format!("No remnant: less than the minimum width ({:.0} mm) is left past the parts.", st.line.min_width),
@@ -2268,9 +2223,7 @@ fn drops_op(parts: &[Part], sheet: &[Placed], sp: &SheetSpec, ctx: &Ctx, a: &Arg
         Some(n) => {
             let l = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|i| v.get(i)).ok_or_else(|| format!("layout {n}: give 1 to {}", v.len()))?;
             set_remnant_lines(parts, sheet, sp, job.cuts_mut(s), l.lines.clone())?;
-            let mut o = Outcome::msg(format!("Standard drops on sheet {}: {} — {:.0}% of the leftover, cut last.", s + 1, l.summary(mm), l.used() * 100.0));
-            o.data = data[n as usize - 1].clone();
-            Ok(o)
+            Ok(Outcome::msg(format!("Standard drops on sheet {}: {} — {:.0}% of the leftover, cut last.", s + 1, l.summary(mm), l.used() * 100.0)).with_data(data[n as usize - 1].clone()))
         }
     }
 }
@@ -2389,9 +2342,7 @@ fn stock_op(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     let m = Stock::update(&ctx.library_at(), |st| match mode.as_str() {
         "create" => {
             let (Some(w), Some(h)) = (a.num("w")?, a.num("h")?) else { return Err("create needs w and h (mm)".into()) };
-            if w <= 0.0 || h <= 0.0 {
-                return Err("w and h must be above 0".into());
-            }
+            refuse_if!(w <= 0.0 || h <= 0.0, "w and h must be above 0");
             let m = mat.unwrap_or(0);
             let t = thk.ok_or("create needs the thickness")?;
             let mut it = crate::stock::Item::sheet(&a.str("ref").unwrap_or_default(), m, t, w, h, qty()?);
@@ -2439,18 +2390,14 @@ fn stock_op(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
             let it = st.items.iter_mut().find(|i| i.reference == r).ok_or_else(|| format!("No sheet '{r}' in stock."))?;
             for (key, slot) in [("w", &mut it.length), ("h", &mut it.width)] {
                 if let Some(v) = a.num(key)? {
-                    if it.outline.is_some() {
-                        return Err("An irregular remnant's size comes from its outline.".into());
-                    }
+                    refuse_if!(it.outline.is_some(), "An irregular remnant's size comes from its outline.");
                     *slot = v.max(1.0);
                 }
             }
             if let Some(p) = a.int("priority")? {
                 it.priority = p.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
-            if let Some(b) = a.bool("blocked")? {
-                it.locked = b;
-            }
+            set(&mut it.locked, a.bool("blocked")?);
             for (k, key) in ["user1", "user2", "user3"].iter().enumerate() {
                 if let Some(v) = a.str(key) {
                     it.user_data[k] = v;
@@ -2467,9 +2414,7 @@ fn stock_op(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         }
         m => Err(format!("stock mode '{m}'?")),
     })?;
-    let mut o = Outcome::read(m, Value::Null);
-    o.files.push(file);
-    Ok(o)
+    Ok(Outcome::read(m, Value::Null).with_files(vec![file]))
 }
 
 
@@ -2518,12 +2463,7 @@ fn tube_bench(a: &Args) -> Result<Outcome, String> {
 }
 
 /// Run an operation on a job. The caller saves the job when `changed`.
-pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Outcome, String> {
-    let op = find(name).ok_or_else(|| format!("unknown operation '{name}' — see `nestpro ops`"))?;
-    if op.kind == Kind::Global {
-        return run_global(ctx, name, args, Some(job));
-    }
-    check_args(op, args)?;
+pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcome, String> {
     let a = Args(args);
     match op.name {
         "info" => {
@@ -2543,17 +2483,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             Ok(Outcome::read(m, v))
         }
         "rename" => {
-            if let Some(n) = a.str("name") {
-                job.name = n;
-            }
-            if let Some(w) = a.str("week") {
-                job.week = w;
-            }
+            set(&mut job.name, a.str("name"));
+            set(&mut job.week, a.str("week"));
             Ok(Outcome::msg(format!("Job is now '{}' in '{}'.", job.name, job.week)))
         }
-        "undo" => Err("undo is handled by the session".into()),
         "add-shape" => {
-            let shape = shape_from(&a.need_str("shape")?)?;
+            let shape = pick(&a.need_str("shape")?, "shape", &[("rectangle", Shape::Rectangle), ("plate-hole", Shape::PlateHole), ("strip", Shape::Strip), ("l-bracket", Shape::LBracket), ("disc", Shape::Disc), ("flange", Shape::Flange), ("gusset", Shape::Triangle), ("triangle", Shape::Triangle), ("slotted-plate", Shape::SlottedPlate)])?;
             let mut p = shape_part(shape, job.parts.len() + 1, next_color(&job.parts));
             let (w, h) = (a.num("w")?, a.num("h")?);
             // A disc is as wide as it is high: one size sets both.
@@ -2564,18 +2499,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(v) = h {
                 p.h = v.max(1.0);
             }
-            if let Some(v) = a.qty("qty")? {
-                p.qty = v;
-            }
-            if let Some(v) = a.str("name") {
-                p.name = v;
-            }
-            if let Some(v) = a.bool("rotate")? {
-                p.rotate = v;
-            }
-            if let Some(v) = a.str("group") {
-                p.group = v;
-            }
+            set(&mut p.qty, a.qty("qty")?);
+            set(&mut p.name, a.str("name"));
+            set(&mut p.rotate, a.bool("rotate")?);
+            set(&mut p.group, a.str("group"));
             let m = format!("Added part {}: {} {} × {} mm, {} off.", job.parts.len() + 1, p.name, p.bbox().0, p.bbox().1, p.qty);
             job.parts.push(p);
             job.stale = true;
@@ -2617,9 +2544,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             }
             // SM10: smoothing as Settings → General → Smoothing on import has it, unless asked here.
             let mut cfg = ctx.cfg.clone();
-            if let Some(on) = a.bool("smooth")? {
-                cfg.smooth.on_import = on;
-            }
+            set(&mut cfg.smooth.on_import, a.bool("smooth")?);
             if let Some(t) = a.num("smooth_tolerance")? {
                 cfg.smooth.on_import = a.bool("smooth")?.unwrap_or(true);
                 cfg.smooth.import.tol = t;
@@ -2632,13 +2557,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 Some(sel) => {
                     let v = parts_sel(&job.parts, Some(sel), false)?;
                     let &[i] = &v[..] else { return Err("replace: name one part".into()) };
-                    if drawings.len() != 1 {
-                        return Err(format!("replace: one drawing of one part takes a part's place, and this import makes {} parts. Nothing was changed.", drawings.len()));
-                    }
+                    refuse_if!(drawings.len() != 1, format!("replace: one drawing of one part takes a part's place, and this import makes {} parts. Nothing was changed.", drawings.len()));
                     let on = nest::placed_on(&job.sheets, &job.formats, i);
-                    if on > 0 {
-                        return Err(format!("replace: '{}' is on the sheets {on} time(s). Take it off first (clear-sheets, or remove it from its sheets), then read its drawing again and nest. Nothing was changed.", job.parts[i].name));
-                    }
+                    refuse_if!(on > 0, format!("replace: '{}' is on the sheets {on} time(s). Take it off first (clear-sheets, or remove it from its sheets), then read its drawing again and nest. Nothing was changed.", job.parts[i].name));
                     Some(i)
                 }
                 None => None,
@@ -2660,22 +2581,16 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 };
                 let (mut p, n) = imports::chosen_part(&cfg, &job.spec, inc, &roles, &choices, next_color(&job.parts))?;
                 notes.extend(n);
-                if let Some(q) = a.qty("qty")? {
-                    p.qty = q;
-                }
+                set(&mut p.qty, a.qty("qty")?);
                 if let (Some(n), 1) = (a.str("name"), drawings.len()) {
                     p.name = n;
                 }
-                if let Some(g) = a.str("group") {
-                    p.group = g;
-                }
+                set(&mut p.group, a.str("group"));
                 if let Some(i) = replace {
                     let old = &job.parts[i];
                     // The same part: a drawing of another size is another
                     // part, or one read in another unit.
-                    if (p.w - old.w).abs() > 0.5 || (p.h - old.h).abs() > 0.5 {
-                        return Err(format!("replace: the drawing reads as {} × {} mm and '{}' is {} × {} mm — another drawing, or another unit. Nothing was changed.", r1(p.w), r1(p.h), old.name, r1(old.w), r1(old.h)));
-                    }
+                    refuse_if!((p.w - old.w).abs() > 0.5 || (p.h - old.h).abs() > 0.5, format!("replace: the drawing reads as {} × {} mm and '{}' is {} × {} mm — another drawing, or another unit. Nothing was changed.", r1(p.w), r1(p.h), old.name, r1(old.w), r1(old.h)));
                     if a.str("name").is_none() {
                         p.name = old.name.clone();
                     }
@@ -2710,22 +2625,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             }
             job.stale = true;
             let what = if replace.is_some() { "Read the drawing again in the part's place: its contours are the drawing's now, its quantity and orders are kept.".to_string() } else { format!("Imported {} drawing(s).", added.len()) };
-            let mut o = Outcome::msg(format!("{what}{}", if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" · ")) }));
-            o.data = json!({ "added": added, "notes": notes, "layers": roles.iter().map(|(k, v)| (k.clone(), v.label())).collect::<BTreeMap<_, _>>() });
-            Ok(o)
+            Ok(Outcome::msg(format!("{what}{}", if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" · ")) })).with_data(json!({ "added": added, "notes": notes, "layers": roles.iter().map(|(k, v)| (k.clone(), v.label())).collect::<BTreeMap<_, _>>() })))
         }
         "edit-part" => {
             let i = one_part(job, &a)?;
             let mut d = job.parts[i].clone();
-            if let Some(v) = a.str("name") {
-                d.name = v;
-            }
-            if let Some(v) = a.qty("qty")? {
-                d.qty = v;
-            }
-            if let Some(v) = a.bool("rotate")? {
-                d.rotate = v;
-            }
+            set(&mut d.name, a.str("name"));
+            set(&mut d.qty, a.qty("qty")?);
+            set(&mut d.rotate, a.bool("rotate")?);
             // GR2: a mirror change keeps the grain lock (Fixed stays 0° only).
             let lock = super::grain::lock_of(&d);
             if let Some(v) = a.bool("mirror")? {
@@ -2738,14 +2645,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 let lock = super::grain::Lock::from_key(&v).ok_or_else(|| format!("grain={v}? Say free, grain or fixed."))?;
                 super::grain::set_lock(&mut d, lock);
             }
-            if let Some(v) = a.str("group") {
-                d.group = v;
-            }
+            set(&mut d.group, a.str("group"));
             let (nw, nh) = (a.num("w")?, a.num("h")?);
             let resized = nw.is_some_and(|w| (w - d.w).abs() > 1e-9) || nh.is_some_and(|h| (h - d.h).abs() > 1e-9);
-            if resized && d.shape == Shape::Custom {
-                return Err("An imported drawing keeps its size — import it again to change it.".into());
-            }
+            refuse_if!(resized && d.shape == Shape::Custom, "An imported drawing keeps its size — import it again to change it.");
             // Only the sizes given change (at least 0.5 mm, as in the window);
             // a disc's diameter is both.
             let (nw, nh) = if d.shape == Shape::Disc { (nw.or(nh), nh.or(nw)) } else { (nw, nh) };
@@ -2779,18 +2682,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 // NST-2: its nested copies take the new size where they stand.
                 refit_placed(&job.parts, &mut job.sheets, i);
             }
-            if geometry_changed || a.int("qty")?.is_some() || a.str("group").is_some() {
-                job.stale = true;
-            }
+            job.stale |= geometry_changed || a.int("qty")?.is_some() || a.str("group").is_some();
             Ok(Outcome::msg(format!("Part {} '{}' changed.", i + 1, job.parts[i].name)))
         }
         "turn-part" => {
             let i = one_part(job, &a)?;
             let by = a.int("by")?.ok_or("Say by=90 (left), by=180 or by=-90 (right).")?;
             let done = super::grain::turn_part(&mut job.parts, &mut job.sheets, i, by as i32)?;
-            if done.nested {
-                job.stale = true;
-            }
+            job.stale |= done.nested;
             Ok(Outcome::msg(done.message))
         }
         "smooth" => {
@@ -2804,36 +2703,30 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let picks = a.str("contours").filter(|c| !c.trim().is_empty()).map(|c| contours::parse_numbers(&c, contours::list(&job.parts[i]).len())).transpose()?;
             // The same engine function as the part screen's Smooth (SM21).
             let done = super::smooth::smooth_part(&mut job.parts, &mut job.sheets, i, picks.as_deref(), &o)?;
-            if done.nested {
-                job.stale = true;
-            }
-            let mut o = Outcome::msg(done.message);
-            o.changed = !done.done.contours.is_empty();
-            o.data = json!({"contours": done.done.contours.iter().map(|k| k + 1).collect::<Vec<_>>(), "arcs": done.done.count.arcs, "lines": done.done.count.lines});
-            Ok(o)
+            job.stale |= done.nested;
+            let changed = !done.done.contours.is_empty();
+            Ok(Outcome { changed, ..Outcome::msg(done.message).with_data(json!({"contours": done.done.contours.iter().map(|k| k + 1).collect::<Vec<_>>(), "arcs": done.done.count.arcs, "lines": done.done.count.lines})) })
         }
         "break-elements" => {
             use super::breakelems as be;
             let i = one_part(job, &a)?;
             let tol = a.num("tol")?.unwrap_or(be::PICK_TOL);
             let need = |k: &str, what: &str| a.point(k).and_then(|p| p.ok_or_else(|| format!("Give {k}=\"x,y\" (part mm): {what}.")));
-            let (parts, sheets, manual) = (&mut job.parts, &mut job.sheets, &mut job.manual_cuts);
-            let done = match a.need_str("mode")?.as_str() {
-                "break" => be::break_at(parts, sheets, manual, i, need("at", "the point to break the element at")?, tol)?,
+            let edit = match a.need_str("mode")?.as_str() {
+                "break" => be::Edit::Break(need("at", "the point to break the element at")?),
                 "cut" => {
                     let pieces = a.points("cut")?.filter(|v| !v.is_empty()).ok_or("Give cut=\"x,y\" (or several, \"x,y;x,y\"): a point on each piece to take away.")?;
-                    be::cut(parts, sheets, manual, i, need("base", "a point on the base element the pieces are cut back to")?, &pieces, tol)?
+                    be::Edit::Cut { base: need("base", "a point on the base element the pieces are cut back to")?, pieces }
                 }
-                "join" => be::join(parts, sheets, manual, i, need("first", "on the piece of the first element to take away")?, need("second", "on the piece of the second element to take away")?, tol)?,
+                "join" => be::Edit::Join(need("first", "on the piece of the first element to take away")?, need("second", "on the piece of the second element to take away")?),
                 "bridge" => {
                     let width = a.num("width")?.ok_or("Give width= the bridge's width in mm.")?;
-                    be::bridge(parts, sheets, manual, i, need("first", "where the bridge starts, on the first element")?, need("second", "on the element the bridge runs to")?, width, tol)?
+                    be::Edit::Bridge { first: need("first", "where the bridge starts, on the first element")?, second: need("second", "on the element the bridge runs to")?, width }
                 }
                 m => return Err(format!("break-elements mode '{m}': give break, cut, join or bridge.")),
             };
-            if done.nested {
-                job.stale = true;
-            }
+            let done = be::apply(&mut job.parts, &mut job.sheets, &mut job.manual_cuts, i, &edit, tol, false)?;
+            job.stale |= done.nested;
             Ok(Outcome::msg(done.message))
         }
         "remove-part" => {
@@ -2857,13 +2750,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 None => measure::Snap::Picked,
             };
             let reach = a.num("reach")?.unwrap_or(1.0);
-            if !(reach >= 0.0) {
-                return Err("reach: give a distance of 0 mm or more".into());
-            }
+            refuse_if!(!(reach >= 0.0), "reach: give a distance of 0 mm or more");
             let pts = a.points("points")?.unwrap_or_default();
-            if pts.len() > 3 {
-                return Err(format!("points: give up to three points, not {} (two for a distance, three for an angle)", pts.len()));
-            }
+            refuse_if!(pts.len() > 3, format!("points: give up to three points, not {} (two for a distance, three for an angle)", pts.len()));
             let (data, msg) = part_measure(&job.parts[i], &pts, snap, reach);
             Ok(Outcome::read(format!("Part {} '{}': {msg}", i + 1, job.parts[i].name), data))
         }
@@ -2875,13 +2764,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let same = a.bool("same")?.unwrap_or(false);
             // The same engine function as the window's cut technology panel (CS6).
             let paint = contours::Paint { state, quality };
-            if let Some(e) = marking_refusal(ctx, &job.spec, paint) {
-                return Err(e);
-            }
+            marking_refusal(ctx, &job.spec, paint).map_or(Ok(()), Err)?;
             let done = contours::paint(&mut job.parts, &job.sheets, &mut job.manual_cuts, i, &picks, paint, same)?;
-            if done.nest_changed {
-                job.stale = true;
-            }
+            job.stale |= done.nest_changed;
             let mut data = json!({"contours": done.contours.iter().map(|k| k + 1).collect::<Vec<_>>()});
             if let Some(st) = state {
                 data["state"] = json!(st.key());
@@ -2890,9 +2775,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 data["quality"] = q.map_or(json!("auto"), |q| json!(q.number()));
                 data["skipped"] = json!(done.skipped.iter().map(|(k, _)| k + 1).collect::<Vec<_>>());
             }
-            let mut o = Outcome::msg(done.message);
-            o.data = data;
-            Ok(o)
+            Ok(Outcome::msg(done.message).with_data(data))
         }
         "part-cut-order" => {
             let i = one_part(job, &a)?;
@@ -2925,14 +2808,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let i = one_part(job, &a)?;
             let path = PathBuf::from(a.need_str("drawing")?);
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if ext != "dxf" {
-                return Err(format!("check-part reads a DXF drawing; {} isn't one. A model (STEP) isn't read yet (FEATURES AGT-40): save the flat pattern as DXF.", path.display()));
-            }
+            refuse_if!(ext != "dxf", format!("check-part reads a DXF drawing; {} isn't one. A model (STEP) isn't read yet (FEATURES AGT-40): save the flat pattern as DXF.", path.display()));
             let roles = super::partcheck::Roles::parse(&a.str("roles").unwrap_or_default())?;
             let tol = a.num("tol")?.unwrap_or(0.3);
-            if !(0.01..=2.0).contains(&tol) {
-                return Err(format!("tol={tol} mm is outside 0.01 to 2 mm."));
-            }
+            refuse_if!(!(0.01..=2.0).contains(&tol), format!("tol={tol} mm is outside 0.01 to 2 mm."));
             let unit = if a.str("units").as_deref() == Some("inch") { 25.4 } else { 1.0 };
             let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).to_string()).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
             let d = crate::dxf::read_in(&text, unit).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2951,9 +2830,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
             std::fs::write(&out, dxf::write(&g.outline, &g.holes, &marks)).map_err(|e| format!("Couldn't save the DXF: {e}"))?;
-            let mut o = Outcome::read(format!("Saved '{}' as DXF.", p.name), Value::Null);
-            o.files.push(out);
-            Ok(o)
+            Ok(Outcome::read(format!("Saved '{}' as DXF.", p.name), Value::Null).with_files(vec![out]))
         }
         "library" => {
             use crate::library::{Entry, Refused, SaveTo};
@@ -3006,9 +2883,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     // The file's own stock booking would be left taken with no
                     // job: refused while it holds any.
                     let (sheets, remnants) = (job.held.values().sum::<i32>(), job.formats.iter().map(|f| f.made.len()).sum::<usize>());
-                    if job.booked && (sheets > 0 || remnants > 0) {
-                        return Err(format!("This job file holds stock it booked ({sheets} sheet(s), {remnants} remnant(s)); opening a library job into it would leave them taken with no job. Open it into a new job file (new, then library mode=open), or give them back first (stock-book mode=release)."));
-                    }
+                    refuse_if!(job.booked && (sheets > 0 || remnants > 0), format!("This job file holds stock it booked ({sheets} sheet(s), {remnants} remnant(s)); opening a library job into it would leave them taken with no job. Open it into a new job file (new, then library mode=open), or give them back first (stock-book mode=release)."));
                     let id = match (a.int("id")?, a.str("name")) {
                         (Some(id), _) => id as u64,
                         (None, Some(n)) => {
@@ -3060,9 +2935,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     }
                     let mut p = pf.part;
                     p.color = next_color(&job.parts);
-                    if let Some(q) = a.qty("qty")? {
-                        p.qty = q;
-                    }
+                    set(&mut p.qty, a.qty("qty")?);
                     let mut note = String::new();
                     if pf.material != job.spec.material || (pf.thickness - job.spec.thickness).abs() > 1e-6 {
                         note = format!(" (stored for {} {} mm; the job is {} {} mm)", super::material::name_or(pf.material, "?"), pf.thickness, super::material::name_or(job.spec.material, "?"), job.spec.thickness);
@@ -3140,9 +3013,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                             Err(Refused::Changed(c)) => refused(c, matches!(to, SaveTo::Read(_)), i),
                             Err(r) => r.words(&ctx.clock),
                         };
-                        if k == 0 {
-                            return Err(why);
-                        }
+                        refuse_if!(k == 0, why);
                         failed = Some((k, why));
                         break;
                     }
@@ -3171,9 +3042,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 }
                 "save-job" => {
                     // AG10: saving into the Library books the stock (LB10).
-                    if let Some(why) = super::workorderops::review_refusal(job, "saving it into the Library (which books its sheets)") {
-                        return Err(why);
-                    }
+                    super::workorderops::review_refusal(job, "saving it into the Library (which books its sheets)").map_or(Ok(()), Err)?;
                     // Over the job's own record as this file read it (LB10),
                     // or, as a copy, a new job under a free name that holds
                     // none of the original's stock (LB9).
@@ -3237,12 +3106,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         // Stopped after the booking (the record couldn't be
                         // written): the job file keeps what was booked, so
                         // saving again books only what changed since (LB13).
-                        Err(Refused::Failed(e)) if note.is_some() => Ok(Outcome {
-                            message: format!("Not saved into the library: {e}.{stock} This job file keeps that booking: library mode=save-job again saves it and books only what changed since."),
-                            data: json!({ "saved": false }),
-                            changed: true,
-                            files: vec![],
-                        }),
+                        Err(Refused::Failed(e)) if note.is_some() => Ok(Outcome::msg(format!("Not saved into the library: {e}.{stock} This job file keeps that booking: library mode=save-job again saves it and books only what changed since.")).with_data(json!({ "saved": false }))),
                         // BK12: a restore took the record out since this file
                         // read it: never put back by an agent. A copy books
                         // its sheets afresh from the stock as restored.
@@ -3377,29 +3241,18 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             // nothing to save, back up or undo.
             let unchanged = spec == job.spec;
             job.spec = spec;
-            if changed && !job.sheets.is_empty() {
-                job.stale = true;
-            }
+            job.stale |= changed && !job.sheets.is_empty();
             Ok(if unchanged { Outcome::read(m, Value::Null) } else { Outcome::msg(m) })
         }
         "nest" => {
-            if let Some(l) = a.int("level")? {
-                if !(1..=5).contains(&l) {
-                    return Err("level is 1 to 5".into());
-                }
-                job.spec.level = l as u8;
-            }
-            if job.parts.is_empty() {
-                return Err("The job has no parts — add some first.".into());
-            }
+            set(&mut job.spec.level, int_in(&a, "level", 1..=5, "level is 1 to 5")?.map(|l| l as u8));
+            refuse_if!(job.parts.is_empty(), "The job has no parts — add some first.");
             let group = a.bool("group")?.unwrap_or_else(|| crate::ct1::active().group_parts);
             // The stock as the window's Do All options say (stock=only: no
             // fallback to the job's sheet; off: no stock at all).
             let mode = a.str("stock").unwrap_or_else(|| "auto".into());
             let mut st = ctx.cfg.stock.clone();
-            if let Some(e) = a.bool("equal_sheets")? {
-                st.equal_sheets = e;
-            }
+            set(&mut st.equal_sheets, a.bool("equal_sheets")?);
             if mode == "only" {
                 st.use_stock = true;
                 st.fallback_job_size = false;
@@ -3463,9 +3316,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 format!("{placed} of {need} parts nested on {on}{from} — some are larger than the sheet.")
             };
             let usage: Vec<Value> = job.sheets.iter().enumerate().map(|(k, s)| { let f = job.format(k); json!({"sheet": k + 1, "cycles": f.runs(), "parts": s.len(), "usage_pct": r1(sheet_usage(&job.parts, s, &job.spec, &f).0), "stock_ref": (!f.stock_ref.is_empty()).then(|| f.stock_ref.clone())}) }).collect();
-            let mut o = Outcome::msg(m + &kept.note() + &unreachable);
-            o.data = json!({ "sheets": usage, "method": job.method, "kept": kept.kept.iter().map(|k| k + 1).collect::<Vec<_>>(), "filled": kept.filled.iter().map(|k| k + 1).collect::<Vec<_>>(), "left_empty": kept.empty.iter().map(|k| k + 1).collect::<Vec<_>>() });
-            Ok(o)
+            Ok(Outcome::msg(m + &kept.note() + &unreachable).with_data(json!({ "sheets": usage, "method": job.method, "kept": kept.kept.iter().map(|k| k + 1).collect::<Vec<_>>(), "filled": kept.filled.iter().map(|k| k + 1).collect::<Vec<_>>(), "left_empty": kept.empty.iter().map(|k| k + 1).collect::<Vec<_>>() })))
         }
         "sheet-list" => sheet_list_op(job, ctx, &a),
         "clear-sheets" => {
@@ -3474,13 +3325,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         }
         "sheet-add" => {
             let f = sheet_source(job, ctx, &a, None)?;
-            let qty = match (a.bool("as_needed")?.unwrap_or(false), a.int("qty")?) {
-                (true, Some(_)) => return Err("give qty= or as_needed=true, not both".into()),
-                (true, None) => None,
-                (false, Some(n)) if n < 1 => return Err("qty is 1 or more".into()),
-                (false, Some(n)) => Some(n.min(super::sheetlist::MAX_QTY as i64) as u32),
-                (false, None) => Some(1),
-            };
+            let qty = sheet_qty(&a, Some(1), "qty is 1 or more")?;
             // JS7: a stock sheet nesting may use (not locked), and how many
             // of it are free for the job.
             let free = if f.stock_ref.is_empty() {
@@ -3494,9 +3339,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let line = ListSheet { w: f.w, h: f.h, stock_ref: f.stock_ref.clone(), remnant: f.remnant, qty, outline: f.outline.clone() };
             let picked = if a.bool("pick")?.unwrap_or(true) { picks_job_sheet(job, &f) } else { String::new() };
             let (m, k) = super::sheetlist::add_sheets(&mut job.spec, &mut job.sheets, &mut job.formats, line, free)?;
-            if !job.sheets.iter().take(k).all(|s| s.is_empty()) {
-                job.stale = true;
-            }
+            job.stale |= !job.sheets.iter().take(k).all(|s| s.is_empty());
             Ok(Outcome::msg(format!("{m} Place parts with place sheet={}.{picked}", k + 1)))
         }
         "sheet-empty" => {
@@ -3512,7 +3355,11 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(i) = job.sheets[s].iter().position(|p| !part_fits_format(&job.parts, &job.spec, &f, p)) {
                 return Err(format!("#{} '{}' would be outside that sheet.", i + 1, job.parts[job.sheets[s][i].part].name));
             }
-            let what = describe_format(&f);
+            let what = match (f.stock_ref.is_empty(), f.remnant) {
+                (true, _) => format!("a {:.0} × {:.0} mm sheet", f.w, f.h),
+                (false, true) => format!("remnant {} ({:.0} × {:.0} mm)", f.stock_ref, f.w, f.h),
+                (false, false) => format!("stock sheet {} ({:.0} × {:.0} mm)", f.stock_ref, f.w, f.h),
+            };
             let had_cut = job.cuts(s).iter().any(|l| l.kind == CutKind::Remnant);
             if had_cut {
                 job.cuts_mut(s).retain(|l| l.kind != CutKind::Remnant);
@@ -3532,18 +3379,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let limit = cycles_limit(&job.parts, &job.sheets, &job.formats, s, cap);
             let data = |job: &JobFile| json!({"sheet": s + 1, "cycles": job.runs(s), "most": limit.most(), "most_by_parts": limit.by_parts, "most_by_stock": limit.by_stock, "sheets": nest::sheets_cut(&job.formats, job.sheets.len())});
             let Some(n) = a.int("cycles")? else {
-                let mut o = Outcome::msg(format!("Sheet {} is cut {} time(s); it can be cut at most {}.", s + 1, job.runs(s), limit.most()));
-                o.data = data(job);
-                return Ok(o);
+                return Ok(Outcome::msg(format!("Sheet {} is cut {} time(s); it can be cut at most {}.", s + 1, job.runs(s), limit.most())).with_data(data(job)));
             };
-            if n < 1 {
-                return Err("cycles is 1 or more — to stop cutting a sheet, use sheet-delete.".into());
-            }
+            refuse_if!(n < 1, "cycles is 1 or more — to stop cutting a sheet, use sheet-delete.");
             let n_sheets = job.sheets.len();
             let m = set_cycles(&mut job.formats, &job.spec, n_sheets, s, n as usize, &limit)?;
-            let mut o = Outcome::msg(m);
-            o.data = data(job);
-            Ok(o)
+            Ok(Outcome::msg(m).with_data(data(job)))
         }
         "sheet-delete" => {
             let s = sheet_idx(job, &a)?;
@@ -3557,9 +3398,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let mode = a.need_str("mode")?;
             // AG10: no stock is taken for a job before its review.
             if mode == "book" {
-                if let Some(why) = super::workorderops::review_refusal(job, "booking its sheets") {
-                    return Err(why);
-                }
+                super::workorderops::review_refusal(job, "booking its sheets").map_or(Ok(()), Err)?;
             }
             // A job file that is a library job (opened from the Library or
             // saved into it) has its sheets booked when it's saved into the
@@ -3599,20 +3438,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         Some(list) => {
                             let rows = stockflow::remnant_rows(&ctx.library_dir, &job.stock_sheets(), &job.formats, &ctx.cfg.stock, true);
                             let refs: Vec<String> = list.split(',').map(|r| r.trim().to_string()).collect();
-                            if refs.len() != rows.len() {
-                                return Err(format!("refs: {} given, but booking stores {} new remnant(s) — see stock-book mode=status", refs.len(), rows.len()));
-                            }
+                            refuse_if!(refs.len() != rows.len(), format!("refs: {} given, but booking stores {} new remnant(s) — see stock-book mode=status", refs.len(), rows.len()));
                             let st = ctx.stock()?;
                             for (k, r) in refs.iter().enumerate() {
-                                if r.is_empty() || r.chars().count() > crate::stock::MAX_REF {
-                                    return Err(format!("refs: '{r}' must be 1 to {} characters", crate::stock::MAX_REF));
-                                }
-                                if st.get(r).is_some() || refs[..k].contains(r) {
-                                    return Err(format!("refs: '{r}' is already taken"));
-                                }
-                                if st.reserved(r) {
-                                    return Err(format!("refs: '{r}' was a remnant that has since been replaced — it is kept for undo; pick another reference"));
-                                }
+                                refuse_if!(r.is_empty() || r.chars().count() > crate::stock::MAX_REF, format!("refs: '{r}' must be 1 to {} characters", crate::stock::MAX_REF));
+                                refuse_if!(st.get(r).is_some() || refs[..k].contains(r), format!("refs: '{r}' is already taken"));
+                                refuse_if!(st.reserved(r), format!("refs: '{r}' was a remnant that has since been replaced — it is kept for undo; pick another reference"));
                             }
                             Some(rows.iter().zip(refs).map(|(row, r)| ((row.sheet, row.piece), r)).collect())
                         }
@@ -3627,13 +3458,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     // Its sheets couldn't be taken (another PC took one, SV10):
                     // said so, not "Booked".
                     let booked = stockflow::sheets_used(&job.formats, job.sheets.len()) == job.held;
-                    let mut o = Outcome::msg(match (note.is_empty(), booked) {
+                    Ok(Outcome::msg(match (note.is_empty(), booked) {
                         (true, _) => "Booked: the stock already matches the job.".to_string(),
                         (false, true) => format!("Booked: {note}."),
                         (false, false) => format!("Not booked: {note}."),
-                    });
-                    o.files.push(file);
-                    Ok(o)
+                    })
+                    .with_files(vec![file]))
                 }
                 "release" => {
                     job.normalise_formats();
@@ -3644,9 +3474,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         m.push_str(&format!(" Left in stock (already used elsewhere): {}.", kept.join(", ")));
                     }
                     m.push_str(" The job is no longer booked.");
-                    let mut o = Outcome::msg(m);
-                    o.files.push(file);
-                    Ok(o)
+                    Ok(Outcome::msg(m).with_files(vec![file]))
                 }
                 m => Err(format!("stock-book mode '{m}'?")),
             }
@@ -3654,9 +3482,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "compact" => {
             let s = sheet_idx(job, &a)?;
             let (f, sp) = (job.format(s), job.spec_at(s));
-            if f.outline.is_some() {
-                return Err(COMPACT_REMNANT.into());
-            }
+            refuse_if!(f.outline.is_some(), COMPACT_REMNANT);
             let before = sheet_usage(&job.parts, &job.sheets[s], &job.spec, &f).2;
             nest::compact_contours(&job.parts, &mut job.sheets[s], &sp);
             job.sheet_changed(s);
@@ -3680,9 +3506,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 }
             }
             let after = sheet_usage(&job.parts, &job.sheets[s], &job.spec, &f);
-            let mut o = Outcome::msg(format!("Sheet {} nested again: its {} parts, usage {:.1} %, remnant from X {:.0} mm (was {before:.0} mm). The other sheets are unchanged.", s + 1, job.sheets[s].len(), after.0, after.2));
-            o.data = json!({ "sheet": s + 1, "parts": job.sheets[s].len(), "usage_pct": r1(after.0), "remnant_from_x": r1(after.2) });
-            Ok(o)
+            Ok(Outcome::msg(format!("Sheet {} nested again: its {} parts, usage {:.1} %, remnant from X {:.0} mm (was {before:.0} mm). The other sheets are unchanged.", s + 1, job.sheets[s].len(), after.0, after.2)).with_data(json!({ "sheet": s + 1, "parts": job.sheets[s].len(), "usage_pct": r1(after.0), "remnant_from_x": r1(after.2) })))
         }
         "place" => {
             let pi = one_part(job, &a)?;
@@ -3694,18 +3518,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 x => return Err(format!("angle {x}: use 0, 90, 180 or 270")),
             };
             let mirror = a.bool("mirror")?.unwrap_or(false);
-            if !nest::turn_allowed(&job.parts[pi], turns, mirror) {
-                return Err(format!("'{}' may not be placed at {}°{} (its rotation settings).", job.parts[pi].name, turns as u16 * 90, if mirror { " mirrored" } else { "" }));
-            }
+            refuse_if!(!nest::turn_allowed(&job.parts[pi], turns, mirror), format!("'{}' may not be placed at {}°{} (its rotation settings).", job.parts[pi].name, turns as u16 * 90, if mirror { " mirrored" } else { "" }));
             let s = match a.str("sheet").as_deref().map(str::trim) {
                 Some("new") => job.push_sheet(SheetFormat::rect(job.spec.w, job.spec.h)),
                 None if job.sheets.is_empty() => job.push_sheet(SheetFormat::rect(job.spec.w, job.spec.h)),
                 None => 0,
                 Some(t) => {
                     let k: usize = t.parse().map_err(|_| format!("sheet '{t}': a number or \"new\""))?;
-                    if k < 1 || k > job.sheets.len() {
-                        return Err(format!("there is no sheet {k} (the job has {}; use sheet=new)", job.sheets.len()));
-                    }
+                    refuse_if!(k < 1 || k > job.sheets.len(), format!("there is no sheet {k} (the job has {}; use sheet=new)", job.sheets.len()));
                     k - 1
                 }
             };
@@ -3730,7 +3550,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             };
             // SR20: a sheet cut several times takes a piece for every cycle;
             // the order grows only by those beyond it.
-            let need = placed_count(&job.sheets, &job.formats, pi) as u32 + job.runs(s) as u32;
+            let need = nest::placed_on(&job.sheets, &job.formats, pi) as u32 + job.runs(s) as u32;
             let extra = need > job.parts[pi].qty;
             if extra {
                 job.parts[pi].qty = need;
@@ -3755,9 +3575,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 a.num("x")?.map_or(0.0, |x| x - b[0]) + a.num("dx")?.unwrap_or(0.0),
                 a.num("y")?.map_or(0.0, |y| y - b[1]) + a.num("dy")?.unwrap_or(0.0),
             ];
-            if !arrange::group_ok(&job.parts, &job.sheets[s], &sel, d, &job.spec.for_format(&job.format(s)), &job.format(s), true) {
-                return Err(format!("{} can't go to X {:.1} Y {:.1}: it would overlap a part or leave the margin.", names(&sel), b[0] + d[0], b[1] + d[1]));
-            }
+            refuse_if!(!arrange::group_ok(&job.parts, &job.sheets[s], &sel, d, &job.spec.for_format(&job.format(s)), &job.format(s), true), format!("{} can't go to X {:.1} Y {:.1}: it would overlap a part or leave the margin.", names(&sel), b[0] + d[0], b[1] + d[1]));
             for &i in &sel {
                 job.sheets[s][i].x += d[0];
                 job.sheets[s][i].y += d[1];
@@ -3775,14 +3593,10 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let sel = items_idx(job, s, &a)?;
             let dir = arrange::Dir::parse(&a.need_str("dir")?).ok_or("dir: left, right, up or down")?;
             let by = a.num("by")?;
-            if by.is_some_and(|b| b <= 0.0) {
-                return Err("by: give a distance above 0 (or leave it out to slide to the end).".into());
-            }
+            refuse_if!(by.is_some_and(|b| b <= 0.0), "by: give a distance above 0 (or leave it out to slide to the end).");
             let f = job.format(s);
             let t = arrange::slide(&job.parts, &mut job.sheets[s], &sel, dir, &job.spec, &f, by.unwrap_or(f64::INFINITY), true);
-            if t <= arrange::EPS {
-                return Err(format!("{} can't move {}: it already sits at the part gap from the next part or at the margin.", names(&sel), dir.name()));
-            }
+            refuse_if!(t <= arrange::EPS, format!("{} can't move {}: it already sits at the part gap from the next part or at the margin.", names(&sel), dir.name()));
             job.sheet_changed(s);
             let short = by.is_some_and(|b| t + 1e-6 < b);
             Ok(Outcome::msg(format!(
@@ -3798,9 +3612,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let old = job.sheets[s][i];
             // QR3: back = the previous allowed turn, as the quick ring's Turn back.
             let c = step_turn(&job.parts[old.part], old, a.bool("back")?.unwrap_or(false))?;
-            if !placement_ok(&job.parts, &job.sheets[s], &job.spec, &job.format(s), Some(i), &c, true) {
-                return Err("No room to rotate the part here.".into());
-            }
+            refuse_if!(!placement_ok(&job.parts, &job.sheets[s], &job.spec, &job.format(s), Some(i), &c, true), "No room to rotate the part here.");
             job.sheets[s][i] = c;
             job.sheet_changed(s);
             Ok(Outcome::msg(format!("Turned #{} to {}.", i + 1, nest::angle_text(c.angle()))))
@@ -3809,16 +3621,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let s = sheet_idx(job, &a)?;
             let sel = items_idx(job, s, &a)?;
             let f = job.format(s);
-            let (new, what) = if name == "turn" {
+            let (new, what) = if op.name == "turn" {
                 // HM14: by any angle, or to an angle for the first part.
                 let deg = match (a.num("angle")?, a.num("to")?) {
                     (Some(_), Some(_)) => return Err("Give angle (turn by) or to (turn to an angle), not both.".into()),
                     (None, Some(t)) => t - job.sheets[s][sel[0]].angle(),
                     (by, None) => by.unwrap_or(90.0),
                 };
-                if !deg.is_finite() {
-                    return Err("angle: give a number of degrees.".into());
-                }
+                refuse_if!(!deg.is_finite(), "angle: give a number of degrees.");
                 // Whole turns taken off, so the turn and the message agree.
                 let deg = deg % 360.0;
                 (arrange::turn_by(&job.parts, &job.sheets[s], &sel, deg, &job.spec, &f, true)?, format!("Turned {} by {}", names(&sel), nest::angle_text(deg)))
@@ -3881,9 +3691,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     if whole == 1 { "y" } else { "ies" }
                 ));
             }
-            if want == 0 {
-                return Err(format!("Nothing of {} is left to place. To add copies beyond the order say times=N with extras=true.", names(&sel)));
-            }
+            refuse_if!(want == 0, format!("Nothing of {} is left to place. To add copies beyond the order say times=N with extras=true.", names(&sel)));
             let f = job.format(s);
             let first = job.sheets[s].len() + 1;
             let (mut done, mut placed, mut extras, mut full) = (0u32, 0usize, 0u32, false);
@@ -3907,9 +3715,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 // SR20: each placement takes a piece for every cycle of the sheet.
                 return Err(format!("Sheet {} is cut {} times, so each piece placed on it takes {} — the pieces left of {} don't make one. Say extras=true to add the missing pieces to the order, or place them on another sheet.", s + 1, job.runs(s), job.runs(s), names(&sel)));
             }
-            if done == 0 {
-                return Err(format!("No free spot on sheet {} for a copy of {}.", s + 1, names(&sel)));
-            }
+            refuse_if!(done == 0, format!("No free spot on sheet {} for a copy of {}.", s + 1, names(&sel)));
             job.sheet_changed(s);
             let u = pattern::uses(&job.parts, &job.sheets, &job.formats, s, &pat);
             let left: Vec<String> = u.iter().map(|x| format!("{} {}", x.left, job.parts[x.part].name)).collect();
@@ -3935,10 +3741,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "leads" => match a.need_str("mode")?.as_str() {
             "auto" => {
                 let lead_type = lead_from(&a.str("type").unwrap_or_else(|| "machine".into()))?;
-                let position = a.int("position")?.unwrap_or(1);
-                if !(1..=9).contains(&position) {
-                    return Err("position is 1 to 9 (keypad)".into());
-                }
+                let position = int_in(&a, "position", 1..=9, "position is 1 to 9 (keypad)")?.unwrap_or(1);
                 let scope = lead_scope(&a)?;
                 edit_tech(job, &a, TechEdit::AutoLeads { lead_type, position: position as u8, scope }, &format!("Automatic lead-ins{}", scope_words(scope)))
             }
@@ -3952,9 +3755,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "lead-at" => {
             let i = one_part(job, &a)?;
             let e = a.need_int("element")?;
-            if e < 1 {
-                return Err("elements are numbered from 1".into());
-            }
+            refuse_if!(e < 1, "elements are numbered from 1");
             let pick = a.point("at")?;
             Ok(Outcome::msg(lead_on_element(&mut job.parts[i], e as usize - 1, pick)?))
         }
@@ -4025,9 +3826,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "joints" => match a.need_str("mode")?.as_str() {
             "auto" => {
                 let every = a.num("every")?;
-                if every.is_some_and(|e| e <= 0.0) {
-                    return Err("every must be more than 0 mm (use mode=delete to remove joints)".into());
-                }
+                refuse_if!(every.is_some_and(|e| e <= 0.0), "every must be more than 0 mm (use mode=delete to remove joints)");
                 // The machine's joint table for the job's material and thickness (MTL7).
                 let mt = crate::ct1::for_spec(&job.spec);
                 let mut o = edit_tech(job, &a, TechEdit::auto_joints(&mt, every), "Automatic micro-joints")?;
@@ -4038,36 +3837,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             m => Err(format!("joints mode '{m}'?")),
         },
         "machine-tech" => {
-            let mut spec = job.spec.clone();
-            if let Some(v) = a.str("material") {
-                spec.material = material_from(&v, &ctx.cfg)?;
-            }
-            if let Some(v) = a.num("thickness")? {
-                if v <= 0.0 {
-                    return Err("thickness must be more than 0 mm".into());
-                }
-                spec.thickness = v;
-            }
-            if let Some(v) = a.str("gas") {
-                spec.gas = Some(crate::gas::Gas::parse(&v)?);
-            }
+            let spec = looked_at(job, ctx, &a)?;
             let (msg, data) = machine_tech_report(&spec, &job.spec, &ctx.blm);
             Ok(Outcome::read(msg, data))
         }
         "qualities" => {
-            let mut spec = job.spec.clone();
-            if let Some(v) = a.str("material") {
-                spec.material = material_from(&v, &ctx.cfg)?;
-            }
-            if let Some(v) = a.num("thickness")? {
-                if v <= 0.0 {
-                    return Err("thickness must be more than 0 mm".into());
-                }
-                spec.thickness = v;
-            }
-            if let Some(v) = a.str("gas") {
-                spec.gas = Some(crate::gas::Gas::parse(&v)?);
-            }
+            let spec = looked_at(job, ctx, &a)?;
             let mt = crate::ct1::for_spec(&spec);
             let g = super::qualityguide::guide(&spec, &mt, &ctx.cfg.machine());
             let u = crate::units::LenUnit::Mm;
@@ -4087,12 +3862,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             };
             let (control, system) = (pick("control")?, pick("system")?);
             let changed = control.is_some() || system.is_some();
-            if let Some(v) = control {
-                job.spec.kerf.control = v;
-            }
-            if let Some(v) = system {
-                job.spec.kerf.system = v;
-            }
+            set(&mut job.spec.kerf.control, control);
+            set(&mut job.spec.kerf.system, system);
             let (msg, data) = compensation_report(job, ctx, &a)?;
             Ok(if changed { Outcome { message: format!("Compensation set. {msg}"), data, changed: true, files: vec![] } } else { Outcome::read(msg, data) })
         }
@@ -4129,9 +3900,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 let mut ranges: [nest::CutRange; 3] = Default::default();
                 let spec = a.str("ranges").unwrap_or_default();
                 for (k, t) in spec.split(',').filter(|s| !s.trim().is_empty()).enumerate() {
-                    if k >= 3 {
-                        return Err("ranges: at most 3".into());
-                    }
+                    refuse_if!(k >= 3, "ranges: at most 3");
                     let (span, q) = t.split_once(':').ok_or_else(|| format!("ranges: '{t}' is not from-to:quality"))?;
                     let (lo, hi) = span.split_once('-').ok_or_else(|| format!("ranges: '{span}' is not from-to"))?;
                     let num = |s: &str| finite(s).ok_or_else(|| format!("ranges: '{s}' is not a number"));
@@ -4150,12 +3919,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         "tech-set" => {
             let t = parts_sel(&job.parts, a.get("parts"), true)?;
             let lead_type = a.str("lead_type").map(|s| lead_from(&s)).transpose()?;
-            let joint_type = a.str("joint_type").map(|s| joint_from(&s)).transpose()?;
+            let joint_type = a.str("joint_type").map(|s| pick(&s, "joint type", &[("gap", JointType::Gap), ("leads", JointType::Leads), ("leads-inclined", JointType::LeadsInclined), ("corner", JointType::Corner)])).transpose()?;
             let quality = a.str("quality").map(|s| quality_from(&s)).transpose()?;
-            let position = a.int("position")?;
-            if position.is_some_and(|p| !(1..=9).contains(&p)) {
-                return Err("position is 1 to 9 (keypad)".into());
-            }
+            let position = int_in(&a, "position", 1..=9, "position is 1 to 9 (keypad)")?;
             let nn = |k: &str| -> Result<Option<f64>, String> {
                 match a.num(k)? {
                     Some(v) if v < 0.0 => Err(format!("{k} can't be negative")),
@@ -4165,38 +3931,29 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let (li, lo, ov, jw, jl, ja, je, ls) = (nn("lead_in")?, nn("lead_out")?, nn("overlap")?, nn("joint_width")?, nn("joint_lead")?, a.num("joint_angle")?, nn("joint_every")?, nn("loop_size")?);
             let jlo = nn("joint_lead_out")?;
             let (mj, cs, lp) = (a.int("micro_joints")?, a.bool("corner_start")?, a.bool("loops")?);
-            if mj.is_some_and(|m| m < 0) {
-                return Err("micro_joints can't be negative".into());
-            }
+            refuse_if!(mj.is_some_and(|m| m < 0), "micro_joints can't be negative");
             for &i in &t {
                 let mut x = job.parts[i].tech.unwrap_or_default();
-                macro_rules! set {
-                    ($f:ident, $v:expr) => {
-                        if let Some(v) = $v {
-                            x.$f = v;
-                        }
-                    };
-                }
-                set!(lead_in, li);
-                set!(lead_out, lo);
-                set!(lead_type, lead_type);
-                set!(position, position.map(|p| p as u8));
-                set!(corner_start, cs);
-                set!(overlap, ov);
-                set!(micro_joints, mj.map(|m| m as u32));
-                set!(joint_width, jw);
-                set!(joint_type, joint_type);
-                set!(joint_lead, jl);
-                set!(joint_angle, ja);
-                set!(joint_every, je);
+                set(&mut x.lead_in, li);
+                set(&mut x.lead_out, lo);
+                set(&mut x.lead_type, lead_type);
+                set(&mut x.position, position.map(|p| p as u8));
+                set(&mut x.corner_start, cs);
+                set(&mut x.overlap, ov);
+                set(&mut x.micro_joints, mj.map(|m| m as u32));
+                set(&mut x.joint_width, jw);
+                set(&mut x.joint_type, joint_type);
+                set(&mut x.joint_lead, jl);
+                set(&mut x.joint_angle, ja);
+                set(&mut x.joint_every, je);
                 // A gap or spacing given here is the programmer's: a gas
                 // change leaves it (GS14).
-                set!(joint_width_machine, jw.map(|_| None));
-                set!(joint_every_machine, je.map(|_| None));
-                set!(joint_lead_out, jlo.map(Some));
-                set!(loops, lp);
-                set!(loop_size, ls);
-                set!(quality, quality);
+                set(&mut x.joint_width_machine, jw.map(|_| None));
+                set(&mut x.joint_every_machine, je.map(|_| None));
+                set(&mut x.joint_lead_out, jlo.map(Some));
+                set(&mut x.loops, lp);
+                set(&mut x.loop_size, ls);
+                set(&mut x.quality, quality);
                 job.parts[i].tech = Some(x);
             }
             Ok(Outcome::msg(format!("Technology set for {}.", who(job, &t))))
@@ -4206,21 +3963,17 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             match a.need_str("mode")?.as_str() {
                 "add" => {
                     let txt = a.need_str("text")?;
-                    if txt.trim().is_empty() {
-                        return Err("the text is empty".into());
-                    }
+                    refuse_if!(txt.trim().is_empty(), "the text is empty");
                     let asked = a.num("height")?;
                     let h = asked.unwrap_or(8.0).max(0.5);
-                    let kind = text_kind_from(&a.str("kind").unwrap_or_else(|| "special".into()))?;
+                    let kind = pick(&a.str("kind").unwrap_or_else(|| "special".into()), "text kind", &[("mark", TextKind::Mark), ("special", TextKind::Special), ("note", TextKind::Note)])?;
                     // TX2: the shop's smallest marking text, or this call's.
                     let min = match a.num("min_height")? {
                         Some(m) if m >= 0.5 => m,
                         Some(m) => return Err(format!("min_height: {m} mm is under 0.5 mm")),
                         None => ctx.cfg.mark_text_min,
                     };
-                    if kind.machined() && asked.is_some_and(|x| x < min - 1e-9) {
-                        return Err(format!("A marking text {h} mm high is under the shop's smallest, {min} mm (Settings → General → Marking text): smaller letters burn shut. Nothing was added. Leave height out and it is made as tall as is clear, or ask the programmer (work-order mode=ask)."));
-                    }
+                    refuse_if!(kind.machined() && asked.is_some_and(|x| x < min - 1e-9), format!("A marking text {h} mm high is under the shop's smallest, {min} mm (Settings → General → Marking text): smaller letters burn shut. Nothing was added. Leave height out and it is made as tall as is clear, or ask the programmer (work-order mode=ask)."));
                     // TX3: where the print shows it, as a box on the part.
                     let area = match a.str("area") {
                         Some(spec) => {
@@ -4267,9 +4020,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         // TX1: a text that fits its part but lands on a hole or a
                         // bend line is said at once, with what it touches.
                         let touches: Vec<usize> = if kind.machined() { text_touches(part, made, 1.0).into_iter().map(|k| k + 1).collect() } else { vec![] };
-                        if kind.machined() && made.height < min - 1e-9 {
-                            return Err(format!("'{txt}' fits '{}' only {:.1} mm high, under the shop's smallest marking text, {min} mm (Settings → General → Marking text). Nothing was added. Shorten the text, or leave a question for the programmer (work-order mode=ask).", part.name, made.height));
-                        }
+                        refuse_if!(kind.machined() && made.height < min - 1e-9, format!("'{txt}' fits '{}' only {:.1} mm high, under the shop's smallest marking text, {min} mm (Settings → General → Marking text). Nothing was added. Shorten the text, or leave a question for the programmer (work-order mode=ask).", part.name, made.height));
                         if asked.is_some() && (made.height - h).abs() > 0.05 {
                             said.push(format!("on '{}' it was made {:.1} mm high to fit", part.name, made.height));
                         }
@@ -4289,9 +4040,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                         placed.push(json!({"part": i + 1, "name": part.name, "height": r1(made.height), "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])], "touches": touches}));
                     }
                     job.parts = parts;
-                    let mut o = Outcome::msg(format!("Text '{txt}' added to {} as {}.{}", who(job, &t), kind.label().to_lowercase(), if said.is_empty() { String::new() } else { format!(" Note: {}.", said.join("; ")) }));
-                    o.data = json!({"texts": placed});
-                    Ok(o)
+                    Ok(Outcome::msg(format!("Text '{txt}' added to {} as {}.{}", who(job, &t), kind.label().to_lowercase(), if said.is_empty() { String::new() } else { format!(" Note: {}.", said.join("; ")) })).with_data(json!({"texts": placed})))
                 }
                 "delete" => {
                     for &i in &t {
@@ -4375,16 +4124,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let s = sheet_idx(job, &a)?;
             if let Some(k) = a.int("delete")? {
                 let list = job.cuts_mut(s);
-                if k < 1 || k as usize > list.len() {
-                    return Err(format!("sheet {} has {} cut line(s)", s + 1, list.len()));
-                }
+                refuse_if!(k < 1 || k as usize > list.len(), format!("sheet {} has {} cut line(s)", s + 1, list.len()));
                 list.remove(k as usize - 1);
                 return Ok(Outcome::msg("Cut line deleted."));
             }
             let pts = a.points("points")?.ok_or("give the path's points (or delete=N)")?;
-            if pts.len() < 2 {
-                return Err("a cut path needs at least 2 points".into());
-            }
+            refuse_if!(pts.len() < 2, "a cut path needs at least 2 points");
             let sp = job.spec_at(s);
             let line = classify_path(pts, &sp);
             let kind = line.kind;
@@ -4393,13 +4138,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             Ok(Outcome::msg(if kind == CutKind::Remnant { "Remnant line added (edge to edge) — cut last." } else { "Cut line added — it is cut after the parts." }))
         }
         "verify" => {
-            let ks: Vec<usize> = match a.str("sheet").as_deref().map(str::trim) {
-                None | Some("all") => (0..job.sheets.len()).collect(),
-                Some(_) => vec![sheet_idx(job, &a)?],
-            };
-            if ks.is_empty() {
-                return Err("No sheets are nested yet — run nest first.".into());
-            }
+            let ks = sheets_arg(job, &a)?;
             // Only the sheets asked about are planned.
             let plans: Vec<_> = if ks.len() == job.sheets.len() { ctx.plans.plans(job) } else { ks.iter().map(|&k| ctx.plans.plan_of(job, k)).collect() };
             let safe = match a.num("safe")? {
@@ -4428,9 +4167,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             // AG4: the machine named for this call (before the plans: its technology file).
             let on = super::CallMachine::of(ctx, a.str("machine").as_deref(), job.spec.machine)?;
             // EXP2: the same refusal as export.
-            if let Some(why) = on.post.refusal() {
-                return Err(why);
-            }
+            on.post.refusal().map_or(Ok(()), Err)?;
             // BV21: a ByStar Fiber sheet's cut program as it goes into its .bvc.
             let mut what = String::new();
             let text = match written_program(job, ctx, s, &on)? {
@@ -4452,9 +4189,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let mut o = Outcome::read(format!("Program for sheet {}{what} ({} lines).{}{warn}", s + 1, text.lines().count(), on.note), json!(text));
             if let Some(out) = a.str("out") {
                 // AG10: read here, yes; written to a folder, after the review.
-                if let Some(why) = super::workorderops::review_refusal(job, "writing a program to a file") {
-                    return Err(why);
-                }
+                super::workorderops::review_refusal(job, "writing a program to a file").map_or(Ok(()), Err)?;
                 let out = PathBuf::from(out);
                 // UP7: never over a job file or a Library record, nor
                 // anything this program wrote, as `render` and
@@ -4469,17 +4204,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             Ok(o)
         }
         "mark-check" => {
-            let ks: Vec<usize> = match a.str("sheet").as_deref().map(str::trim) {
-                None | Some("all") => (0..job.sheets.len()).collect(),
-                Some(_) => vec![sheet_idx(job, &a)?],
-            };
-            if ks.is_empty() {
-                return Err("No sheets are nested yet — run nest first.".into());
-            }
+            let ks = sheets_arg(job, &a)?;
             let on = super::CallMachine::of(ctx, a.str("machine").as_deref(), job.spec.machine)?;
-            if let Some(why) = on.post.refusal() {
-                return Err(why);
-            }
+            on.post.refusal().map_or(Ok(()), Err)?;
             let (mut sheets, mut wrong, mut danger) = (vec![], vec![], false);
             let (mut cut, mut marks, mut never, mut strokes) = (0, 0, 0, 0);
             for &s in &ks {
@@ -4519,9 +4246,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
         }
         "export" => {
             // AG10: no programs reach a machine's folder before the review.
-            if let Some(why) = super::workorderops::review_refusal(job, "writing the programs to the machine's folder") {
-                return Err(why);
-            }
+            super::workorderops::review_refusal(job, "writing the programs to the machine's folder").map_or(Ok(()), Err)?;
             // EXP4: several machines at once, each into its own folder.
             if a.get("machines").is_some() {
                 return export_machines(ctx, job, &a);
@@ -4548,11 +4273,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if a.str("dir").is_none() {
                 msg += &remove_earlier_from(ctx, job, &[ex.dir.clone()]);
             }
-            let mut o = Outcome::read(msg, Value::Null);
-            o.files = ex.files;
-            Ok(o)
+            Ok(Outcome::read(msg, Value::Null).with_files(ex.files))
         }
-        "render" => Err("render is handled by the session".into()),
         "tube-add" => {
             let (i, msg) = tube_add(job, ctx, &a)?;
             Ok(Outcome { message: msg, data: tube_json(&job.tube_parts[i], i, false), changed: true, files: vec![] })
@@ -4566,14 +4288,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
             let f = tube_feature_from(&job.tube_parts[i], &a)?;
             let k = job.tube_parts[i].add_feature(f)?;
-            let p = &job.tube_parts[i];
-            let len = tube::path_length(&tube::cut_path(p, k));
-            let mine: Vec<String> = tube::problems(p).into_iter().filter(|x| x.feature == k).map(|x| x.text).collect();
-            let mut m = format!("Feature {} on '{}': {} ({} mm of cut).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
-            if !mine.is_empty() {
-                m += &format!(" Problem: {}", mine.join(" "));
-            }
-            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+            Ok(feature_said(&job.tube_parts[i], i, k, ":"))
         }
         "tube-feature-remove" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
@@ -4588,14 +4303,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             let old = job.tube_parts[i].features.get(k).cloned().ok_or_else(|| tube::no_feature(&job.tube_parts[i]))?;
             let f = tube_feature_changed(&old, &a)?;
             job.tube_parts[i].change_feature(k, f)?;
-            let p = &job.tube_parts[i];
-            let len = tube::path_length(&tube::cut_path(p, k));
-            let mine: Vec<String> = tube::problems(p).into_iter().filter(|x| x.feature == k).map(|x| x.text).collect();
-            let mut m = format!("Feature {} on '{}' is now {} ({} mm of cut).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
-            if !mine.is_empty() {
-                m += &format!(" Problem: {}", mine.join(" "));
-            }
-            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+            Ok(feature_said(&job.tube_parts[i], i, k, " is now"))
         }
         "tube-order" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
@@ -4618,12 +4326,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             };
             let square = a.bool("square")?.unwrap_or(false);
             let (top, side, bevel) = (a.num("top")?, a.num("side")?, a.num("bevel")?);
-            if square && (top.is_some() || side.is_some() || bevel.is_some()) {
-                return Err("square=true sets top, side and bevel to 0: give square=true alone, or the angles without it.".into());
-            }
-            if !square && top.is_none() && side.is_none() && bevel.is_none() {
-                return Err("Say how to cut the end: top=, side= and/or bevel= in degrees, or square=true.".into());
-            }
+            refuse_if!(square && (top.is_some() || side.is_some() || bevel.is_some()), "square=true sets top, side and bevel to 0: give square=true alone, or the angles without it.");
+            refuse_if!(!square && top.is_none() && side.is_none() && bevel.is_none(), "Say how to cut the end: top=, side= and/or bevel= in degrees, or square=true.");
             let p = &mut job.tube_parts[i];
             let mut ends = p.ends;
             for &right in sides {
@@ -4734,23 +4438,50 @@ fn tube_feature_from(part: &tube::TubePart, a: &Args) -> Result<tube::Feature, S
         "rectangle" => tube::Kind::Rectangle { width: need("width", "rectangle")?, height: need("height", "rectangle")?, corner: a.num("corner")?.unwrap_or(0.0) },
         o => return Err(format!("kind: '{o}' isn't one of hole, slot, rectangle")),
     };
-    // Arguments that belong to another kind are refused, not dropped.
-    let wrong: Vec<&str> = match &k {
-        tube::Kind::Hole { .. } => vec!["length", "width", "height", "corner", "angle"],
-        tube::Kind::Slot { .. } => vec!["diameter", "height", "corner"],
-        tube::Kind::Rectangle { .. } => vec!["diameter", "length", "angle"],
+    wrong_args(&k, a)?;
+    let on = match on_arg(a)? {
+        Some(on) => on,
+        None if part.section.shape == tube::Shape::Round => return Err("Say where round the tube: around=… degrees (0 top, 90 side, 180 bottom, 270 other side).".into()),
+        None => return Err("Say which face: face=top, side, bottom or other-side.".into()),
+    };
+    Ok(tube::Feature { kind: k, on, along: a.num("along")?.ok_or("'along' is needed")?, across: a.num("across")?.unwrap_or(0.0) })
+}
+
+/// Arguments that belong to another kind of feature are refused, not dropped.
+fn wrong_args(k: &tube::Kind, a: &Args) -> Result<(), String> {
+    let wrong: &[&str] = match k {
+        tube::Kind::Hole { .. } => &["length", "width", "height", "corner", "angle"],
+        tube::Kind::Slot { .. } => &["diameter", "height", "corner"],
+        tube::Kind::Rectangle { .. } => &["diameter", "length", "angle"],
     };
     if let Some(w) = wrong.iter().find(|w| a.get(w).is_some()) {
         return Err(format!("A {} doesn't take {w}: a hole takes diameter; a slot length, width and angle; a rectangle width, height and corner.", k.key()));
     }
-    let on = match (a.str("face"), a.num("around")?) {
+    Ok(())
+}
+
+/// Where a feature goes, if the call says: a face (face=) or an angle
+/// round the tube (around=), never both.
+fn on_arg(a: &Args) -> Result<Option<tube::On>, String> {
+    Ok(match (a.str("face"), a.num("around")?) {
         (Some(_), Some(_)) => return Err("Give face (square and rectangular tube) or around (round tube), not both.".into()),
-        (Some(f), None) => tube::On::Face(tube::Face::parse(&f)?),
-        (None, Some(deg)) => tube::On::Around(deg),
-        (None, None) if part.section.shape == tube::Shape::Round => return Err("Say where round the tube: around=… degrees (0 top, 90 side, 180 bottom, 270 other side).".into()),
-        (None, None) => return Err("Say which face: face=top, side, bottom or other-side.".into()),
-    };
-    Ok(tube::Feature { kind: k, on, along: a.num("along")?.ok_or("'along' is needed")?, across: a.num("across")?.unwrap_or(0.0) })
+        (Some(f), None) => Some(tube::On::Face(tube::Face::parse(&f)?)),
+        (None, Some(deg)) => Some(tube::On::Around(deg)),
+        (None, None) => None,
+    })
+}
+
+/// What `tube-feature` and `tube-feature-change` say of feature `k` (from 0)
+/// of tube part `p` (number `i` from 0): "Feature n on 'name'", `is`, then
+/// the feature, its length of cut and its problems.
+fn feature_said(p: &tube::TubePart, i: usize, k: usize, is: &str) -> Outcome {
+    let len = tube::path_length(&tube::cut_path(p, k));
+    let mine: Vec<String> = tube::problems(p).into_iter().filter(|x| x.feature == k).map(|x| x.text).collect();
+    let mut m = format!("Feature {} on '{}'{is} {} ({} mm of cut).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
+    if !mine.is_empty() {
+        m += &format!(" Problem: {}", mine.join(" "));
+    }
+    Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] }
 }
 
 /// A feature's number given as `feature=` (from 1), as its place from 0.
@@ -4772,44 +4503,27 @@ fn tube_feature_changed(old: &tube::Feature, a: &Args) -> Result<tube::Feature, 
         })
     };
     let mut any = false;
-    let wrong: &[&str] = match &mut f.kind {
-        tube::Kind::Hole { diameter } => {
-            any |= set(diameter, "diameter")?;
-            &["length", "width", "height", "corner", "angle"]
-        }
+    match &mut f.kind {
+        tube::Kind::Hole { diameter } => any |= set(diameter, "diameter")?,
         tube::Kind::Slot { length, width, angle } => {
             any |= set(length, "length")?;
             any |= set(width, "width")?;
             any |= set(angle, "angle")?;
-            &["diameter", "height", "corner"]
         }
         tube::Kind::Rectangle { width, height, corner } => {
             any |= set(width, "width")?;
             any |= set(height, "height")?;
             any |= set(corner, "corner")?;
-            &["diameter", "length", "angle"]
         }
-    };
-    if let Some(w) = wrong.iter().find(|w| a.get(w).is_some()) {
-        return Err(format!("A {} doesn't take {w}: a hole takes diameter; a slot length, width and angle; a rectangle width, height and corner.", f.kind.key()));
     }
-    match (a.str("face"), a.num("around")?) {
-        (Some(_), Some(_)) => return Err("Give face (square and rectangular tube) or around (round tube), not both.".into()),
-        (Some(face), None) => {
-            f.on = tube::On::Face(tube::Face::parse(&face)?);
-            any = true;
-        }
-        (None, Some(deg)) => {
-            f.on = tube::On::Around(deg);
-            any = true;
-        }
-        (None, None) => {}
+    wrong_args(&f.kind, a)?;
+    if let Some(on) = on_arg(a)? {
+        f.on = on;
+        any = true;
     }
     any |= set(&mut f.along, "along")?;
     any |= set(&mut f.across, "across")?;
-    if !any {
-        return Err("Say what to change: face or around, along, across, or its sizes (a hole's diameter; a slot's length, width, angle; a rectangle's width, height, corner).".into());
-    }
+    refuse_if!(!any, "Say what to change: face or around, along, across, or its sizes (a hole's diameter; a slot's length, width, angle; a rectangle's width, height, corner).");
     Ok(f)
 }
 
@@ -4908,9 +4622,7 @@ fn machines_arg(ctx: &Ctx, a: &Args) -> Result<Vec<usize>, String> {
             ks.push(k);
         }
     }
-    if ks.is_empty() {
-        return Err("machines: name one or more machines by their number or name (the machines operation lists them), e.g. machines=1,2.".into());
-    }
+    refuse_if!(ks.is_empty(), "machines: name one or more machines by their number or name (the machines operation lists them), e.g. machines=1,2.");
     Ok(ks)
 }
 
@@ -4922,9 +4634,7 @@ fn machines_arg(ctx: &Ctx, a: &Args) -> Result<Vec<usize>, String> {
 /// would share a folder, or when none could be written.
 fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String> {
     use super::overflow;
-    if a.get("machine").is_some() {
-        return Err("Give machine (one machine, this call only) or machines (several, each into its own programs folder), not both. Nothing was written.".into());
-    }
+    refuse_if!(a.get("machine").is_some(), "Give machine (one machine, this call only) or machines (several, each into its own programs folder), not both. Nothing was written.");
     let ks = machines_arg(ctx, a)?;
     let dir = a.str("dir").map(PathBuf::from);
     // EXP6: with nothing nested, no machine keeps this job's programs.
@@ -4932,9 +4642,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
         let gone = remove_earlier_from(ctx, job, &[]);
         return Err(format!("Nothing to export — nest first.{gone}"));
     }
-    if dir.is_some() && ks.len() > 1 {
-        return Err("dir= would put every machine's programs into one folder, where each export removes the others' (EXP1). Leave dir out: each machine writes into its own programs folder (Settings → Machines). Nothing was written.".into());
-    }
+    refuse_if!(dir.is_some() && ks.len() > 1, "dir= would put every machine's programs into one folder, where each export removes the others' (EXP1). Leave dir out: each machine writes into its own programs folder (Settings → Machines). Nothing was written.");
     let base_of = |k: usize| dir.clone().unwrap_or_else(|| overflow::programs_base(&ctx.cfg, k));
     let dirs: Vec<PathBuf> = ks.iter().map(|&k| base_of(k).join(safe_name(&job.name))).collect();
     for i in 0..ks.len() {
@@ -4981,9 +4689,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
             }
         }
     }
-    if names.is_empty() {
-        return Err(format!("Nothing was written. {}", not.join(" ")));
-    }
+    refuse_if!(names.is_empty(), format!("Nothing was written. {}", not.join(" ")));
     let mut msg = format!("Written for {} of {} machine(s). {}", names.len(), ks.len(), said.join(" "));
     if !not.is_empty() {
         msg += &format!(" NOT written for {}.", not.join("; "));
@@ -4992,9 +4698,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
     if dir.is_none() {
         msg += &remove_earlier_from(ctx, job, &written);
     }
-    let mut o = Outcome::read(msg, json!(rows));
-    o.files = files;
-    Ok(o)
+    Ok(Outcome::read(msg, json!(rows)).with_files(files))
 }
 
 /// Every ribbon command of the GUI, as "Ribbon group/Button label" (a
@@ -5388,10 +5092,10 @@ mod parity {
         ("matpick.rs", "from_id_salt((\"material_combo\"", "Material"),
         ("ui_parts.rs", "fn gas_combo(", "Gas"),
         ("ui_parts.rs", "from_id_salt(\"nest_level\")", "Nesting level"),
-        ("ui_parts.rs", "from_id_salt(\"shape_combo\")", "Part shape"),
+        ("ui_parts.rs", "pick_list(ui, \"shape_combo\"", "Part shape"),
         ("ui_parts.rs", "from_id_salt(\"part_grain\")", "Part grain"),
         ("ui_parts.rs", "from_id_salt(\"quality\")", "Part cut quality"),
-        ("techui.rs", "from_id_salt(\"text_kind\")", "Part text kind"),
+        ("techui.rs", "pick_list(ui, \"text_kind\"", "Part text kind"),
     ];
 
     /// The label argument starting at byte `at` of `s`: a string literal as

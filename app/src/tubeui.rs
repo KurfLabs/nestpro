@@ -8,8 +8,9 @@
 //! agents' `tube-…` operations.
 
 use crate::engine::tube::{self, Camera, Cut, Doing, Face, Feature, Kind, On, Run, Section, Shape, Skin, TubePart};
-use crate::theme::th;
-use crate::ui_parts::{draw_icon_with, with_alpha, Icon};
+use crate::theme::{icon_button, paint_gradient, small_column, th};
+use crate::ui_parts::{with_alpha, Icon};
+use crate::widgets::{grid_row as field, pick_list};
 use crate::App;
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -45,29 +46,31 @@ pub struct NewFeature {
     pub around: f64,
     pub along: f64,
     pub across: f64,
-    pub diameter: f64,
-    pub slot_length: f64,
-    pub slot_width: f64,
-    pub angle: f64,
-    pub rect_width: f64,
-    pub rect_height: f64,
-    pub corner: f64,
+    /// Each kind's sizes, kept while another kind is picked.
+    pub hole: Kind,
+    pub slot: Kind,
+    pub rect: Kind,
 }
 
 impl Default for NewFeature {
     fn default() -> NewFeature {
-        NewFeature { kind: "hole", face: Face::Top, around: 0.0, along: 100.0, across: 0.0, diameter: 10.0, slot_length: 30.0, slot_width: 10.0, angle: 0.0, rect_width: 40.0, rect_height: 20.0, corner: 0.0 }
+        NewFeature { kind: "hole", face: Face::Top, around: 0.0, along: 100.0, across: 0.0, hole: Kind::Hole { diameter: 10.0 }, slot: Kind::Slot { length: 30.0, width: 10.0, angle: 0.0 }, rect: Kind::Rectangle { width: 40.0, height: 20.0, corner: 0.0 } }
     }
 }
 
 impl NewFeature {
+    /// The sizes of the kind picked.
+    fn picked(&mut self) -> &mut Kind {
+        match self.kind {
+            "slot" => &mut self.slot,
+            "rectangle" => &mut self.rect,
+            _ => &mut self.hole,
+        }
+    }
+
     /// The feature the form describes, as `tube-feature` builds it.
-    fn feature(&self, shape: Shape) -> Feature {
-        let kind = match self.kind {
-            "slot" => Kind::Slot { length: self.slot_length, width: self.slot_width, angle: self.angle },
-            "rectangle" => Kind::Rectangle { width: self.rect_width, height: self.rect_height, corner: self.corner },
-            _ => Kind::Hole { diameter: self.diameter },
-        };
+    fn feature(&mut self, shape: Shape) -> Feature {
+        let kind = self.picked().clone();
         let (on, across) = if shape == Shape::Round { (On::Around(self.around), 0.0) } else { (On::Face(self.face), self.across) };
         Feature { kind, on, along: self.along, across }
     }
@@ -182,6 +185,25 @@ fn place(v: &mut f64) -> egui::DragValue<'_> {
     egui::DragValue::new(v).speed(0.5).range(-100_000.0..=100_000.0).max_decimals(2).suffix(" mm")
 }
 
+/// A feature's sizes, a row each; `track` sees each field's response.
+fn kind_fields(ui: &mut egui::Ui, kind: &mut Kind, keep_angle: bool, mut track: impl FnMut(egui::Response)) {
+    match kind {
+        Kind::Hole { diameter } => track(field(ui, "Diameter", |ui| ui.add(size(diameter)))),
+        Kind::Slot { length, width, angle } => {
+            track(field(ui, "Length", |ui| ui.add(size(length))));
+            track(field(ui, "Width", |ui| ui.add(size(width))));
+            // An agent's angle past a turn is kept as given until edited
+            // (`keep_angle`: the picked feature's fields).
+            track(field(ui, "Angle", |ui| ui.add(egui::DragValue::new(angle).speed(1.0).range(-360.0..=360.0).clamp_existing_to_range(!keep_angle).max_decimals(2).suffix("°"))));
+        }
+        Kind::Rectangle { width, height, corner } => {
+            track(field(ui, "Width", |ui| ui.add(size(width))));
+            track(field(ui, "Height", |ui| ui.add(size(height))));
+            track(field(ui, "Corner radius", |ui| ui.add(size(corner))));
+        }
+    }
+}
+
 fn shaded(base: [f32; 3], light: f64) -> Color32 {
     let l = light as f32;
     Color32::from_rgb((base[0] * l).min(255.0) as u8, (base[1] * l).min(255.0) as u8, (base[2] * l).min(255.0) as u8)
@@ -203,23 +225,9 @@ fn inside(p: Pos2, ring: &[Pos2]) -> bool {
     let n = ring.len();
     for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-            odd = !odd;
-        }
+        odd ^= (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
     }
     odd
-}
-
-/// A small icon button (the play bar's).
-fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
-    let t = th();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
-    }
-    let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
-    draw_icon_with(&ui.painter().with_clip_rect(rect.expand(1.0)), Rect::from_center_size(rect.center(), Vec2::splat(22.0)), icon, ink, acc, false);
-    resp
 }
 
 /// A floating card over the solid.
@@ -435,11 +443,7 @@ impl App {
         let p = self.tube_parts()[i].clone();
         ui.label(RichText::new(&p.name).size(15.0).strong().color(th().text_strong));
         egui::Grid::new("tube_facts").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            let mut row = |k: &str, v: String| {
-                ui.label(RichText::new(k).color(th().text_dim));
-                ui.label(v);
-                ui.end_row();
-            };
+            let mut row = |k: &str, v: String| field(ui, RichText::new(k).color(th().text_dim), |ui| ui.label(v));
             let corner = match (p.section.shape, p.section.corner) {
                 (Shape::Round, _) | (_, Some(_)) => String::new(),
                 (_, None) => format!(" R{}", tube::fmt(p.section.corner_radius())),
@@ -475,9 +479,7 @@ impl App {
                         to = Some(k + 1);
                     }
                 });
-                if ui.button("Remove").clicked() {
-                    remove = true;
-                }
+                remove |= ui.button("Remove").clicked();
             });
             for x in problems.iter().filter(|x| x.feature == k) {
                 ui.label(RichText::new(format!("⚠ {}", x.text)).color(th().warn_fg));
@@ -528,117 +530,64 @@ impl App {
                 ui.end_row();
             }
         });
-        if ends != p.ends {
-            // A refused change leaves no undo step.
-            let res = p.clone().set_ends(ends).and_then(|()| {
-                if !self.tube.editing_ends {
-                    self.checkpoint();
-                    self.tube.editing_ends = true;
-                }
-                self.change_tubes_quiet(|list| list.get_mut(i).ok_or_else(String::new)?.set_ends(ends))
-            });
-            match res {
-                Ok(()) => {
-                    if matches!(self.tube.said, Some((Form::Ends, _))) {
-                        self.tube.said = None;
-                    }
-                }
-                Err(e) => self.tube.said = Some((Form::Ends, e)),
-            }
-        }
-        if !busy {
-            self.tube.editing_ends = false;
-        }
-        if let Some((Form::Ends, e)) = &self.tube.said {
-            ui.label(RichText::new(e).color(th().warn_fg));
-        }
+        self.live_edit(ui, i, p, Form::Ends, ends != p.ends, busy, |p| p.set_ends(ends));
     }
 
     /// The picked feature's place and sizes; a change is made at once
     /// (`tube-feature-change`, TU17), one undo step for each drag or typing.
     fn feature_fields(&mut self, ui: &mut egui::Ui, i: usize, k: usize, p: &TubePart) {
-        let before = p.features[k].clone();
-        let mut f = before.clone();
+        let mut f = p.features[k].clone();
         let mut busy = false;
         egui::Grid::new(("tube_edit", k)).num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             let mut track = |r: egui::Response| busy |= r.dragged() || r.has_focus();
             match &mut f.on {
-                On::Around(a) => {
-                    ui.label("Around");
-                    track(ui.add(egui::DragValue::new(a).speed(1.0).range(0.0..=359.99).max_decimals(2).suffix("°")));
-                    ui.end_row();
-                }
-                On::Face(face) => {
-                    ui.label("Face");
-                    egui::ComboBox::from_id_salt(("tube_edit_face", k)).selected_text(face.name()).width(150.0).show_ui(ui, |ui| {
-                        for g in Face::ALL {
-                            ui.selectable_value(face, g, g.name());
-                        }
-                    });
-                    ui.end_row();
-                }
+                On::Around(a) => track(field(ui, "Around", |ui| ui.add(egui::DragValue::new(a).speed(1.0).range(0.0..=359.99).max_decimals(2).suffix("°")))),
+                On::Face(face) => field(ui, "Face", |ui| {
+                    pick_list(ui, ("tube_edit_face", k), Some(150.0), face.name(), face, Face::ALL, |g| g.name());
+                }),
             }
-            ui.label("Along");
-            track(ui.add(place(&mut f.along)));
-            ui.end_row();
+            track(field(ui, "Along", |ui| ui.add(place(&mut f.along))));
             if matches!(f.on, On::Face(_)) {
-                ui.label("Across");
-                track(ui.add(place(&mut f.across)));
-                ui.end_row();
+                track(field(ui, "Across", |ui| ui.add(place(&mut f.across))));
             }
-            match &mut f.kind {
-                Kind::Hole { diameter } => {
-                    ui.label("Diameter");
-                    track(ui.add(size(diameter)));
-                    ui.end_row();
-                }
-                Kind::Slot { length, width, angle } => {
-                    ui.label("Length");
-                    track(ui.add(size(length)));
-                    ui.end_row();
-                    ui.label("Width");
-                    track(ui.add(size(width)));
-                    ui.end_row();
-                    ui.label("Angle");
-                    // An agent's angle past a turn is kept as given until edited.
-                    track(ui.add(egui::DragValue::new(angle).speed(1.0).range(-360.0..=360.0).clamp_existing_to_range(false).max_decimals(2).suffix("°")));
-                    ui.end_row();
-                }
-                Kind::Rectangle { width, height, corner } => {
-                    ui.label("Width");
-                    track(ui.add(size(width)));
-                    ui.end_row();
-                    ui.label("Height");
-                    track(ui.add(size(height)));
-                    ui.end_row();
-                    ui.label("Corner radius");
-                    track(ui.add(size(corner)));
-                    ui.end_row();
-                }
-            }
+            kind_fields(ui, &mut f.kind, true, track);
         });
-        if f != before {
-            // A refused change leaves no undo step.
-            let res = p.clone().change_feature(k, f.clone()).and_then(|()| {
-                if !self.tube.editing {
+        self.live_edit(ui, i, p, Form::Edit, f != p.features[k], busy, |p| p.change_feature(k, f.clone()));
+    }
+
+    /// A change of a part's fields (`form`, Edit or Ends), made at once:
+    /// tried on a copy first, then one undo step for each drag or typing
+    /// (`busy` while it goes on); a refused change leaves no undo step and
+    /// is shown under the fields.
+    #[allow(clippy::too_many_arguments)]
+    fn live_edit(&mut self, ui: &mut egui::Ui, i: usize, p: &TubePart, form: Form, changed: bool, busy: bool, apply: impl Fn(&mut TubePart) -> Result<(), String>) {
+        let editing: fn(&mut TubeView) -> &mut bool = if form == Form::Ends { |v| &mut v.editing_ends } else { |v| &mut v.editing };
+        if changed {
+            let res = apply(&mut p.clone()).and_then(|()| {
+                if !*editing(&mut self.tube) {
                     self.checkpoint();
-                    self.tube.editing = true;
+                    *editing(&mut self.tube) = true;
                 }
-                self.change_tubes_quiet(|list| list.get_mut(i).ok_or_else(String::new)?.change_feature(k, f))
+                self.change_tubes_quiet(|list| apply(list.get_mut(i).ok_or_else(String::new)?))
             });
             match res {
                 Ok(()) => {
-                    if matches!(self.tube.said, Some((Form::Edit, _))) {
+                    if self.tube.said.as_ref().is_some_and(|(f, _)| *f == form) {
                         self.tube.said = None;
                     }
                 }
-                Err(e) => self.tube.said = Some((Form::Edit, e)),
+                Err(e) => self.tube.said = Some((form, e)),
             }
         }
         if !busy {
-            self.tube.editing = false;
+            *editing(&mut self.tube) = false;
         }
-        if let Some((Form::Edit, e)) = &self.tube.said {
+        self.said_line(ui, form);
+    }
+
+    /// The last refusal of `form`, under it.
+    fn said_line(&self, ui: &mut egui::Ui, form: Form) {
+        if let Some((_, e)) = self.tube.said.as_ref().filter(|(f, _)| *f == form) {
             ui.label(RichText::new(e).color(th().warn_fg));
         }
     }
@@ -649,56 +598,26 @@ impl App {
         let f = &mut self.tube.new;
         let mm = size;
         egui::Grid::new("tube_new_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
-            ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(next.as_str()).desired_width(150.0));
-            ui.end_row();
-            ui.label("Section");
-            egui::ComboBox::from_id_salt("tube_shape").selected_text(f.shape.name()).width(150.0).show_ui(ui, |ui| {
-                for s in Shape::ALL {
-                    ui.selectable_value(&mut f.shape, s, s.name());
-                }
-            });
-            ui.end_row();
+            field(ui, "Name", |ui| ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(next.as_str()).desired_width(150.0)));
+            field(ui, "Section", |ui| pick_list(ui, "tube_shape", Some(150.0), f.shape.name(), &mut f.shape, Shape::ALL, |s| s.name()));
             match f.shape {
-                Shape::Round => {
-                    ui.label("Diameter");
-                    ui.add(mm(&mut f.width));
-                    ui.end_row();
-                }
-                Shape::Square => {
-                    ui.label("Side");
-                    ui.add(mm(&mut f.width));
-                    ui.end_row();
-                }
+                Shape::Round => field(ui, "Diameter", |ui| ui.add(mm(&mut f.width))),
+                Shape::Square => field(ui, "Side", |ui| ui.add(mm(&mut f.width))),
                 Shape::Rectangular => {
-                    ui.label("Width");
-                    ui.add(mm(&mut f.width));
-                    ui.end_row();
-                    ui.label("Height");
-                    ui.add(mm(&mut f.height));
-                    ui.end_row();
+                    field(ui, "Width", |ui| ui.add(mm(&mut f.width)));
+                    field(ui, "Height", |ui| ui.add(mm(&mut f.height)))
                 }
-            }
-            ui.label("Wall");
-            ui.add(egui::DragValue::new(&mut f.wall).speed(0.1).range(0.0..=1000.0).max_decimals(2).suffix(" mm"));
-            ui.end_row();
+            };
+            field(ui, "Wall", |ui| ui.add(egui::DragValue::new(&mut f.wall).speed(0.1).range(0.0..=1000.0).max_decimals(2).suffix(" mm")));
             if f.shape != Shape::Round {
-                ui.label("Corner radius");
                 let hint = format!("{} (2 × wall)", tube::fmt(tube::CORNER_PER_WALL * f.wall));
-                ui.add(egui::TextEdit::singleline(&mut f.corner).hint_text(hint).desired_width(120.0));
-                ui.end_row();
+                field(ui, "Corner radius", |ui| ui.add(egui::TextEdit::singleline(&mut f.corner).hint_text(hint).desired_width(120.0)));
             }
-            ui.label("Length");
-            ui.add(mm(&mut f.length));
-            ui.end_row();
-            ui.label("Material");
-            if crate::matpick::combo(ui, "tube_new", &mut material, 150.0, &[]) {
+            field(ui, "Length", |ui| ui.add(mm(&mut f.length)));
+            if field(ui, "Material", |ui| crate::matpick::combo(ui, "tube_new", &mut material, 150.0, &[])) {
                 f.material = Some(material);
             }
-            ui.end_row();
-            ui.label("Quantity");
-            ui.add(egui::DragValue::new(&mut f.qty).range(1..=100_000));
-            ui.end_row();
+            field(ui, "Quantity", |ui| ui.add(egui::DragValue::new(&mut f.qty).range(1..=100_000)));
         });
         if ui.button("Add tube part").clicked() {
             let f = self.tube.new.clone();
@@ -720,77 +639,28 @@ impl App {
                 Err(e) => self.tube.said = Some((Form::Part, e)),
             }
         }
-        if let Some((Form::Part, e)) = &self.tube.said {
-            ui.label(RichText::new(e).color(th().warn_fg));
-        }
+        self.said_line(ui, Form::Part);
     }
 
     fn new_feature_form(&mut self, ui: &mut egui::Ui, i: usize, shape: Shape) {
         let f = &mut self.tube.feat;
-        let mm = place;
         egui::Grid::new("tube_feat_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
-            ui.label("Kind");
             let name = |k: &str| match k {
                 "slot" => "Slot",
                 "rectangle" => "Rectangle",
                 _ => "Round hole",
             };
-            egui::ComboBox::from_id_salt("tube_feat_kind").selected_text(name(f.kind)).width(150.0).show_ui(ui, |ui| {
-                for k in ["hole", "slot", "rectangle"] {
-                    ui.selectable_value(&mut f.kind, k, name(k));
-                }
-            });
-            ui.end_row();
+            field(ui, "Kind", |ui| pick_list(ui, "tube_feat_kind", Some(150.0), name(f.kind), &mut f.kind, ["hole", "slot", "rectangle"], |k| name(k)));
             if shape == Shape::Round {
-                ui.label("Around");
-                ui.add(egui::DragValue::new(&mut f.around).speed(1.0).range(0.0..=359.99).max_decimals(2).suffix("°"));
-                ui.end_row();
+                field(ui, "Around", |ui| ui.add(egui::DragValue::new(&mut f.around).speed(1.0).range(0.0..=359.99).max_decimals(2).suffix("°")));
             } else {
-                ui.label("Face");
-                egui::ComboBox::from_id_salt("tube_feat_face").selected_text(f.face.name()).width(150.0).show_ui(ui, |ui| {
-                    for face in Face::ALL {
-                        ui.selectable_value(&mut f.face, face, face.name());
-                    }
-                });
-                ui.end_row();
+                field(ui, "Face", |ui| pick_list(ui, "tube_feat_face", Some(150.0), f.face.name(), &mut f.face, Face::ALL, |face| face.name()));
             }
-            ui.label("Along");
-            ui.add(mm(&mut f.along));
-            ui.end_row();
+            field(ui, "Along", |ui| ui.add(place(&mut f.along)));
             if shape != Shape::Round {
-                ui.label("Across");
-                ui.add(mm(&mut f.across));
-                ui.end_row();
+                field(ui, "Across", |ui| ui.add(place(&mut f.across)));
             }
-            match f.kind {
-                "slot" => {
-                    ui.label("Length");
-                    ui.add(size(&mut f.slot_length));
-                    ui.end_row();
-                    ui.label("Width");
-                    ui.add(size(&mut f.slot_width));
-                    ui.end_row();
-                    ui.label("Angle");
-                    ui.add(egui::DragValue::new(&mut f.angle).speed(1.0).range(-360.0..=360.0).max_decimals(2).suffix("°"));
-                    ui.end_row();
-                }
-                "rectangle" => {
-                    ui.label("Width");
-                    ui.add(size(&mut f.rect_width));
-                    ui.end_row();
-                    ui.label("Height");
-                    ui.add(size(&mut f.rect_height));
-                    ui.end_row();
-                    ui.label("Corner radius");
-                    ui.add(size(&mut f.corner));
-                    ui.end_row();
-                }
-                _ => {
-                    ui.label("Diameter");
-                    ui.add(size(&mut f.diameter));
-                    ui.end_row();
-                }
-            }
+            kind_fields(ui, f.picked(), false, |_| ());
         });
         if ui.button("Add feature").clicked() {
             let f = self.tube.feat.feature(shape);
@@ -799,9 +669,7 @@ impl App {
                 Err(e) => self.tube.said = Some((Form::Feature, e)),
             }
         }
-        if let Some((Form::Feature, e)) = &self.tube.said {
-            ui.label(RichText::new(e).color(th().warn_fg));
-        }
+        self.said_line(ui, Form::Feature);
     }
 
     /// TUB-5: the part's faces laid out flat, one over the other (a round
@@ -911,14 +779,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let (ca, cb) = if th().dark { (th().canvas_a, th().canvas_b) } else { (Color32::from_rgb(249, 250, 252), Color32::from_rgb(220, 226, 234)) };
-        let mut bg = egui::Mesh::default();
-        bg.colored_vertex(rect.left_top(), ca);
-        bg.colored_vertex(rect.right_top(), ca);
-        bg.colored_vertex(rect.right_bottom(), cb);
-        bg.colored_vertex(rect.left_bottom(), cb);
-        bg.add_triangle(0, 1, 2);
-        bg.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(bg));
+        paint_gradient(&painter, rect, [ca, ca, cb, cb]);
         let Some(i) = self.shown_tube() else {
             painter.text(rect.center(), Align2::CENTER_CENTER, "No tube parts in this job", FontId::proportional(15.0), th().text_dim);
             return;
@@ -1060,22 +921,8 @@ impl App {
             };
             if frac > 0.0 {
                 let trail = tube::path_until(&run.cuts[a.cut].path, frac);
-                let mut line: Vec<Pos2> = vec![];
-                for w in trail.windows(2) {
-                    let n = [w[0].normal[0] + w[1].normal[0], w[0].normal[1] + w[1].normal[1], w[0].normal[2] + w[1].normal[2]];
-                    if cam.sees(n) {
-                        if line.is_empty() {
-                            let q = cam.project(w[0].p);
-                            line.push(sp([q[0], q[1]]));
-                        }
-                        let q = cam.project(w[1].p);
-                        line.push(sp([q[0], q[1]]));
-                    } else if !line.is_empty() {
-                        painter.add(egui::Shape::line(std::mem::take(&mut line), Stroke::new(3.0, GLOW)));
-                    }
-                }
-                if !line.is_empty() {
-                    painter.add(egui::Shape::line(line, Stroke::new(3.0, GLOW)));
+                for line in tube::seen_runs(&cam, &trail, false) {
+                    painter.add(egui::Shape::line(line.iter().map(|&q| sp(q)).collect(), Stroke::new(3.0, GLOW)));
                 }
             }
             // The head over the point it cuts.
@@ -1177,15 +1024,15 @@ impl App {
             card().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if icon_button(ui, Icon::SkipStart, has).on_hover_text("To the start of the run").clicked() {
+                    if icon_button(ui, Icon::SkipStart, has, 26.0).on_hover_text("To the start of the run").clicked() {
                         self.seek_run(0.0);
                     }
-                    if icon_button(ui, Icon::StepBack, has).on_hover_text("The cut before").clicked() {
+                    if icon_button(ui, Icon::StepBack, has, 26.0).on_hover_text("The cut before").clicked() {
                         let x = now.unwrap_or(0.0);
                         self.seek_run(run.cuts.iter().rev().map(|c| c.pierce).find(|&p| p < x - 0.05).unwrap_or(0.0));
                     }
                     let tip = if playing { "Pause" } else { "Play the cutting run" };
-                    if icon_button(ui, if playing { Icon::Pause } else { Icon::Play }, has).on_hover_text(tip).clicked() {
+                    if icon_button(ui, if playing { Icon::Pause } else { Icon::Play }, has, 26.0).on_hover_text(tip).clicked() {
                         match &mut self.tube.run {
                             Some(r) if r.playing => r.playing = false,
                             Some(r) => {
@@ -1197,14 +1044,14 @@ impl App {
                             None => self.tube.run = Some(RunPlay { t: 0.0, playing: true }),
                         }
                     }
-                    if icon_button(ui, Icon::StepFwd, has).on_hover_text("The next cut").clicked() {
+                    if icon_button(ui, Icon::StepFwd, has, 26.0).on_hover_text("The next cut").clicked() {
                         let x = now.unwrap_or(0.0);
                         self.seek_run(run.cuts.iter().map(|c| c.pierce).find(|&p| p > x + 0.01).unwrap_or(total));
                     }
-                    if icon_button(ui, Icon::SkipEnd, has).on_hover_text("To the end: every cut made").clicked() {
+                    if icon_button(ui, Icon::SkipEnd, has, 26.0).on_hover_text("To the end: every cut made").clicked() {
                         self.seek_run(total);
                     }
-                    if icon_button(ui, Icon::Stop, now.is_some()).on_hover_text("Stop: the part as made").clicked() {
+                    if icon_button(ui, Icon::Stop, now.is_some(), 26.0).on_hover_text("Stop: the part as made").clicked() {
                         self.tube.run = None;
                     }
                     ui.separator();
@@ -1266,12 +1113,12 @@ impl App {
         egui::Area::new(egui::Id::unique("tube_full_part")).order(egui::Order::Middle).fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0)).show(ui.ctx(), |ui| {
             card().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if icon_button(ui, Icon::Prev, i > 0).on_hover_text("The tube part before").clicked() {
+                    if icon_button(ui, Icon::Prev, i > 0, 26.0).on_hover_text("The tube part before").clicked() {
                         self.pick_tube(i - 1);
                     }
                     ui.label(RichText::new(&p.name).strong().color(th().text_strong));
                     ui.label(RichText::new(format!("{} {} · {} mm", p.section.shape.name(), p.section.label(), tube::fmt(p.length))).color(th().text_dim));
-                    if icon_button(ui, Icon::Next, i + 1 < n).on_hover_text("The next tube part").clicked() {
+                    if icon_button(ui, Icon::Next, i + 1 < n, 26.0).on_hover_text("The next tube part").clicked() {
                         self.pick_tube(i + 1);
                     }
                     ui.separator();
@@ -1381,28 +1228,13 @@ impl App {
     /// The Part 3D tab's ribbon: the job, features, the cut order, the view.
     pub fn ribbon_tube(&mut self, ui: &mut egui::Ui) {
         use crate::ui_parts::{ribbon_group, ribbon_small};
-        ribbon_group(ui, "Job", |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
-                if ribbon_small(ui, Icon::New, "New job", false, true).on_hover_text("Start an empty job").clicked() {
-                    self.new_job();
-                }
-                let r = ribbon_small(ui, Icon::Folder, "Open job ▾", false, true).on_hover_text("Recent jobs, the Library, or any job file (Ctrl + O)");
-                egui::Popup::menu(&r).show(|ui| self.open_job_menu(ui));
-                if ribbon_small(ui, Icon::Save, "Save job", false, true).on_hover_text("Save the job — its sheet parts, sheets and tube parts (Ctrl + S)").clicked() {
-                    self.save_job(false);
-                }
-            });
-        });
+        self.ribbon_job_group(ui, |_| "Save the job — its sheet parts, sheets and tube parts (Ctrl + S)".into());
         let part = self.shown_tube();
         let feat = self.picked_feature();
         let n = part.map_or(0, |i| self.tube_parts()[i].features.len());
         ribbon_group(ui, "Feature", |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add_space(1.0);
+                small_column(ui, |ui| {
                     if ribbon_small(ui, Icon::AddPart, "Hole", false, part.is_some()).on_hover_text("Put a round hole on the part").clicked() {
                         self.open_add("hole");
                     }
@@ -1413,9 +1245,7 @@ impl App {
                         self.open_add("rectangle");
                     }
                 });
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add_space(1.0);
+                small_column(ui, |ui| {
                     if ribbon_small(ui, Icon::Remove, "Remove feature", false, feat.is_some()).on_hover_text("Take the picked feature off the part").clicked() {
                         if let Some((i, k)) = feat {
                             self.remove_tube_feature(i, k);
@@ -1425,9 +1255,7 @@ impl App {
             });
         });
         ribbon_group(ui, "Cut order", |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Prev, "Cut earlier", false, feat.is_some_and(|f| f.1 > 0)).on_hover_text("Cut the picked feature before the one above it").clicked() {
                     if let Some((i, k)) = feat {
                         self.move_tube_feature(i, k, k - 1);
@@ -1441,15 +1269,9 @@ impl App {
             });
         });
         ribbon_group(ui, "Tube view", |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
-                if ribbon_small(ui, Icon::Panels, "Full view", self.tube.full, true).on_hover_text("The solid alone, the part and the inspector floating over it (Esc goes back)").clicked() {
-                    self.tube.full = !self.tube.full;
-                }
-                if ribbon_small(ui, Icon::Contours, "Unrolled", self.tube.strip, true).on_hover_text("The faces laid out flat under the solid").clicked() {
-                    self.tube.strip = !self.tube.strip;
-                }
+            small_column(ui, |ui| {
+                self.tube.full ^= ribbon_small(ui, Icon::Panels, "Full view", self.tube.full, true).on_hover_text("The solid alone, the part and the inspector floating over it (Esc goes back)").clicked();
+                self.tube.strip ^= ribbon_small(ui, Icon::Contours, "Unrolled", self.tube.strip, true).on_hover_text("The faces laid out flat under the solid").clicked();
             });
         });
     }

@@ -18,7 +18,6 @@ pub struct LibUi {
     pub search: String,
     pub entries: Vec<Entry>,
     pub loaded: bool,
-    pub status: String,
     /// Library products with their parts, for the Add product menu.
     pub products: Vec<(Entry, crate::nest::Part)>,
     /// The Library folder `products` were read from: only parts read from
@@ -35,15 +34,10 @@ pub struct LibUi {
     /// its record, their stock booking included (LB9). Nothing in the job
     /// changes until that save is under the write lock.
     pub overwrite: Option<Changed>,
-    /// The Library's job folders (JX10), as last read.
-    pub tree: crate::folders::Tree,
-    /// A job or folder cut in the Library section, waiting for Paste (JX14).
-    pub cut: Option<LibItem>,
-    /// A Library folder whose name is being typed (New folder, Change name).
-    pub edit: Option<(u64, String)>,
-    /// Library folders to open out the next time the tree is drawn (where a
-    /// folder was made or something pasted; every folder for screenshots).
-    pub reveal: Vec<u64>,
+    /// The Library's job folders (JX10), shown in the Library section, with
+    /// what is cut or being named there; `reveal_all` opens out every folder
+    /// (for screenshots).
+    pub jobs: FolderView,
     pub reveal_all: bool,
     /// The Library's part folders (JX18), shown in the Library window's
     /// Products tab, with what is cut or being named there.
@@ -169,28 +163,20 @@ pub struct FolderView {
     pub reveal: Vec<u64>,
 }
 
-/// A `kind` tree's view, to change (`LibUi::view`).
-pub struct ViewMut<'a> {
-    pub tree: &'a mut crate::folders::Tree,
-    pub cut: &'a mut Option<LibItem>,
-    pub edit: &'a mut Option<(u64, String)>,
-    pub reveal: &'a mut Vec<u64>,
-}
-
 impl LibUi {
     /// The jobs' (JX10) or the parts' (JX18) folder tree as last read.
     pub fn tree_of(&self, kind: Kind) -> &crate::folders::Tree {
         match kind {
-            Kind::Job => &self.tree,
+            Kind::Job => &self.jobs.tree,
             Kind::Product => &self.parts.tree,
         }
     }
 
     /// The jobs' or the parts' tree view, to change.
-    pub fn view(&mut self, kind: Kind) -> ViewMut<'_> {
+    pub fn view(&mut self, kind: Kind) -> &mut FolderView {
         match kind {
-            Kind::Job => ViewMut { tree: &mut self.tree, cut: &mut self.cut, edit: &mut self.edit, reveal: &mut self.reveal },
-            Kind::Product => ViewMut { tree: &mut self.parts.tree, cut: &mut self.parts.cut, edit: &mut self.parts.edit, reveal: &mut self.parts.reveal },
+            Kind::Job => &mut self.jobs,
+            Kind::Product => &mut self.parts,
         }
     }
 
@@ -280,33 +266,17 @@ impl App {
         } else {
             format!("{} holds other files, but no Library.", dir.display())
         };
-        let (mut yes, mut no) = (false, false);
-        let mut open = true;
-        egui::Window::new(RichText::new("Make a new Library?").size(16.0).strong())
-            .id(egui::Id::unique("new_library_question"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.label(RichText::new(what).color(th().text_strong));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Make a new, empty Library there? Every programming PC that should share it then picks this same folder.").color(th().text));
-                ui.add_space(4.0);
-                ui.label(RichText::new("If the shop's Library is somewhere else, or on a share that can't be reached just now, cancel and pick that folder instead.").size(11.5).color(th().text_dim));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    yes = ui.add(egui::Button::new(RichText::new("Make a new Library").color(egui::Color32::WHITE)).fill(th().accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                    no = ui.add(egui::Button::new(format!("Cancel — keep the Library on {}", self.library_dir().display())).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                });
-            });
-        if yes {
-            self.confirm_new_library();
-        } else if no || !open {
-            self.cancel_new_library();
+        let said = crate::widgets::ask(ctx, "new_library_question", "Make a new Library?", 520.0, "Make a new Library", &format!("Cancel — keep the Library on {}", self.library_dir().display()), |ui| {
+            ui.label(RichText::new(what).color(th().text_strong));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Make a new, empty Library there? Every programming PC that should share it then picks this same folder.").color(th().text));
+            ui.add_space(4.0);
+            ui.label(RichText::new("If the shop's Library is somewhere else, or on a share that can't be reached just now, cancel and pick that folder instead.").size(11.5).color(th().text_dim));
+        });
+        match said {
+            Some(true) => self.confirm_new_library(),
+            Some(false) => self.cancel_new_library(),
+            None => {}
         }
     }
 
@@ -320,6 +290,12 @@ impl App {
     /// Holds are judged by what this window has seen of them (CU7).
     pub fn library(&self) -> Result<Library, String> {
         Library::open(&self.library_dir(), &self.who, &self.clock).map(|l| l.watching(&self.inuse.watch))
+    }
+
+    /// The Library to save to; None, with the reason on the status line,
+    /// when it can't be opened.
+    fn library_for_save(&mut self) -> Option<Library> {
+        self.library().map_err(|e| self.status = format!("Couldn't save to the library: {e}")).ok()
     }
 
     pub fn lib_refresh(&mut self) {
@@ -369,7 +345,6 @@ impl App {
                 self.libui.entries.clear();
                 self.libui.products.clear();
                 self.libui.products_dir = None;
-                self.libui.status = e.clone();
                 self.libui.error = Some(e);
             }
         }
@@ -391,13 +366,8 @@ impl App {
     pub(crate) fn current_jobfile(&mut self) -> crate::jobfile::JobFile {
         self.store_job();
         crate::jobfile::JobFile {
-            program_version: None,
-            format: crate::jobfile::FORMAT.into(),
-            version: crate::jobfile::VERSION,
-            name: self.job_name.clone(),
             week: self.jobs.get(self.cur_job).map_or(String::new(), |j| j.week.clone()),
             parts: self.parts.clone(),
-            spec: self.spec.clone(),
             sheets: self.result.sheets.clone(),
             formats: self.result.formats.clone(),
             held: self.held.clone(),
@@ -409,11 +379,12 @@ impl App {
             booked: true,
             erp: self.erp_job.clone(),
             review: self.review.clone(),
-            saved: None,
             library: self.job_lib_id.map(|id| Record { id, revision: self.lib_read.revision, restore: self.lib_read.restore }),
+            // The library parts it read, and at which revision (LB7).
             library_parts: self.lib_read.parts.clone(),
             material_name: crate::engine::material::read_name(self.spec.material, &self.job_material_names),
             tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
+            ..crate::jobfile::JobFile::new_job(&self.job_name, self.spec.clone())
         }
     }
 
@@ -478,22 +449,14 @@ impl App {
             return;
         }
         let name = read.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (mut add, mut close) = (false, false);
+        let mut add = false;
         let top = 70.0 + crate::ui_parts::RIBBON_H;
-        egui::Area::new(egui::Id::unique("unknown_material")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
-            egui::Frame::new().fill(th().warn_bg).stroke(egui::Stroke::new(1.0, th().warn_fg)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("⚠ Unknown material").strong().color(th().warn_fg));
-                    ui.label(RichText::new(&note).color(th().text));
-                    ui.add_space(6.0);
-                    // A material that can't be told (MA31): adding one by
-                    // that name wouldn't say which; pick one instead.
-                    if !name.is_empty() && !crate::engine::material::cant_tell(id, &name) {
-                        add = ui.button(format!("Add {name} to the list")).on_hover_text("Adds it to the material list, based on mild steel (0010) until you set its standard and values in Settings → Materials").clicked();
-                    }
-                    close = ui.small_button("✖").on_hover_text("Close this note (the material stays unknown: pick one on the Sheet tab)").clicked();
-                });
-            });
+        let close = crate::widgets::top_note(ctx, "unknown_material", top, th().warn_bg, th().warn_fg, RichText::new("⚠ Unknown material").strong().color(th().warn_fg), RichText::new(&note).color(th().text), "Close this note (the material stays unknown: pick one on the Sheet tab)", |ui| {
+            // A material that can't be told (MA31): adding one by
+            // that name wouldn't say which; pick one instead.
+            if !name.is_empty() && !crate::engine::material::cant_tell(id, &name) {
+                add = ui.button(format!("Add {name} to the list")).on_hover_text("Adds it to the material list, based on mild steel (0010) until you set its standard and values in Settings → Materials").clicked();
+            }
         });
         if add {
             self.add_job_material(&name);
@@ -503,24 +466,37 @@ impl App {
         }
     }
 
+    /// Screenshots: the `--library-dir=` a demo for `flag` fills, when it is
+    /// a new, empty folder; else None, said on the status line.
+    pub(crate) fn demo_library_dir(&mut self, flag: &str) -> Option<std::path::PathBuf> {
+        let dir = self.library_dir();
+        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
+            self.status = format!("{flag} needs --library-dir= set to a new, empty folder");
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// Screenshots: this job as a new library job `name` in folder Acme.
+    pub(crate) fn demo_job(&mut self, name: &str) -> crate::jobfile::JobFile {
+        let mut j = self.current_jobfile();
+        j.name = name.into();
+        j.week = "Acme".into();
+        j.library = None;
+        j.held.clear();
+        j
+    }
+
     /// Screenshots (`--unknown-material` with `--library-dir=` a new, empty
     /// folder): a made-up job from elsewhere, DEMO-904 in DEMO 904L
     /// (material 41), which the list has by neither number nor name, opened
     /// with its notice (MA30).
     pub fn demo_unknown_material(&mut self) {
-        let dir = self.library_dir();
-        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
-            self.status = "--unknown-material needs --library-dir= set to a new, empty folder".into();
-            return;
-        }
+        let Some(dir) = self.demo_library_dir("--unknown-material") else { return };
         let r = (|| -> Result<std::path::PathBuf, String> {
             crate::library::create(&dir)?;
             self.reload_materials(false);
-            let mut j = self.current_jobfile();
-            j.name = "DEMO-904".into();
-            j.week = "Acme".into();
-            j.library = None;
-            j.held.clear();
+            let mut j = self.demo_job("DEMO-904");
             j.spec.material = 41;
             j.material_name = "DEMO 904L".into();
             let path = dir.join("DEMO-904.snjob");
@@ -580,9 +556,7 @@ impl App {
             j.lib_folder = None;
         }
         // A cut, or a name being typed, belongs to the old Library's tree.
-        self.libui.cut = None;
-        self.libui.edit = None;
-        self.libui.reveal.clear();
+        self.libui.jobs = FolderView { tree: std::mem::take(&mut self.libui.jobs.tree), ..Default::default() };
         self.libui.parts = Default::default();
         failed
     }
@@ -692,7 +666,7 @@ impl App {
                 self.lib_read.restore = rec.restore;
                 self.mark_job_saved(self.cur_job);
                 self.lib_refresh_kept(&[]);
-                let f = self.libui.tree.folder_of(rec.id);
+                let f = self.libui.jobs.tree.folder_of(rec.id);
                 if let Some(j) = self.jobs.get_mut(self.cur_job) {
                     j.lib_folder = Some(f);
                 }
@@ -733,7 +707,6 @@ impl App {
         let name = if self.jobs.iter().enumerate().any(|(k, o)| k != cur && o.name == j.name) { self.job_name.clone() } else { j.name.clone() };
         let place = self.lib_place(c.id);
         self.jobs[cur] = job_from_library(c.id, name, j, place, newer);
-        self.cur_job = usize::MAX;
         self.open_job_forced(cur);
         self.mark_job_saved(cur);
         self.lib_refresh();
@@ -755,13 +728,7 @@ impl App {
     /// for a job someone else has in use, CU9). Like Copy job, the copy takes
     /// its own sheets from stock and stores its own remnants. Saved or not.
     pub fn save_copy(&mut self) -> bool {
-        let lib = match self.library() {
-            Ok(l) => l,
-            Err(e) => {
-                self.status = format!("Couldn't save to the library: {e}");
-                return false;
-            }
-        };
+        let Some(lib) = self.library_for_save() else { return false };
         let cur = self.cur_job;
         let open: Vec<String> = self.jobs.iter().enumerate().filter(|(k, _)| *k != cur).map(|(_, j)| j.name.to_lowercase()).collect();
         let theirs = self.job_name.clone();
@@ -834,13 +801,7 @@ impl App {
     pub fn add_products_to_library(&mut self) {
         let folder = self.jobs.get(self.cur_job).map_or(String::new(), |j| j.week.clone());
         let to = self.parts_folder_of_job();
-        let lib = match self.library() {
-            Ok(l) => l,
-            Err(e) => {
-                self.status = e;
-                return;
-            }
-        };
+        let Some(lib) = self.library().map_err(|e| self.status = e).ok() else { return };
         // PK1: two of the job's parts of one reference would make two
         // library parts of it: refused, as for agents (LIB-4).
         if let Some(two) = crate::engine::same_reference(self.parts.iter().enumerate().map(|(i, p)| (i + 1, p.name.as_str()))) {
@@ -887,13 +848,7 @@ impl App {
     /// to this job, or this job's part never came from it, nothing is saved
     /// and the window asks what to do (LB7, LB9).
     pub fn save_part_to_library(&mut self, i: usize) {
-        let lib = match self.library() {
-            Ok(l) => l,
-            Err(e) => {
-                self.status = format!("Couldn't save to the library: {e}");
-                return;
-            }
-        };
+        let Some(lib) = self.library_for_save() else { return };
         let Some(name) = self.parts.get(i).map(|p| p.name.clone()) else { return };
         let to = match lib.find_product(&name) {
             None => SaveTo::New,
@@ -961,9 +916,8 @@ impl App {
     /// again if someone saves it in between).
     pub fn overwrite_part(&mut self) {
         let Some((i, c)) = self.part_question() else { return };
-        match self.library() {
-            Ok(lib) => self.save_part_over(&lib, i, SaveTo::Read(c.record())),
-            Err(e) => self.status = format!("Couldn't save to the library: {e}"),
+        if let Some(lib) = self.library_for_save() {
+            self.save_part_over(&lib, i, SaveTo::Read(c.record()));
         }
     }
 
@@ -971,13 +925,7 @@ impl App {
     /// name ("DEMO-P1 (1)") and is saved as a new library part; theirs stays.
     pub fn save_part_under_new_name(&mut self) {
         let Some((i, c)) = self.part_question() else { return };
-        let lib = match self.library() {
-            Ok(l) => l,
-            Err(e) => {
-                self.status = format!("Couldn't save to the library: {e}");
-                return;
-            }
-        };
+        let Some(lib) = self.library_for_save() else { return };
         let names: Vec<String> = self.parts.iter().map(|p| p.name.to_lowercase()).collect();
         let name = lib.free_name(Kind::Product, &c.name, |n| names.contains(&n.to_lowercase()));
         self.checkpoint();
@@ -999,7 +947,7 @@ impl App {
         if !self.libui.loaded {
             self.lib_refresh();
         }
-        place_in(&self.libui.tree, id)
+        place_in(&self.libui.jobs.tree, id)
     }
 
     /// Open library job `id` now, whoever has it in use (asked before,
@@ -1020,7 +968,6 @@ impl App {
             return;
         }
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
-        self.store_job();
         let place = self.lib_place(id);
         self.jobs.push(job_from_library(id, name, j, place, newer));
         let i = self.jobs.len() - 1;
@@ -1087,12 +1034,9 @@ impl App {
         let mut open = true;
         // What a row or a part folder's menu asked for, and in which tab.
         let mut acted: Option<(Kind, TreeAct)> = None;
-        let mut save_job = false;
-        let mut open_file = false;
-        let mut save_parts = false;
-        let mut rescan = false;
-        let mut settings = false;
-        let mut retry = false;
+        // What a button asked for, done after the window.
+        let mut action: Option<fn(&mut App)> = None;
+        let folders: fn(&mut App) = |a| a.open_settings(crate::settings_ui::Section::Folders);
         let dir = self.library_dir();
         let error = self.libui.error.clone();
         egui::Window::new(RichText::new("Library").size(16.0).strong()).id(egui::Id::unique("library_window")).pivot(egui::Align2::CENTER_TOP).default_pos(dialog_pos(ctx)).open(&mut open).default_size([980.0, 460.0]).collapsible(false).show(ctx, |ui| {
@@ -1104,10 +1048,16 @@ impl App {
                     return;
                 }
                 if ui.small_button("Folder…").on_hover_text("Settings → Folders: put the library on a shared drive for the whole shop").clicked() {
-                    settings = true;
+                    action = Some(folders);
                 }
                 if ui.small_button("Rescan").on_hover_text("Rebuild the list from the record files").clicked() {
-                    rescan = true;
+                    action = Some(|a| {
+                        match a.library().and_then(|l| l.rebuild_index()) {
+                            Ok(n) => a.status = format!("Library rescanned: {n} record(s)."),
+                            Err(e) => a.status = e,
+                        }
+                        a.lib_refresh();
+                    });
                 }
             });
             ui.add_space(4.0);
@@ -1115,8 +1065,11 @@ impl App {
             if let Some(e) = &error {
                 ui.add_space(12.0);
                 ui.set_max_width(640.0);
-                let (again, folder) = unreachable_note(ui, e);
-                (retry, settings) = (again, settings || folder);
+                match unreachable_note(ui, e) {
+                    (true, _) => action = Some(App::lib_retry),
+                    (_, true) => action = Some(folders),
+                    _ => {}
+                }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Open jobs stay open. Save job keeps a copy of a job in a file on this PC until the Library can be reached again.").size(11.5).color(th().text_dim));
                 return;
@@ -1137,10 +1090,10 @@ impl App {
                 if !empty {
                     if self.libui.tab == 0 {
                         if ui.button("Save open job").clicked() {
-                            save_job = true;
+                            action = Some(App::save_job_to_library);
                         }
                     } else if ui.button("Add open job's products").clicked() {
-                        save_parts = true;
+                        action = Some(App::add_products_to_library);
                     }
                 }
             });
@@ -1162,14 +1115,10 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new(btn).color(egui::Color32::WHITE)).fill(th().accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked() {
-                            if kind == Kind::Job {
-                                save_job = true;
-                            } else {
-                                save_parts = true;
-                            }
+                            action = Some(if kind == Kind::Job { App::save_job_to_library } else { App::add_products_to_library });
                         }
                         if kind == Kind::Job && ui.add(egui::Button::new("Open a job file…").min_size(egui::Vec2::new(0.0, 30.0))).clicked() {
-                            open_file = true;
+                            action = Some(App::open_job_dialog);
                         }
                     });
                     ui.add_space(12.0);
@@ -1200,7 +1149,7 @@ impl App {
             }
             // Jobs, newest first. A job's folder is its place in the
             // Library's job folders (JX10).
-            let tree = &self.libui.tree;
+            let tree = &self.libui.jobs.tree;
             let folder = |e: &Entry| tree.path(tree.folder_of(e.id));
             let mut rows: Vec<&Entry> = self.libui.entries.iter().filter(|e| e.kind == Kind::Job && (needle.is_empty() || e.name.to_lowercase().contains(&needle) || folder(e).to_lowercase().contains(&needle))).collect();
             rows.sort_by(|a, b| b.updated.cmp(&a.updated));
@@ -1242,27 +1191,8 @@ impl App {
         if !open {
             self.libui.open = false;
         }
-        if settings {
-            self.open_settings(crate::settings_ui::Section::Folders);
-        }
-        if retry {
-            self.lib_retry();
-        }
-        if rescan {
-            match self.library().and_then(|l| l.rebuild_index()) {
-                Ok(n) => self.status = format!("Library rescanned: {n} record(s)."),
-                Err(e) => self.status = e,
-            }
-            self.lib_refresh();
-        }
-        if save_job {
-            self.save_job_to_library();
-        }
-        if open_file {
-            self.open_job_dialog();
-        }
-        if save_parts {
-            self.add_products_to_library();
+        if let Some(a) = action {
+            a(self);
         }
         match acted {
             Some((Kind::Job, TreeAct::Open(id))) => self.open_library_job(id),
@@ -1271,8 +1201,8 @@ impl App {
             Some((k, TreeAct::Remove(id))) => {
                 if self.delete_from_library(k, id) {
                     let v = self.libui.view(k);
-                    if *v.cut == Some(LibItem::record(k, id)) {
-                        *v.cut = None;
+                    if v.cut == Some(LibItem::record(k, id)) {
+                        v.cut = None;
                     }
                 }
             }
@@ -1304,24 +1234,24 @@ impl App {
     /// part since it was read (LB9): who and when, and the choices.
     pub fn save_question_window(&mut self, ctx: &egui::Context) {
         let Some(q) = self.libui.question.clone() else { return };
-        let (title, text, choices): (&str, String, Vec<(&str, &str)>) = match &q {
+        let (title, text, choices): (&str, String, Vec<(&str, &str, fn(&mut App))>) = match &q {
             // BK12: taken out by a restore: there's no save of theirs to
             // reload or give sheets back from.
             SaveQuestion::Job(c) if c.gone => (
                 "A restore took this job out",
                 format!("{} was taken out of the library by a restore of the shop from a backup ({}) since you opened it. Nothing was saved.", self.job_name, c.saved_by(&self.clock)),
                 vec![
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Its sheets are taken from the stock as restored."),
-                    ("Save it again", "Put yours back under its own number. Its sheets are taken from the stock as restored, not from what it held before the restore."),
+                    ("Save mine as a copy", "Save yours as a new job under a free name. Its sheets are taken from the stock as restored.", App::save_mine_as_copy),
+                    ("Save it again", "Put yours back under its own number. Its sheets are taken from the stock as restored, not from what it held before the restore.", App::overwrite_theirs),
                 ],
             ),
             SaveQuestion::Job(c) => (
                 "Someone else saved this job",
                 format!("{} was saved by {} since you opened it. Nothing was saved.", self.job_name, c.saved_by(&self.clock)),
                 vec![
-                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped."),
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it."),
-                    ("Overwrite", "Yours replaces theirs. Their sheets go back to stock; yours are taken."),
+                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped.", App::reload_theirs),
+                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it.", App::save_mine_as_copy),
+                    ("Overwrite", "Yours replaces theirs. Their sheets go back to stock; yours are taken.", App::overwrite_theirs),
                 ],
             ),
             SaveQuestion::Theirs(c) => (
@@ -1332,22 +1262,22 @@ impl App {
                     c.saved_by(&self.clock)
                 ),
                 vec![
-                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped."),
-                    ("Keep mine", "Keep working on yours. Saving it asks first, as theirs is newer."),
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it."),
+                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped.", App::refresh_reload_theirs),
+                    ("Keep mine", "Keep working on yours. Saving it asks first, as theirs is newer.", App::keep_mine),
+                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it.", App::refresh_copy_mine),
                 ],
             ),
             SaveQuestion::Part { changed: c, added, .. } => (
                 "Someone else saved this library part",
                 format!("{}. Nothing was saved.", part_changed(c, *added, &self.clock)),
                 vec![
-                    ("Keep theirs", "Save nothing. The part in this job stays as it is."),
-                    ("Overwrite", "Yours replaces theirs in the library."),
-                    ("Save mine under a new name", "This job's part takes a free name and is saved as a new library part."),
+                    ("Keep theirs", "Save nothing. The part in this job stays as it is.", App::keep_theirs),
+                    ("Overwrite", "Yours replaces theirs in the library.", App::overwrite_part),
+                    ("Save mine under a new name", "This job's part takes a free name and is saved as a new library part.", App::save_part_under_new_name),
                 ],
             ),
         };
-        let mut pick: Option<usize> = None;
+        let mut pick: Option<fn(&mut App)> = None;
         let mut cancel = false;
         egui::Window::new(RichText::new(title).size(15.0).strong()).id(egui::Id::unique("save_question")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(520.0);
@@ -1356,11 +1286,11 @@ impl App {
                 ui.label(RichText::new(text).color(th().warn_fg));
             });
             ui.add_space(8.0);
-            for (k, (label, what)) in choices.iter().enumerate() {
+            for (label, what, act) in &choices {
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(RichText::new(*label).strong()).min_size(egui::vec2(200.0, 28.0));
                     if ui.add(b).clicked() {
-                        pick = Some(k);
+                        pick = Some(*act);
                     }
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(*what).size(12.0).color(th().text_dim)).wrap());
@@ -1370,32 +1300,18 @@ impl App {
             if matches!(q, SaveQuestion::Job(_)) {
                 ui.add_space(4.0);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").on_hover_text("Close this and keep working; nothing is saved").clicked() {
-                        cancel = true;
-                    }
+                    cancel |= ui.button("Cancel").on_hover_text("Close this and keep working; nothing is saved").clicked();
                 });
             }
         });
-        match (&q, pick) {
-            (SaveQuestion::Job(c), Some(0)) if c.gone => self.save_mine_as_copy(),
-            (SaveQuestion::Job(c), Some(1)) if c.gone => self.overwrite_theirs(),
-            (SaveQuestion::Job(_), Some(0)) => self.reload_theirs(),
-            (SaveQuestion::Job(_), Some(1)) => self.save_mine_as_copy(),
-            (SaveQuestion::Job(_), Some(2)) => self.overwrite_theirs(),
-            (SaveQuestion::Theirs(_), Some(0)) => self.refresh_reload_theirs(),
-            (SaveQuestion::Theirs(_), Some(1)) => self.keep_mine(),
-            (SaveQuestion::Theirs(_), Some(2)) => self.refresh_copy_mine(),
-            (SaveQuestion::Part { .. }, Some(0)) => self.keep_theirs(),
-            (SaveQuestion::Part { .. }, Some(1)) => self.overwrite_part(),
-            (SaveQuestion::Part { .. }, Some(2)) => self.save_part_under_new_name(),
-            _ if cancel => {
-                self.libui.question = None;
-                self.status = match &q {
-                    SaveQuestion::Job(c) if c.gone => format!("Not saved: a restore of the shop took {} out of the library.", self.job_name),
-                    _ => format!("Not saved: {} has someone else's newer save.", self.job_name),
-                };
-            }
-            _ => {}
+        if let Some(f) = pick {
+            f(self);
+        } else if cancel {
+            self.libui.question = None;
+            self.status = match &q {
+                SaveQuestion::Job(c) if c.gone => format!("Not saved: a restore of the shop took {} out of the library.", self.job_name),
+                _ => format!("Not saved: {} has someone else's newer save.", self.job_name),
+            };
         }
     }
 
@@ -1497,18 +1413,9 @@ fn lib_row(ui: &mut egui::Ui, e: &Entry, folder: Option<&str>, same_name: Option
         let r = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
         if part {
             r.on_hover_text("Right-click: Add to job, Cut, Delete from the library").context_menu(|ui| {
-                if ui.button("Add to job").clicked() {
-                    *act = Some(TreeAct::Open(e.id));
-                    ui.close();
-                }
-                if ui.button("Cut").on_hover_text("Then right-click a folder (or Library parts) and Paste to move the part there").clicked() {
-                    *act = Some(TreeAct::Cut(LibItem::Part(e.id)));
-                    ui.close();
-                }
-                if ui.button("Delete from the library").clicked() {
-                    *act = Some(TreeAct::Remove(e.id));
-                    ui.close();
-                }
+                menu_pick(ui.button("Add to job").clicked(), ui, act, || TreeAct::Open(e.id));
+                menu_pick(ui.button("Cut").on_hover_text("Then right-click a folder (or Library parts) and Paste to move the part there").clicked(), ui, act, || TreeAct::Cut(LibItem::Part(e.id)));
+                menu_pick(ui.button("Delete from the library").clicked(), ui, act, || TreeAct::Remove(e.id));
             });
         }
         if e.tech {
@@ -1548,11 +1455,7 @@ impl App {
     /// DEMO-P1, after this window (kim on PROG-2) read it, and this window's
     /// save asks (LB9). Made-up users and PCs on a clock set to 9 Nov 09:20.
     pub fn demo_save_question(&mut self, what: &str) {
-        let dir = self.library_dir();
-        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
-            self.status = "--save-question needs --library-dir= set to a new, empty folder".into();
-            return;
-        }
+        let Some(dir) = self.demo_library_dir("--save-question") else { return };
         let clock = crate::shared::Clock::at(1_794_216_000);
         self.clock = clock.clone();
         self.who = crate::shared::Who::new("kim", "PROG-2");
@@ -1576,12 +1479,7 @@ impl App {
                 self.parts[i].qty += 3;
                 self.save_part_to_library(i);
             } else {
-                let mut j = self.current_jobfile();
-                j.name = "DEMO-7".into();
-                j.week = "Acme".into();
-                j.library = None;
-                j.held.clear();
-                let rec = sam.save_job(&j, SaveTo::New)?;
+                let rec = sam.save_job(&self.demo_job("DEMO-7"), SaveTo::New)?;
                 self.open_library_job(rec.id);
                 later(10);
                 let mut theirs = sam.load_job(rec.id)?;
@@ -1632,7 +1530,7 @@ pub(crate) fn job_from_library(id: u64, name: String, j: crate::jobfile::JobFile
     result.normalise(&j.spec);
     let (folder, week) = place;
     let material_names = crate::engine::material::names_read(j.spec.material, &j.material_name);
-    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, cam_changed: None, held: j.held, erp: j.erp, review: j.review, file: None, saved: None, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()), tube_parts: j.tube_parts }
+    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, held: j.held, erp: j.erp, review: j.review, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()), tube_parts: j.tube_parts, ..Default::default() }
 }
 
 #[cfg(test)]
@@ -1794,7 +1692,6 @@ pub(crate) mod libui_tests {
         assert_eq!(stock_file(&r.dir), r.stock, "PROG-2's refused save changed the stock");
         assert!(made(&r.prog2).is_empty(), "PROG-2's refused save stored remnants");
         assert_eq!(std::fs::read(r.prog1.library().unwrap().path(Kind::Job, r.id)).unwrap(), r.record, "PROG-2's refused save wrote the job");
-        let _ = std::fs::remove_dir_all(&r.dir);
     }
 
     /// LB9 Reload theirs: PROG-2's job becomes the job as PROG-1 saved it,
@@ -1818,7 +1715,6 @@ pub(crate) mod libui_tests {
         assert_eq!(prog2.job_lib_id, Some(id));
         prog2.lib_refresh();
         assert_eq!(listed(&prog2, Kind::Job), vec![("DEMO-7".to_string(), "Saved by kim on PROG-2, 9 Nov 09:36".to_string())]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9 Save mine as a copy: PROG-2's job is saved as a new job under the
@@ -1844,7 +1740,6 @@ pub(crate) mod libui_tests {
         assert_eq!(left, sheets - holds(&prog2));
         assert_eq!(made(&prog2).len(), 1, "{}", prog2.status);
         assert!(remnants.iter().all(|r| now.contains(r)) && now.contains(&made(&prog2)[0]), "{remnants:?} → {now:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9 with JX16: a copy takes a name no other job in the Library holds,
@@ -1858,7 +1753,6 @@ pub(crate) mod libui_tests {
         assert!(prog2.libui.question.is_none(), "{}", prog2.status);
         assert_eq!(prog2.job_name, "DEMO-7 (2)", "{}", prog2.status);
         assert!(prog2.job_lib_id.is_some_and(|c| c != id && c != taken), "{}", prog2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9 Overwrite: PROG-2's job replaces PROG-1's. PROG-1's sheets go back
@@ -1892,7 +1786,6 @@ pub(crate) mod libui_tests {
         assert!(theirs.iter().all(|r| !now.contains(r)), "PROG-1's remnants are still in stock: {theirs:?} in {now:?}");
         assert_eq!(made(&prog2).len(), 1);
         assert!(now.contains(&made(&prog2)[0]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// BK12 (review S1): DEMO-7 is saved after the shop's backup, taking
@@ -1935,7 +1828,6 @@ pub(crate) mod libui_tests {
         assert_eq!(prog1.library().unwrap().load_job(id).unwrap().parts[0].qty, 25);
         assert!(holds(&prog1) > 0);
         assert_eq!(in_stock(&dir).0, 12 - holds(&prog1), "its sheets weren't taken afresh from the stock as restored");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9, JX15: DEMO-7 sits in folder Acme/2026-11. Each answer to PROG-2's
@@ -1994,7 +1886,6 @@ pub(crate) mod libui_tests {
         assert!(prog1.libui.question.is_none() && prog1.job_lib_id == Some(id), "{}", prog1.status);
         assert_eq!(outline(&mut prog1), ["Acme/2026-11/DEMO-7", "Acme/2026-11/DEMO-7 (1)"]);
         assert_eq!(prog1.library().unwrap().entries().iter().filter(|e| e.kind == Kind::Job).count(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB5, LB6: two windows on two PCs, one Library: each saves a job, and
@@ -2024,7 +1915,6 @@ pub(crate) mod libui_tests {
                 }
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB5, LB6: the same for library parts, in the Library window and in
@@ -2058,7 +1948,6 @@ pub(crate) mod libui_tests {
         prog2.overwrite_part();
         prog1.lib_refresh();
         assert!(listed(&prog1, Kind::Product).contains(&(first, "Saved by kim on PROG-2, 9 Nov 09:31".to_string())), "{:?}", listed(&prog1, Kind::Product));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Recent job files: a new list is looked at at once; the same list is
@@ -2153,7 +2042,6 @@ pub(crate) mod libui_tests {
         prog1.save_job_to_library();
         assert!(!prog1.libui.products.iter().any(|p| p.0.id == broken.id));
         same_as_full(&prog1, "a part that can't be read");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Another Library folder holding a copy of this one, where the same
@@ -2198,8 +2086,6 @@ pub(crate) mod libui_tests {
         let mut fresh = window(&copy, "sam", "PROG-1", &clock);
         fresh.lib_refresh();
         assert_eq!(held_parts(&prog1), held_parts(&fresh));
-        let _ = std::fs::remove_dir_all(&copy);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The library part named `name`, as PROG-1 sees it: its width, and who
@@ -2234,7 +2120,6 @@ pub(crate) mod libui_tests {
         prog2.save_part_to_library(first);
         assert!(matches!(&prog2.libui.question, Some(SaveQuestion::Part { part, .. }) if *part == first), "{}", prog2.status);
         assert_eq!(library_part(&prog1, "DEMO-P1"), theirs);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9: a part question is about the job it was asked in. Answered once
@@ -2262,7 +2147,6 @@ pub(crate) mod libui_tests {
         assert_eq!(library_part(&prog1, "DEMO-P1"), theirs, "the other job's part replaced the library part");
         prog2.save_part_under_new_name();
         assert_eq!((prog2.parts[0].name.as_str(), library_part(&prog1, "DEMO-P1 (1)")), ("DEMO-P1", None));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB8, LB13: a Library job saved to a file on this PC leaves the stock
@@ -2289,7 +2173,6 @@ pub(crate) mod libui_tests {
         assert_eq!(holds(&prog1), prog1.result.sheets.len() as i32, "{}", prog1.status);
         assert_eq!(in_stock(&dir).0, stock.0 + held - holds(&prog1));
         let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9: a part question goes with the job it was asked in, also when
@@ -2318,7 +2201,6 @@ pub(crate) mod libui_tests {
         assert_eq!(library_part(&prog1, "DEMO-P1"), theirs, "the next job's part replaced the library part");
         prog2.save_part_under_new_name();
         assert_eq!((prog2.parts[0].name.as_str(), library_part(&prog1, "DEMO-P1 (1)")), ("DEMO-P1", None));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB13: a Library job's file is a copy; the window doesn't follow it.
@@ -2346,7 +2228,6 @@ pub(crate) mod libui_tests {
         prog1.save_job_to_library();
         assert_eq!(12 - in_stock(&dir).0, holds(&prog1), "the sheets were taken twice: {}", prog1.status);
         let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB7: a job saved to a file and opened again still knows the library
@@ -2371,7 +2252,6 @@ pub(crate) mod libui_tests {
         prog2.save_part_to_library(mine);
         assert!(prog2.libui.question.is_none(), "{}", prog2.status);
         assert_eq!(library_part(&prog1, "DEMO-P1").map(|t| t.0), Some(prog2.parts[mine].w));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB13: Overwrite answered once the Library can't be reached changes
@@ -2439,7 +2319,6 @@ pub(crate) mod libui_tests {
         prog2.libui.question = None;
         prog2.save_job_to_library();
         assert!(matches!(prog2.libui.question, Some(SaveQuestion::Job(_))), "{}", prog2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9: Overwrite gave their sheets back and booked this job, then its
@@ -2471,7 +2350,6 @@ pub(crate) mod libui_tests {
         assert_eq!(prog2.library().unwrap().load_job(id).unwrap().parts[0].qty, 40);
         let (left, _) = in_stock(&dir);
         assert_eq!(left, before - holds(&prog2), "PROG-1's sheets went back once, PROG-2's were taken once");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB9 with Prompt for references: Overwrite books the job as a new one,
@@ -2499,7 +2377,6 @@ pub(crate) mod libui_tests {
         let nm = prog2.naming.as_ref().expect("asked for the remnants' names");
         assert_eq!(nm.rows.len(), made(&prog2).len());
         assert_eq!(stock_file(&dir), stock, "something was saved before they were named");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB7, LB9: PROG-1 and PROG-2 added library part DEMO-P1 to their jobs;
@@ -2568,7 +2445,6 @@ pub(crate) mod libui_tests {
         prog2.overwrite_part();
         assert!(prog2.libui.question.is_none(), "{}", prog2.status);
         assert_eq!(library_part(&prog1, "DEMO-P1"), Some((777.0, "Saved by kim on PROG-2, 9 Nov 09:37".to_string())));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB7: a part that wasn't added from the Library, saved under a name a
@@ -2590,7 +2466,6 @@ pub(crate) mod libui_tests {
         assert!(matches!(&prog2.libui.question, Some(SaveQuestion::Part { part: 0, added: false, .. })), "{}", prog2.status);
         assert!(prog2.status.contains("sam on PROG-1, 9 Nov 09:20"), "{}", prog2.status);
         assert_eq!(library_part(&prog1, &name), theirs);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A folder of the test's own; the Library folder in it isn't made.
@@ -2664,7 +2539,6 @@ pub(crate) mod libui_tests {
         a.lib_retry();
         assert!(a.libui.error.is_none());
         assert!(a.libui.entries.iter().any(|e| e.kind == Kind::Job && e.name == "DEMO-001"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The Job Explorer with one new job and nothing saved yet: the job sits
@@ -2694,7 +2568,6 @@ pub(crate) mod libui_tests {
             assert!(!text.contains(gone), "{gone:?} still shown:\n{text}");
         }
         assert!(text.contains("Saved jobs — none yet"), "{text}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// LB12: picking a folder in Settings that holds no Library (new, empty,
@@ -2744,7 +2617,6 @@ pub(crate) mod libui_tests {
         a.pick_library_folder(new.display().to_string());
         assert_eq!(a.lib_new_ask.as_deref(), Some(new.display().to_string().as_str()));
         assert!(!new.exists());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// LB11, LB13: Save to library with the folder missing is refused with
@@ -2781,7 +2653,6 @@ pub(crate) mod libui_tests {
         a.save_job_to(&file);
         assert_eq!(crate::jobfile::load(&file).unwrap().parts[0].qty, a.parts[0].qty, "{}", a.status);
         assert!(!dir.exists(), "saving the file made the Library folder");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `user`'s window on PC `pc`, working on the Library in `dir`, with the
@@ -2836,7 +2707,6 @@ pub(crate) mod libui_tests {
         a.save_job_to_library();
         assert!(a.job_lib_id.is_some(), "{}", a.status);
         assert_eq!(Stock::load(&dir).unwrap().get("S-1").map(|s| s.qty), Some(1));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11, LB13 with JX16: the Library goes away after Save to library
@@ -2937,7 +2807,6 @@ pub(crate) mod libui_tests {
         let jobs: Vec<(String, Option<Who>)> = lib.entries().into_iter().filter(|e| e.kind == Kind::Job).map(|e| (e.name, e.saved_by)).collect();
         assert_eq!(jobs, [("DEMO-001 frames".to_string(), Some(Who::new("sam", "PROG-1")))]);
         assert_eq!(Stock::load(&dir).unwrap().get("S-1").map(|s| s.qty), Some(1), "the refused save took a sheet too");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX16: renaming a Library job in the Job Explorer to a name another
@@ -2962,7 +2831,6 @@ pub(crate) mod libui_tests {
         let mut names: Vec<String> = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap().entries().into_iter().map(|e| e.name).collect();
         names.sort();
         assert_eq!(names, ["DEMO-001 frames", "DEMO-003 brackets"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MA30: a job whose material the list doesn't have opens on it, with
@@ -2992,7 +2860,6 @@ pub(crate) mod libui_tests {
         assert_eq!(stored.get(3).map(|m| (m.name.as_str(), m.standard)), Some(("DEMO 904L", 10)));
         assert_eq!(material::unknown_note(a.spec.material, ""), None, "no notice any more");
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
     }
     /// MA34: a job whose material the list doesn't have keeps it when
     /// another PC adds a material that takes its number; once its own is
@@ -3031,7 +2898,6 @@ pub(crate) mod libui_tests {
         a.reload_materials(false);
         assert_eq!(material::name(a.spec.material).as_deref(), Some("DEMO 2507"));
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A job file from elsewhere, `name` in material `number` named
@@ -3081,7 +2947,6 @@ pub(crate) mod libui_tests {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((v["spec"]["material"].as_u64(), v["material_name"].as_str()), (Some(next as u64), Some("DEMO 304")), "saved with its own name");
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MA30, MA34: adding the open job's unknown material from its notice
@@ -3106,6 +2971,5 @@ pub(crate) mod libui_tests {
         for p in [p1, p2] {
             let _ = std::fs::remove_file(&p);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -128,29 +128,23 @@ impl Scene {
             p.anti_alias = true;
             p
         };
-        let path_of = |pts: &[P], closed: bool| -> Option<tiny_skia::Path> {
+        let path_of = |rings: &[Vec<P>], closed: bool| -> Option<tiny_skia::Path> {
             let mut pb = PathBuilder::new();
-            for (i, &q) in pts.iter().enumerate() {
-                let (x, y) = self.to_px(q);
-                if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-            }
-            if closed {
-                pb.close();
+            for r in rings {
+                for (i, &q) in r.iter().enumerate() {
+                    let (x, y) = self.to_px(q);
+                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                }
+                if closed {
+                    pb.close();
+                }
             }
             pb.finish()
         };
         for pr in &self.prims {
             match pr {
                 Prim::Fill { rings, color } => {
-                    let mut pb = PathBuilder::new();
-                    for r in rings {
-                        for (i, &q) in r.iter().enumerate() {
-                            let (x, y) = self.to_px(q);
-                            if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-                        }
-                        pb.close();
-                    }
-                    if let Some(p) = pb.finish() {
+                    if let Some(p) = path_of(rings, true) {
                         pm.fill_path(&p, &paint(*color), FillRule::EvenOdd, Transform::identity(), None);
                     }
                 }
@@ -158,7 +152,7 @@ impl Scene {
                     if pts.len() < 2 {
                         continue;
                     }
-                    if let Some(p) = path_of(pts, *closed) {
+                    if let Some(p) = path_of(std::slice::from_ref(pts), *closed) {
                         let mut st = Stroke { width: *px, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
                         if *dash {
                             st.dash = StrokeDash::new(vec![6.0, 5.0], 0.0);
@@ -266,13 +260,9 @@ pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool, plans: &s
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     // A remnant sheet shows its own shape; the rest of its box stays blank.
     let outline = crate::remnant::sheet_outline(&f);
-    let mut rings = vec![outline.outer.clone()];
-    rings.extend(outline.holes.iter().cloned());
-    sc.fill(rings, SHEET);
+    sc.fill(std::iter::once(outline.outer.clone()).chain(outline.holes.iter().cloned()).collect(), SHEET);
     for r in super::remnant_pieces(&job.parts, sheet, &f, job.cuts(k), crate::kerf::kerf_mm(&job.spec_at(k))) {
-        let mut rings = vec![r.outer];
-        rings.extend(r.holes);
-        sc.fill(rings, REMNANT);
+        sc.fill(std::iter::once(r.outer).chain(r.holes).collect(), REMNANT);
     }
     for ring in std::iter::once(&outline.outer).chain(outline.holes.iter()) {
         sc.line(ring.clone(), true, EDGE, 1.5);
@@ -285,9 +275,7 @@ pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool, plans: &s
     }
     for pl in sheet {
         let (o, holes) = nest::placed_shape(&job.parts, pl);
-        let mut rings = vec![o.clone()];
-        rings.extend(holes.iter().cloned());
-        sc.fill(rings, part_rgba(job.parts[pl.part].color, 200));
+        sc.fill(std::iter::once(o.clone()).chain(holes.iter().cloned()).collect(), part_rgba(job.parts[pl.part].color, 200));
         sc.line(o, true, INK, 1.0);
         for h in holes {
             sc.line(h, true, INK, 0.8);
@@ -319,9 +307,7 @@ pub fn part_scene(job: &JobFile, i: usize, width_px: u32, path: bool) -> Scene {
     let m = (w.max(h) * 0.06).max(4.0);
     let mut sc = Scene::new([-m, -m], [w + m, h + m], width_px);
     let g = p.geometry();
-    let mut rings = vec![g.outline.clone()];
-    rings.extend(g.holes.iter().cloned());
-    sc.fill(rings, part_rgba(p.color, 90));
+    sc.fill(std::iter::once(g.outline.clone()).chain(g.holes.iter().cloned()).collect(), part_rgba(p.color, 90));
     sc.line(g.outline.clone(), true, INK, 1.5);
     for hh in &g.holes {
         sc.line(hh.clone(), true, INK, 1.2);
@@ -449,21 +435,7 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
         };
         if frac > 0.0 {
             let trail = tube::path_until(&r.cuts[a.cut].path, frac);
-            let mut line: Vec<P> = vec![];
-            for w in trail.windows(2) {
-                let n = [w[0].normal[0] + w[1].normal[0], w[0].normal[1] + w[1].normal[1], w[0].normal[2] + w[1].normal[2]];
-                if cam.sees(n) {
-                    if line.is_empty() {
-                        let q = cam.project(w[0].p);
-                        line.push([q[0], q[1]]);
-                    }
-                    let q = cam.project(w[1].p);
-                    line.push([q[0], q[1]]);
-                } else if !line.is_empty() {
-                    sc.line(std::mem::take(&mut line), false, TUBE_GLOW, 3.0);
-                }
-            }
-            if !line.is_empty() {
+            for line in tube::seen_runs(&cam, &trail, false) {
                 sc.line(line, false, TUBE_GLOW, 3.0);
             }
         }

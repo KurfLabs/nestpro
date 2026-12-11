@@ -24,18 +24,6 @@ pub struct StockUse<'a> {
     pub exclude: Vec<String>,
 }
 
-/// The sheets nesting may use, in the order it takes them (SS4–SS6, SS12):
-/// stock items of the job's material and thickness — remnants first if set,
-/// then by the chosen order — each with what's in stock plus what this job
-/// already holds; then the job's sheet size when stock may run out. With a
-/// size picked for the job, only the stock's sheets of that size (ST18).
-/// None when stock isn't used or has nothing for this job.
-/// The job's own sheet list comes first (JS3), and the stock's order offers
-/// only what the list leaves of its items.
-pub fn stock_plan(spec: &SheetSpec, u: &StockUse, exclude: &[String]) -> Option<Vec<FormatSlot>> {
-    stock_plan_lead(spec, u, exclude).map(|(p, _)| p)
-}
-
 /// The job's own sheet list as nesting slots (JS3, JS4), with a note for each
 /// line left out. Without `u` (agents' `nest stock=off`) a stock line can't
 /// be read and is left out.
@@ -51,7 +39,15 @@ pub fn list_slots(spec: &SheetSpec, u: Option<&StockUse>) -> (Vec<FormatSlot>, V
     super::sheetlist::slots(spec, stock.as_ref(), u.map_or(&none, |u| u.held), &st, &excl)
 }
 
-/// `stock_plan` and how many of its first slots are the job's own list.
+/// The sheets nesting may use, in the order it takes them (SS4–SS6, SS12):
+/// stock items of the job's material and thickness — remnants first if set,
+/// then by the chosen order — each with what's in stock plus what this job
+/// already holds; then the job's sheet size when stock may run out. With a
+/// size picked for the job, only the stock's sheets of that size (ST18).
+/// None when stock isn't used or has nothing for this job.
+/// The job's own sheet list comes first (JS3), and the stock's order offers
+/// only what the list leaves of its items; with how many of the first slots
+/// are the job's own list.
 fn stock_plan_lead(spec: &SheetSpec, u: &StockUse, exclude: &[String]) -> Option<(Vec<FormatSlot>, usize)> {
     let st = u.st;
     if !st.use_stock {
@@ -128,7 +124,7 @@ fn usable_items(stock: &Stock, spec: &SheetSpec, u: &StockUse, exclude: &[String
 
 /// What Nest all will nest on, said before nesting (the Sheet tab's "Nest
 /// on" line, the Home tab and agents' `nest-on`): the same choice `nest_all`
-/// and `stock_plan` make, so the job's typed sheet size is never shown as the
+/// and `stock_plan_lead` make, so the job's typed sheet size is never shown as the
 /// sheet when the stock will be used first.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NestOnMode {
@@ -761,6 +757,15 @@ pub fn next_ref(s: &mut Stock, j: &JobSheets, f: &SheetFormat, i: usize, parent:
     s.remnant_ref_from(fmt, &v)
 }
 
+/// The remnants `refs` go from the stock, their names kept from now on so no
+/// new remnant takes them (RN6).
+fn drop_replaced(s: &mut Stock, refs: &[String]) {
+    for r in refs {
+        s.delete(r);
+        s.replaced.insert(r.clone(), vec![]);
+    }
+}
+
 /// The references sheet `i`'s remnant pieces have, or will get when stored.
 pub fn remnant_refs(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], i: usize, pieces: &[crate::stock::Outline], st: &StockSettings) -> Vec<String> {
     let f = formats.get(i).cloned().unwrap_or_else(|| SheetFormat::rect(j.spec.w, j.spec.h));
@@ -783,10 +788,7 @@ pub fn remnant_refs(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], i: us
     let mut s = stock.clone();
     if rebuild {
         // As storing will: the sheet's old remnants go and keep their names (RN6).
-        for r in &f.made {
-            s.delete(r);
-            s.replaced.insert(r.clone(), vec![]);
-        }
+        drop_replaced(&mut s, &f.made);
     }
     let parent = s.get(&f.stock_ref).cloned();
     pieces.iter().map(|o| next_ref(&mut s, j, f, i, parent.as_ref(), o, st)).collect()
@@ -1076,10 +1078,7 @@ fn rows_from(stock: &Stock, j: &JobSheets, formats: &[SheetFormat], st: &StockSe
     let (todo, _) = pending_remnants(&s, j, formats, st, force_lines);
     let mut rows = vec![];
     for p in &todo {
-        for r in &p.replace {
-            s.delete(r);
-            s.replaced.insert(r.clone(), vec![]);
-        }
+        drop_replaced(&mut s, &p.replace);
         let f = &formats[p.sheet];
         let parent = s.get(&f.stock_ref).cloned();
         for (k, o) in p.pieces.iter().enumerate() {
@@ -1114,9 +1113,7 @@ impl Made {
 /// `names`: references given for (sheet, piece) (Prompt for references, UI14);
 /// the others are numbered.
 pub fn make_remnants(lib: &Library, j: &JobSheets, formats: &mut Vec<SheetFormat>, st: &StockSettings, force_lines: bool, names: Option<&BTreeMap<(usize, usize), String>>) -> Result<Made, String> {
-    while formats.len() < j.sheets.len() {
-        formats.push(SheetFormat::rect(j.spec.w, j.spec.h));
-    }
+    formats.resize(formats.len().max(j.sheets.len()), SheetFormat::rect(j.spec.w, j.spec.h));
     let stock_now = Stock::load(&lib.dir).unwrap_or_default();
     let (todo, kept_used) = pending_remnants(&stock_now, j, formats, st, force_lines);
     let mut out = Made { count: 0, kept_used };
@@ -1128,12 +1125,9 @@ pub fn make_remnants(lib: &Library, j: &JobSheets, formats: &mut Vec<SheetFormat
     let made: Vec<(usize, Vec<String>)> = Stock::update(lib, |s| {
         let mut out = vec![];
         for p in &todo {
-            for r in &p.replace {
-                s.delete(r);
-                // Kept from now on, so no replacement takes its name (RN6);
-                // the real successors are recorded below.
-                s.replaced.insert(r.clone(), vec![]);
-            }
+            // Kept from now on, so no replacement takes its name (RN6);
+            // the real successors are recorded below.
+            drop_replaced(s, &p.replace);
             let f = &fs[p.sheet];
             // The sheet it came from: its stock item, or a stand-in for a
             // sheet that wasn't taken from stock.
@@ -1244,17 +1238,10 @@ pub fn release(lib: &Library, formats: &mut [SheetFormat], held: &mut BTreeMap<S
         }
         Ok((back, removed, kept))
     })?;
-    held.clear();
-    for f in formats.iter_mut() {
-        f.made.clear();
-        f.made_from = 0;
-    }
+    forget_booking(formats, held);
     Ok((back, removed, kept))
 }
 
-/// Is one more of stock item `reference` free for this job: in stock, plus
-/// what the job holds, less the job's sheets already of it (`replacing`: a
-/// sheet being changed, which no longer counts)?
 /// How many times the stock lets sheet `k` be cut (SR4): its stock item's
 /// sheets free for this job (what it held at its last save counts as free,
 /// SS12) less what its other sheets use. None when the sheet isn't from
@@ -1288,10 +1275,6 @@ pub fn free_for_sheet(item: &Item, held: &BTreeMap<String, i32>, formats: &[Shee
     (free_beyond(item, held, formats, n_sheets, on), need)
 }
 
-pub fn one_free(item: &Item, held: &BTreeMap<String, i32>, formats: &[SheetFormat], n_sheets: usize, replacing: Option<usize>) -> bool {
-    free_beyond(item, held, formats, n_sheets, replacing) > 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,6 +1282,14 @@ mod tests {
     /// The Library in `dir`, as sam on PROG-1 changes it.
     fn as_sam(dir: &Path) -> Library {
         Library::at(dir, &crate::shared::Who::new("sam", "PROG-1"), &crate::shared::Clock::pc())
+    }
+
+    /// A 100 × 50 part `name` (`qty` of it), a 1000 × 500 sheet, and the part
+    /// placed on it at 10, 10.
+    fn demo(name: &str, qty: u32) -> (Part, SheetSpec, Placed) {
+        let part = Part { name: name.into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        (part, spec, Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() })
     }
 
     #[test]
@@ -1380,7 +1371,6 @@ mod tests {
             assert_ne!(got, "1");
         }
         assert_eq!(Stock::load(&dir).unwrap().items.len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
         // Automatic references skip names still in the history.
         let mut st = Stock::default();
         let first = st.next_remnant_ref("S");
@@ -1396,8 +1386,7 @@ mod tests {
         let dir = crate::testdir::TestDir::new("selfloop");
         crate::library::create(&dir).unwrap();
         Stock::default().save(&dir).unwrap();
-        let part = Part { name: "P".into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let (part, spec, p) = demo("P", 1);
         let st = StockSettings { keep_completed: true, auto_remnant_ref: true, remnant_ref_format: "R".into(), ..Default::default() };
         let parts = [part];
         let store = |sheet: Placed, formats: &mut Vec<SheetFormat>| {
@@ -1405,7 +1394,6 @@ mod tests {
             let j = JobSheets { name: "DEMO-001", parts: &parts, spec: &spec, sheets: &sheets, cut_lines: &[], material_name: String::new(), read_name: String::new() };
             make_remnants(&as_sam(&dir), &j, formats, &st, false, None).unwrap()
         };
-        let p = Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() };
         let mut formats = vec![SheetFormat::rect(1000.0, 500.0)];
         store(p, &mut formats);
         assert_eq!(formats[0].made, vec!["R".to_string()]);
@@ -1429,7 +1417,6 @@ mod tests {
         let j = JobSheets { name: "DEMO-001", parts: &parts, spec: &spec, sheets: &sheets, cut_lines: &[], material_name: String::new(), read_name: String::new() };
         let (todo, _) = pending_remnants(&stock, &j, &restored, &st, false);
         assert!(todo.is_empty(), "the hand-deleted remnant is not remade");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1440,12 +1427,10 @@ mod tests {
         let dir = crate::testdir::TestDir::new("marknames");
         crate::library::create(&dir).unwrap();
         Stock::default().save(&dir).unwrap();
-        let part = Part { name: "P".into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let (part, spec, p) = demo("P", 1);
         let st = StockSettings { remnants_on_save: true, auto_remnant_ref: true, remnant_ref_format: "R".into(), ..Default::default() };
         let parts = [part];
         let line = |x: f64| vec![CutLine { pts: vec![[x, 0.0], [x, 500.0]], kind: CutKind::Remnant }];
-        let p = Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() };
         let sheets = [vec![p]];
         let mut formats = vec![SheetFormat::rect(1000.0, 500.0)];
         let lines1 = [line(300.0)];
@@ -1464,7 +1449,6 @@ mod tests {
         assert_ne!(marked, vec!["R".to_string()], "marks don't engrave the outgoing name");
         assert_eq!(marked, suggested);
         assert_eq!(marked, formats[0].made, "what is engraved is what is stored");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1474,12 +1458,10 @@ mod tests {
         let dir = crate::testdir::TestDir::new("marknames2");
         crate::library::create(&dir).unwrap();
         Stock::default().save(&dir).unwrap();
-        let part = Part { name: "P".into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let (part, spec, p) = demo("P", 2);
         let st = StockSettings { remnants_on_save: true, ..Default::default() };
         let parts = [part];
         let line = |x: f64| vec![CutLine { pts: vec![[x, 0.0], [x, 500.0]], kind: CutKind::Remnant }];
-        let p = Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() };
         let sheets = [vec![p], vec![p]];
         let mut formats = vec![SheetFormat::rect(1000.0, 500.0), SheetFormat::rect(1000.0, 500.0)];
         let check = |lines: &[Vec<CutLine>], formats: &mut Vec<SheetFormat>| {
@@ -1498,20 +1480,17 @@ mod tests {
         check(&[line(300.0), line(300.0)], &mut formats);
         // Both lines move: both rebuilt, numbered on from the counter.
         check(&[line(400.0), line(400.0)], &mut formats);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn completed_sheet_remnants_notice_parts_moving() {
         // RN4: without a remnant line the stored remnant is the sheet less
         // its parts, so moving them must make it be rebuilt.
-        let p = Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() };
+        let (part, spec, p) = demo("R", 1);
         let moved = Placed { x: 300.0, ..p };
         assert_ne!(sheet_fingerprint(&[], &[p]), sheet_fingerprint(&[], &[moved]));
         let line = [CutLine { pts: vec![[900.0, 0.0], [900.0, 500.0]], kind: CutKind::Remnant }];
         assert_eq!(sheet_fingerprint(&line, &[p]), sheet_fingerprint(&line, &[moved]), "a remnant line alone decides");
-        let part = Part { name: "R".into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let st = StockSettings { keep_completed: true, ..Default::default() };
         let stock = Stock::default();
         let parts = [part];
@@ -1548,6 +1527,5 @@ mod tests {
         // Back to one: one given back.
         reconcile(&as_sam(&dir), &[f], 1, &mut held, false).unwrap();
         assert_eq!((Stock::load(&dir).unwrap().get("S1").unwrap().qty, held["S1"]), (4, 1));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

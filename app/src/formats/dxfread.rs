@@ -4,7 +4,7 @@
 //! block inserts (DW8), ellipses (DW9), splines (DW10), texts (DW11), smoothed
 //! and 3D polylines (DW12). Only model space is read (DW6, DX1).
 
-use super::dwg::geom::{Ctx, Db, Mat};
+use super::dwg::geom::{draw, Db};
 use super::dwg::objects::{Kind, Obj, Spline, V3};
 use crate::dxf::Drawing;
 use std::collections::HashMap;
@@ -137,24 +137,19 @@ impl Builder {
     }
 
     fn layer(&mut self, r: &Rec) -> u64 {
-        let name = r.s(8).unwrap_or("0").to_string();
-        if let Some(&h) = self.layer_ids.get(&name) {
-            return h;
-        }
-        let h = self.handle();
-        self.db.layers.insert(h, name.clone());
-        self.layer_ids.insert(name, h);
-        h
+        let name = r.s(8).unwrap_or("0");
+        *self.layer_ids.entry(name.to_string()).or_insert_with(|| {
+            self.next += 1;
+            self.db.layers.insert(self.next, name.to_string());
+            self.next
+        })
     }
 
     fn block(&mut self, name: &str) -> u64 {
-        let key = name.to_uppercase();
-        if let Some(&h) = self.block_ids.get(&key) {
-            return h;
-        }
-        let h = self.handle();
-        self.block_ids.insert(key, h);
-        h
+        *self.block_ids.entry(name.to_uppercase()).or_insert_with(|| {
+            self.next += 1;
+            self.next
+        })
     }
 
     fn add(&mut self, kind: Kind, r: &Rec, owner: Option<u64>, entmode: u8) -> u64 {
@@ -223,7 +218,7 @@ impl Builder {
         let mut poly: Option<(usize, Vec<u64>, bool)> = None;
         for (idx, r) in recs.iter().enumerate() {
             // DX1: paper-space objects (code 67 = 1) are marked so they're left out.
-            let entmode = if owner.is_some() { 0 } else if r.i(67) == 1 { 1 } else { 2 };
+            let entmode = entmode_of(owner, r);
             match r.name {
                 "BLOCK" if in_blocks => {
                     let name = r.s(2).or(r.s(3)).unwrap_or("");
@@ -420,13 +415,7 @@ impl Builder {
 }
 
 fn entmode_of(owner: Option<u64>, r: &Rec) -> u8 {
-    if owner.is_some() {
-        0
-    } else if r.i(67) == 1 {
-        1
-    } else {
-        2
-    }
+    if owner.is_some() { 0 } else if r.i(67) == 1 { 1 } else { 2 }
 }
 
 /// Read the drawing objects of a DXF's group-code pairs.
@@ -453,25 +442,8 @@ pub fn read(pairs: &[(i32, &str)], opts: &Options) -> Result<Drawing, String> {
     // placed in mm, so arcs are split within ARC_CHORD_ERR mm and an inch
     // drawing comes in at size with round holes (IU1).
     let u = header_units(pairs).unwrap_or(opts.unit_mm);
-    let top = Mat { x: [u, 0.0, 0.0], y: [0.0, u, 0.0], z: [0.0, 0.0, u], o: [0.0; 3] };
-    let mut ctx = Ctx::new(&db, opts.explode_blocks, opts.skip_invisible);
-    let mut paper = 0usize;
-    for h in &db.order {
-        if ctx.over {
-            break;
-        }
-        let o = &db.objs[h];
-        if o.entmode == 2 || (opts.paper_space && o.entmode == 1) {
-            ctx.entity(o, &top, None, 0);
-        } else if o.entmode == 1 && !matches!(o.kind, Kind::Skip { annotation: true, .. }) {
-            paper += 1;
-        }
-    }
-    // Over a limit, part of the drawing is missing: refuse it whole.
-    if let Some(e) = ctx.refusal() {
-        return Err(e);
-    }
-    let Ctx { mut d, depth_hit, .. } = ctx;
+    let (mut d, depth_hit) = draw(&db, u, opts.paper_space, opts.explode_blocks, opts.skip_invisible)?;
+    let paper = db.order.iter().map(|h| &db.objs[h]).filter(|o| o.entmode == 1 && !opts.paper_space && !matches!(o.kind, Kind::Skip { annotation: true, .. })).count();
     if paper > 0 {
         d.report.skipped.push(format!("{paper} paper-space objects"));
     }

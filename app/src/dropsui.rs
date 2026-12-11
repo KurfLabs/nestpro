@@ -85,9 +85,7 @@ impl App {
             ui.label(RichText::new(format!("Sheet {} — ways to cut the leftover into your standard drops. Click one to cut the sheet that way; Ctrl+Z puts the old line back.", self.cur_sheet + 1)).color(th().text_dim));
             ui.horizontal(|ui| {
                 ui.checkbox(&mut on, "Cut off leftover uses standard drops").on_hover_text("On: Cut off leftover (and the line made after nesting) cuts the biggest drops first. Off: one remnant of whatever is left.");
-                if ui.small_button("Drop sizes…").on_hover_text("Sheet Remnants options: the standard drop sizes").clicked() {
-                    options = true;
-                }
+                options |= ui.small_button("Drop sizes…").on_hover_text("Sheet Remnants options: the standard drop sizes").clicked();
             });
             ui.separator();
             match &res {

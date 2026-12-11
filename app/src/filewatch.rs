@@ -82,16 +82,14 @@ impl App {
     /// Put the job file's content into the open job, in place.
     pub fn reload_job_file(&mut self, j: JobFile, path: &Path) {
         self.checkpoint();
-        if let Some(job) = self.jobs.get_mut(self.cur_job) {
-            if !j.week.is_empty() {
-                job.week = j.week.clone();
-            }
-        }
         let copy = j.clone();
         // UP9: read-only when a newer version wrote the file now, by the
         // stamp of the same read as its contents.
         let newer = self.versions().at(path).newer(j.program_version.as_deref());
         if let Some(job) = self.jobs.get_mut(self.cur_job) {
+            if !j.week.is_empty() {
+                job.week = j.week.clone();
+            }
             job.read_only = newer.map(|n| n.message());
             job.tube_parts = j.tube_parts.clone();
         }
@@ -233,6 +231,5 @@ pub(crate) mod filewatch_tests {
         assert!(a.job_path.is_none() && a.job_link.is_none());
         a.open_job(mine);
         assert_eq!(a.job_path.as_deref(), Some(path.as_path()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

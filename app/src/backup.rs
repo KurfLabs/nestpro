@@ -38,16 +38,12 @@ const MARK: &str = "nestpro-backup";
 /// PC stopped (its copy never takes this long).
 const PART_LEFT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-fn default_keep() -> u32 {
-    DEFAULT_KEEP
-}
-
 /// Keep and the second place (BK4, BK5): in the shop file for a shop, in
 /// this PC's settings for a PC of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Days of backups kept; 0 (never offered) counts as 1 (BK4).
-    #[serde(default = "default_keep")]
     pub keep_days: u32,
     /// Another drive or NAS each backup is copied to; empty for none (BK5).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -198,20 +194,20 @@ fn is_own_part(name: &str, ns: &Ns) -> bool {
     !tag.is_empty() && !tag.contains(' ') && parse(&format!("{b}.zip")).is_some_and(|n| n.short == ns.short())
 }
 
+/// The last `most` bytes of the file `f` (all of it when shorter).
+fn tail(f: &mut std::fs::File, most: u64) -> std::io::Result<Vec<u8>> {
+    let n = f.metadata()?.len().min(most);
+    f.seek(std::io::SeekFrom::End(-(n as i64)))?;
+    let mut b = vec![0; n as usize];
+    f.read_exact(&mut b)?;
+    Ok(b)
+}
+
 /// Whether the file at `path` is a whole zip marked as a backup of the
 /// Library with this `id` (BK1): its end record is there, and its comment
 /// is the mark with the id. Reads only the file's last 2 KB.
 fn marked(path: &Path, id: &str) -> bool {
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut f = std::fs::File::open(path)?;
-        let len = f.metadata()?.len();
-        let n = len.min(2048);
-        f.seek(std::io::SeekFrom::End(-(n as i64)))?;
-        let mut b = vec![0; n as usize];
-        f.read_exact(&mut b)?;
-        Ok(b)
-    };
-    let Ok(b) = read() else { return false };
+    let Ok(b) = std::fs::File::open(path).and_then(|mut f| tail(&mut f, 2048)) else { return false };
     if b.len() < 22 {
         return false;
     }
@@ -257,22 +253,10 @@ fn list(dir: &Path, ns: &Ns) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-/// Days since 1970 of a day (Howard Hinnant's days-from-civil).
-fn day_number((y, m, d): (i64, u32, u32)) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
 /// Day and time of `t` in the clock's local time.
 fn local(clock: &Clock, t: u64) -> ((i64, u32, u32), (u32, u32)) {
-    // "2026-11-09 09:20"
-    let s = clock.stamp(t);
-    let n = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
-    ((i64::from(n(0, 4)), n(5, 7), n(8, 10)), (n(11, 13), n(14, 16)))
+    let (y, m, d, hh, mm) = clock.local(t);
+    ((y, m, d), (hh, mm))
 }
 
 /// A folder, with links followed, as it really is; for one not made yet,
@@ -524,8 +508,7 @@ fn take_as(library: &Path, own: &Settings, who: &Who, clock: &Clock, why: Why, b
         .map(|e| e.path())
         .collect();
     for part in parts {
-        lock.renew_if_due()?;
-        lock.still_held()?;
+        lock.fence()?;
         let _ = std::fs::remove_file(&part);
         shared::pause("backup: part cleared");
     }
@@ -542,8 +525,7 @@ fn take_as(library: &Path, own: &Settings, who: &Who, clock: &Clock, why: Why, b
     let skip_top: &[&str] = if p.shop { &[crate::shop::UPDATES, crate::shop::BACKUPS] } else { &[] };
     let mark = format!("{MARK} id={} pc={} at={}", ns.id, shared::file_safe(&who.pc), clock.now());
     let zipped = zip_library(library, &part, skip_top, &mark, &mut lock, clock).and_then(|files| {
-        lock.renew_if_due()?;
-        lock.still_held()?;
+        lock.fence()?;
         publish(&part, &path)?;
         Ok(files)
     });
@@ -604,14 +586,14 @@ fn publish(part: &Path, to: &Path) -> Result<(), String> {
 /// and checked before each removal; once it isn't this PC's, no more is
 /// removed.
 fn prune(dir: &Path, ns: &Ns, keep: u32, today: (i64, u32, u32), mut lock: Option<&mut WriteLock>) -> Vec<String> {
-    let today = day_number(today);
+    let today = shared::days_from_civil(today.0, today.1, today.2);
     let mut removed = vec![];
     for (i, e) in list(dir, ns).unwrap_or_default().into_iter().enumerate() {
-        if i < keep as usize || today - day_number(e.day) < i64::from(keep) {
+        if i < keep as usize || today - shared::days_from_civil(e.day.0, e.day.1, e.day.2) < i64::from(keep) {
             continue;
         }
         if let Some(l) = lock.as_deref_mut()
-            && (l.renew_if_due().is_err() || l.still_held().is_err())
+            && l.fence().is_err()
         {
             break;
         }
@@ -895,13 +877,7 @@ fn join(base: &Path, parts: &[String]) -> PathBuf {
 /// whether these are the mark's.
 fn record_of(parts: &[String]) -> Option<(Vec<String>, bool)> {
     let [top, sub, file] = parts else { return None };
-    let ext = if top.eq_ignore_ascii_case("Jobs") {
-        crate::jobfile::EXT
-    } else if top.eq_ignore_ascii_case("Products") {
-        "json"
-    } else {
-        return None;
-    };
+    let ext = [crate::library::Kind::Job, crate::library::Kind::Product].into_iter().find(|k| top.eq_ignore_ascii_case(k.folder()))?.ext();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let lower = file.to_ascii_lowercase();
     let (record, mark) = match lower.strip_suffix(".deleted") {
@@ -943,11 +919,7 @@ fn stamped(name: &str) -> bool {
 /// None when it can't be read.
 fn raw_entries(path: &Path) -> Option<u64> {
     let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let n = len.min(66 * 1024);
-    f.seek(std::io::SeekFrom::End(-(n as i64))).ok()?;
-    let mut b = vec![0; n as usize];
-    f.read_exact(&mut b).ok()?;
+    let b = tail(&mut f, 66 * 1024).ok()?;
     let p = (0..=b.len().checked_sub(22)?).rev().find(|&p| b[p..p + 4] == [0x50, 0x4b, 0x05, 0x06])?;
     let total = u64::from(u16::from_le_bytes([b[p + 10], b[p + 11]]));
     if total != 0xFFFF {
@@ -1126,8 +1098,7 @@ fn unpack(z: &mut Archive, held: &Held, stage: &Path, lock: &mut WriteLock) -> R
             };
             // A read can be slow on a share: renewed (and so checked) after
             // it, before writing what it gave.
-            lock.renew_if_due()?;
-            lock.still_held()?;
+            lock.fence()?;
             out.write_all(&buf[..n]).map_err(|x| werr(&to, &x))?;
         }
         out.sync_all().map_err(|x| werr(&to, &x))?;
@@ -1344,25 +1315,16 @@ pub fn restore(library: &Path, name: &str, who: &Who, clock: &Clock, version: &s
             let _ = std::fs::remove_dir_all(&stage);
         }
     };
-    if let Err(e) = unpack(&mut z, &held, &stage, lock) {
+    let fail = |lock: &WriteLock, e: String| {
         clear(lock);
-        return Err(kept_before(format!("the backup of {} couldn't be unpacked ({e})", from.shown())));
-    }
+        kept_before(e)
+    };
+    unpack(&mut z, &held, &stage, lock).map_err(|e| fail(lock, format!("the backup of {} couldn't be unpacked ({e})", from.shown())))?;
     drop(z);
     shared::pause("restore: unpacked");
     // BK12: every revision a record has now, or had in the backup, stays
     // below the floor, so no save after the restore repeats one (LB7).
-    let mut shop = match crate::shop::read(library) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            clear(lock);
-            return Err(kept_before(format!("{} isn't a shop any more", library.display())));
-        }
-        Err(e) => {
-            clear(lock);
-            return Err(kept_before(e));
-        }
-    };
+    let mut shop = crate::shop::read(library).and_then(|s| s.ok_or_else(|| format!("{} isn't a shop any more", library.display()))).map_err(|e| fail(lock, e))?;
     let mut floor = shop.restored.as_ref().map_or(0, |r| r.revision_floor).max(held.top_revision);
     for f in &now.files {
         if record_of(f).is_some_and(|(_, mark)| !mark)
@@ -1376,17 +1338,11 @@ pub fn restore(library: &Path, name: &str, who: &Who, clock: &Clock, version: &s
     // `shop::restore_generation`).
     let generation = shop.restored.as_ref().map_or(0, |r| r.generation);
     shop.restored = Some(crate::shop::Restore { backup: from.name.clone(), backup_when: from.stamp(), before: before.entry.name.clone(), by: who.clone(), at: clock.now(), finished: false, revision_floor: floor, generation, lock: lock.token() });
-    if let Err(e) = lock.renew_if_due().and_then(|()| crate::shop::write(library, &shop, lock, version)) {
-        clear(lock);
-        return Err(kept_before(format!("the shop file couldn't record the restore ({e})")));
-    }
+    lock.renew_if_due().and_then(|()| crate::shop::write(library, &shop, lock, version)).map_err(|e| fail(lock, format!("the shop file couldn't record the restore ({e})")))?;
     shared::pause("restore: recorded");
     // LB16: the numbers of the records it takes out stay taken, before any
     // is taken out.
-    if let Err(e) = reserve(library, &held, &now, lock) {
-        clear(lock);
-        return Err(kept_before(format!("the number of a record it takes out couldn't be kept taken ({e}); only such marks were added")));
-    }
+    reserve(library, &held, &now, lock).map_err(|e| fail(lock, format!("the number of a record it takes out couldn't be kept taken ({e}); only such marks were added")))?;
     // From here a failure leaves the Library partly restored.
     let halfway = |e: String| {
         format!(
@@ -1422,8 +1378,7 @@ fn reserve(library: &Path, held: &Held, l: &Live, lock: &mut WriteLock) -> Resul
             last.push_str(".deleted");
         }
         let p = join(library, &mark);
-        lock.renew_if_due()?;
-        lock.still_held()?;
+        lock.fence()?;
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(f) => f.sync_all().map_err(|e| format!("{} can't be written ({e})", p.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1436,8 +1391,7 @@ fn reserve(library: &Path, held: &Held, l: &Live, lock: &mut WriteLock) -> Resul
 /// Remove one file of the Library, fenced by the lock (renewed); one that's
 /// gone already counts.
 fn remove_one(p: &Path, lock: &mut WriteLock) -> Result<bool, String> {
-    lock.renew_if_due()?;
-    lock.still_held()?;
+    lock.fence()?;
     shared::pause("restore: removing");
     match std::fs::remove_file(p) {
         Ok(()) => Ok(true),
@@ -1484,8 +1438,7 @@ fn swap(library: &Path, stage: &Path, held: &Held, l: &Live, lock: &mut WriteLoc
         let mut sub: Vec<&Vec<String>> = l.dirs.iter().filter(|x| under(x)).collect();
         sub.sort_by_key(|x| std::cmp::Reverse(x.len()));
         for x in sub.into_iter().map(|x| x.as_slice()).chain(std::iter::once(d)) {
-            lock.renew_if_due()?;
-            lock.still_held()?;
+            lock.fence()?;
             let p = join(library, x);
             std::fs::remove_dir(&p).map_err(|e| format!("{} can't be removed ({e})", p.display()))?;
             gone.insert(key(x));
@@ -1510,8 +1463,7 @@ fn swap(library: &Path, stage: &Path, held: &Held, l: &Live, lock: &mut WriteLoc
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{} can't be read ({e})", p.display())),
         }
-        lock.renew_if_due()?;
-        lock.still_held()?;
+        lock.fence()?;
         std::fs::create_dir(&p).map_err(|e| format!("{} can't be made ({e})", p.display()))?;
     }
     let mut put = 0;
@@ -1541,8 +1493,7 @@ fn swap(library: &Path, stage: &Path, held: &Held, l: &Live, lock: &mut WriteLoc
     let mut old: Vec<&Vec<String>> = l.dirs.iter().filter(|d| !keep.contains(&key(d)) && !gone.contains(&key(d))).collect();
     old.sort_by_key(|d| std::cmp::Reverse(d.len()));
     for d in old {
-        lock.renew_if_due()?;
-        lock.still_held()?;
+        lock.fence()?;
         // Only when empty: a folder holding a mark or a link stays.
         let _ = std::fs::remove_dir(join(library, d));
     }
@@ -1631,7 +1582,6 @@ mod backup_tests {
         let dir = crate::testdir::TestDir::made("backup_odd");
         std::fs::write(dir.join("Backup Acme 1a2b3c4d 2026-11-09 €1 PC-A.zip"), b"x").unwrap();
         assert_eq!(list(&dir, &ns()).unwrap(), vec![]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// BK6, review S5: beside the Library, in the folder it's really in,
@@ -1728,13 +1678,12 @@ mod backup_tests {
         let without: Vec<(String, u64)> = d.listing.iter().filter(|(n, _)| n != "Empty folder/").cloned().collect();
         assert!(verify(&d.entry.path, &id, &without, &versions, &mut lock).is_err(), "a folder that wasn't zipped passed");
         drop(lock);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn day_numbers_count_days() {
-        assert_eq!(day_number((1970, 1, 1)), 0);
-        assert_eq!(day_number((2026, 11, 9)) - day_number((2026, 10, 10)), 30);
-        assert_eq!(day_number((2025, 3, 1)) - day_number((2025, 2, 28)), 1);
+        assert_eq!(shared::days_from_civil(1970, 1, 1), 0);
+        assert_eq!(shared::days_from_civil(2026, 11, 9) - shared::days_from_civil(2026, 10, 10), 30);
+        assert_eq!(shared::days_from_civil(2025, 3, 1) - shared::days_from_civil(2025, 2, 28), 1);
     }
 }

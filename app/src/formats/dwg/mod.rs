@@ -111,24 +111,7 @@ pub fn read_native(bytes: &[u8], opts: &Options) -> Result<Drawing, String> {
     }
 
     // DW6: model space (and paper space when asked); blocks only through inserts.
-    let mut ctx = geom::Ctx::new(&db, opts.explode_blocks, opts.skip_invisible);
-    let u = opts.unit_mm;
-    let unit = geom::Mat { x: [u, 0.0, 0.0], y: [0.0, u, 0.0], z: [0.0, 0.0, u], o: [0.0; 3] };
-    for h in &db.order {
-        if ctx.over {
-            break;
-        }
-        let o = &db.objs[h];
-        let top = o.entmode == 2 || (opts.paper_space && o.entmode == 1);
-        if top {
-            ctx.entity(o, &unit, None, 0);
-        }
-    }
-    // Over a limit, part of the drawing is missing: refuse it whole.
-    if let Some(e) = ctx.refusal() {
-        return Err(e);
-    }
-    let geom::Ctx { mut d, depth_hit, .. } = ctx;
+    let (mut d, depth_hit) = geom::draw(&db, opts.unit_mm, opts.paper_space, opts.explode_blocks, opts.skip_invisible)?;
     if damaged > 0 {
         d.report.skipped.push(format!("{damaged} objects that could not be read"));
     }

@@ -243,9 +243,7 @@ fn box_of(i: &Item) -> (P, P) {
         Geo::Hole(x, y, d) => vec![[x - d / 2.0, y - d / 2.0], [x + d / 2.0, y + d / 2.0]],
         _ => lines_of(i).into_iter().flat_map(|l| l.0).collect(),
     };
-    let lo = [pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min), pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min)];
-    let hi = [pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max), pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max)];
-    (lo, hi)
+    super::answers::bbox(&pts)
 }
 
 /// The part's drawing as a customer sends it: inches, the outline and the

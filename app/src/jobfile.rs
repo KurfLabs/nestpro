@@ -123,13 +123,8 @@ pub fn layout_for(job: &JobFile) -> u32 {
 }
 
 /// The job as written to its file, marked with the layout it needs, with
-/// its material's id and name (invariant 3, MA17), by this program.
-#[cfg(test)]
-pub fn to_text(job: &JobFile) -> Result<String, String> {
-    to_text_on(job, crate::updates::VERSION)
-}
-
-/// `to_text` by a program on `version`, which the file records (UP5).
+/// its material's id and name (invariant 3, MA17), by a program on
+/// `version`, which the file records (UP5).
 pub fn to_text_on(job: &JobFile, version: &str) -> Result<String, String> {
     let v = layout_for(job);
     let name = crate::engine::material::stored_name(job.spec.material, &job.material_name);
@@ -171,15 +166,6 @@ pub fn save_lock(library_dir: &std::path::Path) -> Result<Option<crate::shared::
     crate::shared::WriteLock::take(library_dir).map(Some)
 }
 
-/// Save a job file by a program on `versions.this`, which the file records
-/// (UP5), under the write lock of the Library in `library_dir` (`save_lock`).
-/// Refused, saying to update this PC, when the file there was last written
-/// by a newer version (UP7, UP8).
-pub fn save_on(path: &std::path::Path, job: &JobFile, versions: &crate::shared::Versions, library_dir: &std::path::Path) -> Result<(), String> {
-    let lock = save_lock(library_dir)?;
-    save_under(path, job, versions, lock.as_ref())
-}
-
 /// UP7: may a program on `versions` save a job over `path`? Not when a newer
 /// version wrote the file there. Checked under the save's write lock
 /// before anything else the save does (stock, Library records, undo copy).
@@ -187,8 +173,11 @@ pub fn may_save(path: &std::path::Path, versions: &crate::shared::Versions) -> R
     crate::shared::may_write_over(path, versions, &what(path))
 }
 
-/// `save_on` while `lock` (the save's write lock, `save_lock`) is held: the
-/// version check and the write under one hold of it.
+/// Save a job file by a program on `versions.this`, which the file records
+/// (UP5), while `lock` (the save's write lock, `save_lock`) is held: the
+/// version check and the write under one hold of it. Refused, saying to
+/// update this PC, when the file there was last written by a newer version
+/// (UP7, UP8).
 pub fn save_under(path: &std::path::Path, job: &JobFile, versions: &crate::shared::Versions, lock: Option<&crate::shared::WriteLock>) -> Result<(), String> {
     may_save(path, versions)?;
     save_checked(path, job, versions, lock)
@@ -223,13 +212,7 @@ pub fn load(path: &std::path::Path) -> Result<JobFile, String> {
 /// over it (UP7, UP9).
 pub fn load_versioned(path: &std::path::Path) -> Result<(JobFile, Option<String>), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let j = from_bytes(&bytes)?;
-    let written = j.program_version.clone();
-    Ok((j, written))
-}
-
-fn from_bytes(bytes: &[u8]) -> Result<JobFile, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let j: JobFile = serde_json::from_str(text).map_err(|e| format!("not a job file ({e})"))?;
     if j.format != FORMAT {
         return Err("not a sheet-nesting job file".into());
@@ -244,7 +227,8 @@ fn from_bytes(bytes: &[u8]) -> Result<JobFile, String> {
             return Err(format!("damaged: sheet {} places part {}, but the job has {} part(s); open an earlier copy of the job (the .snjob~ beside it, or a backup)", s + 1, p.part.saturating_add(1), j.parts.len()));
         }
     }
-    Ok(with_material(j))
+    let written = j.program_version.clone();
+    Ok((with_material(j), written))
 }
 
 /// MA17: the job's material as the list has it: by id, else by the name it
@@ -314,7 +298,7 @@ mod jobfile_tests {
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let quarter = Placed { x: 10.0, y: 10.0, ..crate::nest::oriented(&part, 0, 90.0, false) };
         let mut j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "DEMO-001".into(), week: String::new(), parts: vec![part.clone()], spec, sheets: vec![vec![quarter]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![] };
-        let version = |j: &JobFile| serde_json::from_str::<serde_json::Value>(&to_text(j).unwrap()).unwrap()["version"].as_u64();
+        let version = |j: &JobFile| serde_json::from_str::<serde_json::Value>(&to_text_on(j, crate::updates::VERSION).unwrap()).unwrap()["version"].as_u64();
         assert_eq!(version(&j), Some(1));
         j.sheets[0].push(Placed { x: 300.0, y: 10.0, ..crate::nest::oriented(&part, 0, 30.0, false) });
         assert_eq!(version(&j), Some(2));

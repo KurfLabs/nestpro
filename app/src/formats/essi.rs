@@ -28,11 +28,9 @@ pub const TORCH_MARK: &str = "Torch mark";
 pub const LABEL: &str = "Label";
 
 /// The function codes one control uses (ES3). `None` = the control has no such code.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Dialect {
     pub name: String,
-    /// File extension the control writes (without the dot).
-    pub extension: String,
     pub comment_on: Option<i32>,
     pub comment_off: Option<i32>,
     pub rapid_on: Option<i32>,
@@ -64,10 +62,9 @@ pub struct Dialect {
 }
 
 impl Dialect {
-    fn base(name: &str, ext: &str) -> Dialect {
+    fn base(name: &str) -> Dialect {
         Dialect {
             name: name.into(),
-            extension: ext.into(),
             comment_on: Some(3),
             comment_off: Some(4),
             rapid_on: Some(5),
@@ -80,23 +77,14 @@ impl Dialect {
             punch_off: Some(10),
             powder_on: Some(110),
             powder_off: Some(111),
-            pen_on: None,
-            pen_off: None,
-            torch_mark_on: None,
-            torch_mark_off: None,
-            rapid_absolute: false,
-            label_text: None,
-            label_kind: None,
-            label_height: None,
-            label_angle: None,
-            inkjet_sizes: [0.0; 6],
+            ..Default::default()
         }
     }
 
     /// The dialects the original ships with (ES3). Unknown names give `None`.
     pub fn named(name: &str) -> Option<Dialect> {
         let d = match name.to_ascii_uppercase().as_str() {
-            "ESSI" => Dialect::base("ESSI", "CNC"),
+            "ESSI" => Dialect::base("ESSI"),
             "BURNY" => Dialect {
                 rapid_on: None,
                 rapid_off: None,
@@ -104,7 +92,7 @@ impl Dialect {
                 plasma_off: None,
                 powder_on: Some(13),
                 powder_off: Some(14),
-                ..Dialect::base("BURNY", "CNC")
+                ..Dialect::base("BURNY")
             },
             "ESAB" => Dialect {
                 label_text: Some(224),
@@ -112,10 +100,10 @@ impl Dialect {
                 label_height: Some(225),
                 label_angle: Some(226),
                 inkjet_sizes: [40.0, 50.0, 60.0, 70.0, 80.0, 90.0],
-                ..Dialect::base("ESAB", "MPG")
+                ..Dialect::base("ESAB")
             },
-            "MESSER" => Dialect { plasma_on: None, plasma_off: None, ..Dialect::base("MESSER", "LOS") },
-            "VULCAN" => Dialect::base("VULCAN", "DAT"),
+            "MESSER" => Dialect { plasma_on: None, plasma_off: None, ..Dialect::base("MESSER") },
+            "VULCAN" => Dialect::base("VULCAN"),
             _ => return None,
         };
         Some(d)
@@ -303,15 +291,6 @@ impl Pen {
         })
     }
 
-    /// A closed piece drawn as it is (holes, circles).
-    pub fn closed_piece(&mut self, layer: &str, pts: Vec<P>) {
-        if !self.take(pts.len()) {
-            return;
-        }
-        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: true, ..Default::default() });
-        self.last = None;
-    }
-
     pub fn path(&mut self, layer: &str, pts: Vec<P>) {
         if !self.take(pts.len()) || pts.len() < 2 {
             return;
@@ -344,6 +323,16 @@ impl Pen {
             self.d.report.skipped.push(what.to_string());
         }
     }
+
+    /// The drawing, or why there is none: the file went over its limit, or
+    /// nothing was drawn (`empty`).
+    pub fn finish(self, empty: &str) -> Result<Drawing, String> {
+        match self.refusal() {
+            Some(e) => Err(e),
+            None if self.d.pieces.is_empty() => Err(empty.into()),
+            None => Ok(self.d),
+        }
+    }
 }
 
 /// Read one ESSI program (a whole file, or one VULCAN part) with `limit`
@@ -356,7 +345,19 @@ fn read_program(lines: &[&str], o: &Options, limit: usize) -> Result<(Drawing, u
     // don't drift).
     let mut pos = [0.0f64; 2];
     let (mut comment, mut rapid) = (false, false);
-    let (mut cutting, mut punch, mut powder, mut pen_mark, mut torch_mark) = (false, false, false, false, false);
+    // The tools a code switches, in the order the codes are looked at: where
+    // the tool's state is in `on`, its on and off codes, and what switching it
+    // on and off with no move in between is.
+    let tools = [
+        (0, [dl.oxy_on, dl.plasma_on], [dl.oxy_off, dl.plasma_off], Some("pierce point (torch on/off without a move)")),
+        (3, [dl.punch_on, None], [dl.punch_off, None], Some("punch-mark point")),
+        (4, [dl.powder_on, None], [dl.powder_off, None], None),
+        (2, [dl.pen_on, None], [dl.pen_off, None], None),
+        (1, [dl.torch_mark_on, None], [dl.torch_mark_off, None], None),
+    ];
+    // Which tools are on, in the order of `LAYERS`: the cutting torch, then
+    // the markers.
+    let mut on = [false; 5];
     // Whether anything was drawn since the last tool was switched on (ES6).
     let mut moved = false;
     let mut label_next = false;
@@ -395,37 +396,15 @@ fn read_program(lines: &[&str], o: &Options, limit: usize) -> Result<(Drawing, u
                     rapid = true;
                 } else if Dialect::is(c, dl.rapid_off) {
                     rapid = false;
-                } else if Dialect::is(c, dl.oxy_on) || Dialect::is(c, dl.plasma_on) {
-                    cutting = true;
-                    moved = false;
-                } else if Dialect::is(c, dl.oxy_off) || Dialect::is(c, dl.plasma_off) {
-                    if cutting && !moved {
-                        pen.skipped("pierce point (torch on/off without a move)");
+                } else if let Some(&(k, ons, _, note)) = tools.iter().find(|t| t.1.contains(&Some(c)) || t.2.contains(&Some(c))) {
+                    let switch_on = ons.contains(&Some(c));
+                    if let Some(n) = note.filter(|_| !switch_on && on[k] && !moved) {
+                        pen.skipped(n);
                     }
-                    cutting = false;
-                } else if Dialect::is(c, dl.punch_on) {
-                    punch = true;
-                    moved = false;
-                } else if Dialect::is(c, dl.punch_off) {
-                    if punch && !moved {
-                        pen.skipped("punch-mark point");
+                    if switch_on {
+                        moved = false;
                     }
-                    punch = false;
-                } else if Dialect::is(c, dl.powder_on) {
-                    powder = true;
-                    moved = false;
-                } else if Dialect::is(c, dl.powder_off) {
-                    powder = false;
-                } else if Dialect::is(c, dl.pen_on) {
-                    pen_mark = true;
-                    moved = false;
-                } else if Dialect::is(c, dl.pen_off) {
-                    pen_mark = false;
-                } else if Dialect::is(c, dl.torch_mark_on) {
-                    torch_mark = true;
-                    moved = false;
-                } else if Dialect::is(c, dl.torch_mark_off) {
-                    torch_mark = false;
+                    on[k] = switch_on;
                 }
                 // Other codes (kerf left/right/off, tool or kerf table, end of
                 // program…) don't change the shape (ES8).
@@ -443,11 +422,10 @@ fn read_program(lines: &[&str], o: &Options, limit: usize) -> Result<(Drawing, u
                 if comment {
                     continue;
                 }
-                let marking = punch || powder || pen_mark || torch_mark;
                 // ES6: a straight move is drawn when the torch is on outside a
                 // rapid, or when a marker is on (markers draw even in rapid).
-                if (!rapid && cutting) || marking {
-                    let layer = layer_for(cutting, torch_mark, pen_mark, punch);
+                if (!rapid && on[0]) || on[1..].contains(&true) {
+                    let layer = on.iter().position(|&t| t).map_or(CUT, |k| LAYERS[k]);
                     pen.path(layer, vec![at(pos), at([pos[0] + dx, pos[1] + dy])]);
                     moved = true;
                 }
@@ -463,8 +441,7 @@ fn read_program(lines: &[&str], o: &Options, limit: usize) -> Result<(Drawing, u
                 }
                 // ES6: arcs are always drawn; on the marker's layer when only a
                 // marker is on, otherwise as a cut.
-                let marking = punch || powder || pen_mark || torch_mark;
-                let layer = if marking { layer_for(cutting, torch_mark, pen_mark, punch) } else { CUT };
+                let layer = on.iter().position(|&t| t).map_or(CUT, |k| LAYERS[k]);
                 let a = at(pos);
                 let b = at([pos[0] + dx, pos[1] + dy]);
                 let c = at([pos[0] + i, pos[1] + j]);
@@ -501,19 +478,7 @@ fn read_program(lines: &[&str], o: &Options, limit: usize) -> Result<(Drawing, u
 }
 
 /// ES5: the torch wins over a marker; then torch-marking, pen, punch, powder.
-fn layer_for(cutting: bool, torch_mark: bool, pen_mark: bool, punch: bool) -> &'static str {
-    if cutting {
-        CUT
-    } else if torch_mark {
-        TORCH_MARK
-    } else if pen_mark {
-        PEN_MARK
-    } else if punch {
-        PUNCH_MARK
-    } else {
-        POWDER_MARK
-    }
-}
+const LAYERS: [&str; 5] = [CUT, TORCH_MARK, PEN_MARK, PUNCH_MARK, POWDER_MARK];
 
 const MARK_LAYERS: [&str; 5] = [PUNCH_MARK, POWDER_MARK, PEN_MARK, TORCH_MARK, LABEL];
 
@@ -545,18 +510,10 @@ fn read_vulcan(lines: &[&str], o: &Options) -> Result<Vec<ReadPart>, String> {
             let (mut job, mut sheet, mut gauge, mut matrl) = (None, None, None, None);
             for c in chunk {
                 let c = c.trim_end();
-                if job.is_none() {
-                    job = header_value(c, "JOB:").map(str::to_string);
-                }
-                if sheet.is_none() {
-                    sheet = header_value(c, "SHEET NO.").map(|v| v.replace(' ', "").parse::<i64>().unwrap_or(0));
-                }
-                if gauge.is_none() {
-                    gauge = header_value(c, "GAUGE:").and_then(|v| v.replace(' ', "").parse::<f64>().ok());
-                }
-                if matrl.is_none() {
-                    matrl = header_value(c, "MATRL:").map(str::to_string);
-                }
+                job = job.or_else(|| header_value(c, "JOB:").map(str::to_string));
+                sheet = sheet.or_else(|| header_value(c, "SHEET NO.").map(|v| v.replace(' ', "").parse::<i64>().unwrap_or(0)));
+                gauge = gauge.or_else(|| header_value(c, "GAUGE:").and_then(|v| v.replace(' ', "").parse::<f64>().ok()));
+                matrl = matrl.or_else(|| header_value(c, "MATRL:").map(str::to_string));
             }
             let (d, used) = read_program(chunk, o, MAX_POINTS.saturating_sub(total))?;
             total += used;
@@ -609,9 +566,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn build(p: &ReadPart) -> crate::dxf::CustomGeo {
-        let roles: BTreeMap<String, crate::dxf::LayerRole> =
-            p.mark_layers.iter().map(|l| (l.clone(), crate::dxf::LayerRole::Mark)).collect();
-        crate::dxf::build(&p.drawing, &roles).unwrap().0
+        crate::dxf::build(&p.drawing, &crate::formats::roles(p)).unwrap().0
     }
 
     #[test]

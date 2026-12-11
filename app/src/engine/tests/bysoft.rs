@@ -9,11 +9,6 @@
 
 use super::*;
 
-/// The made-up machine's switches set to `set` ("X002=1, B001=1").
-fn set(s: &mut Session, set: &str) {
-    switches(s, set);
-}
-
 /// The made-up job DEMO-FORM on the ByStar Fiber laser: three 200 × 100
 /// plates placed on half-millimetre positions (x.5 rounds toward zero),
 /// one turned 90° and one 180°, an engraved label next to the first plate's
@@ -22,11 +17,7 @@ fn set(s: &mut Session, set: &str) {
 /// remnant cut-off.
 fn form_job(d: &Path) -> Session {
     std::fs::create_dir_all(d).unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-FORM.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(d, "DEMO-FORM");
     for n in ["DEMO-001", "DEMO-002", "DEMO-003"] {
         call(&mut s, "import-drawing", None, json!({"path": plate_with_holes_and_slot(d, false, n).to_str().unwrap(), "qty": 1}));
     }
@@ -49,22 +40,11 @@ fn form_job(d: &Path) -> Session {
 fn proof_job(d: &Path) -> Session {
     let stored = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/testdata/bystar-proof.snjob");
     std::fs::create_dir_all(d).unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(d, true);
-    use_machine(&mut s, 1);
+    let mut s = bystar_session(d);
     let job = d.join("DEMO-PROOF.snjob");
     std::fs::copy(&stored, &job).unwrap();
     call(&mut s, "info", Some(job.to_str().unwrap()), json!({}));
     s
-}
-
-/// An inch post library (CF1 A006 = 25.4) for the made-up machine, with
-/// B001 (the inch text) and whole-inch cut-off distances.
-fn inch(s: &mut Session, d: &Path) {
-    let cf1 = d.join("DEMO-INCH.CF1");
-    std::fs::write(&cf1, "A005 0.005 ; tolerance\nA006 25.4 ; inch\n").unwrap();
-    call(s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": cf1.to_str().unwrap()}));
-    set(s, "B001=1, B003=1, B004=1, B005=1");
 }
 
 /// Every file a job's export writes to its ByStar Fiber folder, the `.bvc`
@@ -114,13 +94,13 @@ fn golden_cases(d: &Path) -> Vec<(&'static str, Session, &'static str)> {
     let s = proof_job(&d.join("proof"));
     out.push(("proof", s, "DEMO-PROOF"));
     let mut s = proof_job(&d.join("proof-inch"));
-    inch(&mut s, &d.join("proof-inch"));
+    bystar_inch(&mut s, &d.join("proof-inch"));
     out.push(("proof-inch", s, "DEMO-PROOF"));
     let s = form_job(&d.join("form"));
     out.push(("form", s, "DEMO-FORM"));
     let mut s = form_job(&d.join("form-inch"));
-    inch(&mut s, &d.join("form-inch"));
-    set(&mut s, "B021=1");
+    bystar_inch(&mut s, &d.join("form-inch"));
+    switches(&mut s, "B021=1");
     out.push(("form-inch", s, "DEMO-FORM"));
     out
 }
@@ -140,7 +120,6 @@ fn with_this_apps_own_switches_off_the_files_are_byte_for_byte_what_127_wrote() 
             same_as_recorded(&format!("bystar-off-{name}-{safe}"), &String::from_utf8(bytes.clone()).unwrap());
         }
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 mod compare;
@@ -156,9 +135,8 @@ fn blocks(ccp: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn x002_writes_the_lead_out_after_the_cut_out_ends() {
-    let d = dir("bysoft_x002");
-    let mut s = bystar_job(&d, false);
-    set(&mut s, "X002=1");
+    let (_d, mut s) = bystar_test("bysoft_x002");
+    switches(&mut s, "X002=1");
     let ccp = bystar_program_text(&mut s, 1);
     let with_out: Vec<Vec<String>> = blocks(&ccp).into_iter().filter(|b| b.iter().any(|c| c == "BeginLeadOut")).collect();
     assert!(!with_out.is_empty(), "{ccp}");
@@ -170,15 +148,13 @@ fn x002_writes_the_lead_out_after_the_cut_out_ends() {
     }
     // Read back and written.
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x003_pierces_a_contour_without_a_lead_in_inside_its_cut_out() {
-    let d = dir("bysoft_x003");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bysoft_x003");
     call(&mut s, "leads", None, json!({"mode": "delete"}));
-    set(&mut s, "X003=1");
+    switches(&mut s, "X003=1");
     let b = &blocks(&bystar_program_text(&mut s, 1))[0];
     // BV68: rapid, BeginCutOut, then the pierce BV33 gives (Fine by default).
     let at = b.iter().position(|c| c == "MoveLineTo").unwrap();
@@ -194,7 +170,7 @@ fn x003_pierces_a_contour_without_a_lead_in_inside_its_cut_out() {
     // Engraving next to cuts (the proof job's label): pierced in its cut-out too,
     // with B036 (2: Normal) uncompensated and Interior.
     let mut p = proof_job(&d.join("proof"));
-    set(&mut p, "X003=1, B036=2");
+    switches(&mut p, "X003=1, B036=2");
     let ccp = bystar_program_text(&mut p, 1);
     let cmds = ccp_commands(&ccp);
     let k = cmds.iter().position(|c| c.0 == "SetOperationMode" && attr(c, "Value") == Some("2")).unwrap();
@@ -203,14 +179,12 @@ fn x003_pierces_a_contour_without_a_lead_in_inside_its_cut_out() {
     assert_eq!(names[..], ["MoveLineTo", "BeginCutOut", "SetPiercingMode", "ExecPiercing"], "{:?}", &cmds[k..k + 6]);
     assert_eq!((attr(&cmds[k + 1], "Contour"), attr(&cmds[k + 2], "Value")), (Some("Interior"), Some("Normal")));
     call(&mut p, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x004_turns_compensation_on_inside_the_lead_in_and_off_at_each_subprograms_start() {
-    let d = dir("bysoft_x004");
-    let mut s = bystar_job(&d, false);
-    set(&mut s, "X004=1");
+    let (_d, mut s) = bystar_test("bysoft_x004");
+    switches(&mut s, "X004=1");
     let ccp = bystar_program_text(&mut s, 1);
     // BV68: each subprogram starts mode, compensation off.
     for part in ccp.split("<SubProgram ").skip(1) {
@@ -243,24 +217,21 @@ fn x004_turns_compensation_on_inside_the_lead_in_and_off_at_each_subprograms_sta
     let i = cmds.iter().position(|c| c.0 == "EndLeadIn").unwrap();
     assert_eq!((cmds[i + 1].0.as_str(), cmds[i + 2].0.as_str()), ("BeginCutOut", "SetToolCorrection"));
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x005_writes_the_operation_mode_on_every_contour() {
-    let d = dir("bysoft_x005");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bysoft_x005");
     let count = |s: &mut Session| {
         let ccp = bystar_program_text(s, 1);
         (ccp.matches("<SetOperationMode").count(), ccp.matches("<BeginCutOut").count())
     };
     let (modes, cuts) = count(&mut s);
     assert!(modes < cuts, "only on a change by default (BV51)");
-    set(&mut s, "X005=1");
+    switches(&mut s, "X005=1");
     let (modes, cuts) = count(&mut s);
     assert_eq!(modes, cuts, "BV69: one per contour");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -272,46 +243,41 @@ fn x006_writes_part_positions_and_turns_exactly() {
     };
     // Rounded by default: x.5 toward zero (BV52).
     assert!(calls(&mut s).iter().any(|c| c.0 == "50" && c.1 == "20"), "{:?}", calls(&mut s));
-    set(&mut s, "X006=1");
+    switches(&mut s, "X006=1");
     let c = calls(&mut s);
     assert!(c.iter().any(|c| c.0 == "50.5" && c.1 == "20.5"), "BV70: {c:?}");
     call(&mut s, "export", None, json!({}));
     // A turn that isn't whole degrees stays in the call (an opened CAM nest at 13.5°).
     let files: Vec<(String, String)> = demo_bvc(DemoBvc::default()).into_iter().map(|(n, t)| (n, t.replace("Rotation=\"13\"", "Rotation=\"13.5\""))).collect();
     let bvc = write_bvc(&d, "DEMO-JOB.bvc", &files);
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
+    let mut s = bystar_session(&d);
     call(&mut s, "import-program", Some(d.join("DEMO-TURN.snjob").to_str().unwrap()), json!({"path": bvc}));
-    set(&mut s, "X006=1");
+    switches(&mut s, "X006=1");
     let c = calls(&mut s);
     assert!(c.iter().any(|c| c.2 == "13.5"), "{c:?}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x007_names_an_inch_program_english_as_the_machine_does() {
-    let d = dir("bysoft_x007");
-    let mut s = bystar_job(&d, false);
-    inch(&mut s, &d);
+    let (d, mut s) = bystar_test("bysoft_x007");
+    bystar_inch(&mut s, &d);
     assert!(bystar_program_text(&mut s, 1).contains("MeasurementSystem=\"Imperial\""));
-    set(&mut s, "X007=1");
+    switches(&mut s, "X007=1");
     let ccp = bystar_program_text(&mut s, 1);
     assert!(ccp.contains("MeasurementSystem=\"English\" Thickness=\"0.118110236\""), "BV70: {}", &ccp[..300]);
     call(&mut s, "export", None, json!({}));
     // A metric program (no inch post library, B001 off) stays Metric.
     call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": ""}));
-    set(&mut s, "B001=0");
+    switches(&mut s, "B001=0");
     assert!(bystar_program_text(&mut s, 1).contains("MeasurementSystem=\"Metric\""));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x008_writes_the_full_job_file_and_the_read_back_checks_it() {
     let d = dir("bysoft_x008");
     let mut s = form_job(&d);
-    set(&mut s, "X008=1");
+    switches(&mut s, "X008=1");
     call(&mut s, "export", None, json!({}));
     let info = std::fs::read_to_string(bystar_dir(&d, "DEMO-FORM").join("JobInfo.xml")).unwrap();
     // BV71: the part's size and shape, the sheet's margins, the remnant sheet.
@@ -328,8 +294,8 @@ fn x008_writes_the_full_job_file_and_the_read_back_checks_it() {
     let r = &back.job.plans[0].remnants;
     assert!(r.len() == 1 && (r[0][0] - 600.0).abs() < 0.5 && (r[0][0] + r[0][2] - 1000.0).abs() < 1e-6 && r[0][1] == 0.0 && r[0][3] == 500.0, "{r:?}");
     // Inch: the job file in the program's unit, named as the program is.
-    inch(&mut s, &d);
-    set(&mut s, "X007=1");
+    bystar_inch(&mut s, &d);
+    switches(&mut s, "X007=1");
     call(&mut s, "export", None, json!({}));
     let info = std::fs::read_to_string(bystar_dir(&d, "DEMO-FORM").join("JobInfo.xml")).unwrap();
     assert!(info.contains("Thickness=\"0.118110236\" MeasurementSystem=\"English\"") && info.contains("SizeX=\"7.874015748\""), "{info}");
@@ -341,21 +307,17 @@ fn x008_writes_the_full_job_file_and_the_read_back_checks_it() {
         |t: String| t.replacen("<ResidualSheetInfo SizeX=\"", "<ResidualSheetInfo SizeX=\"1", 1),
     ];
     for (k, edit) in edits.into_iter().enumerate() {
-        crate::bystar::EDIT_INFO.with(|e| e.set(Some(edit)));
-        let r = s.call("export", None, &json!({}));
-        crate::bystar::EDIT_INFO.with(|e| e.set(None));
-        let e = r.err().unwrap_or_else(|| panic!("edit {k} wasn't refused"));
+        let e = export_edited(&mut s, &crate::bystar::EDIT_INFO, edit).unwrap_or_else(|| panic!("edit {k} wasn't refused"));
         assert!(e.contains("wouldn't cut what's planned") && e.contains("job file"), "edit {k}: {e}");
     }
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn x009_puts_a_preview_picture_of_each_nest_in_the_bvc() {
     let d = dir("bysoft_x009");
     let mut s = form_job(&d);
-    set(&mut s, "X009=1");
+    switches(&mut s, "X009=1");
     call(&mut s, "export", None, json!({}));
     let folder = bystar_dir(&d, "DEMO-FORM");
     let bvc = std::fs::read(folder.join("DEMOFORMX1.bvc")).unwrap();
@@ -368,7 +330,6 @@ fn x009_puts_a_preview_picture_of_each_nest_in_the_bvc() {
     // The loose picture beside it (B010 off), and the reader still opens it.
     assert!(folder.join("DEMOFORMX1.png").is_file());
     assert!(crate::bvc::read(&bvc).is_ok());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -379,11 +340,10 @@ fn every_switch_of_ours_on_together_still_reads_back_on_the_awkward_jobs() {
     let d = dir("bysoft_all_on");
     let all = "X002=1, X003=1, X004=1, X005=1, X006=1, X007=1, X008=1, X009=1, B036=2, B041=1, B039=2";
     for (name, mut s, job) in golden_cases(&d) {
-        set(&mut s, all);
+        switches(&mut s, all);
         let files = bystar_files_written(&mut s, &d.join(name), job);
         assert!(files.iter().any(|f| f.0.ends_with(".png")), "{name}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -397,14 +357,12 @@ fn the_comparison_runs_on_a_made_up_cam_nest_and_names_nothing() {
     let out = compare::run(&nests, &values);
     assert!(out.contains("Nests in the CAM's files: 2") && out.contains("Differing commands by type"), "{out}");
     assert!(!out.contains("DEMO"), "no job, part or file names: {out}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_program_unit_is_picked_on_the_machine_and_its_name_follows() {
     // BV70: inch without a post library file; B001 (the unit's name) follows.
-    let d = dir("bysoft_unit");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bysoft_unit");
     let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "unit": "inch"}));
     assert_eq!((r["data"]["unit"].as_str(), r["data"]["unit_from"].as_str()), (Some("inch"), Some("set")), "{r}");
     let b001 = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B001").unwrap().clone();
@@ -428,7 +386,6 @@ fn the_program_unit_is_picked_on_the_machine_and_its_name_follows() {
     let old: crate::bystar::MachinePost = serde_json::from_str(r#"{"set": {"B015": "1"}}"#).unwrap();
     assert_eq!(old.unit, None);
     assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"set":{"B015":"1"}}"#);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A 3000 × 1000 × 3 mm job on the made-up ByStar Fiber laser, four
@@ -460,7 +417,7 @@ fn x008_lists_each_remnant_the_job_stores_when_the_leftover_is_cut_into_drops() 
     let st = call(&mut s, "stock-book", None, json!({"mode": "status"}));
     let rows = st["data"]["would_store_remnants"].as_array().unwrap().clone();
     assert_eq!(rows.len(), 8, "{st}");
-    set(&mut s, "X008=1, B021=1");
+    switches(&mut s, "X008=1, B021=1");
     call(&mut s, "export", None, json!({}));
     let bvc = std::fs::read(bystar_dir(&d, "DEMO-DROPS").join("DEMODROPSX1.bvc")).unwrap();
     let back = crate::bvc::read(&bvc).unwrap();
@@ -478,16 +435,13 @@ fn x008_lists_each_remnant_the_job_stores_when_the_leftover_is_cut_into_drops() 
         }
     }
     // A job file that leaves one out is refused by the read-back.
-    crate::bystar::EDIT_INFO.with(|e| e.set(Some(|t: String| {
+    let e = export_edited(&mut s, &crate::bystar::EDIT_INFO, |t: String| {
         let a = t.find("<ResidualSheetInfo ").unwrap();
         let b = a + t[a..].find("/>").unwrap() + 2;
         format!("{}{}", &t[..a], &t[b..])
-    })));
-    let r = s.call("export", None, &json!({}));
-    crate::bystar::EDIT_INFO.with(|e| e.set(None));
-    let e = r.err().expect("a remnant left out of the job file wasn't refused");
+    })
+    .expect("a remnant left out of the job file wasn't refused");
     assert!(e.contains("wouldn't cut what's planned") && e.contains("remnant"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -497,12 +451,11 @@ fn x008_refuses_a_remnant_that_isnt_a_rectangle_and_says_what_to_do() {
     let d = dir("bysoft_x008_step");
     let mut s = form_job(&d);
     call(&mut s, "cut-line", None, json!({"sheet": 3, "points": "600,0;600,250;800,250;800,500"}));
-    set(&mut s, "X008=1");
+    switches(&mut s, "X008=1");
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("isn't one") && e.contains("turn X008 off"), "{e}");
-    set(&mut s, "X008=0");
+    switches(&mut s, "X008=0");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -510,20 +463,17 @@ fn x008_refuses_a_contour_drawn_through_its_corners_in_another_order() {
     // S2: the rectangle's four corners, but joined across its diagonals.
     let d = dir("bysoft_x008_order");
     let mut s = form_job(&d);
-    set(&mut s, "X008=1");
+    switches(&mut s, "X008=1");
     call(&mut s, "export", None, json!({}));
-    crate::bystar::EDIT_INFO.with(|e| e.set(Some(|t: String| {
+    let e = export_edited(&mut s, &crate::bystar::EDIT_INFO, |t: String| {
         t.replacen(
             "<Vertex PositionX=\"0\" PositionY=\"0\" />\r\n            <Vertex PositionX=\"200\" PositionY=\"0\" />\r\n            <Vertex PositionX=\"200\" PositionY=\"100\" />\r\n            <Vertex PositionX=\"0\" PositionY=\"100\" />",
             "<Vertex PositionX=\"0\" PositionY=\"0\" />\r\n            <Vertex PositionX=\"200\" PositionY=\"100\" />\r\n            <Vertex PositionX=\"200\" PositionY=\"0\" />\r\n            <Vertex PositionX=\"0\" PositionY=\"100\" />",
             1,
         )
-    })));
-    let r = s.call("export", None, &json!({}));
-    crate::bystar::EDIT_INFO.with(|e| e.set(None));
-    let e = r.err().expect("a contour joined across its diagonals wasn't refused");
+    })
+    .expect("a contour joined across its diagonals wasn't refused");
     assert!(e.contains("away from its shape"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -533,16 +483,15 @@ fn x009_pictures_go_with_the_rest_of_the_jobs_old_programs() {
     let d = dir("bysoft_x009_stale");
     let mut s = form_job(&d);
     let folder = bystar_dir(&d, "DEMO-FORM");
-    set(&mut s, "X009=1");
+    switches(&mut s, "X009=1");
     call(&mut s, "export", None, json!({}));
     assert!(folder.join("DEMOFORMX1.png").is_file() && folder.join("DEMOFORMX3.png").is_file());
-    set(&mut s, "B010=1");
+    switches(&mut s, "B010=1");
     call(&mut s, "export", None, json!({}));
     assert!(!folder.join("DEMOFORMX1.png").exists(), "B010 keeps only the .bvc");
-    set(&mut s, "B010=0, X009=0");
+    switches(&mut s, "B010=0, X009=0");
     call(&mut s, "export", None, json!({}));
     assert!(!folder.join("DEMOFORMX1.png").exists() && folder.join("DEMOFORMX1.ccp").is_file());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -564,7 +513,6 @@ fn a_cut_off_line_running_past_the_edge_senses_off_before_the_edge_not_at_its_en
         checked += 1;
     }
     assert!(checked >= 3, "{ccp}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -576,14 +524,13 @@ fn drop_cuts_running_past_the_edge_with_b004_write_what_127_wrote() {
     // read-back refused the sheet); now it is written (sensing off on the edge).
     let d = dir("bysoft_drops_b004");
     let mut s = drops_job(&d);
-    set(&mut s, "B004=1");
+    switches(&mut s, "B004=1");
     let files = bystar_files_written(&mut s, &d, "DEMO-DROPS");
     let list: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
     same_as_recorded("bystar-off-drops-b004-files.txt", &(list.join("\n") + "\n"));
     for (f, bytes) in &files {
         same_as_recorded(&format!("bystar-off-drops-b004-{}", f.replace('!', "--")), &String::from_utf8(bytes.clone()).unwrap());
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -593,12 +540,11 @@ fn x008_refuses_a_remnant_with_a_narrow_step() {
     let d = dir("bysoft_x008_narrow");
     let mut s = form_job(&d);
     call(&mut s, "cut-line", None, json!({"sheet": 3, "points": "600,0;600,250;600.5,250;600.5,500"}));
-    set(&mut s, "X008=1");
+    switches(&mut s, "X008=1");
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("isn't one") && e.contains("turn X008 off"), "{e}");
-    set(&mut s, "X008=0");
+    switches(&mut s, "X008=0");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -613,8 +559,7 @@ fn b001_follows_the_picked_unit_whatever_the_files_and_other_settings_say() {
     let p = crate::bystar::Post::load(&m);
     assert!(p.on("B001") && (p.unit - 25.4).abs() < 1e-9, "{:?}", p.raw("B001"));
     assert!(m.set_switch("B001", "0").unwrap_err().contains("follows the program unit"));
-    let d = dir("bysoft_unit_files");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bysoft_unit_files");
     let (inch_on, inch_off) = (d.join("DEMO-ON.ps1"), d.join("DEMO-OFF.ps1"));
     std::fs::write(&inch_on, "B001 1 ; inch\n").unwrap();
     std::fs::write(&inch_off, "B001 0 ; metric\n").unwrap();
@@ -638,7 +583,6 @@ fn b001_follows_the_picked_unit_whatever_the_files_and_other_settings_say() {
     let b001 = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B001").unwrap().clone();
     assert_eq!((b001["value"].as_str(), b001["from"].as_str(), r["data"]["unit_from"].as_str()), (Some("1"), Some("file"), Some("file")), "{r}");
     assert!(bystar_program_text(&mut s, 1).contains("MeasurementSystem=\"Imperial\""));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -647,15 +591,12 @@ fn x008_refuses_a_bevelled_remnant_rather_than_list_its_rectangle() {
     // a remnant with one corner cut off by a short diagonal; every corner of
     // it lies on its box's edges, but it isn't a rectangle.
     let d = dir("bysoft_x008_bevel");
-    std::fs::create_dir_all(&d).unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
+    let mut s = bystar_session(&d);
     call(&mut s, "new", Some(d.join("DEMO-BEVEL.snjob").to_str().unwrap()), json!({"w": 1000, "h": 1000, "material": "mild steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1, "name": "DEMO-RECT"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     call(&mut s, "cut-line", None, json!({"sheet": 1, "points": "600,0;600,999;601,1000"}));
-    set(&mut s, "X008=1");
+    switches(&mut s, "X008=1");
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("isn't one") && e.contains("turn X008 off"), "{e}");
     // A straight line leaves a true rectangle, which is listed.
@@ -663,5 +604,4 @@ fn x008_refuses_a_bevelled_remnant_rather_than_list_its_rectangle() {
     call(&mut s, "export", None, json!({}));
     let bvc = std::fs::read(bystar_dir(&d, "DEMO-BEVEL").join("DEMOBEVELX1.bvc")).unwrap();
     assert_eq!(crate::bvc::read(&bvc).unwrap().job.plans[0].remnants.len(), 1);
-    let _ = std::fs::remove_dir_all(&d);
 }

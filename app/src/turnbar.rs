@@ -6,11 +6,11 @@
 
 use crate::engine::arrange;
 use crate::nest::{self, Placed, P};
-use crate::theme::th;
-use crate::ui_parts::{draw_icon_with, with_alpha, Icon};
+use crate::theme::{icon_button, th};
+use crate::ui_parts::{with_alpha, Icon};
 use crate::App;
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape as EShape, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, RichText, Shape as EShape, Stroke, Vec2};
 
 /// The steps offered on the turn bar, degrees; 0 = free (HM16).
 pub const STEPS: [f64; 7] = [0.0, 5.0, 10.0, 15.0, 30.0, 45.0, 90.0];
@@ -86,18 +86,6 @@ fn step_label(step: f64) -> String {
     if step <= 0.0 { "Free".into() } else { nest::angle_text(step) }
 }
 
-/// A small icon button for the bar.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
-    let t = th();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), if enabled { Sense::click() } else { Sense::hover() });
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
-    }
-    let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
-    draw_icon_with(&ui.painter().with_clip_rect(rect.expand(1.0)), Rect::from_center_size(rect.center(), Vec2::splat(22.0)), icon, ink, acc, false);
-    resp
-}
-
 /// A small turning arrow (the handle's mark), counter-clockwise.
 fn turn_glyph(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     let pts: Vec<Pos2> = (0..=16).map(|i| {
@@ -145,22 +133,11 @@ impl App {
     /// the centre of its box (HM5, HM14), moving it to the nearest free spot
     /// when it would land on a part or off the sheet.
     pub fn turn_selected_by(&mut self, deg: f64) {
-        let sel = self.selection();
-        let si = self.cur_sheet;
-        if sel.is_empty() || si >= self.result.sheets.len() || nest::split_angle(deg) == (0, 0.0) {
+        if nest::split_angle(deg) == (0, 0.0) {
             return;
         }
-        let f = self.result.format(si, &self.spec);
-        match arrange::turn_by(&self.parts, &self.result.sheets[si], &sel, deg, &self.spec, &f, self.collision) {
-            Ok(new) => {
-                self.checkpoint();
-                for (k, &i) in sel.iter().enumerate() {
-                    self.result.sheets[si][i] = new[k];
-                }
-                self.refresh();
-                self.status = format!("Turned {} {}{}.", self.sel_label(&sel), turn_words(deg), self.now_at(&sel));
-            }
-            Err(e) => self.status = e,
+        if let Some(sel) = self.change_selection(|p, sh, sel, spec, f, c| arrange::turn_by(p, sh, sel, deg, spec, f, c)) {
+            self.status = format!("Turned {} {}{}.", self.sel_label(&sel), turn_words(deg), self.now_at(&sel));
         }
     }
 
@@ -427,7 +404,7 @@ impl App {
                         ui.horizontal(|ui| {
                             let what = if many { "the selected parts" } else { "the part" };
                             let tip_l = format!("Turn {what} {} left (Ctrl+Q)", nest::angle_text(step));
-                            if icon_button(ui, Icon::RotateLeft, can_left).on_hover_text(tip_l).clicked() {
+                            if icon_button(ui, Icon::RotateLeft, can_left, 24.0).on_hover_text(tip_l).clicked() {
                                 act = Some(BarAct::By(step));
                             }
                             if !ui.memory(|m| m.has_focus(field)) {
@@ -451,7 +428,7 @@ impl App {
                             }
                             ui.label(RichText::new("°").color(t.text_dim));
                             let tip_r = format!("Turn {what} {} right (Ctrl+W)", nest::angle_text(step));
-                            if icon_button(ui, Icon::Rotate, can_right).on_hover_text(tip_r).clicked() {
+                            if icon_button(ui, Icon::Rotate, can_right, 24.0).on_hover_text(tip_r).clicked() {
                                 act = Some(BarAct::By(-step));
                             }
                             ui.add_space(4.0);

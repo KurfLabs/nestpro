@@ -599,10 +599,7 @@ fn kind_words(kind: &str) -> (String, bool) {
 /// instead." for the kinds of file in `kinds`.
 fn layout_refusal(kinds: &[String], to: &str) -> String {
     let words: Vec<(String, bool)> = kinds.iter().map(|k| kind_words(k)).collect();
-    let mut names = match words.len() {
-        1 => words[0].0.clone(),
-        n => format!("{} and {}", words[..n - 1].iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(", "), words[n - 1].0),
-    };
+    let mut names = super::and_list(&words.iter().map(|w| w.0.clone()).collect::<Vec<_>>());
     if let Some(c) = names.get(0..1) {
         names.replace_range(0..1, &c.to_uppercase());
     }
@@ -928,8 +925,7 @@ mod tests {
     use crate::engine::shop as eshop;
 
     fn tmp(name: &str) -> crate::testdir::TestDir {
-        let d = crate::testdir::TestDir::made(&format!("rollout_{name}"));
-        d
+        crate::testdir::TestDir::made(&format!("rollout_{name}"))
     }
 
     /// A made-up release folder for `version`, as the release workflow
@@ -972,7 +968,6 @@ mod tests {
         assert!(pack_in(&r, "0.6.0").unwrap_err().contains("doesn't list version 0.6.0"));
         std::fs::remove_file(r.join(&p.package)).unwrap();
         assert!(pack_in(&r, "0.5.0").unwrap_err().contains("isn't there"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP19: a roll out copies the release into Updates, keeps the previous
@@ -994,7 +989,6 @@ mod tests {
         assert_eq!(s.layouts(), Some(layouts()));
         // The package in Updates is the release's own bytes.
         assert_eq!(std::fs::read(release_dir(&lib, "0.5.0").join("KurfLabs.nestpro-0.5.0-full.nupkg")).unwrap(), b"made-up package 0.5.0");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP19: what a roll out refuses, each leaving the shop as it was.
@@ -1016,7 +1010,6 @@ mod tests {
         assert!(missing.contains("aren't ready to roll out"), "{missing}");
         assert_eq!(std::fs::read(shop::file(&lib)).unwrap(), before, "a refused roll out changed the shop file");
         assert_eq!(in_updates(&lib).unwrap(), ["0.4.0"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP19: a copy that fails halfway leaves no release in Updates and
@@ -1048,7 +1041,6 @@ mod tests {
         assert_eq!(left, ["0.4.0"], "the half copy was left");
         rollout(&lib, &rel, &sam(), "0.5.0").unwrap();
         assert_eq!(in_updates(&lib).unwrap(), ["0.4.0", "0.5.0"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP19 (LB11): the share drops in the middle of a roll out: it says
@@ -1073,7 +1065,6 @@ mod tests {
         std::fs::rename(&away, &lib).unwrap();
         assert_eq!(shop::read(&lib).unwrap().unwrap().shop_version(), Some("0.4.0"));
         assert_eq!(in_updates(&lib).unwrap(), ["0.4.0"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn mark_machines(dir: &Path, lock: &WriteLock) -> Result<(), String> {
@@ -1102,7 +1093,6 @@ mod tests {
         assert!(lib.join("machines-moved.txt").is_file());
         assert_eq!(shop::read(&lib).unwrap().unwrap().changes_made(), ["machines-into-shop"]);
         assert!(pending(FAKE, Some("0.4.0"), "0.5.0", &["machines-into-shop".into()]).is_empty());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP18: a one-time change that fails stops the roll out: the shop
@@ -1115,7 +1105,6 @@ mod tests {
         let e = rollout_with(&lib, &fake_release(&d, "0.6.0"), &sam(), "0.6.0", FAKE).unwrap_err();
         assert!(e.contains("A later release's change") && e.contains("the disk is full") && e.contains("The shop version is still 0.5.0."), "{e}");
         assert_eq!(shop::read(&lib).unwrap().unwrap().shop_version(), Some("0.5.0"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP20: the warning names the PCs behind, each opening new jobs
@@ -1145,7 +1134,6 @@ mod tests {
         );
         // The same layouts: no layout line.
         assert!(warning(&st, "0.5.0", &layouts()).newer_layouts.is_empty());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S10: the package is copied into Updates before the Library's write
@@ -1165,7 +1153,6 @@ mod tests {
         shared::hooks::clear();
         r.unwrap();
         assert_eq!(locked.get(), Some(false), "the package was copied under the write lock");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S8: a package that isn't whole never becomes the shop version; the
@@ -1195,7 +1182,6 @@ mod tests {
         assert_eq!(shop::read(&lib).unwrap().unwrap().shop_version(), Some("0.4.0"));
         // Whole again: the same version is refused.
         assert!(rollout(&lib, &fake_release(&d, "0.4.0"), &sam(), "0.4.0").unwrap_err().contains("already the shop version"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// N2: a folder named for the release in Updates that this program
@@ -1215,7 +1201,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(f.join("drivers.txt")).unwrap(), "someone's");
         let left: Vec<String> = std::fs::read_dir(lib.join(shop::UPDATES)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left, ["0.4.0"], "a staging folder was left");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S8: an index without the package's size isn't a release's: refused.
@@ -1229,7 +1214,6 @@ mod tests {
         assert!(pack_in(&r, "0.5.0").unwrap_err().contains("gives no size"));
         let lib = acme(&d, "0.4.0");
         assert!(rollout(&lib, &r, &sam(), "0.5.0").unwrap_err().contains("gives no size"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S11: a roll out takes out of Updates only the release folders and
@@ -1249,7 +1233,6 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&u).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, [".0.2.0.other.part", "0.1.0", "0.4.0", "0.5.0", "drivers"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A made-up one-time change that can run again: it moves the machines'
@@ -1295,7 +1278,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(lib.join(shop::PCS).join("machines.json")).unwrap(), r#"{"machines": ["LC5"]}"#);
         assert!(!lib.join("machines-old.json").exists());
         assert_eq!(shop::read(&lib).unwrap().unwrap().changes_made(), ["machines-into-shop"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S4: a trial needs a shop version to go back to, whole in Updates: a
@@ -1319,7 +1301,6 @@ mod tests {
         assert_eq!(t.mark.shop_version.as_deref(), Some("0.4.0"));
         assert!(matches!(crate::engine::updates::from_shop(&lib, "0.5.0"), Ok(crate::engine::updates::FromShop::Update { back: true, ref version, .. }) if version == "0.4.0"));
         assert!(shop::versions(&lib, "0.5.0").at(&lib.join("index.json")).ahead().is_some());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S4: a shop folder that is `Documents\Sheet Nesting` itself never gets
@@ -1346,7 +1327,6 @@ mod tests {
         assert!(shop::read(&lib).unwrap().unwrap().trial().is_none());
         let t = start_trial(&lib, &d.join("pc").join("Trials"), "0.5.0", &sam(), &c, "0.4.0", &Default::default()).unwrap();
         assert!(!crate::shared::inside(&t.copy, &lib), "{}", t.copy.display());
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

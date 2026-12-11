@@ -98,10 +98,7 @@ pub fn sheet_remnants_cached(parts: &[Part], sheet: &[Placed], f: &SheetFormat, 
         v.to_bits().hash(&mut h);
     }
     if let Some(o) = &f.outline {
-        for p in o.outer.iter().chain(o.holes.iter().flatten()) {
-            p[0].to_bits().hash(&mut h);
-            p[1].to_bits().hash(&mut h);
-        }
+        crate::region::hash_points(o.outer.iter().chain(o.holes.iter().flatten()), &mut h);
     }
     for p in sheet {
         (p.part, p.turns, p.mirror).hash(&mut h);
@@ -114,22 +111,9 @@ pub fn sheet_remnants_cached(parts: &[Part], sheet: &[Placed], f: &SheetFormat, 
     }
     for l in lines {
         (l.kind == CutKind::Remnant).hash(&mut h);
-        for p in &l.pts {
-            p[0].to_bits().hash(&mut h);
-            p[1].to_bits().hash(&mut h);
-        }
+        crate::region::hash_points(l.pts.iter(), &mut h);
     }
-    let key = h.finish();
-    if let Some(v) = CACHE.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return v;
-    }
-    let v = sheet_remnants(parts, sheet, f, lines, kerf, 0.0, false);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.insert(0, (key, v.clone()));
-        c.truncate(6);
-    });
-    v
+    crate::region::cached(&CACHE, h.finish(), 6, || sheet_remnants(parts, sheet, f, lines, kerf, 0.0, false))
 }
 
 #[cfg(test)]

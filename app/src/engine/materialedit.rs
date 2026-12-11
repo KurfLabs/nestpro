@@ -114,23 +114,14 @@ impl Field {
         self as usize
     }
 
-    /// The material's own value, as text ("" when it has none).
-    fn own(self, m: &Material) -> String {
+    /// The material's own value, as text (None when it has none; an empty
+    /// one is its own too).
+    fn value(self, m: &Material) -> Option<String> {
         match self {
-            Field::Density => m.density.map(|d| d.to_string()).unwrap_or_default(),
-            Field::ProgramName => m.program_name.clone().unwrap_or_default(),
-            Field::ProgramCode => m.program_code.clone().unwrap_or_default(),
-            Field::MachineRef => m.machine_ref.clone().unwrap_or_default(),
-        }
-    }
-
-    /// Whether the material has a value of its own here (an empty one too).
-    fn is_own(self, m: &Material) -> bool {
-        match self {
-            Field::Density => m.density.is_some(),
-            Field::ProgramName => m.program_name.is_some(),
-            Field::ProgramCode => m.program_code.is_some(),
-            Field::MachineRef => m.machine_ref.is_some(),
+            Field::Density => m.density.map(|d| d.to_string()),
+            Field::ProgramName => m.program_name.clone(),
+            Field::ProgramCode => m.program_code.clone(),
+            Field::MachineRef => m.machine_ref.clone(),
         }
     }
 
@@ -180,7 +171,7 @@ pub struct Row {
 
 impl Row {
     fn of(m: &Material, key: u64) -> Row {
-        Row { was: Some(m.clone()), m: m.clone(), other_names: m.other_names.join(", "), texts: FIELDS.map(|f| f.own(m)), own: FIELDS.map(|f| f.is_own(m)), delete: false, key }
+        Row { was: Some(m.clone()), m: m.clone(), other_names: m.other_names.join(", "), texts: FIELDS.map(|f| f.value(m).unwrap_or_default()), own: FIELDS.map(|f| f.value(m).is_some()), delete: false, key }
     }
 
     fn new(m: Material, key: u64) -> Row {
@@ -240,7 +231,7 @@ impl Row {
         let shown = self.was.as_ref().unwrap_or(&self.m);
         for f in FIELDS {
             let typed = &self.texts[f.at()];
-            if *typed == f.own(shown) && self.is_own(f) == f.is_own(shown) {
+            if *typed == f.value(shown).unwrap_or_default() && self.is_own(f) == f.value(shown).is_some() {
                 continue;
             }
             if !self.is_own(f) {
@@ -373,8 +364,8 @@ impl Draft {
     pub fn reset_first_three(&mut self, defaults: &List) {
         for r in self.rows.iter_mut().filter(|r| !r.is_new() && r.m.id < KEPT) {
             if let Some(d) = defaults.get(r.m.id) {
-                r.texts = FIELDS.map(|f| f.own(d));
-                r.own = FIELDS.map(|f| f.is_own(d));
+                r.texts = FIELDS.map(|f| f.value(d).unwrap_or_default());
+                r.own = FIELDS.map(|f| f.value(d).is_some());
                 r.other_names = d.other_names.join(", ");
             }
         }
