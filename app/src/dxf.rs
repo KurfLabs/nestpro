@@ -856,6 +856,11 @@ pub fn read_with(text: &str, opts: &crate::formats::dxfread::Options) -> Result<
     if nbad > 0 {
         d.dropped.push(Dropped { what: "lines where a group code belongs that aren't one (skipped with the value after them)".into(), count: nbad, ids: bad, ..Default::default() });
     }
+    // A file with no end mark (0 EOF) may have been cut short: what is
+    // missing can't be counted.
+    if !pairs.iter().any(|p| p.0 == 0 && p.1.eq_ignore_ascii_case("EOF")) {
+        d.dropped.push(Dropped { what: "no end mark (0 EOF), so it may be cut short".into(), count: 1, ..Default::default() });
+    }
     Ok(d)
 }
 

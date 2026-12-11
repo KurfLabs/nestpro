@@ -205,7 +205,7 @@ impl Builder {
                         ltype: r.s(6).unwrap_or("").trim().to_string(),
                         // DX5: the colour its BYLAYER objects take (the number
                         // without the sign that turns the layer off).
-                        colour: crate::dxf::Colour { aci: u8::try_from(r.i(62).abs()).ok().filter(|a| *a >= 1), rgb: r.f(420).map(|v| (v as i64 & 0xFF_FFFF) as u32) },
+                        colour: crate::dxf::Colour { aci: u8::try_from(r.i(62).unsigned_abs()).ok().filter(|a| *a >= 1), rgb: r.f(420).map(|v| (v as i64 & 0xFF_FFFF) as u32) },
                     };
                     self.db.layer_info.insert(name.chars().take(255).collect::<String>().to_uppercase(), info);
                 }

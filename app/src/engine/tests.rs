@@ -18758,6 +18758,16 @@ fn the_part_check_judges_whole_lines_and_branches() {
     let r = ag17(&mut s, &d, "shallow-cut", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &v, false)]), &[[50.0, 2.2]], &shallow, roles.clone());
     assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
     assert_eq!(ag17_found(&r)[0].0, "etch-is-cut", "{r}");
+    // E3 runs into the right edge, etched to 5.5 mm short of it: 3 mm of
+    // that is at the cut edge, the rest is missing (no tick: E3 is 40 mm).
+    let short = [ag17_poly("MARK", "", &[[160.0, 40.0], [194.5, 40.0]], false)];
+    let r = ag17(&mut s, &d, "short-e3", &ag17_part(&[], &["e3"], &short), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert_eq!(ag17_found(&r)[0].0, "etch-missing", "{r}");
+    // E1 etched, and cut as well along 40 mm of it 0.2 mm off: a cut the drawing doesn't have.
+    let both = [ag17_poly("CUT", "", &[[20.0, 70.2], [60.0, 70.2]], false)];
+    let r = ag17(&mut s, &d, "etched-and-cut", &ag17_part(&[], &[], &both), &[[40.0, 70.2]], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("extra-cut".into(), 40.0)]), "{r}");
     // A line the roles say to ignore (a bend line), cut: a cut the part must not have.
     let bend = ag17_drawing(&[ag17_poly("BEND", "62\n1\n", &[[90.0, 0.0], [90.0, 15.0]], false)]);
     let r = ag17(&mut s, &d, "bend", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &[[90.0, 0.0], [90.0, 15.0]], false)]), &[[90.0, 7.5]], &bend, json!({"roles": format!("{AG17_ROLES},layer:BEND=ignore")}));
@@ -18785,6 +18795,17 @@ fn the_part_check_lines_the_drawing_up_by_any_angle_and_finds_it_turned_over() {
     let r = ag17(&mut s, &d, "turned", &part, &[], &ag17_file("", &ents), roles.clone());
     assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
     assert!((r["data"]["transform"]["turn_deg"].as_f64().unwrap() - 150.0).abs() < 0.1, "{r}");
+    // A round plate with one etch line off the middle, turned 23.17°: only
+    // the etch line can tell the turn.
+    let (o, etch) = ([60.0, 60.0], [[40.0, 70.0], [80.0, 75.0]]);
+    let rot = |p: [f64; 2]| {
+        let (sn, cs) = 23.17f64.to_radians().sin_cos();
+        let (x, y) = (p[0] - o[0], p[1] - o[1]);
+        [o[0] + x * cs - y * sn, o[1] + x * sn + y * cs]
+    };
+    let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &etch.map(rot), false)]);
+    let r = ag17(&mut s, &d, "round", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &etch, false)]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
     // The part is the drawing mirrored: it fits only turned over (etch and burr on the other face).
     let m = |v: &[[f64; 2]]| v.iter().map(|p| [-p[0], p[1]]).collect::<Vec<_>>();
     let mirrored = ag17_file("", &[ag17_poly("CUT", "", &m(&AG17_OUTLINE), true), ag17_circle("CUT", "", [-30.0, 30.0], 8.0), ag17_poly("CUT", "", &m(&AG17_SLOT), true), ag17_poly("MARK", "", &m(&AG17_E1), false), ag17_poly("MARK", "", &m(&AG17_BOX), true), ag17_poly("MARK", "", &m(&AG17_E3), false)]);
@@ -18838,6 +18859,12 @@ fn the_part_check_proves_nothing_it_cant_read() {
     assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("damaged LINE"), "{r}");
     let r = ag17(&mut s, &d, "damaged-cut", &ag17_part(&["e1"], &[], &[]), &[[70.0, 70.0]], &bad, roles.clone());
     assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("etch-is-cut".into(), 100.0)]), "{r}");
+    // A cut the drawing doesn't have may be the object it couldn't read: unproven.
+    let r = ag17(&mut s, &d, "damaged-extra", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &[[0.0, 0.0], [0.0, 5.0]].map(|p| [p[0] + 50.0, p[1] + 40.0]), false)]), &[[50.0, 42.5]], &bad, roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && ag17_found(&r) == vec![("extra-cut".to_string(), 5.0)], "{r}");
+    // A file cut short (no end mark): what is missing can't be counted.
+    let r = ag17(&mut s, &d, "cut-short", &ag17_part(&[], &[], &[]), &[], &ag17_drawing(&[]).replace("0\nEOF\n", ""), roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("end mark"), "{r}");
     // A text to etch isn't compared: unproven until it is ignored.
     let text = ag17_drawing(&["0\nTEXT\n8\n0\n62\n7\n10\n20\n20\n80\n40\n5\n1\nDEMO-001\n".to_string()]);
     let r = ag17(&mut s, &d, "text", &ag17_part(&[], &[], &[]), &[], &text, roles.clone());

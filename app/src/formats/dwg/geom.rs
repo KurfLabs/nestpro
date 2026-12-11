@@ -545,10 +545,15 @@ pub struct Ctx<'a> {
     /// dropped (DX7).
     cur: (String, Colour, String),
     drop_index: HashMap<(String, String, Colour), usize>,
+    id_bytes: usize,
 }
 
 /// Most bytes of text and layer names one drawing may make.
 const MAX_TEXT_BYTES: usize = 200 << 20;
+
+/// Most bytes of objects' names through their inserts (DX6); past it an
+/// object keeps its own name only.
+const MAX_ID_BYTES: usize = 64 << 20;
 
 /// A layer name as AutoCAD allows it: at most 255 characters.
 fn short_name(n: &str) -> String {
@@ -557,7 +562,7 @@ fn short_name(n: &str) -> String {
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a Db, explode: bool, skip_invisible: bool) -> Ctx<'a> {
-        Ctx { db, d: Drawing::default(), explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false, in_colour: Colour::default(), in_path: String::new(), cur: Default::default(), drop_index: HashMap::new() }
+        Ctx { db, d: Drawing::default(), explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false, in_colour: Colour::default(), in_path: String::new(), cur: Default::default(), drop_index: HashMap::new(), id_bytes: 0 }
     }
 
     /// Why the drawing can't be imported whole, if it can't.
@@ -799,16 +804,12 @@ impl<'a> Ctx<'a> {
         }
         let lname = self.layer_name(o, inherit);
         let layer = self.row(o, &lname);
-        // DX5, DX6: its colour, and its name through the inserts it is in
-        // (the names' bytes count toward the text budget, as layer names do).
+        // DX5, DX6: its colour, and its name through the inserts it is in;
+        // past the names' own budget, its own name only.
         let colour = self.colour_of(o, &lname);
         let own = self.db.names.get(&o.handle).cloned().unwrap_or_else(|| format!("{:X}", o.handle));
-        let id = format!("{}{own}", self.in_path);
-        self.text_bytes = self.text_bytes.saturating_add(id.len());
-        if self.text_bytes > MAX_TEXT_BYTES {
-            self.over = true;
-            return;
-        }
+        let id = if self.id_bytes < MAX_ID_BYTES { format!("{}{own}", self.in_path) } else { own };
+        self.id_bytes = self.id_bytes.saturating_add(id.len());
         self.cur = (layer.clone(), colour, id);
         let sc = m.scale();
         let mut counted = true;

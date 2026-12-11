@@ -5696,6 +5696,12 @@
   "source": "MECHANICS DX6"
  },
  {
+  "name": "names through inserts: their own budget, past which an object keeps its own name only",
+  "group": "dxf",
+  "value": "64 MB",
+  "source": "MECHANICS DX6"
+ },
+ {
   "name": "what is read but not drawn is counted by kind, layer row and colour (names kept per row)",
   "group": "dxf",
   "value": 10,
@@ -8875,6 +8881,12 @@
   "source": "MECHANICS AG17"
  },
  {
+  "name": "part check: angles also tried from open lines: the drawing's longest, the part's longest, ends at least this far apart, lengths matching within",
+  "group": "agents",
+  "value": "3, 8, 5 mm, 2 % (at least 1 mm)",
+  "source": "MECHANICS AG17; estimate"
+ },
+ {
   "name": "part check: the drawing must lie on the part covering at least",
   "group": "agents",
   "value": "50 % of each side's lines, 90 % of both outlines",
@@ -8887,7 +8899,7 @@
   "source": "MECHANICS AG17; estimate"
  },
  {
-  "name": "part check: noise rules (lower a missing or extra etch only): an edge tick is at most, with an end within",
+  "name": "part check: noise rules (lower a missing or extra etch only): an edge tick is a whole line at most, with an end within",
   "group": "agents",
   "value": "3 mm, 2 x the tolerance of a cut",
   "source": "MECHANICS AG17; estimate"
