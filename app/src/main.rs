@@ -6,6 +6,8 @@ mod backup;
 mod arrange_ui;
 mod bands;
 mod blm;
+mod bvc;
+mod bystar;
 mod startup;
 mod iconfile;
 mod cli;
@@ -287,6 +289,8 @@ pub struct ProgramText {
 
 /// What the shown sheet's program is made from.
 struct ProgramFrom {
+    /// The job's name (a ByStar Fiber program is named after it, BV21).
+    job: String,
     sheet_no: usize,
     parts: Vec<Part>,
     placed: Vec<nest::Placed>,
@@ -297,6 +301,10 @@ struct ProgramFrom {
     post: post::PostConfig,
     bridge: f64,
     runs: usize,
+    /// The sheet's format and the stock settings a ByStar Fiber job file's
+    /// remnants are worked out with (X008), as the export does.
+    format: nest::SheetFormat,
+    stock: crate::stock::StockSettings,
     /// The material list the header's material name is read from, as it
     /// was at the refresh (another PC may change the Library's list later).
     list: std::sync::Arc<engine::material::List>,
@@ -315,6 +323,8 @@ impl ProgramText {
     /// The text, made now if it wasn't yet.
     pub fn get(&self) -> &str {
         self.text.get_or_init(|| match &self.from {
+            // BV59: a ByStar Fiber laser's cut program, read back first as an export does.
+            Some(f) if f.post.bystar.is_some() => engine::bystar_sheet_text(&f.job, f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.format, &f.marks, f.runs, &f.post, &f.stock),
             Some(f) => engine::material::reading_shared(f.list.clone(), || engine::program_dated(f.sheet_no, &f.parts, &f.placed, &f.spec, &f.plan, &f.cuts, &f.marks, &f.post, f.bridge, f.runs, f.date)),
             None => String::new(),
         })
@@ -1081,7 +1091,8 @@ impl App {
     }
 
     /// Open a nesting from machine programs (.zip / .XML / .SPF, see
-    /// progimport.rs) as a new job, ready to edit in the Nesting module.
+    /// progimport.rs, or a ByStar Fiber .bvc, see bvc.rs) as a new job,
+    /// ready to edit in the Nesting module.
     pub fn open_nesting_file(&mut self, path: &std::path::Path) {
         let pj = match engine::imports::program_job(&self.cfg, &self.spec, path, self.color_seq) {
             Ok(pj) => pj,
@@ -1093,7 +1104,8 @@ impl App {
         self.color_seq += pj.parts.len();
         let name = self.unique_job_name(&pj.name).unwrap_or_else(|| pj.name.clone());
         let spec = pj.spec.clone();
-        let n_parts = pj.sheet.len();
+        let n_parts: usize = pj.sheets.iter().map(Vec::len).sum();
+        let n_sheets = pj.sheets.len();
         let notes = pj.notes.clone();
         let cuts = pj.cuts.clone();
         self.store_job();
@@ -1102,7 +1114,7 @@ impl App {
             name: name.clone(),
             parts: pj.parts,
             spec: spec.clone(),
-            result: nest::NestResult { sheets: vec![pj.sheet], formats: vec![nest::SheetFormat { marks: pj.marks, cut_off_after: pj.cut_off_after, blocks: pj.blocks, ..nest::SheetFormat::rect(spec.w, spec.h) }], method: "opened from machine program".into(), tried: 0 },
+            result: nest::NestResult { sheets: pj.sheets, formats: pj.formats, method: "opened from machine program".into(), tried: 0 },
             stale: false,
             lib_id: None,
             lib_read: Default::default(),
@@ -1122,11 +1134,12 @@ impl App {
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         // Cut-offs come back as remnant lines (edge to edge) or free cuts.
-        self.cut_lines = vec![cuts];
+        self.cut_lines = cuts;
         self.screen = Screen::Nesting;
         self.refresh();
         let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
-        self.status = format!("Opened {name}: {n_parts} parts of {} kinds on a {} sheet — move, rotate, add or remove parts, then export.{extra}", self.parts.len(), self.unit().size(spec.w, spec.h, 0));
+        let on = if n_sheets == 1 { format!("a {} sheet", self.unit().size(spec.w, spec.h, 0)) } else { format!("{n_sheets} sheets, the first {}", self.unit().size(spec.w, spec.h, 0)) };
+        self.status = format!("Opened {name}: {n_parts} parts of {} kinds on {on} — move, rotate, add or remove parts, then export.{extra}", self.parts.len());
     }
 
     /// Save the open job (Save as… asks where; Save reuses the last place).
@@ -1851,8 +1864,19 @@ impl App {
                         let n = self.result.sheets.len();
                         let dir = self.export_dir().join(engine::safe_name(&self.job_name));
                         let names: Vec<String> = (0..n).map(|k| self.cnc_name(k + 1)).collect();
-                        let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                        let more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
+                        let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        let mut more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
+                        // BV59, BV22: a ByStar Fiber laser's .bvc files are per nest
+                        // (identical sheets share one; with B017 one for all), named
+                        // after the first sheet with something to cut (JS9).
+                        if let Some(bp) = self.post.bystar.as_deref() {
+                            shown = match (0..n).find(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k)) {
+                                None => "No .bvc: no sheet has anything to cut".into(),
+                                Some(k) if bp.on("B017") => format!("One .bvc with every nest ({})", self.cnc_name(k + 1)),
+                                Some(k) => format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(k + 1)),
+                            };
+                            more = String::new();
+                        }
                         egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                             ui.label(RichText::new("Sheets").color(th().text_dim));
                             // SR1, SR21: one program per nesting, the sheets cut counted with their cycles.
@@ -2259,6 +2283,9 @@ impl App {
     pub fn cnc_name(&self, sheet: usize) -> String {
         if self.blm.on {
             format!("{}.zip", blm::nest_name(&self.job_name, sheet))
+        } else if self.post.bystar.is_some() {
+            // BV21: a ByStar Fiber laser's nest, in its .bvc.
+            format!("{}.bvc", bystar::program_name(&self.job_name, sheet))
         } else {
             self.post.file_name(&self.job_name, sheet)
         }
@@ -2288,7 +2315,7 @@ impl App {
                 let ready = if engine::overflow::same_folder(&dir, &here) {
                     Err(format!("it writes into the same folder as {} ({}), where each export removes the other's programs. Give it its own programs folder in Settings → Machines", engine::overflow::machine_name(&self.cfg, active), here.display()))
                 } else {
-                    engine::overflow::check(&self.cfg, k, self.job_ref())
+                    engine::overflow::check(&self.cfg, k, self.job_ref(), &|| (0..self.result.sheets.len()).map(|i| self.remnant_marks(i)).collect())
                 };
                 AlsoRow { machine: k, dir, ticked: ticked.contains(&k) && ready.is_ok(), ready }
             })
@@ -2400,7 +2427,7 @@ impl App {
                 // Every sheet's program (or BLM LC5 set) and the CSV parts report.
                 let blm = self.blm_now();
                 let marks: Vec<Vec<Vec<nest::P>>> = (0..self.result.sheets.len()).map(|k| self.remnant_marks(k)).collect();
-                engine::export(&base, &self.job_name, &self.parts, &self.result.sheets, &self.result.formats, &self.plans, &self.spec, &self.cut_lines, &marks, &self.post, Some(&blm), self.cfg.stock.line.edge_offset)
+                engine::export(&base, &self.job_name, &self.parts, &self.result.sheets, &self.result.formats, &self.plans, &self.spec, &self.cut_lines, &marks, &self.post, Some(&blm), self.cfg.stock.line.edge_offset, &self.cfg.stock)
             }
         };
         let n = self.result.sheets.len();
@@ -2667,6 +2694,7 @@ impl App {
             (Some(_), Some(_)) if self.post.refusal().is_some() => ProgramText::said(format!("( NO PROGRAM: {} )", self.post.refusal().unwrap_or_default().replace(['(', ')'], ""))),
             (Some(s), Some(pl)) => ProgramText {
                 from: Some(Box::new(ProgramFrom {
+                    job: self.job_name.clone(),
                     sheet_no: self.cur_sheet + 1,
                     parts: self.parts.clone(),
                     placed: s.clone(),
@@ -2677,6 +2705,8 @@ impl App {
                     post: self.post.clone(),
                     bridge: self.cfg.stock.line.edge_offset,
                     runs: crate::nest::runs_at(&self.result.formats, self.cur_sheet),
+                    format: self.result.format(self.cur_sheet, &self.spec),
+                    stock: self.cfg.stock.clone(),
                     list: engine::material::current(),
                     date: crate::omax::date_now(),
                 })),
@@ -3664,7 +3694,7 @@ impl App {
     fn frame_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // DR12: curves are drawn round where this machine's program cuts them as arcs.
-        crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax);
+        crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax || self.post.bystar.is_some());
         self.frames += 1;
         self.quit_guard(&ctx);
         // The active job (ORDENACT.SYS in the original): the open job's library
@@ -4199,7 +4229,7 @@ fn main() -> eframe::Result {
                     "shortcuts" => Shortcuts,
                     "about" => About,
                     "connections" => Connections,
-                    "machines" | "machines-order" | "machines-qualities" | "machines-sizes" => Machines,
+                    "machines" | "machines-order" | "machines-qualities" | "machines-sizes" | "machines-switches" | "machines-own-switches" => Machines,
                     "posts" => Posts,
                     "materials" => Materials,
                     "erp" | "integrations" => Integrations,
@@ -4213,6 +4243,8 @@ fn main() -> eframe::Result {
                 app.setui.show_order = s == "machines-order";
                 app.setui.show_qualities = s == "machines-qualities";
                 app.setui.show_sizes = s == "machines-sizes";
+                app.setui.show_switches = s == "machines-switches" || s == "machines-own-switches";
+                app.setui.show_own_switches = s == "machines-own-switches";
                 // Screenshots of the Agents page with Test the connection pressed.
                 if s == "agents-test" {
                     app.setui.agents.start_check();
@@ -4909,6 +4941,24 @@ fn main() -> eframe::Result {
                 ];
                 app.cfg.export_dir = r"\\srv\cnc\Programs".into();
                 app.cfg.active_machine = 0;
+                app.apply_settings(true);
+            }
+            // --bystar-demo (screenshots only, never saved): a made-up BLM and
+            // a made-up ByStar Fiber laser, the second shown in Settings →
+            // Machines with two switches changed (BV61).
+            if app.shot.is_some() && std::env::args().any(|a| a == "--bystar-demo") {
+                let mut b = settings::Machine { name: "Demo ByStar Fiber laser".into(), output: settings::Output::ByStar, ..Default::default() };
+                let _ = b.bystar.set_switch("B015", "1");
+                let _ = b.bystar.set_switch("C004", "P");
+                // With --settings=machines-own-switches, three of this app's own on (BV67–BV72).
+                if std::env::args().any(|a| a == "--settings=machines-own-switches") {
+                    for k in ["X002", "X003", "X006"] {
+                        let _ = b.bystar.set_switch(k, "1");
+                    }
+                }
+                app.cfg.machines = vec![settings::Machine { name: "Demo BLM laser".into(), output: settings::Output::BlmSiemens, ..Default::default() }, b];
+                app.cfg.active_machine = 1;
+                app.setui.sel_machine = 1;
                 app.apply_settings(true);
             }
             // --post-off=<key> (screenshots): that post turned off (PO2).

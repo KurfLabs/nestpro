@@ -97,7 +97,7 @@ impl Op {
     /// `program` with `out`, `export-part-dxf`). AG13: an agent's client
     /// that lets read-only tools run unasked never writes a program so.
     pub fn writes(&self) -> bool {
-        matches!(self.kind, Kind::Write | Kind::Create) || matches!(self.name, "stock" | "material" | "library-check" | "job-folders" | "part-folders" | "shop" | "setup" | "feedback" | "work-order-open" | "import-xml" | "export" | "program" | "export-part-dxf")
+        matches!(self.kind, Kind::Write | Kind::Create) || matches!(self.name, "stock" | "material" | "library-check" | "job-folders" | "part-folders" | "shop" | "setup" | "feedback" | "work-order-open" | "import-xml" | "export" | "program" | "export-part-dxf" | "machine-switches")
     }
 
     /// MCP tool name (underscores).
@@ -178,8 +178,8 @@ pub static OPS: &[Op] = &[
     Op { name: "import-xml", group: "Job", kind: Kind::Global, help: "Import a Lantek import XML (DXF Import / Parts Import): one new job file per material and thickness, each product's drawing (Fich) or its library product, with its quantity and rotations.", args: &[
         r("path", Ty::Path, "The XML file"), a("dir", Ty::Path, "Folder for the new job files (default: next to the XML)"), a("force", Ty::Bool, "Overwrite job files that exist"),
     ] },
-    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp) as a new editable job: its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three.", args: &[
-        r("path", Ty::Path, "The program set (.zip / .XML / .nxp)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
+    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open machine programs as a new editable job. A ByStar Fiber laser job (.bvc): its parts with each contour's cut quality (from its operation mode; engraving as Mark), cut starts and micro-joints, the ordered quantities, material and thickness, and every nest as a sheet cut as often as the nest is run, with its parts at their positions and rotations and its cut-offs as remnant lines; its gas is a new job's (the machine's); inch files open in mm. Or a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp): its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three.", args: &[
+        r("path", Ty::Path, "The program set (.zip / .XML / .nxp) or ByStar Fiber job (.bvc)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
     ] },
     Op { name: "work-orders", group: "Work orders", kind: Kind::Global, help: "List the planner's work orders in the shop's order system (Settings → ERP / MES) that this shop cuts: each step, its operation and machine, the materials its parts are cut from and whether a nest is stored on it already. Needs the system's API token remembered on this PC (or its environment variable).", args: &[
         a("practice", Ty::Bool, "List the practice shop's made-up work orders instead (built in: no order system, token or network needed), to try an agent on work whose right answers are known; check-answers scores each job"), a("search", Ty::Str, "Only work matching this text (a work order, job, customer or item)"), a("machine", Ty::Str, "Only work for this machine of the app's: its name in Settings → Machines"), a("finished", Ty::Bool, "Also the finished and cancelled ones (default false)"),
@@ -443,8 +443,8 @@ pub static OPS: &[Op] = &[
     Op { name: "verify", group: "Machining", kind: Kind::Read, help: "Verify Machining: pierces in the scrap, holes before outsides, missing leads, parts outside the sheet, parts closer than the safe distance.", args: &[
         a("sheet", Ty::Str, "Sheet number or \"all\" (default all)"), a("safe", Ty::Num, "Safe distance, mm (default: the part gap; 0 = don't check)"),
     ] },
-    Op { name: "program", group: "Machining", kind: Kind::Read, help: "The CNC program of a sheet (the active machine's post: G-code, an LC5 set, or an OMAX .omx path file), returned and optionally written to a file. machine= writes it for another of the machines in Settings for this call only (AG4).", args: &[SHEET, a("out", Ty::Path, "Also write it here"), MACHINE] },
-    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write every sheet's program (G-code, BLM LC5 sets, or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
+    Op { name: "program", group: "Machining", kind: Kind::Read, help: "The CNC program of a sheet (the active machine's post: G-code, an LC5 set, a ByStar Fiber laser's .ccp cut program as it goes into its .bvc (export writes the .bvc), or an OMAX .omx path file), returned and optionally written to a file. machine= writes it for another of the machines in Settings for this call only (AG4).", args: &[SHEET, a("out", Ty::Path, "Also write it here"), MACHINE] },
+    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
     // --- stock ---
     Op { name: "stock", group: "Stock", kind: Kind::Global, help: "The sheet stock (the Library folder's Sheets\\stock.json, shared with the window's Sheet stock): list sheets and remnants (each with who changed it last and when: changed_by, changed_at in this PC's local time), create a sheet, add or remove quantity (0 deletes), lock or unlock, edit, delete, or read the Do All / Sheet Remnants options (rules; set in the window). Every change is recorded as this PC's user, marked (agent).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "create", "add", "remove", "block", "unblock", "edit", "delete", "rules"] },
@@ -521,7 +521,12 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "catalog", group: "Reference", kind: Kind::Global, help: "Choices the other operations take: shapes, materials, thicknesses, nesting levels, machine types, lead/joint types, qualities, text kinds and fields, layer roles.", args: &[] },
     Op { name: "machines", group: "Reference", kind: Kind::Global, help: "The machines in Settings (read-only here): what each does (laser, plasma, punch…), output, post library, its gas as saved (the gas a new job starts with; gas_note when its number and name aren't one of the list's pairs, written as saved until a gas is picked in Settings → Machines), the sheet and hole order changed for it in Settings → Machines (order_changes), and the active machine's technology (CT1) values, with how it orders the parts on a sheet (sheet_order: start corner, columns or rows, zig-zag, zones) and a part's holes nobody ordered by hand (hole_order: none, by proximity or by direction with its start corner, rows or columns and tolerance, and cut small holes first with its size limits); for each, where the value comes from (Settings → Machines, the machine file or the default) and what the machine file alone gives.", args: &[] },
-    Op { name: "posts", group: "Reference", kind: Kind::Global, help: "The posts this version of the program has (a post is how a machine's programs are written: G-code, BLM LC5, OMAX waterjet), read-only: each one's key (a machine's `output` in `machines`), name, whether it is on (only a post that is on can be picked for a machine; a post a machine uses is always on), the machines that use it, what it writes and the files it needs, and new when it first shipped in this version. Machines saved with a post this version doesn't have are listed under unknown_posts: their programs are refused. Posts are turned on or off in Settings → Posts (PO1–PO5).", args: &[] },
+    Op { name: "machine-switches", group: "Reference", kind: Kind::Global, help: "A ByStar Fiber laser's post (BV61): every switch of the original's ByStar Fiber post with its value, its default, where the value comes from (set in Settings, the post file, or the default) and whether programs follow it yet (written / not yet / no effect), the post files, the machine tolerance and program unit, and the technology table's ByStar Fiber columns (each quality's operation mode and pierce, used with B015 / B014). With set, mode, pierce, ps1, cf1 or unit it changes them and saves the settings: set=\"B015=1, C004=P\" (a value equal to the file's or the default takes the change out; key=file gives the file's value back), mode=\"3=4, 7=6\" (quality=operation mode), pierce=\"0=Normal, 3=\" (0 = marking; empty = no pierce; Normal, Fine, Drilled or NoTime), ps1 / cf1 = the post files (empty = built-in defaults).", args: &[
+        r("machine", Ty::Str, "The machine's number or name in Settings → Machines (a ByStar Fiber laser)"), a("set", Ty::Str, "Switches to change: \"B015=1, C004=P\""), a("mode", Ty::Str, "Operation modes to change: \"quality=mode, …\""),
+        a("pierce", Ty::Str, "Pierce modes to change: \"quality=Normal|Fine|Drilled|NoTime|(empty), …\" (0 = marking)"), a("ps1", Ty::Str, "The post's parameter file (.ps1); empty = none"), a("cf1", Ty::Str, "The post library (.CF1); empty = none"),
+        a("unit", Ty::Str, "Program unit: mm, inch, or file (the post library's, else mm); B001 follows it"),
+    ] },
+    Op { name: "posts", group: "Reference", kind: Kind::Global, help: "The posts this version of the program has (a post is how a machine's programs are written: G-code, BLM LC5, OMAX waterjet, ByStar Fiber laser), read-only: each one's key (a machine's `output` in `machines`), name, whether it is on (only a post that is on can be picked for a machine; a post a machine uses is always on), the machines that use it, what it writes and the files it needs, and new when it first shipped in this version. Machines saved with a post this version doesn't have are listed under unknown_posts: their programs are refused. Posts are turned on or off in Settings → Posts (PO1–PO5).", args: &[] },
 ];
 
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -845,6 +850,8 @@ enum Written {
     /// G-code.
     Text(String),
     Omax(String),
+    /// A ByStar Fiber laser's cut program (BV59).
+    Bvc(String),
 }
 
 /// Sheet `s`'s program (from 0) for the call's machine, with the stops an
@@ -866,6 +873,11 @@ fn written_program(job: &JobFile, ctx: &Ctx, s: usize, on: &super::CallMachine) 
             return Err(readback::refusal(s + 1, &issues));
         }
         Ok(Written::Lc5(set))
+    } else if let Some(bp) = on.post.bystar.as_deref() {
+        // BV59, BV60: the same refusals as export, read back first.
+        let blm = blm_for(&job.spec, &on.blm, &job.name);
+        let text = bystar_program(&job.name, s, &job.parts, &job.sheets[s], &job.spec_at(s), &plan, job.cuts(s), &job.format(s), &marks, job.runs(s), bp, Some(&blm), &ctx.cfg.stock)?;
+        Ok(Written::Bvc(text))
     } else {
         // OM1, OM3: the same refusal as export.
         if on.post.omax {
@@ -1119,7 +1131,8 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
                 "remnant": remnant_info(&job.parts, s, &f, job.cuts(k), crate::kerf::kerf_mm(&job.spec_at(k))).map(|(w, h, a)| json!({"w": r1(w), "h": r1(h), "area_m2": (a / 1e4).round() / 100.0})),
                 "size": [r1(f.w), r1(f.h)], "stock_ref": (!f.stock_ref.is_empty()).then(|| f.stock_ref.clone()), "is_remnant": f.remnant, "area_m2": (f.area_mm2() / 1e4).round() / 100.0,
                 "remnants_stored": f.made,
-                "program": if ctx.blm.on { format!("{}.zip", crate::blm::nest_name(&job.name, k + 1)) } else { ctx.post.file_name(&job.name, k + 1) },
+                // BV59: a ByStar Fiber sheet's .bvc is its nest's, known only once written (export lists it).
+                "program": if ctx.post.bystar.is_some() { Value::Null } else if ctx.blm.on { json!(format!("{}.zip", crate::blm::nest_name(&job.name, k + 1))) } else { json!(ctx.post.file_name(&job.name, k + 1)) },
             });
             if detail_sheet == Some(k) {
                 v["placed"] = placed_json(job, k);
@@ -1158,7 +1171,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
     }
     json!({
         "job": job.name, "week": job.week, "changed_since_nest": job.stale, "sheet": sheet,
-        "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else { "ISO G-code" } },
+        "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else if let Some(bp) = ctx.post.bystar.as_deref() { if bp.on("B017") { "ByStar Fiber laser (one .bvc for every nest, B017)" } else { "ByStar Fiber laser (a .bvc per nest, BV59)" } } else { "ISO G-code" } },
         "parts": parts, "sheets": sheets,
         "totals": { "ordered": need, "nested": placed, "sheets": nest::sheets_cut(&job.formats, job.sheets.len()), "nestings": job.sheets.len(), "cut_len_mm": r1(tot.0), "rapid_len_mm": r1(tot.1), "pierces": tot.2, "time_s": r1(tot.3), "method": job.method },
         "warnings": warnings,
@@ -1520,6 +1533,106 @@ fn hole_order_report(t: &crate::ct1::MachineTech) -> Value {
     v
 }
 
+/// BV61: read, and with set / mode / pierce / ps1 / cf1 change, a ByStar
+/// Fiber laser's post in `cfg`. The bool says whether anything changed.
+pub fn machine_switches_on(cfg: &mut AppSettings, a: &Args) -> Result<(Outcome, bool), String> {
+    use crate::bystar::{Post, Status, PIERCES, SWITCHES};
+    let name = a.need_str("machine")?;
+    let i = super::find_machine(cfg, &name)?;
+    if cfg.machines[i].output != crate::settings::Output::ByStar {
+        let list: Vec<String> = cfg.machines.iter().filter(|m| m.output == crate::settings::Output::ByStar).map(|m| m.name.clone()).collect();
+        return Err(format!(
+            "{} writes {} programs, not ByStar Fiber laser ones, so it has no ByStar Fiber post. {}",
+            cfg.machines[i].name,
+            cfg.machines[i].output.key(),
+            if list.is_empty() { "No machine in Settings → Machines is a ByStar Fiber laser.".to_string() } else { format!("The ByStar Fiber lasers: {}.", list.join(", ")) }
+        ));
+    }
+    let before = cfg.machines[i].bystar.clone();
+    let mname = cfg.machines[i].name.clone();
+    // Every change is made on a copy, which replaces the machine's post only
+    // when all of them were taken.
+    let mut post_copy = before.clone();
+    let m = &mut post_copy;
+    let pairs = |text: &str| -> Result<Vec<(String, String)>, String> {
+        text.split(',').filter(|p| !p.trim().is_empty()).map(|p| p.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).ok_or_else(|| format!("\"{}\" isn't key=value", p.trim()))).collect()
+    };
+    if let Some(v) = a.str("ps1") {
+        m.ps1 = v.trim().to_string();
+    }
+    if let Some(v) = a.str("cf1") {
+        m.cf1 = v.trim().to_string();
+    }
+    // BV70: the program unit picked for the machine (B001 follows it).
+    if let Some(v) = a.str("unit") {
+        match v.trim().to_lowercase().as_str() {
+            "mm" => m.set_unit(Some(false)),
+            "inch" | "in" => m.set_unit(Some(true)),
+            "file" | "" => m.set_unit(None),
+            o => return Err(format!("unit \"{o}\": mm, inch, or file (the post library's, else mm)")),
+        }
+    }
+    if let Some(t) = a.str("set") {
+        for (k, v) in pairs(&t)? {
+            if v.eq_ignore_ascii_case("file") {
+                let key = crate::bystar::switch(&k).ok_or_else(|| format!("{k} isn't one of the post's switches (B000–B050, C001–C013, R000–R007, and this app's X001–X009)"))?.key;
+                m.set.remove(key);
+            } else {
+                m.set_switch(&k, &v)?;
+            }
+        }
+    }
+    let quality = |k: &str, from: u8| -> Result<u8, String> { k.parse::<u8>().ok().filter(|q| (from..=12).contains(q)).ok_or_else(|| format!("quality \"{k}\": {from}–12")) };
+    if let Some(t) = a.str("mode") {
+        for (k, v) in pairs(&t)? {
+            let q = quality(&k, 1)?;
+            let mode: i64 = v.parse().map_err(|_| format!("mode for quality {q}: \"{v}\" isn't a whole number"))?;
+            if mode == crate::bystar::seed_mode(q as usize) { m.modes.remove(&q) } else { m.modes.insert(q, mode) };
+        }
+    }
+    if let Some(t) = a.str("pierce") {
+        for (k, v) in pairs(&t)? {
+            let q = quality(&k, 0)?;
+            let p = PIERCES.iter().find(|p| p.eq_ignore_ascii_case(&v)).map(|p| p.to_string());
+            let p = match (p, v.is_empty()) {
+                (Some(p), _) => p,
+                (None, true) => String::new(),
+                (None, false) => return Err(format!("pierce for quality {q}: \"{v}\" isn't one of {} (or empty for no pierce)", PIERCES.join(", "))),
+            };
+            if p == crate::bystar::seed_pierce(q as usize) { m.pierces.remove(&q) } else { m.pierces.insert(q, p) };
+        }
+    }
+    let changed = *m != before;
+    cfg.machines[i].bystar = post_copy.clone();
+    let m = &post_copy;
+    let post = Post::load(m);
+    let list: Vec<Value> = SWITCHES
+        .iter()
+        .map(|d| {
+            json!({
+                "switch": d.key, "what": d.what, "value": post.raw(d.key), "default": d.default,
+                "from": post.from.get(d.key).copied().unwrap_or("default"),
+                "programs": match d.status { Status::Built => "written", Status::Later => "not yet", Status::NoEffect => "no effect" },
+                "rule": d.rule,
+                "group": crate::bystar::shown_as(d.key).map(|g| g.0), "label": crate::bystar::shown_as(d.key).map(|g| g.1),
+                "cam_form": crate::bystar::cam_form(d.key),
+            })
+        })
+        .collect();
+    let table: Vec<Value> = (0..=12usize).map(|q| json!({"quality": if q == 0 { json!("marking") } else { json!(q) }, "mode": if q == 0 { 2 } else { post.modes[q] }, "pierce": post.pierces[q]})).collect();
+    let data = json!({
+        "machine": mname, "ps1": m.ps1, "cf1": m.cf1, "tolerance": post.tol, "unit_mm": post.unit,
+        "unit": if (post.unit - 25.4).abs() < 1e-9 { "inch" } else if (post.unit - 1.0).abs() < 1e-9 { "mm" } else { "other" }, "unit_from": post.unit_from,
+        "file_error": post.file_error, "switches": list, "technology": table,
+    });
+    let msg = if changed {
+        format!("{}: post changed ({} switch(es) set here); saved in the settings.", mname, m.set.len())
+    } else {
+        format!("{}: ByStar Fiber post, {} switch(es) set here.", mname, m.set.len())
+    };
+    Ok((Outcome::read(msg, data), changed))
+}
+
 fn machines(ctx: &Ctx) -> Value {
     let t = &ctx.tech;
     json!({
@@ -1546,7 +1659,7 @@ fn machines(ctx: &Ctx) -> Value {
             "note": "These are the machine's own values; a job's material and thickness may pick a section of the file instead (machine-tech).",
         },
         "post": { "extension": ctx.post.file_name("JOB", 1) },
-        "note": "Settings are changed in the app (Settings window), not by agents. The sheet and hole order are changed per machine in Settings → Machines, and a change wins over the machine file (order_changes; each value's `from` says where it comes from). A job is put on a machine's process with set-sheet machine=<does> (MK1).",
+        "note": "Settings are changed in the app (Settings window), not by agents, except a ByStar Fiber laser's post switches (machine-switches). The sheet and hole order are changed per machine in Settings → Machines, and a change wins over the machine file (order_changes; each value's `from` says where it comes from). A job is put on a machine's process with set-sheet machine=<does> (MK1).",
     })
 }
 
@@ -1612,17 +1725,23 @@ pub fn create(ctx: &Ctx, op_name: &str, default_name: &str, args: &Value) -> Res
     if op.name == "import-program" {
         let path = PathBuf::from(a.need_str("path")?);
         let pj = imports::program_job(&ctx.cfg, &default_spec(), &path, 0)?;
+        let lines: usize = pj.cuts.iter().map(Vec::len).sum();
+        let on = match pj.sheets.len() {
+            1 => format!("on a {:.0} × {:.0} mm sheet", pj.spec.w, pj.spec.h),
+            n => format!("on {n} sheets, the first {:.0} × {:.0} mm", pj.spec.w, pj.spec.h),
+        };
+        // SR1: a nest run several times is one sheet cut that often.
+        let runs: Vec<String> = pj.formats.iter().enumerate().filter(|(_, f)| f.runs() > 1).map(|(k, f)| format!("sheet {} ×{}", k + 1, f.runs())).collect();
+        let runs = if runs.is_empty() { String::new() } else { format!(" ({})", runs.join(", ")) };
         let m = format!(
-            "Opened {}: {} placed part(s) of {} kind(s) on a {:.0} × {:.0} mm sheet, {} {} mm, {}{}.{}",
+            "Opened {}: {} placed part(s) of {} kind(s) {on}{runs}, {} {} mm, {}{}.{}",
             pj.name,
-            pj.sheet.len(),
+            pj.sheets.iter().map(Vec::len).sum::<usize>(),
             pj.parts.len(),
-            pj.spec.w,
-            pj.spec.h,
             super::material::name_or(pj.spec.material, "?"),
             pj.spec.thickness,
             job_gas(&pj.spec, &ctx.blm).label(),
-            if pj.cuts.is_empty() { String::new() } else { format!(", {} cut line(s)", pj.cuts.len()) },
+            if lines == 0 { String::new() } else { format!(", {lines} cut line(s)") },
             if pj.notes.is_empty() { String::new() } else { format!(" ({})", pj.notes.join("; ")) }
         );
         return Ok((pj.into_jobfile(), m));
@@ -1750,6 +1869,13 @@ pub fn run_global(ctx: &Ctx, name: &str, args: &Value, open: Option<&JobFile>) -
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
         "machines" => Ok(Outcome::read(format!("Active machine: {}.", ctx.cfg.machine().name), machines(ctx))),
+        "machine-switches" => {
+            if ["set", "mode", "pierce", "ps1", "cf1", "unit"].iter().any(|k| a.str(k).is_some()) {
+                return Err("machine-switches changes the settings only in a session (nestpro mcp, or one nestpro command); here it can only read them.".into());
+            }
+            let mut c = ctx.cfg.clone();
+            machine_switches_on(&mut c, &a).map(|(o, _)| o)
+        }
         "posts" => {
             let (text, data) = super::posts::report(&ctx.cfg, &ctx.version);
             Ok(Outcome::read(text, data))
@@ -4229,7 +4355,13 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             if let Some(why) = on.post.refusal() {
                 return Err(why);
             }
+            // BV21: a ByStar Fiber sheet's cut program as it goes into its .bvc.
+            let mut what = String::new();
             let text = match written_program(job, ctx, s, &on)? {
+                Written::Bvc(t) => {
+                    what = format!(", the cut program {}.ccp", crate::bystar::program_name(&job.name, s + 1));
+                    t
+                }
                 Written::Lc5(set) => {
                     let mut t = format!("; BLM LC5 set {} — {} subprogram file(s)\n", set.nest, set.spf.len());
                     for (n, body) in &set.spf {
@@ -4241,7 +4373,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
             };
             // QR6: say so when parts on the sheet overlap.
             let warn = sheet_overlap_note(&job.parts, s, &job.sheets[s], &job.spec_at(s)).map_or(String::new(), |w| format!(" Warning: {w} and would be cut through each other."));
-            let mut o = Outcome::read(format!("Program for sheet {} ({} lines).{}{warn}", s + 1, text.lines().count(), on.note), json!(text));
+            let mut o = Outcome::read(format!("Program for sheet {}{what} ({} lines).{}{warn}", s + 1, text.lines().count(), on.note), json!(text));
             if let Some(out) = a.str("out") {
                 // AG10: read here, yes; written to a folder, after the review.
                 if let Some(why) = super::workorderops::review_refusal(job, "writing a program to a file") {
@@ -4280,6 +4412,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                     Written::Lc5(set) => super::markproof::lc5_runs(&set),
                     Written::Text(t) => super::markproof::gcode_runs(&t, on.post.units, [on.post.sign_x, on.post.sign_y]),
                     Written::Omax(_) => Err("an OMAX path file isn't read back for marks yet".into()),
+                    Written::Bvc(_) => Err("a ByStar Fiber cut program isn't read back for marks yet".into()),
                 }
                 .map_err(|e| format!("Sheet {}'s program couldn't be read back for the mark check: {e}. Nothing is proven about its marks: a programmer checks them on the screen.", s + 1))?;
                 let lines = super::markproof::sheet_lines(&job.parts, &job.sheets[s], &job.spec_at(s));
@@ -4669,7 +4802,7 @@ fn export_one(ctx: &Ctx, job: &JobFile, named: Option<&str>, base: &Path) -> Res
     let plans = job.plans();
     let blm = blm_for(&job.spec, &on.blm, &job.name);
     let marks = stockflow::all_remnant_marks(&ctx.library_dir, &job.stock_sheets(), &job.formats, &ctx.cfg.stock);
-    let ex = export(base, &job.name, &job.parts, &job.sheets, &job.formats, &plans, &job.spec, &job.cut_lines, &marks, &on.post, Some(&blm), ctx.cfg.stock.line.edge_offset)?;
+    let ex = export(base, &job.name, &job.parts, &job.sheets, &job.formats, &plans, &job.spec, &job.cut_lines, &marks, &on.post, Some(&blm), ctx.cfg.stock.line.edge_offset, &ctx.cfg.stock)?;
     Ok((ex, on.blm.clone(), on.note.clone()))
 }
 
@@ -5068,6 +5201,11 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     // Settings → Machines → Pick quality by size (CQ9): agents read the rows (`qualities`).
     ("settings_ui.rs/Turn on", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
     ("settings_ui.rs/Turn off", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
+    // BV61: a ByStar Fiber laser's switches: key=file (unit=file) gives the post file's value back.
+    ("settings_ui.rs/Use the files' values for every switch", "machine-switches"),
+    ("settings_ui.rs/↺", "machine-switches"),
+    ("settings_ui.rs/mm", "machine-switches"),
+    ("settings_ui.rs/inch", "machine-switches"),
     ("settings_ui.rs/Add a machine", "todo: [MAC-127] machines are added in the app only; `posts` and `machines` list them"),
     ("settings_ui.rs/+ Add row", "todo: [TEC-37] machine settings are changed in the app only"),
     ("settings_ui.rs/in the order they are on the sheet", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports the sheet order in use (CO31)"),

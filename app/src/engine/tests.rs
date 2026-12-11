@@ -1635,7 +1635,7 @@ fn another_machine_on_a_post_this_version_lacks_keeps_its_programs() {
     use crate::machine::MachineKind;
     let d = dir("other_unknown_post");
     let mach = |name: &str, programs: &str| crate::settings::Machine { name: name.into(), kind: MachineKind::Laser, programs_dir: d.join(programs).to_string_lossy().into_owned(), ..Default::default() };
-    let fiber = crate::settings::Machine { unknown_post: "bystar".into(), ..mach("Demo fiber", "m2") };
+    let fiber = crate::settings::Machine { unknown_post: "newjet".into(), ..mach("Demo fiber", "m2") };
     let cfg = shop_settings(&d.join("Lantek"), "# Demo laser\n", vec![mach("Demo laser", "m1"), fiber]);
     let mut s = squares_job(&d, cfg);
     let _m = apply_machine(&mut s);
@@ -1647,7 +1647,7 @@ fn another_machine_on_a_post_this_version_lacks_keeps_its_programs() {
     let e = call(&mut s, "export", None, json!({}));
     let m = e["message"].as_str().unwrap();
     assert!(old.is_file(), "nothing removed: {m}");
-    assert!(m.contains("Demo fiber") && m.contains("\"bystar\""), "{m}");
+    assert!(m.contains("Demo fiber") && m.contains("\"newjet\""), "{m}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1929,7 +1929,7 @@ fn overlapping_parts_are_reported_and_the_export_warns() {
     assert!(w.contains("sheet 2: #2 Plate and #3 Plate overlap") && !w.contains("sheet 1"), "{w}");
     let formats = vec![SheetFormat::rect(1000.0, 500.0); 2];
     let plans = plans(&parts, &sheets, &formats, &spec, &[]);
-    let ex = export(&d, "DEMO-001", &parts, &sheets, &formats, &plans, &spec, &[], &[], &crate::post::PostConfig::default(), None, 0.0).unwrap();
+    let ex = export(&d, "DEMO-001", &parts, &sheets, &formats, &plans, &spec, &[], &[], &crate::post::PostConfig::default(), None, 0.0, &Default::default()).unwrap();
     assert!(ex.warning.as_deref().is_some_and(|w| w.contains("overlap")), "{:?}", ex.warning);
     assert!(ex.files.len() >= 3, "the programs are still written");
 }
@@ -10347,28 +10347,29 @@ fn an_agent_reads_the_posts_and_a_post_this_version_lacks_writes_nothing() {
     // is on and the machines on it; a machine saved by a newer version with
     // a post this one doesn't have is listed apart, and writes nothing.
     let d = dir("posts");
-    let fiber = crate::settings::Machine { name: "Demo fiber".into(), unknown_post: "bystar".into(), ..Default::default() };
+    let fiber = crate::settings::Machine { name: "Demo fiber".into(), unknown_post: "newjet".into(), ..Default::default() };
     let lc5 = crate::settings::Machine { name: "Demo LC5".into(), output: crate::settings::Output::BlmSiemens, ..Default::default() };
     let mut cfg = shop_settings(&d.join("Lantek"), "# Demo laser\n", vec![fiber, lc5]);
     crate::engine::posts::set_on(&mut cfg, "omax", false).unwrap();
     let mut s = squares_job(&d, cfg);
     let r = call(&mut s, "posts", None, json!({}));
     let posts = r["data"]["posts"].as_array().unwrap();
-    assert_eq!(posts.iter().map(|p| p["post"].as_str().unwrap()).collect::<Vec<_>>(), ["iso", "blm", "omax"]);
+    assert_eq!(posts.iter().map(|p| p["post"].as_str().unwrap()).collect::<Vec<_>>(), ["iso", "blm", "omax", "bystar"]);
     assert_eq!((posts[0]["on"].clone(), posts[0]["machines"].clone()), (json!(true), json!([])));
     assert_eq!((posts[1]["on"].clone(), posts[1]["machines"].clone()), (json!(true), json!(["Demo LC5"])));
     assert_eq!((posts[2]["on"].clone(), posts[2]["new"].clone()), (json!(false), json!(false)));
-    assert_eq!(r["data"]["unknown_posts"], json!([{"post": "bystar", "machines": ["Demo fiber"]}]));
+    assert_eq!((posts[3]["on"].clone(), posts[3]["since"].clone()), (json!(false), json!("0.5.0")), "PO4: a later version's post starts off");
+    assert_eq!(r["data"]["unknown_posts"], json!([{"post": "newjet", "machines": ["Demo fiber"]}]));
     let text = r["message"].as_str().unwrap();
     assert!(text.lines().next().unwrap().starts_with("POST") && text.lines().any(|l| l.starts_with("blm") && l.contains("BLM LC5") && l.ends_with("Demo LC5")), "{text}");
     let m = call(&mut s, "machines", None, json!({}));
-    assert_eq!((m["data"]["machines"][0]["output"].clone(), m["data"]["machines"][1]["post"].clone()), (json!("bystar"), json!("BLM LC5")));
+    assert_eq!((m["data"]["machines"][0]["output"].clone(), m["data"]["machines"][1]["post"].clone()), (json!("newjet"), json!("BLM LC5")));
     // Its programs are refused, never written with another post.
     let _m = apply_machine(&mut s);
     s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
     let out = d.join("out");
     let why = err(&mut s, "export", json!({"dir": out.to_str().unwrap()}));
-    assert!(why.contains("\"bystar\"") && why.contains("Nothing was written") && why.contains("Settings → Machines"), "{why}");
+    assert!(why.contains("\"newjet\"") && why.contains("Nothing was written") && why.contains("Settings → Machines"), "{why}");
     assert!(err(&mut s, "program", json!({"sheet": 1})).contains("doesn't have"));
     assert!(!out.join("squares").exists());
     // Another post picked for it: written again.
@@ -10577,9 +10578,10 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 50}));
     let j = jobfile::load(&d.join("squares.snjob")).unwrap();
-    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j)).unwrap_err();
+    let none = || vec![];
+    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j), &none).unwrap_err();
     assert!(why.contains("micro-joints"), "{why}");
-    assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j)).is_ok(), "the G-code laser takes it");
+    assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j), &none).is_ok(), "the G-code laser takes it");
     assert_eq!(crate::ct1::active(), tech);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -16579,3 +16581,1958 @@ fn an_agent_orders_a_tube_parts_cuts_and_draws_its_run() {
     assert!(err(&mut s, "render", json!({"tube": 1, "run": -1})).contains("0 to"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------------------
+// Opening a ByStar Fiber job (.bvc, BV1–BV20), built here as a made-up nest.
+// ---------------------------------------------------------------------------
+
+/// What to put in the made-up `.bvc`.
+#[derive(Clone, Copy, Default)]
+struct DemoBvc {
+    /// Lengths in inches (`English`) instead of mm.
+    inch: bool,
+    /// A command no reader knows, in the first nest.
+    unknown: bool,
+    /// The first nest places part id 9, which the job file doesn't list.
+    bad_part: bool,
+    /// The first nest calls a subprogram it doesn't have.
+    bad_call: bool,
+    /// The job file says DEMO-001 is cut in the first nest by a subprogram
+    /// that nest's cut program doesn't have.
+    bad_link: bool,
+    /// The second nest cuts DEMO-001 another way: its round hole in mode 5,
+    /// its square hole started at another corner.
+    variant: bool,
+    /// The second nest draws DEMO-001's outline with an extra point along
+    /// its bottom edge (the same shape).
+    extra_point: bool,
+    /// The second nest draws DEMO-001's outline 0.02 mm taller.
+    taller: bool,
+}
+
+/// A made-up ByStar Fiber job: part DEMO-001 (a 100 × 60 plate with a round
+/// hole in mode 3, a square one in mode 4 and an engraved label, leads and
+/// joints on it) and part DEMO-002 (a Ø40 disc drawn as one arc of nearly a
+/// full turn); nest DEMO-01 (run once: DEMO-001 at 0° and 90°, DEMO-002 at
+/// 13°, a remnant cut-off at x = 400) and nest DEMO-02 (run 3 times:
+/// DEMO-001 at 180°, DEMO-002 at 0°). Sheets 1000 × 500 mm, 3 mm.
+fn demo_bvc(o: DemoBvc) -> Vec<(String, String)> {
+    let u = if o.inch { 25.4 } else { 1.0 };
+    let f = |v: f64| format!("{}", v / u);
+    let xy = |x: f64, y: f64| format!("X=\"{}\" Y=\"{}\"", f(x), f(y));
+    let line = |x, y| format!("<LineTo {} />", xy(x, y));
+    let arc = |x, y, s: f64| format!("<ArcTo {} SweepAngle=\"{s}\" />", xy(x, y));
+    let mv = |x, y| format!("<MoveLineTo {} />", xy(x, y));
+    let mode = |m: i32| format!("<SetOperationMode Value=\"{m}\" /><SetToolCorrection Value=\"None\" />");
+    let pierce = |m: &str| format!("<SetPiercingMode Value=\"{m}\" /><ExecPiercing />");
+    let plate = |unknown: bool, variant: bool, extra_point: bool, top: f64| {
+        let (hole_mode, sq) = if variant { (5, [(60.0, 40.0), (80.0, 40.0), (80.0, 20.0), (60.0, 20.0), (60.0, 40.0)]) } else { (3, [(60.0, 20.0), (60.0, 40.0), (80.0, 40.0), (80.0, 20.0), (60.0, 20.0)]) };
+        [
+            // The engraved label: open, no leads.
+            mode(2), mv(10.0, 45.0), "<BeginCutOut />".into(), pierce("Normal"), line(10.0, 55.0), line(16.0, 55.0), "<EndCutOut />".into(),
+            // The round hole: straight + arc lead-in, joint at its end, lead-out.
+            mode(hole_mode), mv(30.0, 30.0), "<BeginLeadIn />".into(), pierce("Normal"), line(35.0, 30.0), arc(40.0, 30.0, -180.0), "<EndLeadIn />".into(),
+            "<BeginCutOut Contour=\"Interior\" /><SetToolCorrection Value=\"Right\" />".into(), arc(20.0, 30.0, 180.0), arc(40.0, 30.0, 180.0), "<ExecMicrojoint />".into(), "<EndCutOut />".into(),
+            "<BeginLeadOut />".into(), line(38.0, 31.0), "<EndLeadOut /><SetToolCorrection Value=\"None\" />".into(),
+            // The square hole: pierced on the path, no leads.
+            mode(4), mv(sq[0].0, sq[0].1), "<BeginCutOut Contour=\"Interior\" />".into(), pierce("Normal"), "<SetToolCorrection Value=\"Right\" />".into(),
+            line(sq[1].0, sq[1].1), line(sq[2].0, sq[2].1), line(sq[3].0, sq[3].1), line(sq[4].0, sq[4].1), "<EndCutOut /><SetToolCorrection Value=\"None\" />".into(),
+            if unknown { "<FancyNewCommand Value=\"1\" />".into() } else { String::new() },
+            // The outline: lead-in from outside, a joint part-way, a top edge
+            // written as an arc of almost no sweep, a lead-out.
+            mode(0), mv(-4.0, 30.0), "<BeginLeadIn />".into(), pierce("Normal"), line(0.0, 30.0), "<EndLeadIn />".into(),
+            "<BeginCutOut Contour=\"Exterior\" /><SetToolCorrection Value=\"Right\" />".into(), line(0.0, 0.0), if extra_point { line(50.0, 0.0) } else { String::new() }, line(100.0, 0.0), "<ExecMicrojoint />".into(), line(100.0, top),
+            arc(0.0, top, 1e-12), line(0.0, 30.0), "<EndCutOut />".into(), "<BeginLeadOut />".into(), line(-2.0, 32.0), "<EndLeadOut /><SetToolCorrection Value=\"None\" />".into(),
+        ]
+        .concat()
+    };
+    let s = 359.999f64;
+    let disc = [
+        mode(0), mv(44.0, 20.0), "<BeginLeadIn />".into(), pierce("Normal"), line(40.0, 20.0), "<EndLeadIn />".into(),
+        "<BeginCutOut Contour=\"Exterior\" />".into(), arc(20.0 + 20.0 * s.to_radians().cos(), 20.0 + 20.0 * s.to_radians().sin(), s), line(40.0, 20.0), "<EndCutOut />".into(),
+    ]
+    .concat();
+    let cutoff = [
+        mode(0), mv(0.0, 40.0), "<BeginCutOut Contour=\"Exterior\" />".into(), pierce("Normal"), line(0.0, 20.0), "<SetSensingSensor Value=\"Off\" />".into(), line(0.0, -1.0),
+        "<SetSensingSensor Value=\"On\" /><EndCutOut /><ExecHighPositioning />".into(), mv(0.0, 40.0), "<BeginCutOut Contour=\"Exterior\" />".into(), pierce("NoTime"), line(0.0, 501.0),
+        "<EndCutOut /><ExecHighPositioning />".into(),
+    ]
+    .concat();
+    let sub = |name: &str, body: &str| format!("    <SubProgram Name=\"{name}\">\r\n      <ControlCommands>{body}</ControlCommands>\r\n    </SubProgram>\r\n");
+    let call = |x: f64, y: f64, r: &str, name: &str| format!("<CallSubProgram {} Rotation=\"{r}\" SubProgramName=\"{name}\" />", xy(x, y));
+    let ms = if o.inch { "English" } else { "Metric" };
+    let ccp = |subs: String, calls: String| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<CuttingControlProgram MeasurementSystem=\"{ms}\" ToolArrangement=\"Vertical\" Thickness=\"{}\" PlanLoadingOffsetX=\"0\" PlanLoadingOffsetY=\"0\">\r\n  <Technology />\r\n  <ApplicationFlat PlanWidth=\"{}\" PlanHeight=\"{}\" SheetWidth=\"{}\" SheetHeight=\"{}\" />\r\n  <SubPrograms>\r\n{subs}  </SubPrograms>\r\n  <ControlCommands><SetClamps Value=\"Off\" />{calls}</ControlCommands>\r\n</CuttingControlProgram>\r\n",
+            f(3.0), f(400.0), f(240.0), f(1000.0), f(500.0)
+        )
+    };
+    let first_call = if o.bad_call { "Missing" } else { "Sub1" };
+    let nest1 = ccp(
+        [sub("Sub1", &plate(o.unknown, false, false, 60.0)), sub("Sub2", &disc), sub("ResidualSheetCuts_1", &cutoff)].concat(),
+        [call(10.0, 10.0, "-0", first_call), call(200.0, 10.0, "90", "Sub1"), call(300.0, 200.0, "13", "Sub2"), call(400.0, 0.0, "0", "ResidualSheetCuts_1")].concat(),
+    );
+    // The second nest's subprogram for DEMO-001 has another name: the job
+    // file links it to the part.
+    let nest2 = ccp([sub("PartA", &plate(false, o.variant, o.extra_point, if o.taller { 60.02 } else { 60.0 })), sub("Sub2", &disc)].concat(), [call(110.0, 70.0, "180", "PartA"), call(150.0, 10.0, "-0", "Sub2")].concat());
+    let part1 = if o.bad_part { 9 } else { 1 };
+    let link1 = if o.bad_link { "Missing" } else { "Sub1" };
+    let job = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<JobInfo Guid=\"00000000-0000-0000-0000-000000000000\" Name=\"DEMO-JOB\" Material=\"STAINLESS 304\" Thickness=\"{}\" MeasurementSystem=\"{ms}\" ProcessGas=\"N2\">\r\n  <PartInfos>\r\n    <PartInfo Id=\"0\" Name=\"Dummy\" Quantity=\"1\" />\r\n    <PartInfo Id=\"1\" Name=\"DEMO-001\" Quantity=\"3\" />\r\n    <PartInfo Id=\"2\" Name=\"DEMO-002\" Quantity=\"4\" />\r\n  </PartInfos>\r\n  <MaterialInfos>\r\n    <MaterialInfo Id=\"1\" Quantity=\"4\" SizeX=\"{}\" SizeY=\"{}\" FormatType=\"Sheet\" />\r\n  </MaterialInfos>\r\n  <PlanInfos>\r\n    <PlanInfo Multiplicity=\"1\" Name=\"DEMO-01\" MaterialId=\"1\"><PlanPartInfos><PlanPartInfo PartId=\"{part1}\" Quantity=\"2\" SubProgramName=\"{link1}\" /><PlanPartInfo PartId=\"2\" Quantity=\"1\" SubProgramName=\"Sub2\" /><PlanPartInfo PartId=\"0\" Quantity=\"1\" SubProgramName=\"ResidualSheetCuts_1\" /></PlanPartInfos></PlanInfo>\r\n    <PlanInfo Multiplicity=\"3\" Name=\"DEMO-02\" MaterialId=\"1\"><PlanPartInfos><PlanPartInfo PartId=\"1\" Quantity=\"1\" SubProgramName=\"PartA\" /><PlanPartInfo PartId=\"2\" Quantity=\"1\" SubProgramName=\"Sub2\" /></PlanPartInfos></PlanInfo>\r\n  </PlanInfos>\r\n  <SortInfos />\r\n  <EstimatedCuttingTime>0</EstimatedCuttingTime>\r\n</JobInfo>\r\n",
+        f(3.0), f(1000.0), f(500.0)
+    );
+    vec![("JobInfo.xml".into(), job), ("DEMO-01.ccp".into(), nest1), ("DEMO-02.ccp".into(), nest2)]
+}
+
+fn write_bvc(d: &Path, name: &str, files: &[(String, String)]) -> String {
+    let p = d.join(name);
+    std::fs::write(&p, crate::blm::zip(files)).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+/// Open `bvc` through `import-program` into `<d>/<job>.snjob`.
+fn open_bvc(d: &Path, job: &str, bvc: &str) -> (JobFile, String) {
+    let mut s = Session::new(Ctx::builtin());
+    let jp = d.join(format!("{job}.snjob"));
+    let r = call(&mut s, "import-program", Some(jp.to_str().unwrap()), json!({"path": bvc}));
+    (jobfile::load(&jp).unwrap(), r["message"].as_str().unwrap().to_string())
+}
+
+fn rot_deg(p: P, deg: f64) -> P {
+    let (s, c) = deg.to_radians().sin_cos();
+    [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
+}
+
+#[test]
+fn a_bystar_fiber_job_opens_with_its_parts_qualities_and_sheets() {
+    let d = dir("bvc_open");
+    let bvc = write_bvc(&d, "DEMO-JOB.bvc", &demo_bvc(DemoBvc { unknown: true, ..Default::default() }));
+    let (j, m) = open_bvc(&d, "demo", &bvc);
+    // Parts: the two of the job file (not its placeholder), ordered quantities.
+    let names: Vec<(&str, u32)> = j.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect();
+    assert_eq!(names, [("DEMO-001", 3), ("DEMO-002", 4)], "{m}");
+    let a = j.parts[0].custom.as_ref().unwrap();
+    assert!((a.w - 100.0).abs() < 1e-9 && (a.h - 60.0).abs() < 1e-9, "leads don't stretch the part: {} x {}", a.w, a.h);
+    assert_eq!((a.contours.len(), a.holes.len(), a.marks.len()), (4, 2, 1));
+    // Each contour's mode as its cut quality (BV9; 0 → 1, 3 → 3, 4 → 4), engraving as Mark.
+    let q = |c: &crate::dxf::Contour| (c.state, c.quality.map(crate::nest::CutQuality::number));
+    let got: Vec<_> = a.contours.iter().map(q).collect();
+    use crate::dxf::ContourState::{Cut, Mark};
+    assert_eq!(got, [(Cut, Some(3)), (Cut, Some(4)), (Cut, Some(1)), (Mark, None)], "holes, outline, then the label");
+    // The round hole is round: radius 10 about (30, 30).
+    assert!(a.contours[0].pts.iter().all(|p| ((p[0] - 30.0).hypot(p[1] - 30.0) - 10.0).abs() < 1e-6));
+    // Cut starts and joints come in as the part's leads and joints, not shape.
+    let t = j.parts[0].tech.unwrap();
+    assert_eq!(t.starts[..3], [Some((0, [40.0, 30.0])), Some((1, [60.0, 20.0])), Some((2, [0.0, 30.0]))]);
+    assert_eq!(t.joint_picks[..2], [Some((0, [40.0, 30.0])), Some((2, [100.0, 0.0]))]);
+    assert_eq!(t.lead_type, crate::nest::LeadType::Machine, "lead shapes come from the machine's tables (JOB-74)");
+    // The disc: one arc of 359.999° and a short line back.
+    let b = j.parts[1].custom.as_ref().unwrap();
+    assert!((b.w - 40.0).abs() < 0.01 && (b.h - 40.0).abs() < 0.01, "{} x {}", b.w, b.h);
+    // Sheets: nest 1 once, nest 2 as one sheet cut three times (SR1).
+    assert_eq!(j.sheets.len(), 2, "{m}");
+    assert_eq!(j.sheets.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2]);
+    assert_eq!(j.formats.iter().map(crate::nest::SheetFormat::runs).collect::<Vec<_>>(), [1, 3]);
+    assert!(j.formats.iter().all(|f| (f.w, f.h) == (1000.0, 500.0)));
+    assert_eq!((j.spec.w, j.spec.h, j.spec.thickness, j.spec.material), (1000.0, 500.0, 3.0, 1));
+    // Placements: every part where the call puts it, turned as it says.
+    let check = |pl: &Placed, x: f64, y: f64, r: f64, origin: P| {
+        let g = j.parts[pl.part].geometry();
+        for &p in g.outline.iter().step_by(7) {
+            let want = rot_deg([p[0] + origin[0], p[1] + origin[1]], r);
+            let got = pl.map(p);
+            assert!((got[0] - want[0] - x).abs() < 1e-6 && (got[1] - want[1] - y).abs() < 1e-6, "{pl:?}: {got:?} vs {want:?}");
+        }
+    };
+    let s1 = &j.sheets[0];
+    assert_eq!((s1[0].part, s1[0].turns, s1[0].x, s1[0].y), (0, 0, 10.0, 10.0));
+    check(&s1[0], 10.0, 10.0, 0.0, [0.0, 0.0]);
+    assert_eq!((s1[1].part, s1[1].turns), (0, 1));
+    assert!((s1[1].x - 140.0).abs() < 1e-9 && (s1[1].y - 10.0).abs() < 1e-9, "{:?}", s1[1]);
+    check(&s1[1], 200.0, 10.0, 90.0, [0.0, 0.0]);
+    assert_eq!(s1[2].part, 1);
+    assert!((s1[2].spin.deg - 13.0).abs() < 1e-9, "a free angle: {:?}", s1[2]);
+    // The disc's (0, 0) is its outline's lower-left corner in its subprogram.
+    let lo = |pl: &Placed| {
+        let (w, h) = j.parts[pl.part].bbox();
+        let c = [w / 2.0, h / 2.0];
+        let m = pl.map(c);
+        let want = rot_deg([20.0, 20.0], pl.angle());
+        [m[0] - want[0], m[1] - want[1]]
+    };
+    let at = lo(&s1[2]);
+    assert!((at[0] - 300.0).abs() < 0.01 && (at[1] - 200.0).abs() < 0.01, "disc centre where the call puts it: {at:?}");
+    let s2 = &j.sheets[1];
+    assert_eq!((s2[0].part, s2[0].turns), (0, 2));
+    check(&s2[0], 110.0, 70.0, 180.0, [0.0, 0.0]);
+    assert!((s2[0].x - 10.0).abs() < 1e-9 && (s2[0].y - 10.0).abs() < 1e-9);
+    // The unknown command is skipped and named; gas and material in the note.
+    assert!(m.contains("FancyNewCommand ×1") && m.contains("on 2 sheets") && m.contains("(sheet 2 ×3)") && m.contains("gas N2"), "{m}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_inch_bystar_fiber_job_opens_at_the_same_size_in_mm() {
+    let d = dir("bvc_inch");
+    let (mm, _) = open_bvc(&d, "mm", &write_bvc(&d, "mm.bvc", &demo_bvc(DemoBvc::default())));
+    let (inch, m) = open_bvc(&d, "inch", &write_bvc(&d, "inch.bvc", &demo_bvc(DemoBvc { inch: true, ..Default::default() })));
+    assert!(m.contains("inch file"), "{m}");
+    let size = |j: &JobFile| j.parts.iter().map(|p| (p.w, p.h)).collect::<Vec<_>>();
+    for (a, b) in size(&mm).iter().zip(size(&inch)) {
+        assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "{a:?} vs {b:?}");
+    }
+    assert!((inch.parts[0].w - 100.0).abs() < 1e-6, "not 25.4 times too small: {}", inch.parts[0].w);
+    assert!((inch.spec.thickness - 3.0).abs() < 1e-9 && (inch.spec.w - 1000.0).abs() < 1e-9);
+    for (a, b) in mm.sheets.iter().flatten().zip(inch.sheets.iter().flatten()) {
+        assert!((a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && a.turns == b.turns, "{a:?} vs {b:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_bystar_fiber_remnant_cut_off_is_a_remnant_line() {
+    let d = dir("bvc_remnant");
+    let (j, _) = open_bvc(&d, "demo", &write_bvc(&d, "demo.bvc", &demo_bvc(DemoBvc::default())));
+    // The cut-off's two pieces (to the edge, then on past the far edge after
+    // a re-pierce) are one line from edge to edge at x = 400.
+    assert_eq!(j.cut_lines.len(), 2);
+    assert_eq!(j.cut_lines[0].len(), 1, "{:?}", j.cut_lines[0]);
+    let l = &j.cut_lines[0][0];
+    assert_eq!(l.kind, crate::cutoff::CutKind::Remnant);
+    let ends = [l.pts[0], l.pts[1]];
+    assert!(ends.iter().all(|p| (p[0] - 400.0).abs() < 1e-9), "{ends:?}");
+    let (y0, y1) = (ends[0][1].min(ends[1][1]), ends[0][1].max(ends[1][1]));
+    assert!(y0.abs() < 1e-9 && (y1 - 500.0).abs() < 1e-9, "edge to edge: {ends:?}");
+    assert!(j.cut_lines[1..].iter().all(Vec::is_empty), "nest 2 has no cut-off");
+    // And it isn't a part.
+    assert_eq!(j.parts.len(), 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_file_that_isnt_a_bystar_fiber_job_is_refused_with_its_reason() {
+    let d = dir("bvc_refused");
+    let mut s = Session::new(Ctx::builtin());
+    let mut refused = |path: &str| match s.call("import-program", Some(d.join("x.snjob").to_str().unwrap()), &json!({"path": path})) {
+        Ok(r) => panic!("{path} should be refused, gave {}", r.json),
+        Err(e) => e,
+    };
+    let p = d.join("text.bvc");
+    std::fs::write(&p, "not a zip at all").unwrap();
+    assert!(refused(p.to_str().unwrap()).contains("not a zip file"));
+    let files = demo_bvc(DemoBvc::default());
+    let e = refused(&write_bvc(&d, "nojob.bvc", &files[1..]));
+    assert!(e.contains("no job file (JobInfo.xml)"), "{e}");
+    let mut broken = files.clone();
+    broken[1].1 = "<?xml version=\"1.0\"?>\r\n<CuttingControlProgram><SubPrograms>\r\n".into();
+    let e = refused(&write_bvc(&d, "broken.bvc", &broken));
+    assert!(e.contains("DEMO-01.ccp doesn't read") && e.contains("ends inside"), "{e}");
+    let e = refused(&write_bvc(&d, "part.bvc", &demo_bvc(DemoBvc { bad_part: true, ..Default::default() })));
+    assert!(e.contains("places part id 9"), "{e}");
+    let e = refused(&write_bvc(&d, "call.bvc", &demo_bvc(DemoBvc { bad_call: true, ..Default::default() })));
+    assert!(e.contains("subprogram 'Missing'"), "{e}");
+    // The job file links DEMO-001 to a subprogram its nest doesn't have:
+    // refused, rather than opening the nest's other subprogram as a part.
+    let e = refused(&write_bvc(&d, "link.bvc", &demo_bvc(DemoBvc { bad_link: true, ..Default::default() })));
+    assert!(e.contains("part 'DEMO-001' (id 1)") && e.contains("subprogram 'Missing'") && e.contains("DEMO-01.ccp") && e.contains("Write the job again"), "{e}");
+    let e = refused(&write_bvc(&d, "nonest.bvc", &files[..2]));
+    assert!(e.contains("nest 'DEMO-02' has no cut program"), "{e}");
+    // None of them left a job file behind.
+    assert!(!d.join("x.snjob").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_cut_two_ways_in_two_nests_opens_as_two_parts() {
+    let d = dir("bvc_versions");
+    let (j, m) = open_bvc(&d, "demo", &write_bvc(&d, "demo.bvc", &demo_bvc(DemoBvc { variant: true, ..Default::default() })));
+    // Nest DEMO-02 cuts DEMO-001's round hole in mode 5 (quality 5) and
+    // starts its square hole at another corner: kept as its own part, each
+    // with the quantity its nests place (1 on nest 1's sheet ×2 placements,
+    // 1 per sheet on nest 2's 3 sheets).
+    let names: Vec<(&str, u32)> = j.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect();
+    assert_eq!(names, [("DEMO-001", 2), ("DEMO-002", 4), ("DEMO-001 (DEMO-02)", 3)], "{m}");
+    let qual = |k: usize| j.parts[k].custom.as_ref().unwrap().contours.iter().map(|c| c.quality.map(crate::nest::CutQuality::number)).collect::<Vec<_>>();
+    assert_eq!(qual(0), [Some(3), Some(4), Some(1), None]);
+    assert_eq!(qual(2), [Some(5), Some(4), Some(1), None]);
+    assert_eq!(j.parts[0].tech.unwrap().starts[1], Some((1, [60.0, 20.0])));
+    assert_eq!(j.parts[2].tech.unwrap().starts[1], Some((1, [60.0, 40.0])));
+    // Each sheet places its own version.
+    assert_eq!(j.sheets[0].iter().filter(|p| p.part == 0).count(), 2);
+    assert!(j.sheets[1..].iter().all(|s| s.iter().any(|p| p.part == 2) && !s.iter().any(|p| p.part == 0)));
+    assert!(m.contains("DEMO-001 is cut 2 different ways") && m.contains("(ordered 3)"), "{m}");
+    // The same part cut the same way in both nests stays one part.
+    let (j, _) = open_bvc(&d, "same", &write_bvc(&d, "same.bvc", &demo_bvc(DemoBvc::default())));
+    assert_eq!(j.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect::<Vec<_>>(), [("DEMO-001", 3), ("DEMO-002", 4)]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_part_drawn_with_more_points_stays_one_part_with_its_ordered_quantity() {
+    let d = dir("bvc_same_shape");
+    // Nest DEMO-02 draws DEMO-001's outline with an extra point along the
+    // bottom edge: the same rectangle, so still one part, ordered 3.
+    let (j, m) = open_bvc(&d, "extra", &write_bvc(&d, "extra.bvc", &demo_bvc(DemoBvc { extra_point: true, ..Default::default() })));
+    assert_eq!(j.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect::<Vec<_>>(), [("DEMO-001", 3), ("DEMO-002", 4)], "{m}");
+    assert!(!m.contains("different ways"), "{m}");
+    assert!(j.sheets[1..].iter().all(|s| s.iter().any(|p| p.part == 0)), "nest 2's sheets place the same part");
+    // 0.02 mm taller is a real difference: two versions.
+    let (j, m) = open_bvc(&d, "taller", &write_bvc(&d, "taller.bvc", &demo_bvc(DemoBvc { taller: true, ..Default::default() })));
+    assert_eq!(j.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["DEMO-001", "DEMO-002", "DEMO-001 (DEMO-02)"], "{m}");
+    assert!((j.parts[2].h - 60.02).abs() < 1e-9 && m.contains("DEMO-001 is cut 2 different ways"), "{m}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+
+// ---------------------------------------------------------------------------
+// Writing ByStar Fiber laser programs (.bvc, BV21–BV62), made-up jobs.
+// ---------------------------------------------------------------------------
+
+/// A made-up plate `name`, 200 × 100 mm: two Ø20 holes, a 40 × 10 slot
+/// (two half circles and two straights) and, with `near`, a Ø6 hole 2 mm
+/// from the left edge.
+fn plate_with_holes_and_slot(d: &Path, near: bool, name: &str) -> PathBuf {
+    let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n200\n20\n0\n10\n200\n20\n100\n10\n0\n20\n100\n";
+    let hole = |x: f64, y: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{r}\n");
+    let slot = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n80\n20\n45\n10\n120\n20\n45\n42\n1\n10\n120\n20\n55\n10\n80\n20\n55\n42\n1\n";
+    let extra = if near { hole(5.0, 50.0, 3.0) } else { String::new() };
+    let dxf = d.join(format!("{name}.dxf"));
+    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{sq}{}{}{slot}{extra}0\nENDSEC\n0\nEOF\n", hole(40.0, 50.0, 10.0), hole(160.0, 50.0, 10.0))).unwrap();
+    dxf
+}
+
+/// Made-up machines in `d`: "Demo BLM laser" (LC5 set) and "Demo ByStar
+/// Fiber laser", each writing into its own program folder; the job's
+/// machine is the ByStar Fiber laser when `on_bystar`.
+fn bystar_settings(d: &Path, on_bystar: bool) -> crate::settings::AppSettings {
+    let folder = |n: &str| d.join(n).to_string_lossy().into_owned();
+    let blm = crate::settings::Machine { name: "Demo BLM laser".into(), output: crate::settings::Output::BlmSiemens, programs_dir: folder("blm-programs"), ..Default::default() };
+    let bystar = crate::settings::Machine { name: "Demo ByStar Fiber laser".into(), output: crate::settings::Output::ByStar, programs_dir: folder("bystar-programs"), ..Default::default() };
+    crate::settings::AppSettings {
+        lantek_dir: std::env::temp_dir().join("nestpro_test_no_lantek").to_string_lossy().into_owned(),
+        export_dir: d.join("shared").to_string_lossy().into_owned(),
+        machines: vec![blm, bystar],
+        active_machine: if on_bystar { 1 } else { 0 },
+        ..Default::default()
+    }
+}
+
+/// A session with a made-up job DEMO-BVC on the ByStar Fiber laser: a
+/// 1000 × 500 × 3 mm mild steel sheet with the plates DEMO-001 placed
+/// upright, DEMO-002 turned 90° and DEMO-003 turned 180° (one of each, so
+/// each part is cut one way), automatic leads.
+fn bystar_job(d: &Path, near: bool) -> Session {
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-BVC.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    for n in ["DEMO-001", "DEMO-002", "DEMO-003"] {
+        call(&mut s, "import-drawing", None, json!({"path": plate_with_holes_and_slot(d, near, n).to_str().unwrap(), "qty": 1}));
+    }
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    call(&mut s, "place", None, json!({"part": 2, "x": 400, "y": 50, "angle": 90}));
+    call(&mut s, "place", None, json!({"part": 3, "x": 600, "y": 300, "angle": 180}));
+    s
+}
+
+/// Work on machine `k` of the settings from the next call, as picking it in
+/// the window does.
+fn use_machine(s: &mut Session, k: usize) {
+    s.ctx.cfg.active_machine = k;
+    s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
+    s.ctx.blm = crate::engine::blm_base(&s.ctx.cfg.machine());
+}
+
+/// The job's ByStar Fiber programs folder.
+fn bystar_dir(d: &Path, job: &str) -> PathBuf {
+    d.join("bystar-programs").join(job)
+}
+
+/// Every command of a cut program as (name, attributes), in order.
+fn ccp_commands(text: &str) -> Vec<(String, Vec<(String, String)>)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let body = l.strip_prefix('<')?.strip_suffix("/>")?.trim();
+            let (name, rest) = body.split_once(' ').unwrap_or((body, ""));
+            let mut attrs = vec![];
+            let mut r = rest;
+            while let Some((k, v)) = r.split_once("=\"") {
+                let (val, after) = v.split_once('"').unwrap();
+                attrs.push((k.trim().to_string(), val.to_string()));
+                r = after;
+            }
+            Some((name.to_string(), attrs))
+        })
+        .collect()
+}
+
+fn attr<'a>(c: &'a (String, Vec<(String, String)>), k: &str) -> Option<&'a str> {
+    c.1.iter().find(|a| a.0 == k).map(|a| a.1.as_str())
+}
+
+/// The commands of one contour, from where its operation mode or rapid
+/// starts to its `SetToolCorrection None`: the `n`-th BeginCutOut's.
+fn contour_block(cmds: &[(String, Vec<(String, String)>)], n: usize) -> Vec<String> {
+    let at = cmds.iter().enumerate().filter(|c| c.1 .0 == "BeginCutOut").nth(n).unwrap().0;
+    let mut start = cmds[..at].iter().rposition(|c| c.0 == "MoveLineTo").unwrap();
+    while start > 0 && matches!(cmds[start - 1].0.as_str(), "SetOperationMode" | "SetSensingSensor" | "SetToolCorrection") && attr(&cmds[start - 1], "Value") != Some("None") {
+        start -= 1;
+    }
+    let end = at + cmds[at..].iter().position(|c| c.0 == "SetToolCorrection" && attr(c, "Value") == Some("None")).unwrap();
+    cmds[start..=end].iter().map(|c| c.0.clone()).collect()
+}
+
+/// Every cut-out of a `.bvc` on its sheets (its shape, leads left out, BV7), as points.
+fn bvc_cuts(bytes: &[u8]) -> Vec<Vec<P>> {
+    let b = crate::bvc::read(bytes).unwrap();
+    let mut out = vec![];
+    for n in &b.nests {
+        for call in &n.program.calls {
+            let (sn, cs) = call.rotation.to_radians().sin_cos();
+            let place = |q: P| [call.x + q[0] * cs - q[1] * sn, call.y + q[0] * sn + q[1] * cs];
+            for c in &n.program.subs[call.sub].cuts {
+                let mut v: Vec<P> = vec![];
+                v.extend(c.path.points().into_iter().map(place));
+                out.push(v);
+            }
+        }
+    }
+    out.sort_by(|a, b| (a[0][0], a[0][1]).partial_cmp(&(b[0][0], b[0][1])).unwrap());
+    out
+}
+
+/// Is every point of `a` within `tol` of the path through `b`?
+fn on_path(a: &[P], b: &[P], tol: f64) -> bool {
+    let seg = |p: P, u: P, v: P| {
+        let (dx, dy) = (v[0] - u[0], v[1] - u[1]);
+        let l = dx * dx + dy * dy;
+        let t = if l == 0.0 { 0.0 } else { (((p[0] - u[0]) * dx + (p[1] - u[1]) * dy) / l).clamp(0.0, 1.0) };
+        (p[0] - u[0] - t * dx).hypot(p[1] - u[1] - t * dy)
+    };
+    a.iter().all(|&p| b.windows(2).any(|w| seg(p, w[0], w[1]) <= tol))
+}
+
+#[test]
+fn a_bystar_job_writes_a_bvc_that_opens_back_to_the_same_parts_placements_qualities_and_cuts() {
+    let d = dir("bystar_round_trip");
+    // The drawing's own arcs are point lists (ARC_CHORD_ERR); the file's are true arcs.
+    const TOL: f64 = 0.125;
+    let mut s = bystar_job(&d, true);
+    // One hole cut at quality 4, picked by hand: it must come back as 4.
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "quality": 4}));
+    let r = call(&mut s, "export", None, json!({}));
+    let out = bystar_dir(&d, "DEMO-BVC");
+    let bvc = out.join("DEMOBVCX1.bvc");
+    // BV21: the .bvc, its loose cut program and job file (B010 off).
+    for f in ["DEMOBVCX1.bvc", "DEMOBVCX1.ccp", "JobInfo.xml", "parts.csv"] {
+        assert!(out.join(f).is_file(), "{f} missing: {r}");
+    }
+    let bytes = std::fs::read(&bvc).unwrap();
+    let ccp = std::fs::read_to_string(out.join("DEMOBVCX1.ccp")).unwrap();
+    // BV53: UTF-8 without BOM, CRLF line ends, no namespace.
+    assert!(ccp.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<CuttingControlProgram MeasurementSystem=\"Metric\" Thickness=\"3\">\r\n"), "{}", &ccp[..200]);
+    assert!(!ccp.contains("xmlns") && ccp.lines().count() == ccp.matches("\r\n").count());
+    let cmds = ccp_commands(&ccp);
+    // Full-circle holes are written as arcs under a full turn (no B018
+    // split needed); the slot's half circles and the holes' long arcs (180–360°) stay whole.
+    let sweeps: Vec<f64> = cmds.iter().filter(|c| c.0 == "ArcTo").map(|c| attr(c, "SweepAngle").unwrap().parse().unwrap()).collect();
+    assert!(sweeps.iter().all(|s: &f64| s.abs() < 360.0), "{sweeps:?}");
+    assert!(sweeps.iter().any(|s| s.abs() > 180.0), "an arc of 180–360° stays one ArcTo: {sweeps:?}");
+    // BV56: each part placed by position and rotation, whole numbers (BV52).
+    let calls: Vec<(String, String, String)> = cmds.iter().filter(|c| c.0 == "CallSubProgram").map(|c| (attr(c, "X").unwrap().into(), attr(c, "Y").unwrap().into(), attr(c, "Rotation").unwrap().into())).collect();
+    let mut rots: Vec<&str> = calls.iter().map(|c| c.2.as_str()).collect();
+    rots.sort();
+    assert_eq!(rots, vec!["0", "180", "90"], "{calls:?}");
+    assert!(calls.iter().all(|c| !c.0.contains('.') && !c.1.contains('.')), "{calls:?}");
+
+    // Opened again (#124's reader): the same part, placements, qualities.
+    let back = d.join("BACK.snjob");
+    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    assert!(!r["message"].as_str().unwrap().contains("different ways"), "{r}");
+    let orig = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
+    let again = jobfile::load(&back).unwrap();
+    let names: Vec<(&str, u32)> = again.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect();
+    assert_eq!(names, vec![("DEMO-001", 1), ("DEMO-002", 1), ("DEMO-003", 1)]);
+    assert_eq!(again.sheets.len(), 1);
+    let mut a: Vec<&Placed> = orig.sheets[0].iter().collect();
+    let mut b: Vec<&Placed> = again.sheets[0].iter().collect();
+    for v in [&mut a, &mut b] {
+        v.sort_by(|p, q| (p.x, p.y).partial_cmp(&(q.x, q.y)).unwrap());
+    }
+    for (p, q) in a.iter().zip(&b) {
+        assert!((p.x - q.x).abs() < 0.01 && (p.y - q.y).abs() < 0.01 && p.turns == q.turns, "{p:?} vs {q:?}");
+        let ring = |mut v: Vec<P>| {
+            v.push(v[0]);
+            v
+        };
+        let (po, ph) = crate::nest::placed_shape(&orig.parts, p);
+        let (qo, qh) = crate::nest::placed_shape(&again.parts, q);
+        let (po, qo) = (ring(po), ring(qo));
+        let (ph, qh): (Vec<Vec<P>>, Vec<Vec<P>>) = (ph.into_iter().map(ring).collect(), qh.into_iter().map(ring).collect());
+        assert!(on_path(&po, &qo, TOL) && on_path(&qo, &po, TOL), "outline");
+        assert_eq!(ph.len(), qh.len());
+        for h in &ph {
+            assert!(qh.iter().any(|g| on_path(h, g, TOL) && on_path(g, h, TOL)), "a hole is missing: {:?} in {:?}", &h[..3], qh.iter().map(|g| (g.len(), g[0])).collect::<Vec<_>>());
+        }
+    }
+    let quals = |j: &JobFile| {
+        let mut q: Vec<usize> = j.plans()[0].contours.iter().map(|c| c.quality).collect();
+        q.sort();
+        q
+    };
+    assert_eq!(quals(&again), quals(&orig));
+    assert!(quals(&orig).contains(&4));
+    // Written again from the opened job (its name is the file's): the same
+    // cut-outs (its leads are planned again by the machine, BV18).
+    assert_eq!(again.name, "DEMO-BVC");
+    call(&mut s, "export", None, json!({}));
+    let twice = std::fs::read(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc")).unwrap();
+    let (c1, c2) = (bvc_cuts(&bytes), bvc_cuts(&twice));
+    assert_eq!(c1.len(), c2.len());
+    for x in &c1 {
+        assert!(c2.iter().any(|y| on_path(x, y, TOL) && on_path(y, x, TOL)), "a cut isn't written again: {:?}", &x[..2]);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Change switches of the ByStar Fiber laser through the agents' operation.
+fn switches(s: &mut Session, set: &str) -> Value {
+    call(s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": set}))
+}
+
+/// The cut program sheet `k` (from 1) gets, as the `program` operation shows it.
+fn bystar_program_text(s: &mut Session, k: usize) -> String {
+    call(s, "program", None, json!({"sheet": k}))["data"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_bystar_contour_is_written_in_bv29_order_with_the_bv33_pierce() {
+    let d = dir("bystar_order");
+    let mut s = bystar_job(&d, false);
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    // BV29: the first contour of the program: mode, sensor (BV37: on for
+    // the first pierce inside the sheet), compensation, rapid, lead-in with
+    // the pierce (BV33 default: Fine), cut-out, lead-out inside it, end.
+    let first = contour_block(&cmds, 0);
+    let head: Vec<&str> = first.iter().map(String::as_str).take(8).collect();
+    assert_eq!(head, vec!["SetOperationMode", "SetSensingSensor", "SetToolCorrection", "MoveLineTo", "BeginLeadIn", "SetPiercingMode", "ExecPiercing", "LineTo"], "{first:?}");
+    let at = |n: &str| first.iter().position(|c| c == n).unwrap();
+    assert!(at("EndLeadIn") < at("BeginCutOut") && at("BeginCutOut") < at("BeginLeadOut") && at("BeginLeadOut") < at("EndLeadOut") && at("EndLeadOut") < at("EndCutOut"), "{first:?}");
+    assert_eq!(first.last().map(String::as_str), Some("SetToolCorrection"));
+    let pierce = cmds.iter().find(|c| c.0 == "SetPiercingMode").unwrap();
+    assert_eq!(attr(pierce, "Value"), Some("Fine"));
+    // BV30: the holes are Interior, the outline Exterior; the outline last.
+    let sides: Vec<&str> = cmds.iter().filter(|c| c.0 == "BeginCutOut").take(4).map(|c| attr(c, "Contour").unwrap()).collect();
+    assert_eq!(sides, vec!["Interior", "Interior", "Interior", "Exterior"]);
+    // BV51: the mode only when it changes: one per subprogram here.
+    let modes = cmds.iter().filter(|c| c.0 == "SetOperationMode").count();
+    assert_eq!(modes, 3, "one per part");
+
+    // B011: compensation after the rapid; B040: at the cut-out start.
+    switches(&mut s, "B011=1");
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    assert_eq!(&b[2..4], ["MoveLineTo", "SetToolCorrection"], "{b:?}");
+    switches(&mut s, "B011=0, B040=1");
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    let at = |n: &str| b.iter().position(|c| c == n).unwrap();
+    assert_eq!(at("SetToolCorrection") + 1, at("BeginCutOut"), "{b:?}");
+    switches(&mut s, "B040=0");
+
+    // Without leads: the cut-out right after the rapid and no pierce at
+    // all (BV29); B044 pierces before the cut-out; B024 puts the lead-in
+    // bracket and the pierce at every start.
+    call(&mut s, "leads", None, json!({"mode": "delete"}));
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    assert_eq!(b[..5], ["SetOperationMode", "SetSensingSensor", "SetToolCorrection", "MoveLineTo", "BeginCutOut"], "{b:?}");
+    assert!(!b.iter().any(|c| c.contains("Pierc")), "{b:?}");
+    switches(&mut s, "B044=1");
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    assert_eq!(b[3..7], ["MoveLineTo", "SetPiercingMode", "ExecPiercing", "BeginCutOut"], "{b:?}");
+    switches(&mut s, "B044=0, B024=1");
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    assert_eq!(b[3..9], ["MoveLineTo", "BeginLeadIn", "SetPiercingMode", "ExecPiercing", "EndLeadIn", "BeginCutOut"], "{b:?}");
+    // B006 splits a contour's first move when it has no lead-in.
+    switches(&mut s, "B024=0, B006=2");
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    let k = cmds.iter().position(|c| c.0 == "BeginCutOut" && attr(c, "Contour") == Some("Exterior")).unwrap();
+    let (mv, a, b2) = (&cmds[k - 1], &cmds[k + 1], &cmds[k + 2]);
+    let xy = |c: &(String, Vec<(String, String)>)| [attr(c, "X").unwrap().parse::<f64>().unwrap(), attr(c, "Y").unwrap().parse::<f64>().unwrap()];
+    assert_eq!((a.0.as_str(), b2.0.as_str()), ("LineTo", "LineTo"));
+    let (p0, p1) = (xy(mv), xy(a));
+    assert!(((p1[0] - p0[0]).hypot(p1[1] - p0[1]) - 2.0).abs() < 1e-6, "{mv:?} {a:?}");
+    // Every one of these was read back and exported.
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn each_cut_quality_gets_the_bv32_operation_mode_with_the_table_switch_off_and_on() {
+    let d = dir("bystar_modes");
+    let mut s = bystar_job(&d, false);
+    let modes = |s: &mut Session| -> Vec<i64> {
+        let cmds = ccp_commands(&bystar_program_text(s, 1));
+        cmds.iter().filter(|c| c.0 == "SetOperationMode").map(|c| attr(c, "Value").unwrap().parse().unwrap()).collect()
+    };
+    let b015_off = [0, 1, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0];
+    // B015 on with the table changed: quality q is mode 20 + q.
+    let table: Vec<String> = (1..=12).map(|q| format!("{q}={}", 20 + q)).collect();
+    for q in 1..=12usize {
+        // Every contour of every part at quality q: one mode per part.
+        for p in 1..=3 {
+            call(&mut s, "contour-tech", None, json!({"part": p, "contours": "1,2,3,4", "quality": q}));
+        }
+        switches(&mut s, "B015=0");
+        assert_eq!(modes(&mut s), vec![b015_off[q - 1]; 3], "quality {q}, B015 off");
+        // B015 on with the seed table: the same.
+        switches(&mut s, "B015=1");
+        assert_eq!(modes(&mut s), vec![b015_off[q - 1]; 3], "quality {q}, B015 on, seed table");
+        call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "mode": table.join(", ")}));
+        assert_eq!(modes(&mut s), vec![20 + q as i64; 3], "quality {q}, B015 on, table changed");
+        call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "mode": (1..=12).map(|q| format!("{q}={}", crate::bystar::seed_mode(q))).collect::<Vec<_>>().join(",")}));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_bvc_that_doesnt_read_back_as_planned_is_refused_and_leaves_no_files() {
+    let d = dir("bystar_fault");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "export", None, json!({}));
+    let out = bystar_dir(&d, "DEMO-BVC");
+    assert!(out.join("DEMOBVCX1.bvc").is_file());
+    // A writer fault: the first cut written 0.5 mm off its plan.
+    crate::bystar::FAULT.with(|f| f.set(0.5));
+    let e = err(&mut s, "export", json!({}));
+    let p = s.call("program", None, &json!({"sheet": 1})).err();
+    crate::bystar::FAULT.with(|f| f.set(0.0));
+    assert!(e.contains("wouldn't cut what's planned") && e.contains("mm from"), "{e}");
+    assert!(p.is_some_and(|p| p.contains("wouldn't cut what's planned")), "the CNC pane refuses it too");
+    // Nothing new, and the job's earlier programs are gone (BL39); only the
+    // earlier parts report and the folder's job name file (EXP8) stay.
+    let mut left: Vec<String> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, vec![JOB_MARKER, "parts.csv"]);
+    assert!(e.contains("No program of this job is left"), "{e}");
+    // A first write that doesn't read back leaves no file at all.
+    let d2 = dir("bystar_fault_first");
+    let mut s = bystar_job(&d2, false);
+    crate::bystar::FAULT.with(|f| f.set(-0.3));
+    let e = err(&mut s, "export", json!({}));
+    crate::bystar::FAULT.with(|f| f.set(0.0));
+    assert!(e.contains("wouldn't cut what's planned"), "{e}");
+    assert!(!bystar_dir(&d2, "DEMO-BVC").exists() && !d2.join("shared").exists());
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
+#[test]
+fn a_sheet_cut_twice_is_its_nest_run_twice_and_opens_back_so() {
+    // SR1, BV59: a sheet's cycles are its nest's Multiplicity and its
+    // material's quantity; the .bvc opens back as one sheet cut that often.
+    let d = dir("bystar_cycles");
+    let mut s = bystar_job(&d, false);
+    for p in 1..=3 {
+        call(&mut s, "edit-part", None, json!({"part": p, "qty": 2}));
+    }
+    call(&mut s, "sheet-cycles", None, json!({"sheet": 1, "cycles": 2}));
+    call(&mut s, "export", None, json!({}));
+    let out = bystar_dir(&d, "DEMO-BVC");
+    let bvc = out.join("DEMOBVCX1.bvc");
+    let b = crate::bvc::read(&std::fs::read(&bvc).unwrap()).unwrap();
+    assert_eq!((b.nests.len(), b.nests[0].plan.multiplicity), (1, 2));
+    let info = std::fs::read_to_string(out.join("JobInfo.xml")).unwrap();
+    assert!(info.contains("Multiplicity=\"2\"") && info.contains("Quantity=\"2\""), "{info}");
+    let back = d.join("BACK.snjob");
+    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    assert!(r["message"].as_str().unwrap().contains("(sheet 1 ×2)"), "{r}");
+    let j = jobfile::load(&back).unwrap();
+    assert_eq!((j.sheets.len(), j.formats[0].runs(), j.sheets[0].len()), (1, 2, 3));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn also_written_for_a_bystar_takes_the_technology_file_beside_its_post_files() {
+    // EXP4, BV61: a .CT1 beside a ByStar Fiber machine's .ps1 is its own;
+    // without one it isn't written for (the LC5's isn't its).
+    let d = dir("bystar_ct1");
+    let mut s = bystar_job(&d, false);
+    use_machine(&mut s, 0);
+    let posts = d.join("posts");
+    std::fs::create_dir_all(&posts).unwrap();
+    std::fs::write(posts.join("DEMO-BYSTAR.ps1"), "").unwrap();
+    s.ctx.cfg.machines[1].bystar.ps1 = posts.join("DEMO-BYSTAR.ps1").to_string_lossy().into_owned();
+    let e = call(&mut s, "export", None, json!({"machines": "1, 2"}));
+    assert!(e["data"][1]["why"].as_str().unwrap_or_default().contains("no technology file of its own"), "{e}");
+    std::fs::write(posts.join("DEMO-BYSTAR.CT1"), "# Demo ByStar\nB056 6.0\n").unwrap();
+    let m = s.ctx.cfg.machines[1].clone();
+    assert_eq!(crate::ct1::MachineTech::for_machine(&m, &s.ctx.cfg.lantek_dir).source, Some(posts.join("DEMO-BYSTAR.CT1")));
+    let e = call(&mut s, "export", None, json!({"machines": "1, 2"}));
+    assert_eq!(e["data"].as_array().unwrap().iter().map(|r| r["written"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true], "{e}");
+    assert!(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").is_file(), "{e}");
+    // The check before writing takes the marks the write takes (BV73).
+    let j = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
+    let marked = || vec![vec![vec![[1.0, 1.0], [20.0, 1.0]]]];
+    let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j), &marked).unwrap_err();
+    assert!(why.contains("marks of its own"), "{why}");
+    // On the ByStar in use, a post file changed by an agent brings the
+    // technology file beside it at once.
+    s.ctx.cfg.machines[1].bystar.ps1.clear();
+    use_machine(&mut s, 1);
+    assert_eq!(s.ctx.tech.source, None);
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "ps1": posts.join("DEMO-BYSTAR.ps1").to_str().unwrap()}));
+    assert_eq!(s.ctx.tech.source, Some(posts.join("DEMO-BYSTAR.CT1")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
+    // AG4, EXP3, EXP6: the BLM's job written for the ByStar Fiber laser
+    // (this call only) goes into the ByStar's programs folder as a .bvc;
+    // written for the BLM again, the .bvc there goes.
+    let d = dir("bystar_two_machines");
+    let mut s = bystar_job(&d, false);
+    use_machine(&mut s, 0);
+    let names = |dir: PathBuf| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let r = call(&mut s, "export", None, json!({"machine": "Demo ByStar Fiber laser"}));
+    assert!(r["message"].as_str().unwrap().contains("ByStar Fiber jobs (.bvc)"), "{r}");
+    assert_eq!(names(bystar_dir(&d, "DEMO-BVC")), vec!["DEMOBVCX1.bvc", "DEMOBVCX1.ccp", "JOB-NAME.txt", "JobInfo.xml", "parts.csv"]);
+    let b = crate::bvc::read(&std::fs::read(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc")).unwrap()).unwrap();
+    assert_eq!((b.nests.len(), b.nests[0].program.calls.len()), (1, 3));
+    // The program for one sheet, for that machine, is the .bvc's cut program.
+    let p = call(&mut s, "program", None, json!({"sheet": 1, "machine": "Demo ByStar Fiber laser"}));
+    assert!(p["message"].as_str().unwrap().contains("the cut program DEMOBVCX1.ccp") && p["data"].as_str().unwrap().starts_with("<?xml"), "{p}");
+    // Written for the BLM, the job's .bvc and its loose files go; a job file
+    // of another job's nests in the BLM's job folder stays.
+    std::fs::create_dir_all(d.join("blm-programs").join("DEMO-BVC")).unwrap();
+    std::fs::write(d.join("blm-programs").join("DEMO-BVC").join("JobInfo.xml"), "<JobInfo Name=\"OTHER\"><PlanInfo Name=\"OTHERX1\"><Part Name=\"DEMOBVCX1\" /></PlanInfo></JobInfo>").unwrap();
+    call(&mut s, "export", None, json!({}));
+    let blm = names(d.join("blm-programs").join("DEMO-BVC"));
+    assert!(blm.iter().any(|f| f.ends_with(".zip")) && blm.iter().any(|f| f.ends_with(".XML")) && !blm.iter().any(|f| f.ends_with(".bvc")) && blm.contains(&"JobInfo.xml".to_string()), "{blm:?}");
+    assert_eq!(names(bystar_dir(&d, "DEMO-BVC")), vec!["JOB-NAME.txt", "parts.csv"], "EXP6: the ByStar's programs of this job go");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn identical_sheets_fold_into_one_nest_and_b017_puts_every_nest_in_one_bvc() {
+    let d = dir("bystar_nests");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-NESTS.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": plate_with_holes_and_slot(&d, false, "DEMO-001").to_str().unwrap(), "qty": 3}));
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    // Sheets 1 and 2 the same, sheet 3 another nest.
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    call(&mut s, "place", None, json!({"part": 1, "sheet": "new", "x": 50, "y": 50}));
+    call(&mut s, "place", None, json!({"part": 1, "sheet": "new", "x": 300, "y": 200}));
+    call(&mut s, "export", None, json!({}));
+    let out = bystar_dir(&d, "DEMO-NESTS");
+    let b1 = crate::bvc::read(&std::fs::read(out.join("DEMONESTSX1.bvc")).unwrap()).unwrap();
+    assert_eq!((b1.nests.len(), b1.nests[0].plan.multiplicity), (1, 2), "sheets 1 and 2 are one nest run twice");
+    let b3 = crate::bvc::read(&std::fs::read(out.join("DEMONESTSX3.bvc")).unwrap()).unwrap();
+    assert_eq!((b3.nests.len(), b3.nests[0].plan.multiplicity), (1, 1));
+    assert!(!out.join("DEMONESTSX2.bvc").exists());
+    // The loose job file is the last program's (BV21).
+    let info = std::fs::read_to_string(out.join("JobInfo.xml")).unwrap();
+    assert!(info.contains("Name=\"DEMONESTSX3\"") && !info.contains("Name=\"DEMONESTSX1\""), "{info}");
+    // B017: every nest in the first program's .bvc, one job file for all;
+    // B010: no loose files.
+    switches(&mut s, "B017=1, B010=1");
+    call(&mut s, "export", None, json!({}));
+    let mut files: Vec<String> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    files.sort();
+    assert_eq!(files, vec!["DEMONESTSX1.bvc", JOB_MARKER, "parts.csv"]);
+    let all = crate::bvc::read(&std::fs::read(out.join("DEMONESTSX1.bvc")).unwrap()).unwrap();
+    let runs: Vec<(String, i64)> = all.nests.iter().map(|n| (n.plan.name.clone(), n.plan.multiplicity)).collect();
+    assert_eq!(runs, vec![("DEMONESTSX1".to_string(), 2), ("DEMONESTSX3".to_string(), 1)]);
+    // Opened again: the nest run twice is one sheet cut twice (SR1).
+    let back = d.join("BACK.snjob");
+    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": out.join("DEMONESTSX1.bvc").to_str().unwrap()}));
+    let j = jobfile::load(&back).unwrap();
+    assert_eq!((j.sheets.len(), j.formats[0].runs(), j.formats[1].runs()), (2, 2, 1));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_inch_bystar_program_is_written_in_inches_only_with_the_inch_post_library() {
+    let d = dir("bystar_inch");
+    let mut s = bystar_job(&d, false);
+    // BV25: B001 alone only changes the text, so the numbers would be read
+    // 25.4 times too big: the read-back refuses it.
+    switches(&mut s, "B001=1");
+    let e = err(&mut s, "export", json!({}));
+    assert!(e.contains("wouldn't cut what's planned"), "{e}");
+    // With the post library's inch output unit (CF1 A006 = 25.4) it is right.
+    let cf1 = d.join("DEMO-INCH.CF1");
+    std::fs::write(&cf1, "A005 0.005 ; tolerance\nA006 25.4 ; inch\n").unwrap();
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": cf1.to_str().unwrap()}));
+    call(&mut s, "export", None, json!({}));
+    let ccp = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.ccp")).unwrap();
+    assert!(ccp.contains("MeasurementSystem=\"Imperial\" Thickness=\"0.118110236\"") && ccp.contains("SheetWidth=\"39.37007874\""), "{}", &ccp[..300]);
+    let info = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("JobInfo.xml")).unwrap();
+    assert!(info.contains("MeasurementSystem=\"Metric\"") && info.contains("Thickness=\"3\""), "the job file stays metric: {info}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn bystar_switches_change_the_frame_names_and_job_file() {
+    let d = dir("bystar_frame");
+    let mut s = bystar_job(&d, false);
+    switches(&mut s, "C004=P, B016=1, B041=1, B021=1, B029=1, B030=1, B039=2");
+    call(&mut s, "export", None, json!({}));
+    let out = bystar_dir(&d, "DEMO-BVC");
+    let ccp = std::fs::read_to_string(out.join("DEMOBVCX1.ccp")).unwrap();
+    let cmds = ccp_commands(&ccp);
+    assert!(ccp.contains("ToolArrangement=\"Vertical\""));
+    assert!(ccp.contains("<SubProgram Id=\"1\" Name=\"P1\" PartNumber=\"P1\""), "C004, B016");
+    assert!(!cmds.iter().any(|c| c.0 == "SetSensingSensor"), "B039 = 2: no sensor switching at contour starts");
+    let call1 = cmds.iter().find(|c| c.0 == "CallSubProgram").unwrap();
+    assert!(attr(call1, "X").unwrap().contains('.') || attr(call1, "X").unwrap().parse::<f64>().is_ok(), "{call1:?}");
+    let info = std::fs::read_to_string(out.join("JobInfo.xml")).unwrap();
+    assert!(info.contains("<ResidualSheetInfos />") && info.contains("<BigPartInfos />") && info.contains("SubProgramName=\"P1\""), "{info}");
+    // The job file: the material as programs name it (Settings → Materials),
+    // thickness, the parts; no gas without a parameter file (BV43).
+    assert!(info.contains("Material=\"STEEL\"") && !info.contains("ProcessGas") && info.contains("<PartInfo Id=\"1\" Name=\"DEMO-001\" Quantity=\"1\" />"), "{info}");
+    // The ids count up in writing order from 1 (BV24).
+    let ids: Vec<usize> = ccp.lines().filter_map(|l| l.split("Id=\"").nth(1)?.split('"').next()?.parse().ok()).collect();
+    assert_eq!(ids, (1..=ids.len()).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_empty_technology_table_pierce_writes_no_pierce() {
+    let d = dir("bystar_table");
+    let mut s = bystar_job(&d, false);
+    let all_empty: Vec<String> = (0..=12).map(|q| format!("{q}=")).collect();
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B014=1", "pierce": all_empty.join(", ")}));
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    assert!(!cmds.iter().any(|c| c.0 == "SetPiercingMode" || c.0 == "ExecPiercing"), "BV33: no pierce commands at all");
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "pierce": "3=Drilled"}));
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    assert!(cmds.iter().filter(|c| c.0 == "SetPiercingMode").all(|c| attr(c, "Value") == Some("Drilled")));
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
+    let d = dir("bystar_switch_op");
+    let mut s = bystar_job(&d, false);
+    let r = call(&mut s, "machine-switches", None, json!({"machine": "demo bystar FIBER laser"}));
+    let sw = r["data"]["switches"].as_array().unwrap();
+    assert_eq!(sw.len(), crate::bystar::SWITCHES.len());
+    let b013 = sw.iter().find(|v| v["switch"] == "B013").unwrap();
+    assert_eq!((b013["value"].as_str(), b013["from"].as_str(), b013["programs"].as_str()), (Some("0.2"), Some("default"), Some("written")), "B013 is written since #127 (BV65)");
+    let r = switches(&mut s, "b015=1");
+    assert_eq!(r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B015").unwrap()["from"], json!("set"));
+    // Saved with this PC's settings, as they are on disk: a change the
+    // window saved since stays.
+    let file = s.ctx.pc_dir.join(crate::settings::FILE_NAME);
+    let saved = crate::settings::AppSettings::read_from(&file).unwrap();
+    assert!(saved.machines.iter().any(|m| m.bystar.set.get("B015").map(String::as_str) == Some("1")));
+    let mut window = saved.clone();
+    window.machines[0].programs_dir = "D:\\window".into();
+    window.machines[1].bystar.ps1 = "D:\\window.ps1".into();
+    window.machines[1].bystar.set_switch("B015", "0").unwrap();
+    window.save_to(&file).unwrap();
+    // B015 is 1 in this session but 0 as saved: set to 1 again, it's saved.
+    let r = switches(&mut s, "B015=1");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B015").map(String::as_str), Some("1"));
+    // The reply and the session's machine are the post as saved.
+    assert_eq!((r["data"]["ps1"].as_str(), s.ctx.cfg.machines[1].bystar.ps1.as_str()), (Some("D:\\window.ps1"), "D:\\window.ps1"));
+    switches(&mut s, "B016=1");
+    let saved = crate::settings::AppSettings::read_from(&file).unwrap();
+    assert_eq!(
+        (saved.machines[0].programs_dir.as_str(), saved.machines[1].bystar.ps1.as_str(), saved.machines[1].bystar.set.get("B016").map(String::as_str), saved.machines[1].bystar.set.get("B015").map(String::as_str)),
+        ("D:\\window", "D:\\window.ps1", Some("1"), Some("1")),
+        "the switch is set on the machine as the window saved it"
+    );
+    switches(&mut s, "B015=file");
+    assert!(err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B015=1"})).contains("Demo ByStar Fiber laser"));
+    assert!(err(&mut s, "machine-switches", json!({"machine": "Demo plasma"})).contains("Demo BLM laser"));
+    assert!(err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B099=1"})).contains("isn't one of the post's switches"));
+    assert!(err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "pierce": "3=Hard"})).contains("Normal, Fine, Drilled, NoTime"));
+    // Two machines saved under one name: which to change isn't known.
+    let mut twice = crate::settings::AppSettings::read_from(&file).unwrap();
+    twice.machines.push(twice.machines[1].clone());
+    twice.save_to(&file).unwrap();
+    let e = err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B016=0"}));
+    assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
+    // The same in this session (the window renamed one since): picked by number, still refused.
+    twice.machines.pop();
+    twice.save_to(&file).unwrap();
+    // Names are told apart as an agent names them (AG4): in any case.
+    let mut dup = s.ctx.cfg.machines[1].clone();
+    dup.name = dup.name.to_uppercase();
+    s.ctx.cfg.machines.push(dup);
+    let e = err(&mut s, "machine-switches", json!({"machine": 3, "set": "B016=0"}));
+    assert!(e.contains("2 machines") && e.contains("different names"), "{e}");
+    assert_eq!(crate::settings::AppSettings::read_from(&file).unwrap().machines[1].bystar.set.get("B016").map(String::as_str), Some("1"), "nothing was saved");
+    s.ctx.cfg.machines.pop();
+    // A machine the window made a ByStar Fiber laser since: this session
+    // still writes its old programs, so its switches aren't changed here.
+    twice.machines[0].output = crate::settings::Output::ByStar;
+    twice.save_to(&file).unwrap();
+    let e = err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B016=0"}));
+    assert!(e.contains("Start the session again"), "{e}");
+    assert!(crate::settings::AppSettings::read_from(&file).unwrap().machines[0].bystar.set.is_empty(), "nothing was saved");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_bystar_sheet_with_what_its_programs_cant_carry_yet_is_refused() {
+    let d = dir("bystar_refused");
+    let mut s = bystar_job(&d, false);
+    // A remnant line is written since #127 (BV64); corner loops still aren't.
+    call(&mut s, "remnant", None, json!({"sheet": 1, "mode": "line", "x": 900}));
+    call(&mut s, "export", None, json!({}));
+    call(&mut s, "loops", None, json!({"on": true, "parts": 1}));
+    let e = err(&mut s, "export", json!({}));
+    assert!(e.contains("corner loops") && e.contains("nothing was exported"), "{e}");
+    call(&mut s, "loops", None, json!({"on": false, "parts": 1}));
+    // Micro-joints with their own leads (B019, B023 left out, BV63).
+    call(&mut s, "tech-set", None, json!({"parts": 2, "joint_type": "leads"}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 2}));
+    let e = err(&mut s, "export", json!({}));
+    assert!(e.contains("micro-joints with their own leads"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_opened_bvc_says_which_machine_its_programs_are_written_for() {
+    // BV62: an opened .bvc's programs are written for the machine in use; on
+    // another machine the note names the ByStar Fiber laser to pick, or says
+    // to add one.
+    let d = dir("bystar_open");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "export", None, json!({}));
+    let bvc = bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc");
+    let open = |s: &mut Session, name: &str| -> String {
+        let back = d.join(name);
+        call(s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}))["message"].as_str().unwrap().to_string()
+    };
+    let m = open(&mut s, "ON-BYSTAR.snjob");
+    assert!(!m.contains("written for"), "{m}");
+    use_machine(&mut s, 0);
+    let m = open(&mut s, "ON-BLM.snjob");
+    assert!(m.contains("written for the machine in use, Demo BLM laser; pick Demo ByStar Fiber laser"), "{m}");
+    s.ctx.cfg.machines.retain(|m| m.output != crate::settings::Output::ByStar);
+    use_machine(&mut s, 0);
+    let m = open(&mut s, "NO-BYSTAR.snjob");
+    assert!(m.contains("no ByStar Fiber laser in Settings → Machines") && m.contains("Demo BLM laser") && m.contains("add one"), "{m}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_mark_is_written_in_mode_2_without_a_pierce_and_reopens_as_a_mark() {
+    let d = dir("bystar_marks");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-MARK.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    // BV29–BV32: marking first, mode 2, Unknown, compensation Right, no pierce.
+    let b = contour_block(&cmds, 0);
+    assert_eq!(b[..5], ["SetOperationMode", "SetSensingSensor", "SetToolCorrection", "MoveLineTo", "BeginCutOut"], "{b:?}");
+    let k = cmds.iter().position(|c| c.0 == "BeginCutOut").unwrap();
+    assert_eq!(attr(&cmds[k], "Contour"), Some("Unknown"));
+    assert_eq!(attr(cmds.iter().find(|c| c.0 == "SetOperationMode").unwrap(), "Value"), Some("2"));
+    assert_eq!(attr(cmds.iter().find(|c| c.0 == "SetToolCorrection").unwrap(), "Value"), Some("Right"));
+    // B031: marks uncompensated; B039 = 1: the sensor isn't switched on for them.
+    switches(&mut s, "B031=1, B039=1");
+    let b = contour_block(&ccp_commands(&bystar_program_text(&mut s, 1)), 0);
+    assert_eq!(b[..3], ["SetOperationMode", "MoveLineTo", "BeginCutOut"], "{b:?}");
+    call(&mut s, "export", None, json!({}));
+    // Opened again, the mark is a mark.
+    let back = d.join("BACK.snjob");
+    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-MARK").join("DEMOMARKX1.bvc").to_str().unwrap()}));
+    let j = jobfile::load(&back).unwrap();
+    assert!(j.parts[0].custom.as_ref().unwrap().contours.iter().any(|c| c.state == crate::dxf::ContourState::Mark));
+    // B036 (new marking treatment) is written since #127 (BV65): the opened
+    // job's mark too.
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B036=1"}));
+    call(&mut s, "import-program", Some(d.join("AGAIN.snjob").to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-MARK").join("DEMOMARKX1.bvc").to_str().unwrap()}));
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 1 (#126): each test fails without its fix.
+
+/// BV37 as the machine runs the program: the height sensor's state at each
+/// cut-out's start, with its pierce point (the last rapid) on the sheet, the
+/// calls followed in order from the sensor off.
+fn sensor_at_cuts(ccp: &str) -> Vec<(P, bool)> {
+    let cmds = ccp_commands(ccp);
+    // Each subprogram's commands, by name.
+    let mut subs: Vec<(String, Vec<(String, Vec<(String, String)>)>)> = vec![];
+    let mut cur: Option<usize> = None;
+    for l in ccp.lines() {
+        let l = l.trim();
+        if let Some(r) = l.strip_prefix("<SubProgram ") {
+            let name = r.split("Name=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+            subs.push((name, vec![]));
+            cur = Some(subs.len() - 1);
+        } else if l.starts_with("</SubProgram>") {
+            cur = None;
+        } else if let (Some(k), Some(c)) = (cur, ccp_commands(l).into_iter().next()) {
+            subs[k].1.push(c);
+        }
+    }
+    let mut on = false;
+    let mut out = vec![];
+    for c in cmds.iter().filter(|c| c.0 == "CallSubProgram") {
+        let sub = &subs.iter().find(|s| Some(s.0.as_str()) == attr(c, "SubProgramName")).unwrap().1;
+        let (x, y, r): (f64, f64, f64) = (attr(c, "X").unwrap().parse().unwrap(), attr(c, "Y").unwrap().parse().unwrap(), attr(c, "Rotation").unwrap().parse().unwrap());
+        let (sn, cs) = r.to_radians().sin_cos();
+        let mut at = [0.0, 0.0];
+        for k in sub {
+            match k.0.as_str() {
+                "SetSensingSensor" => on = attr(k, "Value") == Some("On"),
+                "MoveLineTo" => {
+                    let (px, py): (f64, f64) = (attr(k, "X").unwrap().parse().unwrap(), attr(k, "Y").unwrap().parse().unwrap());
+                    at = [x + px * cs - py * sn, y + px * sn + py * cs];
+                }
+                "BeginCutOut" => out.push((at, on)),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_reused_subprogram_leaves_the_height_sensor_as_its_commands_do() {
+    // S1: four copies cut inside the sheet, at its edge, inside, at its
+    // edge: each edge pierce has the sensor off, each inside one on (BV37).
+    let d = dir("bystar_sensor_reuse");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-SENSOR.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "set-sheet", None, json!({"margin": 0}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 4, "name": "DEMO-001"}));
+    call(&mut s, "leads", None, json!({"mode": "delete"}));
+    // Cut in order of X: inside, edge, inside, edge.
+    for (x, y) in [(100, 200), (300, 0), (500, 200), (900, 0)] {
+        call(&mut s, "place", None, json!({"part": 1, "x": x, "y": y}));
+    }
+    let ccp = bystar_program_text(&mut s, 1);
+    let at = sensor_at_cuts(&ccp);
+    let inside = |p: P| p[0] > 0.005 && p[1] > 0.005 && p[0] < 1000.0 - 0.005 && p[1] < 500.0 - 0.005;
+    assert_eq!(at.len(), 4, "{ccp}");
+    assert!(at.iter().any(|a| inside(a.0)) && at.iter().any(|a| !inside(a.0)), "{at:?}");
+    assert!(ccp.matches("<SubProgram ").count() < 4, "a subprogram is reused: {ccp}");
+    for (p, on) in &at {
+        assert_eq!(*on, inside(*p), "the sensor at the pierce at {p:?}: {at:?}");
+    }
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_contour_in_the_b026_marking_quality_counts_as_marking_for_b036() {
+    // S2: no drawn mark, but a contour cut in the marking quality B026.
+    let d = dir("bystar_b026_b036");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "quality": 4}));
+    switches(&mut s, "B026=4, B036=1");
+    // Written since #127 (BV65): the hole as engraving, Interior, uncompensated.
+    call(&mut s, "export", None, json!({}));
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    let k = cmds.iter().position(|c| c.0 == "SetOperationMode" && attr(c, "Value") == Some("2")).unwrap();
+    let b = k + cmds[k..].iter().position(|c| c.0 == "BeginCutOut").unwrap();
+    assert_eq!(attr(&cmds[b], "Contour"), Some("Interior"));
+    assert!(!cmds[k..b].iter().any(|c| c.0 == "SetToolCorrection"), "{:?}", &cmds[k..b]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_read_back_refuses_compensation_switched_on_late_and_commands_the_plan_doesnt_have() {
+    // S3: compensation only set after the cutting moves, just before the
+    // cut-out ends.
+    let d = dir("bystar_inforce");
+    let mut s = bystar_job(&d, false);
+    let late = |t: String| -> String {
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let k = lines.iter().position(|l| l.contains("<SetToolCorrection") && !l.contains("\"None\"")).unwrap();
+        let comp = lines.remove(k);
+        let e = k + lines[k..].iter().position(|l| l.contains("<EndCutOut")).unwrap();
+        lines.insert(e, comp);
+        lines.join("\r\n")
+    };
+    crate::bystar::EDIT.with(|e| e.set(Some(late)));
+    let e = s.call("export", None, &json!({})).err();
+    crate::bystar::EDIT.with(|e| e.set(None));
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("compensation")), "{e:?}");
+    // An unplanned micro-joint, and a command the plan doesn't have.
+    for extra in ["<ExecMicrojoint Id=\"9999\" />", "<ExecDwell Id=\"9999\" />"] {
+        thread_local!(static EXTRA: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        EXTRA.with(|x| *x.borrow_mut() = extra.to_string());
+        let add = |t: String| -> String {
+            let k = t.find("<BeginCutOut").unwrap();
+            let k = k + t[k..].find("\r\n").unwrap() + 2;
+            let k = k + t[k..].find("\r\n").unwrap() + 2;
+            format!("{}        {}\r\n{}", &t[..k], EXTRA.with(|x| x.borrow().clone()), &t[k..])
+        };
+        crate::bystar::EDIT.with(|e| e.set(Some(add)));
+        let e = s.call("export", None, &json!({})).err();
+        crate::bystar::EDIT.with(|e| e.set(None));
+        assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{extra}: {e:?}");
+    }
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn every_planned_sheet_of_a_folded_nest_is_compared() {
+    // S4: a writer that folds sheet 2 into sheet 1's nest though sheet 2
+    // has other placements.
+    let d = dir("bystar_fold");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "place", None, json!({"part": 1, "sheet": "new", "x": 300, "y": 200}));
+    crate::bystar::FOLD_ALL.with(|f| f.set(true));
+    let e = s.call("export", None, &json!({})).err();
+    crate::bystar::FOLD_ALL.with(|f| f.set(false));
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("sheet 2")), "{e:?}");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_refused_machine_switches_change_changes_nothing() {
+    // S5: B015 is good, B099 isn't a switch: neither is kept.
+    let d = dir("bystar_switch_atomic");
+    let mut s = bystar_job(&d, false);
+    let e = err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B015=1, B099=1"}));
+    assert!(e.contains("B099"), "{e}");
+    let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser"}));
+    let b015 = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B015").unwrap().clone();
+    assert_eq!((b015["value"].as_str(), b015["from"].as_str()), (Some("0"), Some("default")), "{b015}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_read_back_refuses_a_height_sensor_left_on_at_the_edge() {
+    // S1: the read-back follows the sensor through the calls (BV37).
+    let d = dir("bystar_sensor_readback");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-SENSOR.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "set-sheet", None, json!({"margin": 0}));
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2, "name": "DEMO-001"}));
+    call(&mut s, "leads", None, json!({"mode": "delete"}));
+    for (x, y) in [(100, 200), (300, 0)] {
+        call(&mut s, "place", None, json!({"part": 1, "x": x, "y": y}));
+    }
+    call(&mut s, "export", None, json!({}));
+    let no_off = |t: String| t.split("\r\n").filter(|l| !l.contains("Value=\"Off\"") || !l.contains("SetSensingSensor")).collect::<Vec<_>>().join("\r\n");
+    crate::bystar::EDIT.with(|e| e.set(Some(no_off)));
+    let e = s.call("export", None, &json!({})).err();
+    crate::bystar::EDIT.with(|e| e.set(None));
+    assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is on")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 2 (#126): each test fails without its fix.
+
+/// Export with the cut program's text changed by `edit`: the refusal, or None.
+fn export_edited(s: &mut Session, edit: fn(String) -> String) -> Option<String> {
+    crate::bystar::EDIT.with(|e| e.set(Some(edit)));
+    let e = s.call("export", None, &json!({})).err();
+    crate::bystar::EDIT.with(|e| e.set(None));
+    e
+}
+
+/// `t` with `line` put in after the first cut-out's first move.
+fn inside_first_cut_out(t: &str, line: &str) -> String {
+    let k = t.find("<BeginCutOut").unwrap();
+    let k = k + t[k..].find("\r\n").unwrap() + 2;
+    let k = k + t[k..].find("\r\n").unwrap() + 2;
+    format!("{}        {line}\r\n{}", &t[..k], &t[k..])
+}
+
+#[test]
+fn the_sensor_switched_on_after_the_pierce_is_refused() {
+    // S6: `SetSensingSensor On` moved to just after the first `ExecPiercing`.
+    let d = dir("bystar_sensor_after_pierce");
+    let mut s = bystar_job(&d, false);
+    let late = |t: String| -> String {
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let k = lines.iter().position(|l| l.contains("<SetSensingSensor") && l.contains("\"On\"")).unwrap();
+        let on = lines.remove(k);
+        let p = lines.iter().position(|l| l.contains("<ExecPiercing")).unwrap();
+        lines.insert(p + 1, on);
+        lines.join("\r\n")
+    };
+    let e = export_edited(&mut s, late);
+    assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is off")), "{e:?}");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_head_lift_inside_a_cut_out_is_refused() {
+    // S7: an `ExecHighPositioning` inside a cut-out.
+    let d = dir("bystar_lift_inside");
+    let mut s = bystar_job(&d, false);
+    let e = export_edited(&mut s, |t| inside_first_cut_out(&t, "<ExecHighPositioning Id=\"9999\" />"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("head lift")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn clamps_set_inside_a_subprogram_are_refused() {
+    // S8: `SetClamps` is only planned once, in the main program, Off.
+    let d = dir("bystar_clamps_inside");
+    let mut s = bystar_job(&d, false);
+    let e = export_edited(&mut s, |t| inside_first_cut_out(&t, "<SetClamps Id=\"9999\" Value=\"On\" />"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("SetClamps")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 3 (#126): fails without its fix.
+
+#[test]
+fn an_extra_pierce_before_the_planned_one_is_refused() {
+    // S9: after the rapid, an extra pierce with the sensor still off, then
+    // the sensor on and the planned pierce. The last pierce alone reads as
+    // the plan.
+    let d = dir("bystar_extra_pierce");
+    let mut s = bystar_job(&d, false);
+    let extra = |t: String| -> String {
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let k = lines.iter().position(|l| l.contains("<SetSensingSensor") && l.contains("\"On\"")).unwrap();
+        let on = lines.remove(k);
+        let m = k + lines[k..].iter().position(|l| l.contains("<MoveLineTo")).unwrap();
+        lines.insert(m + 1, on);
+        lines.insert(m + 1, "        <ExecPiercing Id=\"9999\" />".into());
+        lines.join("\r\n")
+    };
+    let e = export_edited(&mut s, extra);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && (e.contains("pierced 2 time(s)") || e.contains("height sensor is off"))), "{e:?}");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// The owner's answer on #126: the gas as the original writes it.
+
+#[test]
+fn the_job_file_names_the_gas_only_with_the_apps_own_switch() {
+    let d = dir("bystar_process_gas");
+    let mut s = bystar_job(&d, false);
+    let info = |s: &mut Session| -> String {
+        call(s, "export", None, json!({}));
+        std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("JobInfo.xml")).unwrap()
+    };
+    // BV43: no parameter-file name, so no ProcessGas; Parameter stays empty.
+    let off = info(&mut s);
+    assert!(!off.contains("ProcessGas") && off.contains("Parameter=\"\""), "{off}");
+    // X001 (ours, BV62): the job's gas as its programs name it.
+    let r = switches(&mut s, "X001=1");
+    let x = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "X001").unwrap().clone();
+    assert_eq!((x["value"].as_str(), x["default"].as_str(), x["programs"].as_str()), (Some("1"), Some("0"), Some("written")), "{x}");
+    let on = info(&mut s);
+    assert!(on.contains("Parameter=\"\" ProcessGas=\"Nitrogen\""), "{on}");
+    call(&mut s, "set-sheet", None, json!({"gas": "oxygen"}));
+    assert!(info(&mut s).contains("ProcessGas=\"Oxygen\""), "the job's own gas");
+    // Settings saved before the switch (a ByStar Fiber machine with B015
+    // set) load unchanged, with X001 off.
+    let before = "[machine]\nname = Demo ByStar Fiber laser\noutput = bystar\ngas_id = 1\ngas_name = Nitrogen\nkind = laser\nbystar = {\"set\":{\"B015\":\"1\"}}\n";
+    let cfg = crate::settings::AppSettings::parse(before);
+    assert_eq!(crate::settings::AppSettings::parse(&cfg.to_text()), cfg);
+    assert!(cfg.to_text().contains("bystar = {\"set\":{\"B015\":\"1\"}}\n"), "{}", cfg.to_text());
+    // As this PC's settings: machine-switches reads them as saved.
+    s.ctx.cfg.machines = cfg.machines.clone();
+    s.ctx.cfg.active_machine = 0;
+    s.ctx.cfg.save_to(&s.ctx.pc_dir.join(crate::settings::FILE_NAME)).unwrap();
+    let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser"}));
+    let x = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "X001").unwrap().clone();
+    assert_eq!((x["value"].as_str(), x["from"].as_str()), (Some("0"), Some("default")), "{x}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---------------------------------------------------------------------------
+// #127: micro-joints, cut-off lines, marks and the remaining switches
+// (MECHANICS BV63–BV66), made-up jobs.
+// ---------------------------------------------------------------------------
+
+/// The commands of subprogram `name` and where the main program calls it.
+fn sub_commands(ccp: &str, name: &str) -> (P, Vec<(String, Vec<(String, String)>)>) {
+    let head = format!("Name=\"{name}\"");
+    let a = ccp.find(&head).unwrap_or_else(|| panic!("no subprogram {name}: {ccp}"));
+    let b = a + ccp[a..].find("</SubProgram>").unwrap();
+    let call = ccp_commands(ccp).into_iter().find(|c| c.0 == "CallSubProgram" && attr(c, "SubProgramName") == Some(name)).unwrap();
+    let at = [attr(&call, "X").unwrap().parse().unwrap(), attr(&call, "Y").unwrap().parse().unwrap()];
+    (at, ccp_commands(&ccp[a..b]))
+}
+
+/// A command's X, Y moved by the call at `o` (turned 0°): on the sheet.
+fn on_sheet(c: &(String, Vec<(String, String)>), o: P) -> P {
+    [attr(c, "X").unwrap().parse::<f64>().unwrap() + o[0], attr(c, "Y").unwrap().parse::<f64>().unwrap() + o[1]]
+}
+
+fn close(a: P, b: P) -> bool {
+    (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
+}
+
+#[test]
+fn micro_joints_are_marked_at_each_gaps_middle_and_read_back() {
+    // BV63: automatic joints on DEMO-001 (outline, holes and the slot's arcs).
+    let d = dir("bystar_joints");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    let r = call(&mut s, "export", None, json!({}));
+    let ccp = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.ccp")).unwrap();
+    let j = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
+    let plan = &j.plans()[0];
+    let planned: usize = plan.contours.iter().map(|c| c.joints.len()).sum();
+    assert!(planned >= 4, "{r}");
+    assert_eq!(ccp.matches("<ExecMicrojoint").count(), planned, "one marker per planned joint");
+    // No rapid or pierce inside a cut-out: the path runs on through the gap.
+    let cmds = ccp_commands(&ccp);
+    let mut open = false;
+    for c in &cmds {
+        match c.0.as_str() {
+            "BeginCutOut" => open = true,
+            "EndCutOut" => open = false,
+            "MoveLineTo" | "ExecPiercing" => assert!(!open, "{} inside a cut-out", c.0),
+            _ => {}
+        }
+    }
+    // Every marker of DEMO-001 (called at its own origin) is a gap's middle.
+    let (o, sub) = sub_commands(&ccp, "1");
+    let mids: Vec<P> = plan.contours.iter().filter(|c| c.part_no == 1).flat_map(|c| c.joints.iter().map(|g| crate::cnc::point_at(&c.points, (g.0 + g.1) / 2.0))).collect();
+    let marks: Vec<P> = (1..sub.len()).filter(|&k| sub[k].0 == "ExecMicrojoint").map(|k| on_sheet(&sub[k - 1], o)).collect();
+    assert_eq!(marks.len(), mids.len());
+    for m in &marks {
+        assert!(mids.iter().any(|g| (g[0] - m[0]).hypot(g[1] - m[1]) < 0.125), "marker {m:?} not at a gap's middle {mids:?}");
+    }
+    // Opened again, the part keeps a joint at each.
+    let back = d.join("BACK.snjob");
+    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").to_str().unwrap()}));
+    let again = jobfile::load(&back).unwrap();
+    let picks = again.parts.iter().find(|p| p.name == "DEMO-001").unwrap().tech.as_ref().unwrap().joint_picks.iter().flatten().count();
+    assert_eq!(picks, mids.len().min(12));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_joint_gap_cut_through_is_refused_by_the_read_back() {
+    // BV63: a joint marker dropped leaves the path running through the gap.
+    let d = dir("bystar_joint_through");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    let drop_one = |t: String| -> String {
+        let k = t.find("<ExecMicrojoint").unwrap();
+        let a = t[..k].rfind("\r\n").unwrap();
+        let b = k + t[k..].find("\r\n").unwrap();
+        format!("{}{}", &t[..a], &t[b..])
+    };
+    let e = export_edited(&mut s, drop_one);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("micro-joint")), "{e:?}");
+    assert!(!bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").exists());
+    // B038: a cut-out that runs on through a gap instead of stopping.
+    switches(&mut s, "B038=1");
+    call(&mut s, "export", None, json!({}));
+    let join = |t: String| -> String {
+        // The first restart's rapid and cut-out start taken out: the cut runs
+        // straight on from the gap's start to the far end of the gap.
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let e = lines.iter().position(|l| l.contains("<EndCutOut")).unwrap();
+        let b = e + lines[e..].iter().position(|l| l.contains("<BeginCutOut")).unwrap();
+        let mv = e + lines[e..].iter().position(|l| l.contains("<MoveLineTo")).unwrap();
+        lines[mv] = lines[mv].replace("MoveLineTo", "LineTo");
+        let keep: Vec<String> = lines.iter().enumerate().filter(|(k, _)| *k < e || *k > b || *k == mv).map(|(_, l)| l.clone()).collect();
+        keep.join("\r\n")
+    };
+    let e = export_edited(&mut s, join);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The made-up job with a cut line drawn through `points` on sheet 1.
+fn with_cut_line(s: &mut Session, points: &str) {
+    call(s, "cut-line", None, json!({"sheet": 1, "points": points}));
+}
+
+#[test]
+fn a_remnant_cut_off_is_pierced_inside_sensed_off_near_each_edge_and_run_past_it() {
+    // BV38, BV64: B003 = 3 (overrun), B004 = 5 (sensing off), B005 = 2 (run-up).
+    let d = dir("bystar_cutoff");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    // The shipped values (all 0): pierced on the edge, no overrun, one piece.
+    let ccp = bystar_program_text(&mut s, 1);
+    let (o, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    assert_eq!(o, [0.0, 0.0], "no B003, no shift");
+    let names: Vec<&str> = c.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(names, ["SetOperationMode", "SetToolCorrection", "SetSensingSensor", "SetToolCorrection", "MoveLineTo", "BeginCutOut", "SetPiercingMode", "ExecPiercing", "LineTo", "SetSensingSensor", "SetSensingSensor", "EndCutOut", "ExecHighPositioning", "SetToolCorrection"], "{ccp}");
+    assert_eq!((attr(&c[0], "Value"), attr(&c[1], "Value"), attr(&c[2], "Value"), attr(&c[3], "Value")), (Some("0"), Some("None"), Some("Off"), Some("Right")));
+    assert!(close(on_sheet(&c[4], o), [900.0, 0.0]) && close(on_sheet(&c[8], o), [900.0, 500.0]));
+    assert_eq!((attr(&c[6], "Value"), attr(&c[5], "Contour")), (Some("Fine"), Some("Exterior")));
+    // The cut-off subprogram cuts no part: no PlanPartInfo for it (BV64).
+    call(&mut s, "export", None, json!({}));
+    let info = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("JobInfo.xml")).unwrap();
+    assert!(!info.contains("ResidualSheetCuts"), "{info}");
+
+    switches(&mut s, "B003=3, B004=5, B005=2");
+    let ccp = bystar_program_text(&mut s, 1);
+    let (o, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    // BV27: the call moved B003 outward from the start edge (the bottom).
+    assert_eq!(o, [0.0, -3.0]);
+    let seq: Vec<String> = c.iter().map(|x| match x.0.as_str() {
+        "MoveLineTo" | "LineTo" => {
+            let p = on_sheet(x, o);
+            format!("{} {} {}", x.0, p[0], p[1])
+        }
+        _ => format!("{} {}", x.0, attr(x, "Value").or(attr(x, "Contour")).unwrap_or("")).trim().to_string(),
+    }).collect();
+    assert_eq!(seq, [
+        // (The sensor is on already, from the parts' pierces.)
+        "SetOperationMode 0", "SetToolCorrection None", "SetToolCorrection Right",
+        // Pierced B004 + B005 inside the start edge, cut B005 back, sensing off
+        // for the last B004, out B003 past the edge, the head lifted.
+        "MoveLineTo 900 7", "BeginCutOut Exterior", "SetPiercingMode Fine", "ExecPiercing", "LineTo 900 5", "SetSensingSensor Off", "LineTo 900 -3", "SetSensingSensor On", "EndCutOut", "ExecHighPositioning",
+        // Pierced again where it was (no time), on B005, sensing off B004
+        // before the far edge, out B003 past it, lifted, compensation off.
+        "MoveLineTo 900 7", "BeginCutOut Exterior", "SetPiercingMode NoTime", "ExecPiercing", "LineTo 900 9", "LineTo 900 495", "SetSensingSensor Off", "LineTo 900 503", "SetSensingSensor On", "EndCutOut", "ExecHighPositioning", "SetToolCorrection None",
+    ], "{ccp}");
+    // In the subprogram's own coordinates the pierce reads B003 + B004 + B005.
+    let mv = c.iter().find(|x| x.0 == "MoveLineTo").unwrap();
+    assert_eq!((attr(mv, "X"), attr(mv, "Y")), (Some("900"), Some("10")));
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_remnant_line_from_each_sheet_edge_is_pierced_inside_that_edge_and_run_past_the_far_one() {
+    let d = dir("bystar_cutoff_edges");
+    let mut s = bystar_job(&d, false);
+    switches(&mut s, "B003=4, B004=3, B005=1");
+    // (points, the pierce, the far end's overrun, the call's shift)
+    let cases = [
+        ("0,275;1000,275", [4.0, 275.0], [1004.0, 275.0], [-4.0, 0.0]),
+        ("1000,275;0,275", [996.0, 275.0], [-4.0, 275.0], [4.0, 0.0]),
+        ("900,0;900,500", [900.0, 4.0], [900.0, 504.0], [0.0, -4.0]),
+        ("900,500;900,0", [900.0, 496.0], [900.0, -4.0], [0.0, 4.0]),
+    ];
+    for (pts, pierce, far, shift) in cases {
+        with_cut_line(&mut s, pts);
+        let ccp = bystar_program_text(&mut s, 1);
+        let (o, c) = sub_commands(&ccp, "ResidualSheetCuts");
+        assert_eq!(o, shift, "{pts}");
+        let moves: Vec<P> = c.iter().filter(|x| x.0 == "MoveLineTo").map(|x| on_sheet(x, o)).collect();
+        assert!(moves.len() == 2 && moves.iter().all(|m| close(*m, pierce)), "{pts}: {moves:?}");
+        let last = c.iter().filter(|x| x.0 == "LineTo").last().unwrap();
+        assert!(close(on_sheet(last, o), far), "{pts}: {:?}", on_sheet(last, o));
+        call(&mut s, "export", None, json!({}));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_cut_off_that_misses_the_edge_is_refused_by_the_read_back() {
+    let d = dir("bystar_cutoff_short");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    call(&mut s, "export", None, json!({}));
+    // The cut stops 20 mm short of the top edge.
+    let e = export_edited(&mut s, |t| t.replace("<LineTo Id=", "<LineTo Id=").replacen("X=\"900\" Y=\"500\"", "X=\"900\" Y=\"480\"", 1));
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cut-off line")), "{e:?}");
+    // The head lift after it left out.
+    let e = export_edited(&mut s, |t| {
+        let k = t.find("<ExecHighPositioning").unwrap();
+        let a = t[..k].rfind("\r\n").unwrap();
+        let b = k + t[k..].find("\r\n").unwrap();
+        format!("{}{}", &t[..a], &t[b..])
+    });
+    assert!(e.as_deref().is_some_and(|e| e.contains("head lift")), "{e:?}");
+    // The sensor left on past the edge.
+    switches(&mut s, "B003=3");
+    let e = export_edited(&mut s, |t| t.split("\r\n").filter(|l| !(l.contains("SetSensingSensor") && l.contains("Off"))).collect::<Vec<_>>().join("\r\n"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is on")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cut_off_switches_b025_b045_b016_and_b028() {
+    let d = dir("bystar_cutoff_switches");
+    let mut s = bystar_job(&d, false);
+    // A free cut path that starts inside the sheet, then the remnant line.
+    with_cut_line(&mut s, "700,450;950,450");
+    with_cut_line(&mut s, "900,0;900,500");
+    let ccp = bystar_program_text(&mut s, 1);
+    let (_, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    // Free path first (RM6): from its start, no pierce of its own (BV49).
+    let first_end = c.iter().position(|x| x.0 == "EndCutOut").unwrap();
+    assert!(!c[..first_end].iter().any(|x| x.0 == "ExecPiercing"), "{ccp}");
+    assert_eq!(c.iter().filter(|x| x.0 == "SetOperationMode").count(), 2, "the mode for every cut-off line (BV51)");
+    // B025: its own pierce.
+    switches(&mut s, "B025=1");
+    let (_, c) = sub_commands(&bystar_program_text(&mut s, 1), "ResidualSheetCuts");
+    let first_end = c.iter().position(|x| x.0 == "EndCutOut").unwrap();
+    assert!(c[..first_end].iter().any(|x| x.0 == "ExecPiercing"));
+    // B045: the cut-off lines' quality (4 → mode 4).
+    switches(&mut s, "B045=4");
+    let (_, c) = sub_commands(&bystar_program_text(&mut s, 1), "ResidualSheetCuts");
+    assert!(c.iter().filter(|x| x.0 == "SetOperationMode").all(|x| attr(x, "Value") == Some("4")));
+    // B016 and B028: named like the parts' subprograms (the running count).
+    for k in ["B016", "B028"] {
+        switches(&mut s, &format!("{k}=1"));
+        let ccp = bystar_program_text(&mut s, 1);
+        assert!(!ccp.contains("ResidualSheetCuts") && ccp.contains("Name=\"4\" PartWidth"), "{k}: {ccp}");
+        switches(&mut s, &format!("{k}=0"));
+    }
+    call(&mut s, "export", None, json!({}));
+    // Changed, the cut-off modes this writer doesn't follow yet refuse the sheet.
+    for k in ["B035", "B046", "B048"] {
+        switches(&mut s, &format!("{k}=1"));
+        let e = err(&mut s, "export", json!({}));
+        assert!(e.contains(k) && e.contains("cut-off"), "{e}");
+        switches(&mut s, &format!("{k}=0"));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn switches_that_change_nothing_in_this_apps_programs_leave_them_as_they_are() {
+    // B002 (all in subprograms: they are), B012 (compensation off after a
+    // mark: it is after every cut-out), B020 (every cut line is a cut-off
+    // line), B027 (every subprogram has PartHeight), B032 (no subprogram ends
+    // inside a cut-out): BV66.
+    let d = dir("bystar_no_change");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    with_cut_line(&mut s, "900,0;900,500");
+    let before = bystar_program_text(&mut s, 1);
+    for k in ["B002", "B012", "B020", "B027", "B032"] {
+        switches(&mut s, &format!("{k}=1"));
+        assert_eq!(bystar_program_text(&mut s, 1), before, "{k}");
+        switches(&mut s, &format!("{k}=0"));
+    }
+    // The switches left out (FEATURES): changed where they would act, refused.
+    switches(&mut s, "B047=1");
+    let e = err(&mut s, "export", json!({}));
+    assert!(e.contains("B047") && e.contains("micro-joints"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn engraved_lines_are_pierced_only_as_b044_b024_or_b036_say() {
+    let d = dir("bystar_engraving");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-MARK.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    let mark = |s: &mut Session| contour_block(&ccp_commands(&bystar_program_text(s, 1)), 0);
+    let mark_cmds = |s: &mut Session| {
+        let cmds = ccp_commands(&bystar_program_text(s, 1));
+        let k = cmds.iter().position(|c| c.0 == "BeginCutOut").unwrap();
+        (attr(&cmds[k], "Contour").unwrap().to_string(), cmds[..k].iter().filter(|c| c.0 == "SetPiercingMode").map(|c| attr(c, "Value").unwrap().to_string()).collect::<Vec<_>>(), cmds[..k].iter().any(|c| c.0 == "SetToolCorrection" && attr(c, "Value") == Some("Right")))
+    };
+    // Shipped: no pierce, Unknown, compensated Right (BV29–BV31).
+    assert_eq!(mark_cmds(&mut s), ("Unknown".to_string(), vec![], true));
+    // B044: pierced Normal before the cut-out.
+    switches(&mut s, "B044=1");
+    assert_eq!(mark_cmds(&mut s), ("Unknown".to_string(), vec!["Normal".to_string()], true));
+    assert_eq!(&mark(&mut s)[3..7], ["MoveLineTo", "SetPiercingMode", "ExecPiercing", "BeginCutOut"]);
+    switches(&mut s, "B044=0");
+    // B036: the new marking treatment, Interior, uncompensated, pierced Fine; 2: Normal.
+    switches(&mut s, "B036=1");
+    assert_eq!(mark_cmds(&mut s), ("Interior".to_string(), vec!["Fine".to_string()], false));
+    switches(&mut s, "B036=2");
+    assert_eq!(mark_cmds(&mut s), ("Interior".to_string(), vec!["Normal".to_string()], false));
+    call(&mut s, "export", None, json!({}));
+    // A contour in the B026 marking quality is engraving too.
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "quality": 4}));
+    switches(&mut s, "B026=4, B036=1");
+    let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
+    // Each engraving cut-out: in mode 2, Interior, pierced Fine since its rapid, uncompensated.
+    let interior_fine = (0..cmds.len())
+        .filter(|&k| cmds[k].0 == "BeginCutOut" && attr(&cmds[k], "Contour") == Some("Interior"))
+        .filter(|&k| {
+            let m = cmds[..k].iter().rposition(|c| c.0 == "MoveLineTo").unwrap();
+            let mode = cmds[..k].iter().rev().find(|c| c.0 == "SetOperationMode").and_then(|c| attr(c, "Value"));
+            mode == Some("2") && cmds[m..k].iter().any(|c| c.0 == "SetPiercingMode" && attr(c, "Value") == Some("Fine")) && !cmds[m..k].iter().any(|c| c.0 == "SetToolCorrection")
+        })
+        .count();
+    assert_eq!(interior_fine, 2, "the mark and the B026 hole");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_inch_bystar_program_cuts_off_in_whole_inches() {
+    // BV25, BV54: with the inch post library B003–B005 are whole inches.
+    let d = dir("bystar_inch_cutoff");
+    let mut s = bystar_job(&d, false);
+    let cf1 = d.join("DEMO-INCH.CF1");
+    std::fs::write(&cf1, "A005 0.005 ; tolerance\nA006 25.4 ; inch\n").unwrap();
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": cf1.to_str().unwrap()}));
+    switches(&mut s, "B001=1, B003=1, B004=1, B005=1");
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    with_cut_line(&mut s, "900,0;900,500");
+    let ccp = bystar_program_text(&mut s, 1);
+    let (o, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    assert_eq!(o, [0.0, -1.0], "moved one inch");
+    let first = c.iter().find(|x| x.0 == "MoveLineTo").unwrap();
+    // 900 mm = 35.433070866 in; pierced 2 in inside the edge (3 in the subprogram).
+    assert_eq!((attr(first, "X"), attr(first, "Y")), (Some("35.433070866"), Some("3")), "{ccp}");
+    let last = c.iter().filter(|x| x.0 == "LineTo").last().unwrap();
+    assert_eq!(attr(last, "Y"), Some("21.68503937"), "500 mm + 1 in past the edge, + 1 in shift: {ccp}");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The made-up test job for the machine proof (#129), built from scratch:
+/// a 1000 × 500 × 3 mild steel sheet with a plain rectangle and a disc, a
+/// plate with small holes in two cut qualities (Ø6 at quality 3, Ø10 at
+/// quality 4) and an engraved label, micro-joints on the rectangle and the
+/// plate, and a remnant cut-off at X 800.
+fn make_bystar_proof_job(d: &Path, s: &mut Session) -> PathBuf {
+    let job = d.join("DEMO-PROOF.snjob");
+    call(s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1, "name": "DEMO-RECT"}));
+    call(s, "add-shape", None, json!({"shape": "disc", "w": 150, "h": 150, "qty": 1, "name": "DEMO-DISC"}));
+    let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n240\n20\n0\n10\n240\n20\n160\n10\n0\n20\n160\n";
+    let hole = |x: f64, y: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{r}\n");
+    let dxf = d.join("DEMO-PLATE.dxf");
+    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{sq}{}{}{}{}0\nENDSEC\n0\nEOF\n", hole(30.0, 30.0, 3.0), hole(210.0, 30.0, 3.0), hole(30.0, 130.0, 5.0), hole(210.0, 130.0, 5.0))).unwrap();
+    call(s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1}));
+    call(s, "text", None, json!({"mode": "add", "parts": 3, "text": "DEMO", "height": 12, "kind": "mark"}));
+    call(s, "leads", None, json!({"mode": "auto"}));
+    // The Ø6 holes at quality 3, the Ø10 ones at quality 4 (holes first, CS1).
+    call(s, "contour-tech", None, json!({"part": 3, "contours": "1,2", "quality": 3}));
+    call(s, "contour-tech", None, json!({"part": 3, "contours": "3,4", "quality": 4}));
+    call(s, "joints", None, json!({"mode": "auto", "every": 150, "parts": "1,3"}));
+    call(s, "place", None, json!({"part": 1, "x": 30, "y": 30}));
+    call(s, "place", None, json!({"part": 2, "x": 300, "y": 30}));
+    call(s, "place", None, json!({"part": 3, "x": 30, "y": 200}));
+    call(s, "remnant", None, json!({"sheet": 1, "mode": "line", "x": 800}));
+    job
+}
+
+#[test]
+fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
+    // #129's made-up test nest, kept in testdata (NESTPRO_RECORD rebuilds it).
+    let stored = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/testdata/bystar-proof.snjob");
+    let d = dir("bystar_proof");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    if std::env::var_os("NESTPRO_RECORD").is_some() {
+        let made = make_bystar_proof_job(&d, &mut s);
+        std::fs::copy(&made, &stored).unwrap();
+    }
+    let job = d.join("DEMO-PROOF.snjob");
+    std::fs::copy(&stored, &job).unwrap();
+    let orig = jobfile::load(&job).unwrap();
+    assert!(orig.spec.w <= 1000.0 && orig.spec.h <= 500.0);
+    let r = call(&mut s, "export", Some(job.to_str().unwrap()), json!({}));
+    let bvc = bystar_dir(&d, "DEMO-PROOF").join("DEMOPROOFX1.bvc");
+    assert!(bvc.is_file(), "{r}");
+    let bytes = std::fs::read(&bvc).unwrap();
+    let ccp = std::fs::read_to_string(bystar_dir(&d, "DEMO-PROOF").join("DEMOPROOFX1.ccp")).unwrap();
+    // What the proof is for: joints, a cut-off, engraving, two hole qualities.
+    let plan = &orig.plans()[0];
+    let joints: usize = plan.contours.iter().map(|c| c.joints.len()).sum();
+    assert!(joints >= 4 && ccp.matches("<ExecMicrojoint").count() == joints, "{joints}");
+    assert!(ccp.contains("Name=\"ResidualSheetCuts\"") && ccp.contains("<ExecHighPositioning"));
+    assert!(ccp.contains("<SetOperationMode Id=") && ccp.contains("Value=\"2\" />") && ccp.contains("Value=\"3\" />") && ccp.contains("Value=\"4\" />"), "modes 2, 3 and 4");
+    assert!(orig.cut_lines.iter().flatten().any(|c| c.kind == crate::cutoff::CutKind::Remnant));
+
+    // Opened again: the same parts, placements, qualities, marks, joints and remnant line.
+    let back = d.join("BACK.snjob");
+    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    assert!(!r["message"].as_str().unwrap().contains("different ways"), "{r}");
+    let again = jobfile::load(&back).unwrap();
+    let names = |j: &JobFile| j.parts.iter().map(|p| (p.name.clone(), p.qty)).collect::<Vec<_>>();
+    let mut a = names(&orig);
+    let mut b = names(&again);
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert_eq!((again.sheets.len(), again.sheets[0].len()), (1, 3));
+    assert_eq!((again.spec.w, again.spec.h, again.spec.thickness), (1000.0, 500.0, 3.0));
+    let quals = |j: &JobFile| {
+        let mut q: Vec<usize> = j.plans()[0].contours.iter().map(|c| c.quality).collect();
+        q.sort();
+        q
+    };
+    assert_eq!(quals(&again), quals(&orig));
+    let marks = |j: &JobFile| j.plans()[0].paths.iter().filter(|p| p.cut.is_none()).count();
+    assert_eq!(marks(&again), marks(&orig), "the label's strokes come back as marks");
+    let joints_again: usize = again.plans()[0].contours.iter().map(|c| c.joints.len()).sum();
+    assert_eq!(joints_again, joints);
+    let remnant = |j: &JobFile| j.cut_lines.iter().flatten().filter(|c| c.kind == crate::cutoff::CutKind::Remnant).map(|c| c.pts.clone()).collect::<Vec<_>>();
+    let (ra, rb) = (remnant(&orig), remnant(&again));
+    assert_eq!(ra.len(), 1);
+    assert!(rb.len() == 1 && on_path(&ra[0], &rb[0], 0.01) && on_path(&rb[0], &ra[0], 0.01), "{ra:?} {rb:?}");
+    // Written again from the opened job: the same cuts and joint markers.
+    call(&mut s, "export", None, json!({}));
+    let twice = std::fs::read(bystar_dir(&d, "DEMO-PROOF").join("DEMOPROOFX1.bvc")).unwrap();
+    let (c1, c2) = (bvc_cuts(&bytes), bvc_cuts(&twice));
+    assert_eq!(c1.len(), c2.len());
+    for x in &c1 {
+        assert!(c2.iter().any(|y| on_path(x, y, 0.125) && on_path(y, x, 0.125)), "a cut isn't written again: {:?}", &x[..2]);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 1 (#127): each test fails without its fix.
+
+#[test]
+fn a_cut_that_comes_back_through_a_joint_marker_and_goes_on_again_is_refused() {
+    // S1: after a marker, the cut runs on along the edge, comes back to the
+    // marker and goes on again: the gap is cut through twice, unmarked.
+    let d = dir("bystar_joint_return");
+    let mut s = bystar_job(&d, false);
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    call(&mut s, "export", None, json!({}));
+    let back_and_on = |t: String| -> String {
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let k = (1..lines.len() - 1).find(|&k| lines[k].contains("<ExecMicrojoint") && lines[k + 1].contains("<LineTo")).unwrap();
+        let xy = |l: &str| -> String { format!("X={}", l.split(" X=").nth(1).unwrap().split(" />").next().unwrap()) };
+        let marker = xy(&lines[k - 1]);
+        let next = lines[k + 1].clone();
+        lines.insert(k + 2, format!("        <LineTo Id=\"9998\" {marker} />"));
+        lines.insert(k + 3, next);
+        lines.join("\r\n")
+    };
+    let e = export_edited(&mut s, back_and_on);
+    // Refused by the gap's passes or, since round 3, by the order check first.
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && (e.contains("micro-joint gap") || e.contains("again"))), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_cut_off_pierced_away_from_its_bv38_point_is_refused() {
+    // S2: B003 = 3, B004 = 5, B005 = 2: both pierces must be at Y 7 (Y 10 in
+    // the subprogram); moved to Y 1 they still lie on the line.
+    let d = dir("bystar_cutoff_pierce_at");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    switches(&mut s, "B003=3, B004=5, B005=2");
+    call(&mut s, "export", None, json!({}));
+    let e = export_edited(&mut s, |t| t.replace("X=\"900\" Y=\"10\"", "X=\"900\" Y=\"4\""));
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("pierced at")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_head_lift_after_the_next_rapid_is_refused() {
+    // S3: the cut-off's first lift moved past the rapid back to the pierce
+    // point: the head travels before it lifts.
+    let d = dir("bystar_lift_late");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    switches(&mut s, "B003=3, B004=5, B005=2");
+    call(&mut s, "export", None, json!({}));
+    let late = |t: String| -> String {
+        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+        let k = lines.iter().position(|l| l.contains("<ExecHighPositioning")).unwrap();
+        assert!(lines[k + 1].contains("<MoveLineTo"));
+        lines.swap(k, k + 1);
+        lines.join("\r\n")
+    };
+    let e = export_edited(&mut s, late);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("head lift")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_overrun_without_sensing_or_run_up_distances_runs_past_both_edges() {
+    // S4: B003 = 3, B004 = B005 = 0: pierced on the start edge, out 3 past
+    // it, then on from the same point (no-time) to 3 past the far edge.
+    // Before the fix the start's overrun was left out and the read-back
+    // refused the sheet.
+    let d = dir("bystar_overrun_only");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    switches(&mut s, "B003=3");
+    let ccp = bystar_program_text(&mut s, 1);
+    let (o, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    let seq: Vec<String> = c.iter().filter(|x| matches!(x.0.as_str(), "MoveLineTo" | "LineTo" | "SetPiercingMode")).map(|x| match x.0.as_str() {
+        "SetPiercingMode" => attr(x, "Value").unwrap().to_string(),
+        _ => {
+            let p = on_sheet(x, o);
+            format!("{} {} {}", x.0, p[0], p[1])
+        }
+    }).collect();
+    // (Sensing goes off at the far edge itself, between its two moves, BV38.)
+    assert_eq!(seq, ["MoveLineTo 900 0", "Fine", "LineTo 900 -3", "MoveLineTo 900 0", "NoTime", "LineTo 900 500", "LineTo 900 503"], "{ccp}");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_cut_off_with_an_empty_table_pierce_is_written_without_its_first_pierce() {
+    // S5: B014 with quality 1's pierce empty: BV33 writes no first pierce;
+    // the no-time re-pierce stays and is still checked.
+    let d = dir("bystar_cutoff_no_pierce");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B014=1, B003=3, B004=5, B005=2", "pierce": "1="}));
+    let ccp = bystar_program_text(&mut s, 1);
+    let (_, c) = sub_commands(&ccp, "ResidualSheetCuts");
+    let pierces: Vec<&str> = c.iter().filter(|x| x.0 == "SetPiercingMode").map(|x| attr(x, "Value").unwrap()).collect();
+    assert_eq!(pierces, ["NoTime"], "{ccp}");
+    call(&mut s, "export", None, json!({}));
+    // The re-pierce moved off its point is still refused.
+    let e = export_edited(&mut s, |t| {
+        let k = t.rfind("X=\"900\" Y=\"10\"").unwrap();
+        format!("{}X=\"900\" Y=\"4\"{}", &t[..k], &t[k + "X=\"900\" Y=\"10\"".len()..])
+    });
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 3 (#127): each cut once, in its planned order.
+
+/// `t` with lines `a..=b` written again right after `b`.
+fn twice(t: &str, a: usize, b: usize) -> String {
+    let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let copy: Vec<String> = lines[a..=b].to_vec();
+    for (k, l) in copy.into_iter().enumerate() {
+        lines.insert(b + 1 + k, l);
+    }
+    lines.join("\r\n")
+}
+
+#[test]
+fn a_cut_off_piece_cut_twice_is_refused_and_nothing_is_written() {
+    // S1: the second piece (its rapid, no-time pierce, sensing and lift)
+    // written twice: the union of the cuts still covers the line once.
+    let d = dir("bystar_cutoff_twice");
+    let mut s = bystar_job(&d, false);
+    with_cut_line(&mut s, "900,0;900,500");
+    switches(&mut s, "B003=3, B004=5, B005=2");
+    let again = |t: String| -> String {
+        let lines: Vec<&str> = t.split("\r\n").collect();
+        let a = lines.iter().position(|l| l.contains("SetPiercingMode") && l.contains("NoTime")).unwrap() - 2;
+        assert!(lines[a].contains("<MoveLineTo"));
+        let b = a + lines[a..].iter().position(|l| l.contains("<ExecHighPositioning")).unwrap();
+        twice(&t, a, b)
+    };
+    let e = export_edited(&mut s, again);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cut-off line") && e.contains("piece")), "{e:?}");
+    assert!(!bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").exists(), "nothing written");
+    call(&mut s, "export", None, json!({}));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_stretch_of_a_contour_cut_twice_is_refused() {
+    // S1's pattern on a part: one move cut, back and cut again. Its path is
+    // still the plan's both ways, but that stretch would be cut three times.
+    let d = dir("bystar_stretch_twice");
+    let mut s = bystar_job(&d, false);
+    let back_and_again = |t: String| -> String {
+        let lines: Vec<&str> = t.split("\r\n").collect();
+        let k = (1..lines.len()).find(|&k| lines[k].contains("<LineTo") && lines[k - 1].contains("<LineTo") && !lines[k + 1].contains("Microjoint")).unwrap();
+        let xy = |l: &str| format!("X={}", l.split(" X=").nth(1).unwrap().split(" />").next().unwrap());
+        let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        v.insert(k + 1, format!("        <LineTo Id=\"9998\" {} />", xy(lines[k - 1])));
+        v.insert(k + 2, lines[k].to_string());
+        v.join("\r\n")
+    };
+    let e = export_edited(&mut s, back_and_again);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("again")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_engraving_a_point_mark_or_a_joint_cut_twice_is_refused() {
+    // Each cut of a part is compared one by one: a mark written twice is one
+    // cut too many; a joint's cut to its middle and marker written twice is
+    // one marker too many.
+    let d = dir("bystar_mark_twice");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-MARK.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 100, "parts": 1}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    call(&mut s, "export", None, json!({}));
+    let mark_twice = |t: String| -> String {
+        let lines: Vec<&str> = t.split("\r\n").collect();
+        let a = lines.iter().position(|l| l.contains("<MoveLineTo")).unwrap();
+        let b = a + lines[a..].iter().position(|l| l.contains("<EndCutOut")).unwrap() + 1;
+        twice(&t, a, b)
+    };
+    let e = export_edited(&mut s, mark_twice);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cuts")), "{e:?}");
+    let joint_twice = |t: String| -> String {
+        let lines: Vec<&str> = t.split("\r\n").collect();
+        let k = lines.iter().position(|l| l.contains("<ExecMicrojoint")).unwrap();
+        twice(&t, k - 1, k)
+    };
+    let e = export_edited(&mut s, joint_twice);
+    assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("micro-joint")), "{e:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Review round 4 (#127): a correct program with tiny features is written.
+
+#[test]
+fn a_part_with_a_tiny_notch_and_a_small_fillet_is_written_and_read_back_in_order() {
+    // S1: a 100 × 50 plate with a 0.2 × 0.2 mm notch in its top edge, an
+    // R1 fillet at one corner (beside a straight) and a 0.1 mm step.
+    let d = dir("bystar_tiny_features");
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(&d, true);
+    use_machine(&mut s, 1);
+    let job = d.join("DEMO-TINY.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    // Vertices (x, y, bulge): the fillet is the arc from (99, 0) to (100, 1).
+    let v = [(0.0, 0.0, 0.0), (99.0, 0.0, 0.414213562), (100.0, 1.0, 0.0), (100.0, 50.0, 0.0), (50.1, 50.0, 0.0), (50.1, 49.8, 0.0), (49.9, 49.8, 0.0), (49.9, 50.0, 0.0), (0.1, 50.0, 0.0), (0.1, 49.9, 0.0), (0.0, 49.9, 0.0)];
+    let mut pl = format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n1\n", v.len());
+    for (x, y, b) in v {
+        pl.push_str(&format!("10\n{x}\n20\n{y}\n"));
+        if b != 0.0 {
+            pl.push_str(&format!("42\n{b}\n"));
+        }
+    }
+    let dxf = d.join("DEMO-TINY.dxf");
+    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{pl}0\nENDSEC\n0\nEOF\n")).unwrap();
+    call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 2}));
+    call(&mut s, "leads", None, json!({"mode": "auto"}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 300, "y": 50, "angle": 90}));
+    let r = call(&mut s, "export", None, json!({}));
+    assert!(bystar_dir(&d, "DEMO-TINY").join("DEMOTINYX1.bvc").is_file(), "{r}");
+    // With leads off, each contour starts on a vertex: the overlap runs over
+    // its first elements.
+    call(&mut s, "leads", None, json!({"mode": "delete"}));
+    call(&mut s, "tech-set", None, json!({"parts": 1, "overlap": 1}));
+    let r = call(&mut s, "export", None, json!({}));
+    assert!(bystar_dir(&d, "DEMO-TINY").join("DEMOTINYX1.bvc").is_file(), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+
+/// ByStar Fiber laser: this app's own switches for the machine maker's CAM form (#128).
+mod bysoft;

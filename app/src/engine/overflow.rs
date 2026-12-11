@@ -142,7 +142,7 @@ fn fit(cfg: &AppSettings, k: usize, job: JobRef, on: &CallMachine) -> Result<(Ve
 
 /// EXP4: can machine `k` take the job's nest as it is? Err says why not.
 /// Reads its post and technology files; the machine in use is back after.
-pub fn check(cfg: &AppSettings, k: usize, job: JobRef) -> Result<(), String> {
+pub fn check(cfg: &AppSettings, k: usize, job: JobRef, marks: &dyn Fn() -> Vec<Vec<Vec<crate::nest::P>>>) -> Result<(), String> {
     let m = cfg.machines.get(k).ok_or_else(|| format!("there's no machine {} in Settings → Machines", k + 1))?;
     let on = CallMachine::load_in(&cfg.lantek_dir, m, String::new());
     let (parts, plans) = fit(cfg, k, job, &on)?;
@@ -161,6 +161,13 @@ pub fn check(cfg: &AppSettings, k: usize, job: JobRef) -> Result<(), String> {
             }
         }
     }
+    // BV60: what a ByStar Fiber laser's writer would refuse, likewise, with
+    // the marks the write takes (the remnant marks too, BV73).
+    if let Some(bp) = on.post.bystar.as_deref() {
+        let blm = blm_for(job.spec, &on.blm, job.name);
+        let marks = marks();
+        bystar_files(job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, bp, Some(&blm), &cfg.stock)?;
+    }
     Ok(())
 }
 
@@ -175,7 +182,7 @@ pub fn write(cfg: &AppSettings, k: usize, job: JobRef, base: &Path, marks: &dyn 
     let (parts, plans) = fit(cfg, k, job, &on)?;
     let blm = blm_for(job.spec, &on.blm, job.name);
     let marks = marks();
-    let ex = export(base, job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, &on.post, Some(&blm), bridge)?;
+    let ex = export(base, job.name, &parts, job.sheets, job.formats, &plans, job.spec, job.cuts, &marks, &on.post, Some(&blm), bridge, &cfg.stock)?;
     Ok((ex, on.blm.clone()))
 }
 
@@ -193,7 +200,9 @@ pub struct Earlier {
 
 /// This job's program files in `dir` as `post` and the LC5 job name
 /// `blm_job` name them (sheets 1–999): plain G-code (under any of the
-/// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`.
+/// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`,
+/// ByStar Fiber `.bvc`, its loose `.ccp`, preview `.png` and job file (BV21,
+/// BV72).
 /// One look at the folder, not one per name. With what was found, why the
 /// folder couldn't be read to the end, if it couldn't.
 pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostConfig, blm_job: &str) -> (Vec<PathBuf>, Option<String>) {
@@ -206,7 +215,8 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
     let mut names = std::collections::HashSet::new();
     for k in 1..=999 {
         let nest = crate::blm::nest_name(blm_job, k);
-        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML")] {
+        let bv = crate::bystar::program_name(job_name, k);
+        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML"), format!("{bv}.bvc"), format!("{bv}.ccp"), format!("{bv}.png")] {
             names.insert(n.to_lowercase());
         }
         for ext in crate::post::PostConfig::PROGRAM_EXTENSIONS {
@@ -225,7 +235,11 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
                 continue;
             }
         };
-        if names.contains(&e.file_name().to_string_lossy().to_lowercase()) {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        // BV21, BV43: the loose ByStar Fiber job file has a fixed name; it is
+        // this job's when it names this job.
+        let job_file = name == "jobinfo.xml" && std::fs::read(e.path()).is_ok_and(|b| crate::bystar::is_job_file_of(&String::from_utf8_lossy(&b), job_name));
+        if job_file || names.contains(&name) {
             match e.file_type() {
                 Ok(t) if t.is_file() => out.push(e.path()),
                 Ok(_) => {}

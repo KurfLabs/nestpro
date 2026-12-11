@@ -263,16 +263,97 @@ pub struct ProgramJob {
     pub name: String,
     pub spec: SheetSpec,
     pub parts: Vec<Part>,
-    pub sheet: Vec<Placed>,
-    pub cuts: Vec<CutLine>,
-    /// Marks on the sheet that belong to no part (BL87).
-    pub marks: Vec<Vec<P>>,
-    /// Where the part sits that the program called its cut-off subprogram
-    /// right after, when not last (BL91).
-    pub cut_off_after: Option<P>,
-    /// The parts one subprogram call made (BL92).
-    pub blocks: Vec<nest::ProgramBlock>,
+    /// Each sheet's placed parts. An LC5 set is one sheet; a ByStar Fiber
+    /// job (`.bvc`) one per nest.
+    pub sheets: Vec<Vec<Placed>>,
+    /// Each sheet's format: its size, how often it is cut (SR1), the marks
+    /// on it that belong to no part (BL87), where the program called its
+    /// cut-off subprogram (BL91) and the parts one call made (BL92).
+    pub formats: Vec<nest::SheetFormat>,
+    /// Each sheet's cut lines.
+    pub cuts: Vec<Vec<CutLine>>,
     pub notes: Vec<String>,
+}
+
+/// A `.bvc`'s cut-offs on a `w` × `h` sheet as cut lines: a straight one
+/// (the reader joins a cut-off's pieces) as a remnant line from edge to edge,
+/// any other as a free cut.
+fn bvc_cut_lines(paths: &[Vec<P>], w: f64, h: f64) -> Vec<CutLine> {
+    paths
+        .iter()
+        .filter_map(|c| {
+            let (a, b) = (*c.first()?, *c.last()?);
+            Some(match clip_to_sheet(a, b, w, h).filter(|_| c.len() == 2) {
+                Some((p, q)) => CutLine { pts: vec![p, q], kind: CutKind::Remnant },
+                None => CutLine { pts: c.clone(), kind: CutKind::Free },
+            })
+        })
+        .collect()
+}
+
+/// Is this file a ByStar Fiber job: a `.bvc`, or a zip holding a job file
+/// (`JobInfo.xml`) under another name?
+pub fn is_bvc(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    ext == "bvc"
+        || ext == "zip"
+            && std::fs::read(path).ok().and_then(|b| crate::progimport::read_zip(&b).ok()).is_some_and(|f| f.iter().any(|(n, _)| n.rsplit(['/', '\\']).next().unwrap_or(n).eq_ignore_ascii_case("JobInfo.xml")))
+}
+
+/// Open a ByStar Fiber job (`.bvc`, BV1–BV20) as an editable nesting: its
+/// parts with their contours, cut qualities, marks, cut starts and joints,
+/// quantities, material and thickness, and every nest as a sheet, cut as
+/// often as the nest is run (SR1), with its parts where they sit and its
+/// cut-offs as remnant lines. The sheet is a new job's (`with_prefs` over
+/// `base`, GS12) with the file's sheet, material and thickness; its programs
+/// are the machine in use's, as for any job (BV62).
+pub fn bvc_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usize) -> Result<ProgramJob, String> {
+    let fail = |e: String| format!("Couldn't open {}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
+    let b = crate::bvc::read(&bytes).map_err(fail)?;
+    let n = crate::bvc::nesting(&b, color0).map_err(fail)?;
+    let mut spec = with_prefs(base, cfg);
+    if let Some(s) = n.sheets.first().filter(|s| s.w > 0.0 && s.h > 0.0) {
+        spec.w = s.w;
+        spec.h = s.h;
+    }
+    if n.thickness > 0.0 {
+        spec.thickness = n.thickness;
+    }
+    spec.material = program_material(&n.material);
+    let mut notes = vec![];
+    if !n.material.is_empty() && cfg.material_for(&n.material).is_none() {
+        notes.push(format!("material \"{}\" taken as {}", n.material, crate::engine::material::name_or(spec.material, "?")));
+    }
+    if !n.gas.is_empty() {
+        // JOB-74: the file's gas isn't taken; the job keeps a new job's gas (GS12).
+        notes.push(format!("gas {} (the job's gas comes from the machine)", n.gas));
+    }
+    if n.inch {
+        notes.push("inch file, opened in mm".into());
+    }
+    notes.extend(n.notes);
+    // BV62: its programs are written for the machine in use, as any job's.
+    let m = cfg.machine();
+    if m.output != crate::settings::Output::ByStar {
+        match cfg.machines.iter().find(|x| x.output == crate::settings::Output::ByStar) {
+            Some(b) => notes.push(format!("its programs are written for the machine in use, {}; pick {} to write them for the ByStar Fiber laser", m.name, b.name)),
+            None => notes.push(format!("there is no ByStar Fiber laser in Settings → Machines, so its programs would be written for {}; add one (its post is turned on in Settings → Posts) before writing them for the ByStar Fiber laser", m.name)),
+        }
+    }
+    let (mut sheets, mut formats, mut cuts) = (vec![], vec![], vec![]);
+    for s in &n.sheets {
+        let (w, h) = if s.w > 0.0 && s.h > 0.0 { (s.w, s.h) } else { (spec.w, spec.h) };
+        if s.count == 0 {
+            continue;
+        }
+        sheets.push(s.placed.clone());
+        // SR1: a nest run several times is one sheet cut that often.
+        formats.push(nest::SheetFormat { cycles: u32::try_from(s.count).unwrap_or(u32::MAX), ..nest::SheetFormat::rect(w, h) });
+        cuts.push(bvc_cut_lines(&s.cutoffs, w, h));
+    }
+    let name = if n.name.is_empty() { path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { n.name };
+    Ok(ProgramJob { name, spec, parts: n.parts, sheets, formats, cuts, notes })
 }
 
 /// GS18: the gas a job opened from an LC5 program set takes, and what to
@@ -311,11 +392,15 @@ pub fn program_gas(program: Option<&(String, String)>, xml: Option<&(String, Str
 }
 
 /// Open a BLM LC5 program set (`<NEST>.zip`, its `.XML`, or a Lantek `.nxp`
-/// list) as an editable nesting: each part subprogram a part, each call a
+/// list), or a ByStar Fiber job (`.bvc`, `bvc_job`), as an editable nesting.
+/// An LC5 set: each part subprogram a part, each call a
 /// placed part, and cut-offs back as remnant lines (edge to edge) or free
 /// cuts. The sheet is a new job's (`with_prefs` over `base`, GS12) with the
 /// header's sheet, material and thickness and the set's gas (GS18).
 pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usize) -> Result<ProgramJob, String> {
+    if is_bvc(path) {
+        return bvc_job(cfg, base, path, color0);
+    }
     let im = crate::progimport::open(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
     let mut spec = with_prefs(base, cfg);
     let m = cfg.machine();
@@ -373,19 +458,19 @@ pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usi
     let cut_off_after = im.cut_after.and_then(|k| sheet.get(k)).map(|p| [p.x, p.y]);
     // BL92: the parts one call made, where they sit.
     let blocks = im.blocks.iter().map(|(o, low, ks)| nest::ProgramBlock { orig: *o, low: *low, parts: ks.iter().filter_map(|&k| sheet.get(k)).map(|p| [p.x, p.y]).collect() }).collect();
-    Ok(ProgramJob { name: im.name, spec, parts, sheet, cuts, marks: im.marks, cut_off_after, blocks, notes })
+    let format = nest::SheetFormat { marks: im.marks, cut_off_after, blocks, ..nest::SheetFormat::rect(spec.w, spec.h) };
+    Ok(ProgramJob { name: im.name, spec, parts, sheets: vec![sheet], formats: vec![format], cuts: vec![cuts], notes })
 }
 
 impl ProgramJob {
     /// As a job file (one sheet, the cut-offs on it).
     pub fn into_jobfile(self) -> JobFile {
-        let rect = nest::SheetFormat::rect(self.spec.w, self.spec.h);
         let mut j = JobFile::new_job(&self.name, self.spec);
         j.week = "Opened programs".into();
         j.parts = self.parts;
-        j.sheets = vec![self.sheet];
-        j.formats = vec![nest::SheetFormat { marks: self.marks, cut_off_after: self.cut_off_after, blocks: self.blocks, ..rect }];
-        j.cut_lines = vec![self.cuts];
+        j.sheets = self.sheets;
+        j.formats = self.formats;
+        j.cut_lines = self.cuts;
         j.method = "opened from machine program".into();
         j
     }

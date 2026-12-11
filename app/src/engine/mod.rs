@@ -109,7 +109,14 @@ pub fn load_post(m: &settings::Machine) -> crate::post::PostConfig {
     p.omax = m.output == settings::Output::Omax;
     p.missing = unreadable_post_files(m);
     p.unknown = m.unknown_post.clone();
+    p.bystar = bystar_post(m);
     p
+}
+
+/// BV61: a ByStar Fiber laser's post, its files read now; None for a
+/// machine on another post.
+pub fn bystar_post(m: &settings::Machine) -> Option<Box<crate::bystar::Post>> {
+    (m.output == settings::Output::ByStar && m.unknown_post.is_empty()).then(|| Box::new(crate::bystar::Post::load(&m.bystar)))
 }
 
 /// EXP2: the post files a machine names that can't be read: its post library,
@@ -118,6 +125,9 @@ pub fn unreadable_post_files(m: &settings::Machine) -> Vec<String> {
     let mut files = vec![&m.post_lib];
     if m.output == settings::Output::BlmSiemens {
         files.extend([&m.blm_ps1, &m.blm_cf1]);
+    }
+    if m.output == settings::Output::ByStar {
+        files.extend([&m.bystar.ps1, &m.bystar.cf1]);
     }
     files.into_iter().filter(|f| !f.is_empty() && std::fs::File::open(f.as_str()).is_err()).cloned().collect()
 }
@@ -442,7 +452,15 @@ pub fn has_work(sheets: &[Vec<Placed>], cuts: &[Vec<CutLine>], k: usize) -> bool
 /// The whole message after an export (GS16): `programs_written`, then what
 /// was written where, and the export's warning.
 pub fn export_note(ex: &Exported, sheets: &[Vec<Placed>], cuts: &[Vec<CutLine>], formats: &[SheetFormat], spec: &SheetSpec, base: &crate::blm::BlmSettings, unit: crate::units::LenUnit) -> String {
-    let what = if base.on { "BLM LC5 program sets (.zip + .XML)" } else { "The programs" };
+    let bvc = ex.files.iter().any(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("bvc")));
+    let what = if base.on {
+        "BLM LC5 program sets (.zip + .XML)"
+    } else if bvc {
+        // BV59: identical sheets share one nest.
+        "The ByStar Fiber jobs (.bvc)"
+    } else {
+        "The programs"
+    };
     let warn = ex.warning.as_ref().map_or(String::new(), |w| format!(" But {w}."));
     format!("{}. {what} and a parts report are in {}.{warn}", programs_written(sheets, cuts, formats, spec, base, unit), ex.dir.display())
 }
@@ -2288,6 +2306,10 @@ pub fn program(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSp
 /// `program` with the date an OMAX file carries given (`omax::date_now` form).
 #[allow(clippy::too_many_arguments)]
 pub fn program_dated(sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], marks: &[Vec<crate::nest::P>], post: &crate::post::PostConfig, bridge: f64, runs: usize, date: f64) -> String {
+    // BV59: a ByStar Fiber laser's programs are .bvc jobs, never G-code.
+    if post.bystar.is_some() {
+        return bystar_sheet_text("JOB", sheet_no, parts, sheet, spec, plan, cuts, &SheetFormat::rect(spec.w, spec.h), marks, runs, post, &Default::default());
+    }
     let blocks = program_blocks(cuts, marks, spec, bridge);
     if post.omax {
         return crate::omax::program(sheet_no, sheet.len(), runs, spec, plan, &blocks, date);
@@ -2578,7 +2600,7 @@ fn remove_programs_note(dir: &Path, job_name: &str, post: &crate::post::PostConf
 /// Write every sheet's machine program (G-code, or BLM LC5 sets) and the CSV
 /// parts report into `base\<job>`.
 #[allow(clippy::too_many_arguments)]
-pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks: &[Vec<Vec<crate::nest::P>>], post: &crate::post::PostConfig, blm: Option<&crate::blm::BlmSettings>, bridge: f64) -> Result<Exported, String> {
+pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks: &[Vec<Vec<crate::nest::P>>], post: &crate::post::PostConfig, blm: Option<&crate::blm::BlmSettings>, bridge: f64, stock: &crate::stock::StockSettings) -> Result<Exported, String> {
     // EXP2: a post file that can't be read stops the export; the job's
     // earlier programs stay, as they were written with it.
     if let Some(why) = post.refusal() {
@@ -2649,14 +2671,25 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
             }
         }
     }
+    // BV59, BV60: a ByStar Fiber laser's sheets go into its .bvc files, read
+    // back before anything is written; a sheet the writer can't write yet,
+    // or a file that doesn't read back as planned, stops the export.
+    let bystar = match post.bystar.as_deref() {
+        Some(bp) => bystar_files(job_name, parts, sheets, formats, plans, job_spec, cuts, marks, bp, blm, stock).map_err(|e| format!("{e}{}", remove_programs_note(&dir, job_name, post, blm)))?,
+        None => None,
+    };
     let mut files = vec![];
     let mut warning = None;
     let res = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(JOB_MARKER), format!("{job_name}\r\n"))?;
+        if let Some(g) = &bystar {
+            files.extend(write_bystar(&dir, g)?);
+        }
         for (k, (s, pl)) in sheets.iter().zip(plans.iter().map(std::borrow::Borrow::<SheetPlan>::borrow)).enumerate() {
-            // JS9: no program for a sheet with nothing to cut; the others keep their numbers.
-            if !has_work(sheets, cuts, k) {
+            // JS9: no program for a sheet with nothing to cut; the others keep
+            // their numbers. A ByStar Fiber laser's are in its .bvc files.
+            if !has_work(sheets, cuts, k) || post.bystar.is_some() {
                 continue;
             }
             let spec = &job_spec.for_format(&format_at(formats, job_spec, k));
@@ -2695,6 +2728,119 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         });
     }
     Ok(Exported { dir, files, warning })
+}
+
+/// One ByStar Fiber laser's files for a job (BV59): the `.bvc` files with
+/// their bytes as read back, and the loose files beside them (BV21, BV22).
+pub struct BystarGroup {
+    pub bvcs: Vec<(String, Vec<u8>)>,
+    pub loose: Vec<(String, Vec<u8>)>,
+    /// Each nest's program name and cut program text.
+    pub programs: Vec<(String, String)>,
+}
+
+/// BV59, BV60: the `.bvc` files of a job's sheets with something to cut
+/// (JS9) on a ByStar Fiber laser (`post`), read back and compared with the
+/// plan. None when no sheet has anything to cut; Err = the refusal.
+#[allow(clippy::too_many_arguments)]
+pub fn bystar_files(job_name: &str, parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], plans: &[impl std::borrow::Borrow<SheetPlan>], job_spec: &SheetSpec, cuts: &[Vec<CutLine>], marks: &[Vec<Vec<crate::nest::P>>], post: &crate::bystar::Post, blm: Option<&crate::blm::BlmSettings>, stock: &crate::stock::StockSettings) -> Result<Option<BystarGroup>, String> {
+    let ks: Vec<usize> = (0..sheets.len()).filter(|&k| has_work(sheets, cuts, k)).collect();
+    if ks.is_empty() {
+        return Ok(None);
+    }
+    let cut = |k: usize| cuts.get(k).map_or(&[][..], |v| v.as_slice());
+    let specs: Vec<SheetSpec> = ks.iter().map(|&k| job_spec.for_format(&format_at(formats, job_spec, k))).collect();
+    let kept: Vec<Vec<crate::stock::Outline>> = ks.iter().map(|&k| stored_remnants(parts, &sheets[k], &format_at(formats, job_spec, k), cut(k), job_spec, post, stock)).collect();
+    let ins: Vec<crate::bystar::SheetIn> = ks
+        .iter()
+        .zip(&specs)
+        .zip(&kept)
+        .map(|((&k, spec), r)| crate::bystar::SheetIn { parts, sheet: &sheets[k], spec, plan: plans[k].borrow(), cuts: cut(k), remnants: r, runs: nest::runs_at(formats, k), marks: marks.get(k).map_or(&[][..], |v| v.as_slice()) })
+        .collect();
+    bystar_group(job_name, job_spec, ks, &ins, post, blm).map(Some)
+}
+
+/// BV71: the remnants a sheet would store (as `stock-book status` lists them,
+/// RE1, ST12), for a full job file (X008); none when X008 is off.
+fn stored_remnants(parts: &[Part], sheet: &[Placed], f: &SheetFormat, cuts: &[CutLine], job_spec: &SheetSpec, post: &crate::bystar::Post, stock: &crate::stock::StockSettings) -> Vec<crate::stock::Outline> {
+    if !post.on("X008") {
+        return vec![];
+    }
+    let has_line = cuts.iter().any(|l| l.kind == CutKind::Remnant);
+    if !has_line && !stock.keep_completed {
+        return vec![];
+    }
+    crate::remnant::sheet_remnants(parts, sheet, f, cuts, crate::kerf::kerf_mm(job_spec), stock.min_remnant_m2, stock.keep_completed && !has_line)
+}
+
+/// BV59, BV60: a ByStar Fiber laser's files for sheets `ks` (`ins`), read
+/// back and compared with the plan. Err = the refusal.
+fn bystar_group(job_name: &str, job_spec: &SheetSpec, ks: Vec<usize>, ins: &[crate::bystar::SheetIn], post: &crate::bystar::Post, blm: Option<&crate::blm::BlmSettings>) -> Result<BystarGroup, String> {
+    let parts = ins.first().map_or(&[][..], |s| s.parts);
+    if let Some(e) = &post.file_error {
+        return Err(format!("The ByStar Fiber laser's post file can't be read ({e}), so nothing was exported. Pick it again in Settings → Machines, or clear it to use the post's built-in defaults."));
+    }
+    for (&k, s) in ks.iter().zip(ins) {
+        let issues = crate::bystar::unsupported(s, post);
+        if !issues.is_empty() {
+            return Err(format!("Sheet {} can't be written for the ByStar Fiber laser yet, so nothing was exported: {}.", k + 1, issues.join("; ")));
+        }
+    }
+    let job = crate::bystar::JobText {
+        name: job_name.to_string(),
+        material: blm.map_or_else(|| material::name_or(job_spec.material, ""), |b| b.mat_name.clone()),
+        thickness: job_spec.thickness,
+        gas: blm.map_or(String::new(), |b| b.gas_name.clone()),
+        guid: crate::bystar::new_guid(),
+    };
+    let nos: Vec<usize> = ks.iter().map(|k| k + 1).collect();
+    let w = crate::bystar::write(&job, ins, &nos, post);
+    let bvcs: Vec<(String, Vec<u8>, Vec<usize>)> = w.bvcs.iter().map(|f| (f.file.clone(), crate::blm::zip(&f.entries), f.nests.clone())).collect();
+    let nests: Vec<(String, Vec<usize>)> = w.nests.iter().map(|n| (n.name.clone(), n.sheets.clone())).collect();
+    let back: Vec<readback::BystarSheet> = ks.iter().zip(ins).map(|(&k, s)| readback::BystarSheet { sheet_no: k + 1, parts, sheet: s.sheet, spec: s.spec, plan: s.plan, cuts: s.cuts, remnants: s.remnants, runs: s.runs }).collect();
+    let issues = readback::check_bvc(&bvcs, &nests, &back, job_spec.thickness, post);
+    if !issues.is_empty() {
+        return Err(readback::bystar_refusal(&issues));
+    }
+    let programs = w.nests.iter().map(|n| (n.name.clone(), n.ccp.text.clone())).collect();
+    Ok(BystarGroup { bvcs: bvcs.into_iter().map(|b| (b.0, b.1)).collect(), loose: w.loose, programs })
+}
+
+/// BV59: the cut program of sheet `k` (from 0) on a ByStar Fiber laser
+/// (`post`), as the CNC pane and agents' `program` show it: read back
+/// first, as an export does. Err = why it wouldn't be written.
+#[allow(clippy::too_many_arguments)]
+pub fn bystar_program(job_name: &str, k: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], f: &SheetFormat, marks: &[Vec<crate::nest::P>], runs: usize, post: &crate::bystar::Post, blm: Option<&crate::blm::BlmSettings>, stock: &crate::stock::StockSettings) -> Result<String, String> {
+    let kept = stored_remnants(parts, sheet, f, cuts, spec, post, stock);
+    let ins = [crate::bystar::SheetIn { parts, sheet, spec, plan, cuts, remnants: &kept, runs, marks }];
+    let g = bystar_group(job_name, spec, vec![k], &ins, post, blm)?;
+    Ok(g.programs.first().map(|p| p.1.clone()).unwrap_or_default())
+}
+
+/// BV59: sheet `sheet_no`'s ByStar Fiber cut program as the program panel
+/// shows it, or why it wouldn't be written: checked on the sheet's format
+/// `f` with the stock settings, as the export checks it (X008's remnants).
+#[allow(clippy::too_many_arguments)]
+pub fn bystar_sheet_text(job_name: &str, sheet_no: usize, parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine], f: &SheetFormat, marks: &[Vec<crate::nest::P>], runs: usize, post: &crate::post::PostConfig, stock: &crate::stock::StockSettings) -> String {
+    let Some(bp) = post.bystar.as_deref() else { return String::new() };
+    bystar_program(job_name, sheet_no - 1, parts, sheet, spec, plan, cuts, f, marks, runs, bp, None, stock).unwrap_or_else(|e| format!("<!-- NO PROGRAM: {} -->", e.replace("--", "-")))
+}
+
+/// Write one ByStar Fiber laser's files into `dir` (BV21, BV22): the loose
+/// files, then the `.bvc` files; the paths written.
+fn write_bystar(dir: &Path, g: &BystarGroup) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for (n, text) in &g.loose {
+        let f = dir.join(n);
+        std::fs::write(&f, text)?;
+        out.push(f);
+    }
+    for (n, bytes) in &g.bvcs {
+        let f = dir.join(n);
+        std::fs::write(&f, bytes)?;
+        out.push(f);
+    }
+    Ok(out)
 }
 
 /// Drop the empty sheets (and their formats, cut lines and hand cuts), except

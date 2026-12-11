@@ -1003,10 +1003,12 @@ impl MachineTech {
     }
 
     /// The machine's CT1: beside its post library or BLM .CF1/.PS1 (same
-    /// name, .CT1), else the BLM post's file in the Lantek folder.
+    /// name, .CT1), on a ByStar Fiber laser beside its post's .CF1/.ps1 first
+    /// (BV61), else the BLM post's file in the Lantek folder.
     pub fn for_machine(m: &crate::settings::Machine, lantek_dir: &str) -> MachineTech {
+        let bystar: &[&String] = if m.output == crate::settings::Output::ByStar { &[&m.bystar.cf1, &m.bystar.ps1] } else { &[] };
         let mut tries: Vec<PathBuf> = vec![];
-        for p in [&m.blm_cf1, &m.blm_ps1, &m.post_lib] {
+        for p in bystar.iter().copied().chain([&m.blm_cf1, &m.blm_ps1, &m.post_lib]) {
             if !p.is_empty() {
                 let pb = PathBuf::from(p);
                 tries.push(pb.with_extension("CT1"));
@@ -1025,7 +1027,7 @@ impl MachineTech {
         t.size_rules = Arc::new(m.sizes.clone());
         // The machine's CF file names its technology table and time settings
         // (TT1): the BLM post's .CF1, else a .CF<n> post library.
-        let cf = [&m.blm_cf1, &m.post_lib].into_iter().filter(|p| !p.is_empty()).map(PathBuf::from).find(|p| {
+        let cf = bystar.iter().copied().chain([&m.blm_cf1, &m.post_lib]).filter(|p| !p.is_empty()).map(PathBuf::from).find(|p| {
             let e = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
             e.starts_with("CF") && e != "CFF" && p.is_file()
         });
