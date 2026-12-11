@@ -380,7 +380,9 @@ pub struct Finding {
     /// The part's contour it is about (from 1, as part-info numbers them).
     pub contour: Option<usize>,
     /// The noise rule that lowered it (`lettering`, `edge-tick`,
-    /// `redrawn`, `cut-edge`); it doesn't fail the part, and is listed apart.
+    /// `redrawn`, `cut-edge`, or `unread`: an extra line while the drawing
+    /// holds something not accounted for); it doesn't fail the part, and is
+    /// listed apart.
     pub low: Option<&'static str>,
     /// The line it was found on: the drawing's run or the part's contour (its place in the list).
     of: Of,
@@ -608,9 +610,9 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
     let pp: Vec<Vec<P>> = parts.iter().map(Run::path).collect();
     let (ri, pi) = (Index::of(&rp), Index::of(&pp));
     let mut out = vec![];
-    // (drawing line, part contour) where the drawing's side found the part
-    // doing the other role's work along the line.
-    let mut said: std::collections::HashSet<(usize, usize)> = Default::default();
+    // Where (on the part) the drawing's side found a part contour doing the
+    // other role's work along a drawing line: (drawing line, contour).
+    let mut said: HashMap<(usize, usize), Vec<P>> = HashMap::new();
     let push = |out: &mut Vec<Finding>, kind, mm: f64, len: f64, at: &[P], ids: Vec<String>, contour: Option<usize>, of: Of| {
         if mm > MM || (len > 0.0 && mm / len > SHARE) {
             out.push(Finding { kind, mm, from: at[0], to: at[at.len() - 1], ids, contour, low: None, of });
@@ -679,7 +681,9 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
         let (mut cut, mut mark, mut none, mut edge, mut len) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut at_cut, mut at_mark, mut at_none, mut at_edge): (Vec<P>, Vec<P>, Vec<P>, Vec<P>) = (vec![], vec![], vec![], vec![]);
         let mut by: HashMap<usize, f64> = HashMap::new();
-        for ((j, c), ((_, _, w), (o, _, _))) in got.iter().zip(placed.iter().zip(&orig)) {
+        // The part's unmachined contours along the line (no cut, bend line).
+        let mut idle: HashMap<usize, f64> = HashMap::new();
+        for ((j, c), ((at, _, w), (o, _, _))) in got.iter().zip(placed.iter().zip(&orig)) {
             len += w;
             match c {
                 Class::Cut => {
@@ -702,17 +706,21 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
             if let (Some(j), Class::Cut | Class::Etch) = (j, c) {
                 *by.entry(*j).or_default() += w;
                 if *c != r.class {
-                    said.insert((k, *j));
+                    said.entry((k, *j)).or_default().push(*at);
                 }
+            }
+            if let (Some(j), Class::Never) = (j, c) {
+                *idle.entry(*j).or_default() += w;
             }
         }
         let most = |want: Class| by.iter().filter(|(j, _)| parts[**j].class == want).max_by(|a, b| a.1.total_cmp(b.1)).and_then(|(j, _)| parts[*j].contour);
+        let unmachined = idle.iter().max_by(|a, b| a.1.total_cmp(b.1)).and_then(|(j, _)| parts[*j].contour);
         if r.class == Class::Etch {
             if !at_cut.is_empty() {
                 push(&mut out, "etch-is-cut", cut, len, &at_cut, r.ids.clone(), most(Class::Cut), Of::Drawing(k));
             }
             if !at_none.is_empty() {
-                push(&mut out, "etch-missing", none, len, &at_none, r.ids.clone(), None, Of::Drawing(k));
+                push(&mut out, "etch-missing", none, len, &at_none, r.ids.clone(), unmachined, Of::Drawing(k));
             }
             if !at_edge.is_empty() {
                 let before = out.len();
@@ -726,7 +734,7 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
                 push(&mut out, "cut-is-etched", mark, len, &at_mark, r.ids.clone(), most(Class::Etch), Of::Drawing(k));
             }
             if !at_none.is_empty() {
-                push(&mut out, "cut-missing", none, len, &at_none, r.ids.clone(), None, Of::Drawing(k));
+                push(&mut out, "cut-missing", none, len, &at_none, r.ids.clone(), unmachined, Of::Drawing(k));
             }
         }
     }
@@ -745,7 +753,7 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
                 continue;
             }
             match ri.nearest(p, Some(d), tol, |_| true).map(|(k, _)| (k, refs[k].class)) {
-                Some((k, Class::Cut | Class::Etch)) if said.contains(&(k, j)) => {}
+                Some((k, Class::Cut | Class::Etch)) if said.get(&(k, j)).is_some_and(|v| v.iter().any(|q| dist(*q, p) <= tol + STEP)) => {}
                 Some((k, _)) => {
                     // Along a line the roles say to ignore: not to be machined.
                     extra += w;
@@ -803,6 +811,15 @@ fn lower(out: &mut [Finding], refs: &[Run], parts: &[Run], rp: &[Vec<P>], pp: &[
             ("extra-etch", Of::Part(j)) => rule(&pp[j], part_letter[j], (&pi, parts), (&ri, refs)),
             _ => None,
         };
+    }
+}
+
+/// While something in the drawing is unaccounted for, a cut or mark the
+/// drawing doesn't have may be it: listed apart (`unread`), it doesn't fail
+/// the part.
+fn unread(found: &mut [Finding], any: bool) {
+    for f in found.iter_mut().filter(|f| any && f.low.is_none() && matches!(f.of, Of::Part(_))) {
+        f.low = Some("unread");
     }
 }
 
@@ -932,6 +949,12 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
     // (quarter turns and the angle like holes agree on, AG16) and those
     // that lay the drawing's longest outline edges on the part's.
     let mut tries = answers::places(&rc, &pc);
+    // The drawing's closed etch lines say an angle too, about the outline's
+    // middle (a round part whose only other line is an etched box).
+    let etched: Vec<Contour> = refs.iter().filter(|r| r.closed && r.class == Class::Etch).map(|r| Contour::new(r.pts.clone(), true, ContourState::Cut)).collect();
+    if !etched.is_empty() {
+        tries.extend(answers::places(&[rc.clone(), etched].concat(), &pc));
+    }
     let biggest = |c: &[Contour]| (0..c.len()).filter(|&k| c[k].closed).max_by(|&a, &b| answers::area_mid(&c[a].pts).0.total_cmp(&answers::area_mid(&c[b].pts).0));
     let outlines = (biggest(&rc), biggest(&pc));
     if let (Some(first), Some(ro), Some(po)) = (tries.first().copied(), outlines.0, outlines.1) {
@@ -995,7 +1018,9 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
         ck.place = Some(t);
         ck.cover = Some((c.drawing, c.part));
         ck.equal = ties.len();
+        let open = !reasons.is_empty();
         let mut found = findings(&refs, &parts, &t, tol);
+        unread(&mut found, open);
         trusted = true;
         if c.drawing < COVER || c.part < COVER || c.outlines < COVER_OUTLINE {
             trusted = false;
@@ -1022,12 +1047,30 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
             // places): which is right can't be told. When every one of them
             // fails the part, it fails whichever is right.
             let mine = signature(&found);
-            let others: Vec<Vec<(&str, i64)>> = ties.iter().filter(|x| x.0 != t).map(|x| signature(&findings(&refs, &parts, &x.0, tol))).collect();
+            let tied: Vec<Vec<Finding>> = ties
+                .iter()
+                .filter(|x| x.0 != t)
+                .map(|x| {
+                    let mut f = findings(&refs, &parts, &x.0, tol);
+                    unread(&mut f, open);
+                    f
+                })
+                .collect();
+            let others: Vec<Vec<(&str, i64)>> = tied.iter().map(|f| signature(f)).collect();
+            // The part's contours each finding names, to see whether the
+            // ways that agree name the same ones.
+            let named = |f: &[Finding]| {
+                let mut v: Vec<(&str, Option<usize>)> = f.iter().filter(|f| f.low.is_none()).map(|f| (f.kind, f.contour)).collect();
+                v.sort();
+                v
+            };
             if others.iter().any(|o| *o != mine) {
                 if mine.is_empty() || others.iter().any(Vec::is_empty) {
                     trusted = false;
                 }
                 reasons.push(format!("The drawing lies on the part {} ways about as well, and they disagree about what is cut and etched: the part's shape can't tell which way it lies. A person compares the part with the drawing.", others.len() + 1));
+            } else if tied.iter().any(|f| named(f) != named(&found)) {
+                reasons.push(format!("The drawing lies on the part {} ways about as well; each finds the same faults, but on other contours of the part, so which contour to change can't be told from its shape. A person compares the part with the drawing.", others.len() + 1));
             }
             if t.mirror {
                 found.push(Finding { kind: "turned-over", mm: 0.0, from: t.from, to: t.from, ids: vec![], contour: None, low: None, of: Of::Neither });
@@ -1036,10 +1079,7 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
         ck.findings = found;
     }
 
-    // A cut or mark the drawing doesn't have stands only when the drawing
-    // is wholly accounted for: an object the check couldn't read may be it.
-    let stands = |f: &&Finding| f.low.is_none() && (reasons.is_empty() || !matches!(f.of, Of::Part(_)));
-    ck.verdict = if trusted && ck.findings.iter().any(|f| stands(&f)) {
+    ck.verdict = if trusted && ck.findings.iter().any(|f| f.low.is_none()) {
         "failed"
     } else if !reasons.is_empty() {
         "unproven"

@@ -443,6 +443,8 @@ original (or a real job).
 | AGT-47 | **`export-part-dxf` loses open cuts**: it writes the outline, the holes and the marks only, so an open line set to cut (a slit) isn't in the DXF, and a part saved that way and checked again looks different | Missing | ★★ | `engine/ops.rs` |
 | AGT-48 | **Texts aren't compared**: a text in the drawing makes the part check unproven until the roles set it to ignore, and the part's own marking texts are only listed; neither is compared letter by letter or stroke by stroke | Missing | ★★ | MECHANICS AG17 |
 | AGT-49 | **The part check's thresholds are estimates**: the 0.3 mm tolerance, the 2 mm / 10 % rule, the noise rules (lettering, edge ticks, redrawn etch, the 3 mm at a cut edge) and the coverage the drawing must reach were set on one customer's drawings and the shop's past programs for them; other customers' drawings may need them changed | Estimate | ★★ | MECHANICS AG17 |
+| AGT-50 | **A block inserted on a frozen layer**: the reader hides the block's objects on layer 0 (they take the insert's layer) but not those on layers of their own, which AutoCAD hides with the whole block; the import and the part check read those as drawn | Missing | ★ | MECHANICS DX3, DX5 |
+| AGT-51 | **One finding per line**: a line with two bad stretches (two gaps in one etch line) is one finding from the first to the last, and a line cut by two contours names only the one along most of it | Missing | ★ | MECHANICS AG17 |
 
 ## App (APP)
 
