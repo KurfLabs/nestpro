@@ -3372,3 +3372,97 @@ the read-back a written `.bvc` is checked with before it goes out, spec #122), a
 | BV18 | Leads in these files are straight, or straight then an arc; their lengths vary by contour. An opened part keeps where each contour starts (where its lead meets it, up to 8 per part) as its cut start; the lead's shape and length come from the machine's lead tables (JOB-74). | Observed (lead forms); keeping only the start estimated |
 | BV19 | Inside a part, engraving comes first, then the holes, then the outline. The opened part's cut order is planned by its machine (marks before cuts, the outline last), which gives the same. | Observed |
 | BV20 | A nest cuts each part completely (its subprogram) before the next. Each nest opens as one sheet, cut as many times as the nest is run (its cycles, SR1), for the machine in use, with every placed part at its position and rotation (a quarter turn, or any other angle); a part's quantity is the job file's ordered one, else how many the nests place. A part whose subprograms differ between nests (shape, a contour's state or cut quality, cut starts or joints, beyond 0.01 mm) opens as one part per version; shapes are compared as their lines and true arcs, both ways, so a side drawn in more pieces or an extra point along it is the same shape. The later ones are named `<part> (<nest>)`, each with the quantity its nests place, and the note says so (JOB-74). Commands this reader doesn't know are skipped and counted by name in the note; known ones that don't change a flat nest's shape are passed over. | Observed (order, placements); counts, cycles, the machine and part versions ours (estimated) |
+
+## BLM LT8 tube programs (TUB-13, TUB-14)
+
+The app writes the BLM LT8's main program for a tube part as the maker's own post writes it for machine
+software 02.01 (`src/lt8.rs`, the per-cut setup lines in `src/lt8calc.rs`), from the part's cut paths as
+the maker's tube CAD hands them over inside its part file (`.bpf`, read by `src/engine/bpf.rs` and
+`src/engine/tubecam.rs`). The machine's own values (decimals, head, nozzle, steady rest) come from the
+settings file kept in the same part file, never from the app. `tube-bench` scores our programs against
+the maker's for a folder of part files (`src/engine/tubebench.rs`): on the 77 parts of the shop's LT8,
+77 match line for line (2026-12-10). Parts and machines the post doesn't take yet are refused with the
+reason (TUB-32); the support table, trim and other outputs the machine reads beside the main program are
+TUB-33.
+
+| # | Rule | Kind |
+|---|------|------|
+| TL20 | **Part file header.** A BLM part file (`.bpf`) starts with a 54-byte header: its mark, a copyright text, the number of block entries and the sizes of the tables that follow; anything else is refused as not a part file | observed |
+| TL22 | **Block list.** The blocks are listed in chunks of entries, each chunk ending with where the next one starts (0 on the last); a list that loops back is refused | observed |
+| TL23 | **Block ids.** Each block is named `machine.code.sub.prog` (the CAM data is `0.1.0.0`, a machine's settings file `m.2.1.1`, its main program `m.7.0.0`); only live entries count, the first live one with the id is taken | observed |
+| TL24 | **Block check.** A block has a header (a check byte, its kind and level, stored and original sizes) before its bytes; a block whose bytes don't give its check byte is refused as damaged | observed |
+| TL25 | **Block kinds.** Blocks are stored as they are, as packed XML over zlib, or as gzip; a scrambled (locked) block and packed XML over bzip2 are refused with the reason, and the app holds no key for locked files | observed |
+| TL27 | **Packed XML.** The CAM data is packed XML: the tree's shape and its text kept apart. It is laid out again one element a line, indented one space a level, lines ending CR LF | observed |
+| TL56 | **A point's turn.** A path point's turn (the tube's rotation that brings it under the head) is the angle of its tool vector's Y–Z part from +Z towards +Y, 0–360°, worked out from the vector rather than read from the file | observed |
+| TL59 | **Bar end.** X runs along the bar from 0 at the end where the part separates; a part with any point below X = 0 is refused | observed |
+| TL60 | **Faces join end to start.** Each face is made to end where the next starts: an end within 0.1 mm and 5° of the next face's start is moved onto it (keeping its own laser switch); one further off gets the start added as a joining point, which is never a restart point | observed |
+| TL66 | **Program form.** The main program is a list of cycle calls with points in the part's own coordinates and a tool vector (`a3= b3= c3=`) at each; the control turns the tube and moves the head | observed |
+| TL67 | **Line clean-up.** Each written line loses spaces before its end; the placeholder for a space in a comment becomes a space after that; lines end CR LF | observed |
+| TL69 | **Numbers.** Numbers are rounded half to even at their decimals, then trailing zeros and a trailing point dropped; `.` is the decimal point; a rounded zero prints `0` | observed |
+| TL70 | **Decimals.** Coordinates use the machine's point decimals (4 when unset), tool vectors its vector decimals (6 when unset); other values 3 | observed |
+| TL73 | **Header.** The header, in order: a comment line, the date and time, the post's version, the machine software version the part was made for, the unit, the part's length, whether it is 3D, material, section type and sizes, corner radius and wall, head type and focal extension, nozzle and insert lengths, then the number of cuts | observed |
+| TL74 | **Empty comment.** With no part comment the first line is `;--> ` with its trailing space | observed |
+| TL75 | **Unit.** The unit is `mm`, or `mm_in` when the part was drawn in inches; values are always in mm | observed |
+| TL76 | **Part length.** The part's length line gives its machined length at coordinate decimals (one value, for machine software 02.01) | observed |
+| TL77 | **3D part.** A part is 3D when its largest tilt across the bar reaches 0.1° (or the machine's tilt tolerance on newer control software) | observed |
+| TL78 | **Section type.** The section is written by its type number, an open special section as a closed special one | observed |
+| TL79 | **Section sizes.** The larger section size is written as the horizontal one, the smaller as the vertical, at coordinate decimals; corner radius and wall at 3 | observed |
+| TL80 | **Focal extension.** The head line gives the focal extension's code: the part's own choice when set, else the machine's first extension. The fallback to the machine's first is estimated from the shop's programs | estimated |
+| TL81 | **Nozzle and insert.** The header gives the nozzle's length and the focal extension's length from the machine's settings | observed |
+| TL82 | **Cut start.** Each cut starts with a numbered comment line and a restart mark 0 | observed |
+| TL83 | **Setup lines.** Before each cut's path come its setup lines, each when it applies and in a fixed order: the flat faces it touches, the head's X range, its angles, the steady rest's position, the approach, the technology, the scrap and where the tube can be measured | observed |
+| TL84 | **Faces touched.** A four-digit mask gives which flat faces the cut touches (top, side, bottom, other side); a round tube is always the top | observed |
+| TL85 | **Head X range.** The cut's lowest and highest head-centre X along the bar | observed |
+| TL86 | **Cut angles.** A cut with a bevel writes its largest bevel and the span of turns it covers | observed |
+| TL87 | **Approach.** The approach line gives whether the head stays down from the last cut, the move's length (whole mm; −999 for the first cut), its lowest X and the tilt at the cut's start | observed |
+| TL88 | **Technology.** The technology line gives the lead-in kind (outside the section, marking or cut), the kerf side, and the angle between the start and the first cut face | observed |
+| TL90 | **Scrap.** A cut that frees material, or trims the bar, says so, with its trim kind and whether it is a crop inside the part | observed |
+| TL91 | **Measuring positions.** Every cut gives the X positions where the tube can still be measured whole | observed |
+| TL95 | **Cut X range.** A cut's path opens with its number and its X range, rounded to coordinate decimals and written with 3 | observed |
+| TL97 | **Markings.** A marking is preceded by a comment saying so | observed |
+| TL98 | **Lead-in start.** The path opens the lead-in block; when the cut has no lead-in face first (or starts from a sampling point, TL179) a start line gives its first point | observed |
+| TL99 | **Cycle fields.** A lead-in, lead-out or over-travel cycle gives the point and tool vector, its change from the last point written (coordinates at one decimal more), the straight distance, its path value, the side-step direction and, on lead-ins, the row | observed |
+| TL100 | **Lead-in points.** Each lead-in point is written twice: as a cycle guarded by the lead-in's remaining path, and as a plain move guarded the same way | observed |
+| TL101 | **Lead-in end.** Leaving the lead-in writes its end with the row of the cut that follows, then the path done and the point reached, then a restart mark | observed |
+| TL102 | **Row change.** A change of cut-parameter row writes the new row before the point, guarded by the lead-in path inside a lead-in | observed |
+| TL103 | **Restart marks.** Restart marks are written at the start, after the lead-in and every time more than 5 mm of cut (outside lead-ins and lead-outs) has gone by, each with its number, the path done and the last point, side step and row; the last mark has a negative number | observed |
+| TL104 | **Lead-out window.** The last 5 mm of a cut, or a fifth of its length when shorter (not markings, not cuts that end outside the section), are its lead-out: each point written as a guarded cycle and a plain move, the window opened and closed once | observed |
+| TL105 | **Over-travel.** The over-travel is written as guarded cycles and guarded points between its open and close lines; a cut that ends by leaving the section gets a cut-out line with its end instead | observed |
+| TL108 | **Release turn.** On the part's last cut, at the face where the support height has fallen by more than 6 mm, the turn of the highest support point over the rest of the cut is written | observed |
+| TL111 | **Sensor Z−.** The height sensor's downward follow is switched off at the first face within 1 mm (+0.2) of the cut's end, on faces where the sensor is off (and back on after), and before the last point when the cut ends with the laser off | observed |
+| TL113 | **Short points.** A plain move writes only the coordinates that changed, and all three vector parts when any changed | observed |
+| TL114 | **Full points.** The first point and points inside guards are written in full, with the tool vector made unit length | observed |
+| TL115 | **Repeated points.** A point within 0.005 mm and 0.1° of the last written one is not written | observed |
+| TL116 | **Vector jump.** A tool-vector jump of more than 91° between two points stops the program | observed |
+| TL118 | **Program end.** The program ends with the end and return lines, the machine family (with Fibre for a fibre laser) and, when the CAD gave one, the drawing's path and ids | observed |
+| TL124 | **Support envelope ties.** Where two turns give the same support height, the lower turn counts as higher (each degree's height lowered by a tiny step) | observed |
+| TL129 | **Head centre.** The head's centre at a point is set back along the tool by the head's length plus nozzle and focal extension | observed |
+| TL131 | **Steady rest.** Each cut's steady-rest position keeps the head, its shoulder, the cut's own slug and the molten jet clear, never closer than the machine's least distance | observed |
+| TL132 | **Head reach.** How far a head part reaches along the bar at a tilt is worked out from its height and the tilt | observed |
+| TL133 | **Shoulder.** The head's shoulder pushes the rest back when it would pass below it | observed |
+| TL134 | **Slug.** A cut's own slug pushes the rest back by its length on round tube; on flat-sided tube only when it would catch a jaw line, a whole flat or a corner | observed |
+| TL135 | **Slug choice.** The part file can allow or avoid the slug rule per cut | observed |
+| TL136 | **Holes already cut.** The steady rest never slides over a hole already cut | observed |
+| TL137 | **Rest position.** The rest's position is the shift rounded up to 0.1 mm plus the machine's rest offset (at least 2) | observed |
+| TL138 | **Rest travel.** A cut that needs the rest further back than its travel stops the program, naming the holes whose slugs should be held | observed |
+| TL140 | **Bevel band.** The cut-parameter row starts from a band by the cut's bevel: under 1° 19, to 15.5° 15, to 30.5° 11, beyond 7 (each face's own bevel when the part asks) | observed |
+| TL141 | **Flat or corner row.** On a flat face the row is the band plus the face's speed level less 1, on a corner the band plus 3; every face of a round or elliptic tube is flat, and a face whose mid radius is 30–1000 mm counts as flat; a flat face bevelled more than its cut counts as a corner | observed |
+| TL142 | **Special rows.** A cut can force its row; a marking uses 28, or 29 with nitrogen | observed |
+| TL143 | **Kerf side.** No kerf side for markings, cuts the CAD compensated, or with the side switch off | observed |
+| TL144 | **Side-step length.** The side step at lead-ins and lead-outs is the machine's set length (default 0.5 mm), never more than its rest offset less 0.5 | observed |
+| TL145 | **Side-step direction.** The side step at a point is square to the path in the surface, on the side towards where the head comes from (lead-in) or goes next (the rest of the cut), turned back if it would leave the part's left end | observed |
+| TL146 | **Lift between cuts.** Between cuts the head lifts to a clearance radius: round tube half the size + 5 mm; square and rectangular the corner-to-corner reach + 10 mm; plus the corner radius. The first and last moves start and end there, just off centre | observed |
+| TL147 | **Head up.** A move keeps the head down only when the next cut is close in turn and height | observed |
+| TL148 | **Move length.** The approach's length is measured over the tube's outline in at least 6 steps and rounded half to even | observed |
+| TL149 | **Where to measure.** Each cut is measured where the tube is still whole, nearest its middle | observed |
+| TL150 | **Measuring points.** The section's measuring points: 3 on round tube, 8 on square and rectangular | observed |
+| TL151 | **Over-travel length.** Every closed cut (not a marking) runs on over the start of its own path by 2 mm (the machine's setting), or a fifth of its length when shorter, with the laser left as it is | observed |
+| TL154 | **Refused parts.** Parts are refused with the reason when: their CAM data is older than 1.8, the section sizes are the wrong way round, the outline isn't in 1° steps, a cut needs a sampling point it hasn't got, or the tool jumps more than 91° | observed |
+| TL157 | **Software version.** The machine software version is read in capitals with its V taken out; too short means 01.00.00. This post writes for 02.01 only and refuses the rest | observed |
+| TL158 | **Version compare.** Versions compare field by field as numbers | observed |
+| TL164 | **Settings file.** In the machine's settings file `;;` starts a comment; a number is cut at the first `;`, `,` reads as `.`, and only signs, digits and the point count; a switch is on when it says true or its number is above 0 | observed |
+| TL165 | **Settings by version.** Which settings are read depends on the settings file's own version | observed |
+| TL166 | **Fibre laser.** Laser types 40–59 are fibre lasers | observed |
+| TL167 | **Tilting head.** The head tilts when the machine's settings say so or its version names a tilt head; then the tool vector's X part is written | observed |
+| TL168 | **Tool lengths by code.** The nozzle (part's code, else 10) and focal extension are looked up by code in the machine's list when it lists more than one; with one, or without a match, the first entry is used. The header and each cut's setup lines use the same lengths | observed |
+| TL179 | **Sampling point.** When the CAD asks the head to sample its height before a cut (a lead-in from outside the section), the cut's start line is measured from that point, the lead-in counts as closed, and the side steps lean towards it | observed |

@@ -8,6 +8,8 @@ mod bands;
 mod blm;
 mod bvc;
 mod bystar;
+mod lt8;
+mod lt8calc;
 mod startup;
 mod iconfile;
 mod cli;

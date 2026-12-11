@@ -18536,3 +18536,66 @@ fn a_part_with_a_tiny_notch_and_a_small_fillet_is_written_and_read_back_in_order
 
 /// ByStar Fiber laser: this app's own switches for the machine maker's CAM form (#128).
 mod bysoft;
+
+/// TUB-13, TUB-14: an agent scores our LT8 programs against the maker's
+/// from a folder of BLM part files (sub-folders too): a part whose program is
+/// ours line for line counts as a match, one with a line changed lists the
+/// place with both sides; wrong folders, parts and counts are refused.
+#[test]
+fn tube_bench_scores_our_lt8_programs_against_the_makers() {
+    use super::{bpf, tubebench};
+    let d = dir("tube-bench");
+    let xml = tubebench::demo::cam_xml();
+    let ini = tubebench::demo::MACHINE_INI;
+    let bare = bpf::test_file(&[("0.1.0.0", xml.as_bytes()), ("1.2.1.1", ini.as_bytes())]);
+    let ours = tubebench::our_program(&bare, Some("10/12/2026 08:00:00")).unwrap();
+    let latin1 = |t: &str| t.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>();
+    let part = |program: &str| bpf::test_file(&[("0.1.0.0", xml.as_bytes()), ("1.2.1.1", ini.as_bytes()), ("1.7.0.0", &latin1(program))]);
+    std::fs::write(d.join("DEMO-001.bpf"), part(&ours)).unwrap();
+    std::fs::create_dir_all(d.join("older")).unwrap();
+    std::fs::write(d.join("older").join("DEMO-002.bpf"), part(&ours.replacen("pGeoTerm", "pGeoTerm ;by hand", 1))).unwrap();
+    std::fs::write(d.join("notes.txt"), "not a part").unwrap();
+
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap()}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.starts_with("1 of 2 part(s) match the maker's LT8 program line for line"), "{m}");
+    let parts = r["data"]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["part"], "DEMO-001");
+    assert_eq!(parts[0]["exact"], true);
+    assert_eq!(parts[0]["places"], 0);
+    assert_eq!(parts[0]["percent"], 100.0);
+    assert_eq!(parts[1]["part"], "DEMO-002");
+    assert_eq!(parts[1]["exact"], false);
+    assert_eq!(parts[1]["places"], 1);
+    let n = parts[1]["their_lines"].as_u64().unwrap();
+    assert_eq!(parts[1]["shared_lines"].as_u64().unwrap(), n - 1);
+    let place = &parts[1]["differences"][0];
+    assert_eq!(place["theirs"], json!(["pGeoTerm ;by hand"]));
+    assert_eq!(place["ours"], json!(["pGeoTerm"]));
+    assert_eq!(place["line"], place["our_line"]);
+
+    // One part, without its places.
+    let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap(), "part": "demo-002", "diffs": 0}));
+    assert_eq!(r["data"]["count"], 1);
+    assert_eq!(r["data"]["parts"][0]["places"], 1);
+    assert!(r["data"]["parts"][0]["differences"].as_array().unwrap().is_empty());
+    assert_eq!(r["data"]["parts"][0]["first_difference"]["theirs"], "pGeoTerm ;by hand");
+
+    // A part made for other machine software is scored with the reason.
+    let newer = xml.replace("V02.01.00", "V02.04.00");
+    std::fs::write(d.join("DEMO-003.bpf"), bpf::test_file(&[("0.1.0.0", newer.as_bytes()), ("1.2.1.1", ini.as_bytes()), ("1.7.0.0", &latin1(&ours))])).unwrap();
+    let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap(), "part": "DEMO-003"}));
+    let e = r["data"]["parts"][0]["error"].as_str().unwrap();
+    assert!(e.contains("02.04.00") && e.contains("02.01 only"), "{e}");
+    assert!(r["message"].as_str().unwrap().contains("couldn't be programmed or read"), "{r}");
+
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let e = err(&mut s, "tube-bench", json!({"folder": empty.to_str().unwrap()}));
+    assert!(e.contains("no .bpf part files"), "{e}");
+    let e = err(&mut s, "tube-bench", json!({"folder": d.to_str().unwrap(), "part": "DEMO-009"}));
+    assert!(e.contains("no part file DEMO-009.bpf"), "{e}");
+    let e = err(&mut s, "tube-bench", json!({"folder": d.to_str().unwrap(), "diffs": 500}));
+    assert!(e.contains("0 to 200"), "{e}");
+}
