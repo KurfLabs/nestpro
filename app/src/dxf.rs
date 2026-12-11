@@ -577,29 +577,30 @@ impl EndGrid {
             self.map.entry(key).or_default().1.push(k);
         }
     }
-    /// The entries of the 3 × 3 cells round `p` (none when `p` isn't a
-    /// number), cell by cell, each from its first `alive` one on: the used-up
-    /// ones at a cell's front are skipped for good.
-    fn cells(&mut self, p: P, alive: &impl Fn(usize) -> bool) -> Vec<&[usize]> {
+    /// Each of the 3 × 3 cells round `p` (none when `p` isn't a number), its
+    /// entries from its first `alive` one on: the used-up ones at a cell's
+    /// front are skipped for good.
+    fn each_cell(&mut self, p: P, alive: &impl Fn(usize) -> bool, mut f: impl FnMut(&[usize])) {
         if !(p[0].is_finite() && p[1].is_finite()) {
-            return vec![];
+            return;
         }
         let (cx, cy) = self.key(p);
-        let keys = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy)));
-        for key in keys.clone() {
-            if let Some((start, v)) = self.map.get_mut(&key) {
-                while *start < v.len() && !alive(v[*start]) {
-                    *start += 1;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some((start, v)) = self.map.get_mut(&(cx + dx, cy + dy)) {
+                    while *start < v.len() && !alive(v[*start]) {
+                        *start += 1;
+                    }
+                    f(&v[*start..]);
                 }
             }
         }
-        keys.filter_map(|key| self.map.get(&key)).map(|(start, v)| &v[*start..]).collect()
     }
     /// The lowest-numbered entry near `p` that is still `alive` and `near`;
     /// refused once the grid has looked at more than `JOIN_WORK` entries.
     pub(crate) fn first(&mut self, p: P, alive: impl Fn(usize) -> bool, near: impl Fn(usize) -> bool) -> Result<Option<usize>, String> {
         let (mut best, mut work): (Option<usize>, usize) = (None, 0);
-        for v in self.cells(p, &alive) {
+        self.each_cell(p, &alive, |v| {
             for &k in v {
                 if best.is_some_and(|b| k >= b) {
                     break;
@@ -610,7 +611,7 @@ impl EndGrid {
                     break;
                 }
             }
-        }
+        });
         self.work += work;
         if self.work > JOIN_WORK { Err(join_too_complex()) } else { Ok(best) }
     }
@@ -618,15 +619,17 @@ impl EndGrid {
     /// lowest number. Refused as `first` is.
     pub(crate) fn nearest(&mut self, p: P, alive: impl Fn(usize) -> bool, d: impl Fn(usize) -> f64) -> Result<Option<(usize, f64)>, String> {
         let (mut best, mut work): (Option<(usize, f64)>, usize) = (None, 0);
-        for &k in self.cells(p, &alive).into_iter().flatten() {
-            work += 1;
-            if alive(k) {
-                let dk = d(k);
-                if best.is_none_or(|(bk, bd)| dk < bd || (dk == bd && k < bk)) {
-                    best = Some((k, dk));
+        self.each_cell(p, &alive, |v| {
+            for &k in v {
+                work += 1;
+                if alive(k) {
+                    let dk = d(k);
+                    if best.is_none_or(|(bk, bd)| dk < bd || (dk == bd && k < bk)) {
+                        best = Some((k, dk));
+                    }
                 }
             }
-        }
+        });
         self.work += work;
         if self.work > JOIN_WORK { Err(join_too_complex()) } else { Ok(best) }
     }
@@ -636,27 +639,29 @@ impl EndGrid {
 /// items a band; fewer bands when long items would be filed many times. The
 /// filing is counted first and stored only once it fits in 16 entries an
 /// item, so a jagged outline can't claim memory on its own.
-struct Bands {
+struct Bands<T> {
     lo: f64,
     band: f64,
-    rows: Vec<Vec<usize>>,
+    rows: Vec<Vec<T>>,
 }
 
-impl Bands {
-    /// File the items, each spanning heights (low, high).
-    fn new(spans: &[(f64, f64)]) -> Self {
-        let n = spans.len();
-        let lo = spans.iter().fold(f64::MAX, |m, s| m.min(s.0));
-        let h = (spans.iter().fold(f64::MIN, |m, s| m.max(s.1)) - lo).max(1e-9);
+impl<T: Clone> Bands<T> {
+    /// File `n` items, item i spanning heights `span(i)` (low, high) and
+    /// stored as `item(i)`.
+    fn new(n: usize, span: impl Fn(usize) -> (f64, f64), item: impl Fn(usize) -> T) -> Self {
+        let lo = (0..n).fold(f64::MAX, |m, i| m.min(span(i).0));
+        let h = ((0..n).fold(f64::MIN, |m, i| m.max(span(i).1)) - lo).max(1e-9);
         let row = |nrows: usize, y: f64| (((y - lo) / (h / nrows as f64)).floor().max(0.0) as usize).min(nrows - 1);
+        let filed = |nrows: usize, i: usize| row(nrows, span(i).1) - row(nrows, span(i).0) + 1;
         let mut nrows = (n / 8).clamp(1, 4096);
-        while nrows > 1 && spans.iter().map(|s| row(nrows, s.1) - row(nrows, s.0) + 1).sum::<usize>() > 16 * n.max(1) {
+        while nrows > 1 && (0..n).map(|i| filed(nrows, i)).sum::<usize>() > 16 * n.max(1) {
             nrows = (nrows / 4).max(1);
         }
-        let mut rows: Vec<Vec<usize>> = vec![vec![]; nrows];
-        for (i, s) in spans.iter().enumerate() {
-            for r in rows.iter_mut().take(row(nrows, s.1) + 1).skip(row(nrows, s.0)) {
-                r.push(i);
+        let mut rows: Vec<Vec<T>> = vec![vec![]; nrows];
+        for i in 0..n {
+            let (y0, y1) = span(i);
+            for r in rows.iter_mut().take(row(nrows, y1) + 1).skip(row(nrows, y0)) {
+                r.push(item(i));
             }
         }
         Bands { lo, band: h / nrows as f64, rows }
@@ -679,10 +684,16 @@ pub(crate) struct PolyIndex {
 impl PolyIndex {
     pub(crate) fn new(poly: &[P]) -> Self {
         let n = poly.len();
-        let edges: Vec<(P, P)> = (0..n).map(|i| (poly[i], poly[(i + n - 1) % n])).collect();
-        let bands = Bands::new(&edges.iter().map(|(a, b)| (a[1].min(b[1]), a[1].max(b[1]))).collect::<Vec<_>>());
-        let rows = bands.rows.iter().map(|r| r.iter().map(|&i| edges[i]).collect()).collect();
-        PolyIndex { lo: bands.lo, band: bands.band, rows, bbox: crate::nest::bbox_of(poly) }
+        let edge = |i: usize| (poly[i], poly[(i + n - 1) % n]);
+        let Bands { lo, band, rows } = Bands::new(
+            n,
+            |i| {
+                let (a, b) = edge(i);
+                (a[1].min(b[1]), a[1].max(b[1]))
+            },
+            edge,
+        );
+        PolyIndex { lo, band, rows, bbox: crate::nest::bbox_of(poly) }
     }
 
     /// Whether `p` is inside the polygon (even-odd rule), adding the number of
@@ -1333,7 +1344,7 @@ fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Ve
         return open;
     }
     // Filed by horizontal band, as `PolyIndex` files a polygon's edges.
-    let bands = Bands::new(&segs.iter().map(|s| (s.a[1].min(s.b[1]), s.a[1].max(s.b[1]))).collect::<Vec<_>>());
+    let bands = Bands::new(segs.len(), |i| (segs[i].a[1].min(segs[i].b[1]), segs[i].a[1].max(segs[i].b[1])), |i| i);
     let reach = JOIN_TOL + ARC_CHORD_ERR;
     // How far apart two pieces may be and still be the same stretch.
     let tol = |s: &CoverSeg, o: &CoverSeg| match (s.arc, o.arc) {

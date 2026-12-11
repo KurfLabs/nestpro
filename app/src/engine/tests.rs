@@ -3441,6 +3441,17 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Every file under `dir`; a folder that can't be read fails the test, so
+/// two lists can't be compared with a folder missing from one.
+fn walk_all(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(walk_all(&p)) } else { out.push(p) }
+    }
+    out
+}
+
 #[test]
 fn odd_cut_order_commands_are_refused_or_change_nothing() {
     let (d, _, mut s) = made_job("part_order_odd", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
@@ -6293,7 +6304,7 @@ fn files_with_only_a_material_number_open_with_the_same_material() {
     // As saved before names were stored: the number alone.
     strip_material_names(&d);
     // Every file in the folder (jobs, library, stock) and what it holds.
-    let before: Vec<(PathBuf, Vec<u8>)> = walk(&d).into_iter().map(|f| (f.clone(), std::fs::read(&f).unwrap())).collect();
+    let before: Vec<(PathBuf, Vec<u8>)> = walk_all(&d).into_iter().map(|f| (f.clone(), std::fs::read(&f).unwrap())).collect();
 
     let mut s = Session::new(ctx);
     let names = ["Mild steel", "Stainless steel", "Aluminium"];
@@ -6355,7 +6366,7 @@ fn strip_material_names(d: &Path) {
             _ => {}
         }
     }
-    for f in walk(d) {
+    for f in walk_all(d) {
         if let Some(mut v) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             strip(&mut v);
             std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
@@ -9122,7 +9133,7 @@ fn a_job_whose_material_cant_be_told_writes_its_own_number_everywhere() {
     assert!(!rems.is_empty(), "{stock}");
     assert!(rems.iter().all(|i| i["material"] == 7 && i["material_name"] == "DEMO Shared"), "{stock}");
     let mut found = 0;
-    for f in walk(&lib) {
+    for f in walk_all(&lib) {
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         assert!(!text.contains(&stand_in), "{}", f.display());
         if let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v.get("part").is_some()) {
@@ -9989,8 +10000,7 @@ fn every_operation_is_tested_like_an_agent_calls_it() {
 
 /// Every file under `dir` and its bytes, by its path inside `dir`.
 fn files_under(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    assert!(dir.is_dir(), "{} isn't a folder", dir.display());
-    walk(dir).into_iter().map(|p| (p.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&p).unwrap())).collect()
+    walk_all(dir).into_iter().map(|p| (p.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&p).unwrap())).collect()
 }
 
 /// A test Library with a saved job, a library part and stock in it, as a

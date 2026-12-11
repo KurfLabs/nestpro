@@ -239,9 +239,9 @@ enum Seen {
 }
 
 /// Judge what was found against who is looking, its clock and what it has
-/// seen of the hold before (CU7). `name`: the job's name, for a hold that
-/// can't be read (None: as the Library's list names it).
-fn judge(lib: &Library, job: u64, name: Option<&str>, f: Found) -> Seen {
+/// seen of the hold before (CU7). `name`: the job's name, asked for only
+/// for a hold that can't be read.
+fn judge(lib: &Library, job: u64, name: impl FnOnce() -> String, f: Found) -> Seen {
     let now = lib.clock.now();
     match f {
         Found::Free => {
@@ -262,7 +262,7 @@ fn judge(lib: &Library, job: u64, name: Option<&str>, f: Found) -> Seen {
             if lib.watch.unchanged_for(job, fingerprint(&b), now) >= GONE_AFTER.as_secs() {
                 Seen::Free
             } else {
-                Seen::Other(InUse { job, name: name.map_or_else(|| job_name(lib, job), str::to_string), ..Default::default() })
+                Seen::Other(InUse { job, name: name(), ..Default::default() })
             }
         }
     }
@@ -270,7 +270,12 @@ fn judge(lib: &Library, job: u64, name: Option<&str>, f: Found) -> Seen {
 
 /// The job's name in the Library's list (for a hold that can't be read).
 fn job_name(lib: &Library, job: u64) -> String {
-    lib.entries().into_iter().find(|e| e.kind == Kind::Job && e.id == job).map_or_else(|| crate::library::auto_ref(Kind::Job, job), |e| e.name)
+    job_name_in(&lib.entries(), job)
+}
+
+/// `job`'s name in the Library's list `es`.
+fn job_name_in(es: &[crate::library::Entry], job: u64) -> String {
+    es.iter().find(|e| e.kind == Kind::Job && e.id == job).map_or_else(|| crate::library::auto_ref(Kind::Job, job), |e| e.name.clone())
 }
 
 /// Why a hold wasn't taken.
@@ -322,7 +327,7 @@ pub fn take(lib: &Library, job: u64, name: &str) -> Result<Hold, NotTaken> {
     let lock = lib.lock().map_err(NotTaken::Failed)?;
     let f = read(&lib.dir, job).map_err(NotTaken::Failed)?;
     let beat = next_beat(&f);
-    let before = match judge(lib, job, Some(name), f) {
+    let before = match judge(lib, job, || name.to_string(), f) {
         Seen::Other(u) => return Err(NotTaken::InUse(u)),
         Seen::Mine(h) => Some(h),
         Seen::Free => None,
@@ -402,7 +407,7 @@ pub fn renew(lib: &Library, wants: &[Want]) -> Result<Vec<(u64, Renewed)>, Strin
         }
         let beat = next_beat(&f);
         let someone_else = matches!(&f, Found::Hold(h, _) if !same_pc(&h.by, &lib.who));
-        let r = match judge(lib, w.job, Some(&w.name), f) {
+        let r = match judge(lib, w.job, || w.name.clone(), f) {
             // Held here, and now someone else's (live or not): lost (CU9).
             Seen::Free if w.held && someone_else => Renewed::Lost(lost_to(lib, w)?),
             Seen::Other(u) if w.held => Renewed::Lost(u),
@@ -497,7 +502,7 @@ pub fn take_over(lib: &Library, job: u64, name: &str) -> Result<Option<Hold>, St
 /// without the write lock (to ask before anything else is done).
 pub fn in_use(lib: &Library, job: u64) -> Result<Option<InUse>, String> {
     let f = read(&lib.dir, job)?;
-    Ok(match judge(lib, job, None, f) {
+    Ok(match judge(lib, job, || job_name(lib, job), f) {
         Seen::Other(u) => Some(u),
         Seen::Mine(_) | Seen::Free => None,
     })
@@ -517,13 +522,16 @@ pub fn look(lib: &Library) -> Result<BTreeMap<u64, InUse>, String> {
         }
         Err(e) => return Err(format!("the holds in the Library can't be read ({e})")),
     };
+    // The Library's list, read once a look and only for a hold that can't
+    // be read.
+    let mut names: Option<Vec<crate::library::Entry>> = None;
     for f in files.flatten() {
         let n = f.file_name().to_string_lossy().into_owned();
         let Some(job) = n.strip_suffix(".json").and_then(|s| s.parse::<u64>().ok()) else { continue };
         // A hold that can't be read now: whether its job is in use isn't
         // known, so no change may go past it (CU11).
         let found = read(&lib.dir, job).map_err(|e| format!("The holds in the Library can't be read now ({e}), so nothing was changed. Try again."))?;
-        if let Seen::Other(u) = judge(lib, job, None, found) {
+        if let Seen::Other(u) = judge(lib, job, || job_name_in(names.get_or_insert_with(|| lib.entries()), job), found) {
             out.insert(job, u);
         }
     }
@@ -537,7 +545,7 @@ pub fn look(lib: &Library) -> Result<BTreeMap<u64, InUse>, String> {
 pub fn may_change(lib: &Library, job: u64) -> Result<(), InUse> {
     // A hold that can't be read now (the share): not known, so refused.
     let f = read(&lib.dir, job).map_err(|e| InUse { job, name: job_name(lib, job), unreadable: Some(e), ..Default::default() })?;
-    match judge(lib, job, None, f) {
+    match judge(lib, job, || job_name(lib, job), f) {
         Seen::Other(u) => Err(u),
         Seen::Mine(h) if lib.who.agent => Err(InUse { job, name: h.name.clone(), hold: Some(h), ..Default::default() }),
         _ => Ok(()),
