@@ -649,12 +649,23 @@ impl<T: Clone> Bands<T> {
     /// File `n` items, item i spanning heights `span(i)` (low, high) and
     /// stored as `item(i)`.
     fn new(n: usize, span: impl Fn(usize) -> (f64, f64), item: impl Fn(usize) -> T) -> Self {
-        let lo = (0..n).fold(f64::MAX, |m, i| m.min(span(i).0));
-        let h = ((0..n).fold(f64::MIN, |m, i| m.max(span(i).1)) - lo).max(1e-9);
+        let (lo, hi) = (0..n).fold((f64::MAX, f64::MIN), |(lo, hi), i| {
+            let (y0, y1) = span(i);
+            (lo.min(y0), hi.max(y1))
+        });
+        let h = (hi - lo).max(1e-9);
         let row = |nrows: usize, y: f64| (((y - lo) / (h / nrows as f64)).floor().max(0.0) as usize).min(nrows - 1);
-        let filed = |nrows: usize, i: usize| row(nrows, span(i).1) - row(nrows, span(i).0) + 1;
+        // Would `nrows` bands file more than the budget? Counting stops once over.
+        let over = |nrows: usize| {
+            let mut filed = 0usize;
+            (0..n).any(|i| {
+                let (y0, y1) = span(i);
+                filed += row(nrows, y1) - row(nrows, y0) + 1;
+                filed > 16 * n
+            })
+        };
         let mut nrows = (n / 8).clamp(1, 4096);
-        while nrows > 1 && (0..n).map(|i| filed(nrows, i)).sum::<usize>() > 16 * n.max(1) {
+        while nrows > 1 && over(nrows) {
             nrows = (nrows / 4).max(1);
         }
         let mut rows: Vec<Vec<T>> = vec![vec![]; nrows];
