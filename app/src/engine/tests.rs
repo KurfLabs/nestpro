@@ -2062,7 +2062,7 @@ fn parts_of_one_file_keep_their_own_names() {
     let mut cfg = AppSettings::default();
     cfg.name_format = "[Reference]-[Quantity]".into();
     let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-    let square = |x: f64| crate::dxf::Piece { layer: "0".into(), pts: vec![[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]], closed: true };
+    let square = |x: f64| crate::dxf::Piece { layer: "0".into(), pts: vec![[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]], closed: true, ..Default::default() };
     let part = |x: f64| crate::formats::ReadPart { drawing: crate::dxf::Drawing { pieces: vec![square(x)], ..Default::default() }, meta: Default::default(), mark_layers: vec![] };
     let inc = crate::formats::incoming("DEMO", vec![part(0.0), part(50.0)]);
     let names: Vec<(String, u32)> = inc
@@ -18598,4 +18598,331 @@ fn tube_bench_scores_our_lt8_programs_against_the_makers() {
     assert!(e.contains("no part file DEMO-009.bpf"), "{e}");
     let e = err(&mut s, "tube-bench", json!({"folder": d.to_str().unwrap(), "diffs": 500}));
     assert!(e.contains("0 to 200"), "{e}");
+}
+
+// ---- AG17: the part check, a part against the customer's own drawing ----
+
+/// A polyline (closed or open) on `layer` with `codes` (colour: "62\n7\n").
+fn ag17_poly(layer: &str, codes: &str, pts: &[[f64; 2]], closed: bool) -> String {
+    let mut s = format!("0\nLWPOLYLINE\n8\n{layer}\n{codes}90\n{}\n70\n{}\n", pts.len(), u8::from(closed));
+    for p in pts {
+        s.push_str(&format!("10\n{}\n20\n{}\n", p[0], p[1]));
+    }
+    s
+}
+
+fn ag17_circle(layer: &str, codes: &str, c: [f64; 2], r: f64) -> String {
+    format!("0\nCIRCLE\n8\n{layer}\n{codes}10\n{}\n20\n{}\n30\n0\n40\n{r}\n", c[0], c[1])
+}
+
+fn ag17_file(tables: &str, ents: &[String]) -> String {
+    format!("{tables}0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", ents.concat())
+}
+
+/// A made-up plate as the customer draws it: an outline with one corner cut
+/// off (so it lines up only one way), a hole and a slot to cut, and to etch
+/// a band (E1), a 4.7 × 25 mm box 0.6 mm from the slot (E2) and a line
+/// running to the right edge (E3). Each is (name, closed, points); the hole
+/// is a circle.
+const AG17_OUTLINE: [[f64; 2]; 5] = [[0.0, 0.0], [200.0, 0.0], [200.0, 60.0], [150.0, 100.0], [0.0, 100.0]];
+const AG17_SLOT: [[f64; 2]; 4] = [[100.0, 20.0], [140.0, 20.0], [140.0, 24.0], [100.0, 24.0]];
+const AG17_BOX: [[f64; 2]; 4] = [[105.0, 24.6], [130.0, 24.6], [130.0, 29.3], [105.0, 29.3]];
+const AG17_E1: [[f64; 2]; 2] = [[20.0, 70.0], [120.0, 70.0]];
+const AG17_E3: [[f64; 2]; 2] = [[160.0, 40.0], [200.0, 40.0]];
+
+/// The drawing, all on layer 0, cut in colour 144 and etch in colour 7 (the
+/// colours only tell them apart), with `extra` objects.
+fn ag17_drawing(extra: &[String]) -> String {
+    let (c, e) = ("62\n144\n", "62\n7\n");
+    let mut v = vec![
+        ag17_poly("0", c, &AG17_OUTLINE, true),
+        ag17_circle("0", c, [30.0, 30.0], 8.0),
+        ag17_poly("0", c, &AG17_SLOT, true),
+        ag17_poly("0", e, &AG17_E1, false),
+        ag17_poly("0", e, &AG17_BOX, true),
+        ag17_poly("0", e, &AG17_E3, false),
+    ];
+    v.extend_from_slice(extra);
+    ag17_file("", &v)
+}
+
+/// The part as programmed: CUT is cut, MARK marked; `swap` names which of
+/// the slot, box, E1 and E3 are on the other layer; `drop` leaves out.
+fn ag17_part(swap: &[&str], drop: &[&str], extra: &[String]) -> String {
+    let layer = |name: &str, own: &'static str| if swap.contains(&name) { if own == "CUT" { "MARK" } else { "CUT" } } else { own };
+    let mut v = vec![ag17_poly("CUT", "", &AG17_OUTLINE, true), ag17_circle("CUT", "", [30.0, 30.0], 8.0)];
+    for (name, own, pts, closed) in [("slot", "CUT", &AG17_SLOT[..], true), ("e1", "MARK", &AG17_E1[..], false), ("box", "MARK", &AG17_BOX[..], true), ("e3", "MARK", &AG17_E3[..], false)] {
+        if !drop.contains(&name) {
+            v.push(ag17_poly(layer(name, own), "", pts, closed));
+        }
+    }
+    v.extend_from_slice(extra);
+    ag17_file("", &v)
+}
+
+/// Import `part` as part 1 of a new job (MARK marked), set the open lines
+/// whose middle is at `cut_at` to cut, and check it against `drawing`.
+fn ag17(s: &mut Session, d: &crate::testdir::TestDir, name: &str, part: &str, cut_at: &[[f64; 2]], drawing: &str, args: Value) -> Value {
+    let job = d.join(format!("{name}.snjob"));
+    call(s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3}));
+    let pf = d.join(format!("{name}-part.dxf"));
+    std::fs::write(&pf, part).unwrap();
+    call(s, "import-drawing", None, json!({"path": pf.to_str().unwrap(), "layers": "MARK=mark", "qty": 1}));
+    let info = call(s, "part-info", None, json!({"part": 1}));
+    for at in cut_at {
+        let mid = |c: &Value, i: usize| (c["box"][i].as_f64().unwrap() + c["box"][i + 2].as_f64().unwrap()) / 2.0;
+        let k = info["data"]["contours"].as_array().unwrap().iter().find(|c| c["closed"] == false && (mid(c, 0) - at[0]).abs() < 0.6 && (mid(c, 1) - at[1]).abs() < 0.6).unwrap_or_else(|| panic!("no open line at {at:?}: {info}"))["contour"].as_u64().unwrap();
+        call(s, "contour-tech", None, json!({"part": 1, "contours": k.to_string(), "state": "cut"}));
+    }
+    let rf = d.join(format!("{name}-drawing.dxf"));
+    std::fs::write(&rf, drawing).unwrap();
+    let mut a = args;
+    a["part"] = json!(1);
+    a["drawing"] = json!(rf.to_str().unwrap());
+    call(s, "check-part", None, a)
+}
+
+const AG17_ROLES: &str = "aci:144=cut,aci:7=etch";
+
+/// The findings that fail the part: (kind, mm to 0.1).
+fn ag17_found(r: &Value) -> Vec<(String, f64)> {
+    r["data"]["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), (f["mm"].as_f64().unwrap() * 10.0).round() / 10.0)).collect()
+}
+
+#[test]
+fn the_part_check_finds_etch_lines_cut_and_cuts_etched() {
+    let d = dir("part_check_swaps");
+    let mut s = Session::new(Ctx::builtin());
+    let roles = json!({"roles": AG17_ROLES});
+    // Programmed as drawn: clean.
+    let r = ag17(&mut s, &d, "same", &ag17_part(&[], &[], &[]), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    assert_eq!(r["data"]["transform"]["mirrored"], json!(false), "{r}");
+    // The band cut through: one finding, its length, the drawing's object and the part's contour.
+    let r = ag17(&mut s, &d, "band", &ag17_part(&["e1"], &[], &[]), &[[70.0, 70.0]], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("etch-is-cut".into(), 100.0)]), "{r}");
+    let f = &r["data"]["findings"][0];
+    assert!(f["drawing_objects"] == json!(["#4"]) && f["contour"].as_u64().is_some(), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("FAILED") && r["data"]["next"].as_str().unwrap().contains("contour-tech"), "{r}");
+    // The box 0.6 mm from the slot cut: the box is found, the slot (cut as it should be) is not, nor credited twice.
+    let r = ag17(&mut s, &d, "box", &ag17_part(&["box"], &[], &[]), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-is-cut".into(), 59.4)], "{r}");
+    // The slot only etched.
+    let r = ag17(&mut s, &d, "slot", &ag17_part(&["slot"], &[], &[]), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(ag17_found(&r), vec![("cut-is-etched".into(), 88.0)], "{r}");
+    // The last 3 mm of E3, at the edge, cut.
+    let tail = [ag17_poly("MARK", "", &[[160.0, 40.0], [197.0, 40.0]], false), ag17_poly("CUT", "", &[[197.0, 40.0], [200.0, 40.0]], false)];
+    let r = ag17(&mut s, &d, "tail", &ag17_part(&[], &["e3"], &tail), &[[198.5, 40.0]], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-is-cut".into(), 3.0)], "{r}");
+    // A missing etch line, and a cut the drawing doesn't have.
+    let r = ag17(&mut s, &d, "missing", &ag17_part(&[], &["e1"], &[ag17_circle("CUT", "", [60.0, 40.0], 3.0)]), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-missing".into(), 100.0), ("extra-cut".into(), 18.8)], "{r}");
+}
+
+#[test]
+fn the_part_check_judges_whole_lines_and_branches() {
+    let d = dir("part_check_runs");
+    let mut s = Session::new(Ctx::builtin());
+    let roles = json!({"roles": AG17_ROLES});
+    let e = "62\n7\n";
+    // E1 drawn as two lines meeting at x = 70; the part cuts 3 mm across the
+    // joint (1.5 mm of each): judged as one 100 mm line, 3 mm is cut.
+    let halves = [ag17_poly("0", e, &[[20.0, 70.0], [70.0, 70.0]], false), ag17_poly("0", e, &[[70.0, 70.0], [120.0, 70.0]], false)];
+    let drawing = ag17_drawing(&halves).replacen(&ag17_poly("0", e, &AG17_E1, false), "", 1);
+    let across = [ag17_poly("MARK", "", &[[20.0, 70.0], [68.5, 70.0]], false), ag17_poly("CUT", "", &[[68.5, 70.0], [71.5, 70.0]], false), ag17_poly("MARK", "", &[[71.5, 70.0], [120.0, 70.0]], false)];
+    let r = ag17(&mut s, &d, "joint", &ag17_part(&[], &["e1"], &across), &[[70.0, 70.0]], &drawing, roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-is-cut".into(), 3.0)], "{r}");
+    // A 1.5 mm etch branch off that joint, cut whole: three ends meet, so it
+    // is a line of its own and fails on its own length.
+    let branch = ag17_drawing(&[halves.concat(), ag17_poly("0", e, &[[70.0, 70.0], [70.0, 71.5]], false)]).replacen(&ag17_poly("0", e, &AG17_E1, false), "", 1);
+    let r = ag17(&mut s, &d, "branch", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &[[70.0, 70.0], [70.0, 71.5]], false)]), &[[70.0, 70.75]], &branch, roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-is-cut".into(), 1.5)], "{r}");
+    // An etch line drawn 0.2 mm from where the drawing has it: the same line.
+    let off = [ag17_poly("MARK", "", &[[20.0, 70.2], [120.0, 70.2]], false)];
+    let r = ag17(&mut s, &d, "off", &ag17_part(&[], &["e1"], &off), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    // A 2.5 mm tick the drawing etches at the bottom edge, left off: at the
+    // cut edge, lowered, not failed.
+    let tick = ag17_drawing(&[ag17_poly("0", e, &[[60.0, 0.0], [60.0, 2.5]], false)]);
+    let r = ag17(&mut s, &d, "tick", &ag17_part(&[], &[], &[]), &[], &tick, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["lowered"]["list"][0]["rule"].as_str()), (Some("clean"), Some("cut-edge")), "{r}");
+    // A V of etch whose ends run into the bottom edge at a shallow angle
+    // (the last 1.5 mm of each within 0.3 mm of the cut), etched to 2 mm
+    // short of the edge: neither the stretches on the cut edge nor the 2 mm
+    // left off fail; they are listed apart.
+    let shallow = ag17_drawing(&[ag17_poly("0", e, &[[30.0, 0.0], [50.0, 4.0], [70.0, 0.0]], false)]);
+    let v = [[31.96, 0.392], [50.0, 4.0], [68.04, 0.392]];
+    let r = ag17(&mut s, &d, "shallow", &ag17_part(&[], &[], &[ag17_poly("MARK", "", &v, false)]), &[], &shallow, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r), r["data"]["lowered"]["list"][0]["rule"].as_str()), (Some("clean"), vec![], Some("cut-edge")), "{r}");
+    // Cut instead of etched along the same V: still the wrong kind.
+    let r = ag17(&mut s, &d, "shallow-cut", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &v, false)]), &[[50.0, 2.2]], &shallow, roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert_eq!(ag17_found(&r)[0].0, "etch-is-cut", "{r}");
+    // E3 runs into the right edge, etched to 5.5 mm short of it: 3 mm of
+    // that is at the cut edge, the rest is missing (no tick: E3 is 40 mm).
+    let short = [ag17_poly("MARK", "", &[[160.0, 40.0], [194.5, 40.0]], false)];
+    let r = ag17(&mut s, &d, "short-e3", &ag17_part(&[], &["e3"], &short), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert_eq!(ag17_found(&r)[0].0, "etch-missing", "{r}");
+    // E1 etched, and cut as well along 40 mm of it 0.2 mm off: a cut the drawing doesn't have.
+    let both = [ag17_poly("CUT", "", &[[20.0, 70.2], [60.0, 70.2]], false)];
+    let r = ag17(&mut s, &d, "etched-and-cut", &ag17_part(&[], &[], &both), &[[40.0, 70.2]], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("extra-cut".into(), 40.0)]), "{r}");
+    // The same with E1's etch 1 mm short at that end: the 1 mm the cut is
+    // nearest to doesn't hide the other 39 mm of cut.
+    let both = [ag17_poly("MARK", "", &[[21.0, 70.0], [120.0, 70.0]], false), ag17_poly("CUT", "", &[[20.0, 70.2], [60.0, 70.2]], false)];
+    let r = ag17(&mut s, &d, "short-and-cut", &ag17_part(&[], &["e1"], &both), &[[40.0, 70.2]], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert!(ag17_found(&r).iter().any(|f| f.0 == "extra-cut" && f.1 > 38.0), "{r}");
+    // E1 on the part but never machined (an open line on a cut layer comes
+    // in as no cut): missing, and the finding names that contour to change.
+    let r = ag17(&mut s, &d, "idle", &ag17_part(&["e1"], &[], &[]), &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!(ag17_found(&r), vec![("etch-missing".into(), 100.0)], "{r}");
+    assert!(r["data"]["findings"][0]["contour"].is_u64(), "{r}");
+    // A line the roles say to ignore (a bend line), cut: a cut the part must not have.
+    let bend = ag17_drawing(&[ag17_poly("BEND", "62\n1\n", &[[90.0, 0.0], [90.0, 15.0]], false)]);
+    let r = ag17(&mut s, &d, "bend", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &[[90.0, 0.0], [90.0, 15.0]], false)]), &[[90.0, 7.5]], &bend, json!({"roles": format!("{AG17_ROLES},layer:BEND=ignore")}));
+    assert_eq!(ag17_found(&r), vec![("extra-cut".into(), 15.0)], "{r}");
+}
+
+#[test]
+fn the_part_check_lines_the_drawing_up_by_any_angle_and_finds_it_turned_over() {
+    let d = dir("part_check_turns");
+    let mut s = Session::new(Ctx::builtin());
+    let roles = json!({"roles": AG17_ROLES});
+    // The outline drawn as separate lines, no holes, only open etch lines;
+    // the part is the drawing turned 150°.
+    let (c, e) = ("62\n144\n", "62\n7\n");
+    let n = AG17_OUTLINE.len();
+    let mut ents: Vec<String> = (0..n).map(|k| format!("0\nLINE\n8\n0\n{c}10\n{}\n20\n{}\n11\n{}\n21\n{}\n", AG17_OUTLINE[k][0], AG17_OUTLINE[k][1], AG17_OUTLINE[(k + 1) % n][0], AG17_OUTLINE[(k + 1) % n][1])).collect();
+    ents.push(ag17_poly("0", e, &AG17_E1, false));
+    ents.push(ag17_poly("0", e, &AG17_E3, false));
+    let turn = |p: [f64; 2]| {
+        let (sn, cs) = 150f64.to_radians().sin_cos();
+        [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs]
+    };
+    let t = |v: &[[f64; 2]]| v.iter().map(|p| turn(*p)).collect::<Vec<_>>();
+    let part = ag17_file("", &[ag17_poly("CUT", "", &t(&AG17_OUTLINE), true), ag17_poly("MARK", "", &t(&AG17_E1), false), ag17_poly("MARK", "", &t(&AG17_E3), false)]);
+    let r = ag17(&mut s, &d, "turned", &part, &[], &ag17_file("", &ents), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    assert!((r["data"]["transform"]["turn_deg"].as_f64().unwrap() - 150.0).abs() < 0.1, "{r}");
+    // E1 drawn with a corner every 1 mm, the part turned 23° and etched
+    // 9 mm short: the drawing's line is judged to its end however it is turned.
+    let fine: Vec<[f64; 2]> = (0..=100).map(|k| [20.0 + k as f64, 70.0]).collect();
+    let mut ents23 = ents.clone();
+    ents23[n] = ag17_poly("0", e, &fine, false);
+    let turn23 = |v: &[[f64; 2]]| v.iter().map(|p| { let (sn, cs) = 23f64.to_radians().sin_cos(); [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs] }).collect::<Vec<_>>();
+    let part = ag17_file("", &[ag17_poly("CUT", "", &turn23(&AG17_OUTLINE), true), ag17_poly("MARK", "", &turn23(&fine[..92]), false), ag17_poly("MARK", "", &turn23(&AG17_E3), false)]);
+    let r = ag17(&mut s, &d, "turned-fine", &part, &[], &ag17_file("", &ents23), roles.clone());
+    assert_eq!(r["data"]["verdict"].as_str(), Some("failed"), "{r}");
+    assert!(ag17_found(&r).iter().any(|f| f.0 == "etch-missing" && f.1 > 8.0), "{r}");
+    // A round plate with one etch line off the middle, turned 23.17°: only
+    // the etch line can tell the turn.
+    let (o, etch) = ([60.0, 60.0], [[40.0, 70.0], [80.0, 75.0]]);
+    let rot = |p: [f64; 2]| {
+        let (sn, cs) = 23.17f64.to_radians().sin_cos();
+        let (x, y) = (p[0] - o[0], p[1] - o[1]);
+        [o[0] + x * cs - y * sn, o[1] + x * sn + y * cs]
+    };
+    let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &etch.map(rot), false)]);
+    let r = ag17(&mut s, &d, "round", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &etch, false)]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    // The same with an etched box off the middle instead of the line.
+    let bx = [[70.0, 65.0], [90.0, 65.0], [90.0, 75.0], [70.0, 75.0]];
+    let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &bx.map(rot), true)]);
+    let r = ag17(&mut s, &d, "round-box", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &bx, true)]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    // And with the box in the middle: its edges give the turn.
+    let bx = [[50.0, 55.0], [70.0, 55.0], [70.0, 65.0], [50.0, 65.0]];
+    let round = ag17_file("", &[ag17_circle("CUT", "", o, 50.0), ag17_poly("MARK", "", &bx.map(rot), true)]);
+    let r = ag17(&mut s, &d, "round-mid", &round, &[], &ag17_file("", &[ag17_circle("0", c, o, 50.0), ag17_poly("0", e, &bx, true)]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("clean"), vec![]), "{r}");
+    // The part is the drawing mirrored: it fits only turned over (etch and burr on the other face).
+    let m = |v: &[[f64; 2]]| v.iter().map(|p| [-p[0], p[1]]).collect::<Vec<_>>();
+    let mirrored = ag17_file("", &[ag17_poly("CUT", "", &m(&AG17_OUTLINE), true), ag17_circle("CUT", "", [-30.0, 30.0], 8.0), ag17_poly("CUT", "", &m(&AG17_SLOT), true), ag17_poly("MARK", "", &m(&AG17_E1), false), ag17_poly("MARK", "", &m(&AG17_BOX), true), ag17_poly("MARK", "", &m(&AG17_E3), false)]);
+    let r = ag17(&mut s, &d, "mirrored", &mirrored, &[], &ag17_drawing(&[]), roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("turned-over".into(), 0.0)]), "{r}");
+    // A plate that is the same every way round: clean, never turned over;
+    // with one of its two bands cut, that band is found whichever way it lies.
+    let plate = [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
+    let bands = |l1: &str, l2: &str, codes: &str| [ag17_poly(l1, codes, &[[25.0, 5.0], [25.0, 45.0]], false), ag17_poly(l2, codes, &[[75.0, 5.0], [75.0, 45.0]], false)];
+    let drawing = ag17_file("", &[vec![ag17_poly("0", c, &plate, true)], bands("0", "0", e).to_vec()].concat());
+    let part = |l1: &str| ag17_file("", &[vec![ag17_poly("CUT", "", &plate, true)], bands(l1, "MARK", "").to_vec()].concat());
+    let r = ag17(&mut s, &d, "even", &part("MARK"), &[], &drawing, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r), r["data"]["transform"]["mirrored"].as_bool()), (Some("clean"), vec![], Some(false)), "{r}");
+    let r = ag17(&mut s, &d, "even-cut", &part("CUT"), &[[25.0, 25.0]], &drawing, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("etch-is-cut".into(), 40.0)]), "{r}");
+    // Same every way round but for what is cut and what etched (a box to
+    // etch at one end, a slot to cut at the other): laid one way it is
+    // right, the other way both are wrong, and the shape can't say which.
+    let (bx, sl) = ([[10.0, 24.0], [30.0, 24.0], [30.0, 26.0], [10.0, 26.0]], [[70.0, 24.0], [90.0, 24.0], [90.0, 26.0], [70.0, 26.0]]);
+    let drawing = ag17_file("", &[ag17_poly("0", c, &plate, true), ag17_poly("0", e, &bx, true), ag17_poly("0", c, &sl, true)]);
+    let part = ag17_file("", &[ag17_poly("CUT", "", &plate, true), ag17_poly("MARK", "", &bx, true), ag17_poly("CUT", "", &sl, true)]);
+    let r = ag17(&mut s, &d, "either", &part, &[], &drawing, roles.clone());
+    assert_eq!(r["data"]["verdict"], json!("unproven"), "{r}");
+    assert!(r["data"]["reasons"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("can't tell which way")), "{r}");
+    // Both boxes cut where the drawing etches one: it fails whichever way it
+    // lies, but which box to change can't be told.
+    let mid = [[45.0, 25.0], [55.0, 25.0]];
+    let drawing = ag17_file("", &[ag17_poly("0", c, &plate, true), ag17_poly("0", e, &bx, true), ag17_poly("0", c, &sl, true), ag17_poly("0", e, &mid, false)]);
+    let part = ag17_file("", &[ag17_poly("CUT", "", &plate, true), ag17_poly("CUT", "", &bx, true), ag17_poly("CUT", "", &sl, true), ag17_poly("MARK", "", &mid, false)]);
+    let r = ag17(&mut s, &d, "which", &part, &[], &drawing, roles.clone());
+    assert_eq!(r["data"]["verdict"], json!("failed"), "{r}");
+    assert!(r["data"]["reasons"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("which contour to change")), "{r}");
+}
+
+#[test]
+fn the_part_check_proves_nothing_it_cant_read() {
+    let d = dir("part_check_unproven");
+    let mut s = Session::new(Ctx::builtin());
+    let roles = json!({"roles": AG17_ROLES});
+    let reasons = |r: &Value| r["data"]["reasons"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" | ");
+    // One colour for every line and no roles: which is cut can't be read.
+    let one = ag17_drawing(&[]).replace("62\n144\n", "62\n7\n");
+    let r = ag17(&mut s, &d, "one", &ag17_part(&[], &[], &[]), &[], &one, json!({}));
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("looks the same"), "{r}");
+    // Colours with no roles: each is named with the key to give.
+    let r = ag17(&mut s, &d, "none", &ag17_part(&[], &[], &[]), &[], &ag17_drawing(&[]), json!({}));
+    assert!(reasons(&r).contains("roles=aci:144=") && reasons(&r).contains("roles=aci:7="), "{r}");
+    assert_eq!(r["data"]["roles"].as_array().unwrap().len(), 2, "{r}");
+    // True colours: a colour-number rule doesn't name them; a true-colour one does.
+    let rgb = ag17_drawing(&[]).replace("62\n7\n", "62\n3\n420\n65280\n");
+    let r = ag17(&mut s, &d, "rgb", &ag17_part(&["e1"], &[], &[]), &[[70.0, 70.0]], &rgb, json!({"roles": "aci:144=cut,aci:3=etch"}));
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("rgb:00FF00"), "{r}");
+    let r = ag17(&mut s, &d, "rgb-roles", &ag17_part(&["e1"], &[], &[]), &[[70.0, 70.0]], &rgb, json!({"roles": "aci:144=cut,rgb:00FF00=etch"}));
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("etch-is-cut".into(), 100.0)]), "{r}");
+    // A damaged object beside good ones: unproven, never clean; findings
+    // still come back, and a real fault still fails the part.
+    let bad = ag17_drawing(&["0\nLINE\n8\n0\n62\n7\n10\n0\n20\n0\n11\nbad\n21\n5\n".to_string()]);
+    let r = ag17(&mut s, &d, "damaged", &ag17_part(&[], &[], &[]), &[], &bad, roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("damaged LINE"), "{r}");
+    let r = ag17(&mut s, &d, "damaged-cut", &ag17_part(&["e1"], &[], &[]), &[[70.0, 70.0]], &bad, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("failed"), vec![("etch-is-cut".into(), 100.0)]), "{r}");
+    // A cut the drawing doesn't have may be the object it couldn't read:
+    // unproven, the cut listed apart.
+    let r = ag17(&mut s, &d, "damaged-extra", &ag17_part(&[], &[], &[ag17_poly("CUT", "", &[[50.0, 40.0], [50.0, 45.0]], false)]), &[[50.0, 42.5]], &bad, roles.clone());
+    assert_eq!((r["data"]["verdict"].as_str(), ag17_found(&r)), (Some("unproven"), vec![]), "{r}");
+    assert_eq!((r["data"]["lowered"]["list"][0]["kind"].as_str(), r["data"]["lowered"]["list"][0]["rule"].as_str()), (Some("extra-cut"), Some("unread")), "{r}");
+    // A file cut short (no end mark): what is missing can't be counted.
+    let r = ag17(&mut s, &d, "cut-short", &ag17_part(&[], &[], &[]), &[], &ag17_drawing(&[]).replace("0\nEOF\n", ""), roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("end mark"), "{r}");
+    // A text to etch isn't compared: unproven until it is ignored.
+    let text = ag17_drawing(&["0\nTEXT\n8\n0\n62\n7\n10\n20\n20\n80\n40\n5\n1\nDEMO-001\n".to_string()]);
+    let r = ag17(&mut s, &d, "text", &ag17_part(&[], &[], &[]), &[], &text, roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("DEMO-001"), "{r}");
+    // A centre line on a frozen layer in the etch colour isn't etch: no role until named.
+    let tables = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nCL\n70\n1\n62\n7\n0\nENDTAB\n0\nENDSEC\n";
+    let frozen = format!("{tables}{}", ag17_drawing(&[ag17_poly("CL", "", &[[0.0, 50.0], [200.0, 50.0]], false)]));
+    let r = ag17(&mut s, &d, "frozen", &ag17_part(&[], &[], &[]), &[], &frozen, roles.clone());
+    assert!(r["data"]["verdict"] == json!("unproven") && reasons(&r).contains("layer:CL [frozen]"), "{r}");
+    let r = ag17(&mut s, &d, "frozen-named", &ag17_part(&[], &[], &[]), &[], &frozen, json!({"roles": format!("{AG17_ROLES},layer:CL [frozen]=ignore")}));
+    assert_eq!(r["data"]["verdict"], json!("clean"), "{r}");
+    // Another file is refused with what to do.
+    let job = d.join("one.snjob");
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "add-shape", Some(job.to_str().unwrap()), json!({"shape": "rectangle", "w": 100, "h": 50}));
+    let e = err(&mut s, "check-part", json!({"part": 1, "drawing": d.join("x.step").to_str().unwrap()}));
+    assert!(e.contains("DXF") && e.contains("STEP"), "{e}");
+    let e = err(&mut s, "check-part", json!({"part": 1, "drawing": d.join("one-drawing.dxf").to_str().unwrap(), "roles": "aci:7=engrave"}));
+    assert!(e.contains("cut, etch or ignore"), "{e}");
 }

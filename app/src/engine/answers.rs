@@ -144,7 +144,7 @@ pub fn from_job(right: &JobFile, job: &JobFile) -> Vec<PartAnswers> {
 }
 
 /// A closed contour's area and the middle of it.
-fn area_mid(pts: &[P]) -> (f64, P) {
+pub(crate) fn area_mid(pts: &[P]) -> (f64, P) {
     let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
     for i in 0..pts.len() {
         let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
@@ -167,6 +167,35 @@ fn fits(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> usize {
     (0..ans.len()).filter(|&i| (0..mine.len()).any(|k| mine[k].closed == ans[i].closed && (m[k].0[0] - a[i].0[0]).abs().max((m[k].0[1] - a[i].0[1]).abs()).max((m[k].1[0] - a[i].1[0]).abs()).max((m[k].1[1] - a[i].1[1]).abs()) <= TOL)).count()
 }
 
+/// One way to lay the answers' contours on the job's part (AG16): mirrored
+/// or not, turned by `deg` about the answers' outline middle `from`, which
+/// lands on the job's outline middle `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub mirror: bool,
+    pub deg: f64,
+    pub from: P,
+    pub to: P,
+}
+
+impl Place {
+    /// Where a point of the answers lands on the job's part.
+    pub fn apply(&self, p: P) -> P {
+        let (s, c) = self.deg.to_radians().sin_cos();
+        let x = if self.mirror { self.from[0] - p[0] } else { p[0] - self.from[0] };
+        let y = p[1] - self.from[1];
+        [self.to[0] + x * c - y * s, self.to[1] + x * s + y * c]
+    }
+
+    /// Where a point of the job's part is on the answers (`apply` undone).
+    pub fn back(&self, p: P) -> P {
+        let (s, c) = self.deg.to_radians().sin_cos();
+        let (u, v) = (p[0] - self.to[0], p[1] - self.to[1]);
+        let (x, y) = (u * c + v * s, -u * s + v * c);
+        [if self.mirror { self.from[0] - x } else { self.from[0] + x }, self.from[1] + y]
+    }
+}
+
 /// AG16: the answers' contours turned (and mirrored when that fits better)
 /// about their outline's middle so that they lie as the job's part does: the
 /// shop's program may hold a part turned from its drawing, by any angle.
@@ -174,25 +203,34 @@ fn fits(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> usize {
 /// contours agree on (each matched to one of the job's of the same area at
 /// the same distance from the outline's middle).
 pub fn aligned(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> Vec<crate::dxf::Contour> {
+    let mut best: Option<(usize, Vec<crate::dxf::Contour>)> = None;
+    for t in places(ans, mine) {
+        let t: Vec<crate::dxf::Contour> = ans
+            .iter()
+            .map(|k| {
+                let mut k = k.clone();
+                k.pts.iter_mut().for_each(|p| *p = t.apply(*p));
+                k
+            })
+            .collect();
+        let f = fits(&t, mine);
+        if best.as_ref().is_none_or(|b| f > b.0) {
+            best = Some((f, t));
+        }
+    }
+    best.map_or_else(|| ans.to_vec(), |b| b.1)
+}
+
+/// Every way `aligned` tries to lay the answers on the job's part, in the
+/// order it tries them: unmirrored, then mirrored; the quarter turns, then
+/// the angle most pairs of like holes say. None when either has no closed
+/// contour.
+pub fn places(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> Vec<Place> {
     let am: Vec<(f64, P)> = ans.iter().map(|c| if c.closed { area_mid(&c.pts) } else { (0.0, area_mid(&c.pts).1) }).collect();
     let mm: Vec<(f64, P)> = mine.iter().map(|c| if c.closed { area_mid(&c.pts) } else { (0.0, area_mid(&c.pts).1) }).collect();
     let big = |v: &[(f64, P)]| (0..v.len()).max_by(|&x, &y| v[x].0.total_cmp(&v[y].0));
-    let (Some(oa), Some(om)) = (big(&am), big(&mm)) else { return ans.to_vec() };
+    let (Some(oa), Some(om)) = (big(&am), big(&mm)) else { return vec![] };
     let (ca, cm) = (am[oa].1, mm[om].1);
-    let place = |mirror: bool, deg: f64| -> Vec<crate::dxf::Contour> {
-        let (s, c) = deg.to_radians().sin_cos();
-        ans.iter()
-            .map(|k| {
-                let mut k = k.clone();
-                for p in &mut k.pts {
-                    let x = if mirror { ca[0] - p[0] } else { p[0] - ca[0] };
-                    let y = p[1] - ca[1];
-                    *p = [cm[0] + x * c - y * s, cm[1] + x * s + y * c];
-                }
-                k
-            })
-            .collect()
-    };
     let mut tries: Vec<(bool, f64)> = vec![];
     for mirror in [false, true] {
         tries.extend([0.0, 90.0, 180.0, 270.0].map(|d| (mirror, d)));
@@ -227,21 +265,13 @@ pub fn aligned(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> Vec
             tries.push((mirror, near.iter().sum::<f64>() / near.len() as f64));
         }
     }
-    let mut best: Option<(usize, Vec<crate::dxf::Contour>)> = None;
-    for (mirror, d) in tries {
-        let t = place(mirror, d);
-        let f = fits(&t, mine);
-        if best.as_ref().is_none_or(|b| f > b.0) {
-            best = Some((f, t));
-        }
-    }
-    best.map_or_else(|| ans.to_vec(), |b| b.1)
+    tries.into_iter().map(|(mirror, deg)| Place { mirror, deg, from: ca, to: cm }).collect()
 }
 
 /// AG16: the largest letter of an etched lettering, mm, and how many marks
 /// make one.
-const LETTER: f64 = 15.0;
-const LETTERS: usize = 3;
+pub(crate) const LETTER: f64 = 15.0;
+pub(crate) const LETTERS: usize = 3;
 
 /// Small marks standing close together (closer than the taller one's
 /// height) are the letters of one lettering: they become one shape, the box

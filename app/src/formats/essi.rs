@@ -308,7 +308,7 @@ impl Pen {
         if !self.take(pts.len()) {
             return;
         }
-        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: true });
+        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: true, ..Default::default() });
         self.last = None;
     }
 
@@ -325,7 +325,7 @@ impl Pen {
                 return;
             }
         }
-        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: false });
+        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: false, ..Default::default() });
         self.last = Some(self.d.pieces.len() - 1);
     }
 
@@ -335,7 +335,7 @@ impl Pen {
             return;
         }
         self.d.report.entities += 1;
-        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: true });
+        self.d.pieces.push(Piece { layer: layer.to_string(), pts, closed: true, ..Default::default() });
         self.last = None;
     }
 

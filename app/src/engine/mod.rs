@@ -42,6 +42,7 @@ pub mod shop;
 pub mod updates;
 pub mod answers;
 pub mod markproof;
+pub mod partcheck;
 pub mod practice;
 pub mod workorder;
 pub mod workorderops;

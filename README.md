@@ -61,6 +61,7 @@ nestpro work-order-open --work_order=DEMO-WO-7      # its job files, prints, dra
 nestpro work-order jobs/DEMO-WO-7.snjob             # where the job is and what comes next; --mode=ask leaves a question for the programmer
 nestpro work-orders --practice=true                 # twelve made-up work orders to try an agent on; check-answers scores each job
 nestpro mark-check jobs/frames.snjob                # read each sheet's written program back: no mark or bend line may be cut in it
+nestpro check-part jobs/frames.snjob --part=DEMO-001 --drawing=drawings/DEMO-001.dxf --roles=aci:1=cut,aci:7=etch   # the part against the customer's own drawing: etch cut, cut etched, missing
 nestpro work-order-open --work_order=DEMO-WO-3 --past  # a work order the shop cut already, to try an agent on; never sent back
 nestpro check-answers jobs/DEMO-WO-3.snjob --answers=shop-cut.snjob   # score it against the job the shop cut
 nestpro ops            # every operation;  nestpro help <operation>  for its options

@@ -259,6 +259,12 @@ pub static OPS: &[Op] = &[
         a("contours", Ty::Str, "add: contour numbers from part-info in cut order, e.g. \"3,1,2\" or \"4-2\" (4, 3, 2)"),
         c("quality", CUT_QUALITIES, "all-quality: the machine's cut quality 1-12, as part-info shows each contour's"),
     ] },
+    Op { name: "check-part", group: "Parts", kind: Kind::Read, help: "The part check: lay a part as the job has it (each contour cut, marked or never machined, as part-info lists them) over the customer's own drawing of it (DXF) and say whether every line the drawing says to cut is cut, every line it says to etch is etched, and nothing else is machined. The drawing is read as drawn, each object with its layer and colour; `roles` says which are cut, etched or ignored (nothing is guessed: a drawing whose lines all look the same needs roles). The part may lie turned by any angle or turned over (mirrored: the etch and burr are then on the other face, `turned-over`). verdict failed lists each finding (etch-is-cut, cut-is-etched, etch-missing, cut-missing, extra-cut, extra-etch, turned-over) with its length, where it is on the drawing, the drawing's object ids and the part's contour; unproven says why and what to give; clean proves the part's contours, not the written program (mark-check does that after nesting). Use it on a part opened from the shop's programs (import-program) or before nesting a part an agent prepared.", args: &[
+        PART, r("drawing", Ty::Path, "The customer's drawing of the part: a DXF (the flat pattern of a bent part)"),
+        a("roles", Ty::Str, "What each of the drawing's lines is, by layer, colour number or true colour: \"aci:142=cut,aci:7=etch\", \"rgb:FF8000=cut\", \"layer:BEND=ignore\" (a bare name is a layer; a row like `0 [CENTER]` the drawing hides or draws dashed is named whole). Roles: cut, etch, ignore. The answer's `roles` lists every layer and colour with its lines and role"),
+        a("tol", Ty::Num, "How far apart two lines may be and still be the same line, mm (default 0.3; 0.01 to 2)"),
+        c("units", &["mm", "inch"], "The drawing's unit when the file doesn't say ($INSUNITS); default mm"),
+    ] },
     Op { name: "export-part-dxf", group: "Parts", kind: Kind::Read, help: "Save a part as DXF (outline and holes on CUT, marking on MARK).", args: &[PART, r("out", Ty::Path, "DXF file to write")] },
     Op { name: "library", group: "Parts", kind: Kind::Write, help: "The product/job library: list it (each record with who last saved it and when: saved_by, e.g. \"sam on PROG-2 (agent)\", and saved_at in this PC's local time), open a library job into this job file, add a library product to the job, save parts / the job into it (recorded as saved by this PC's user, marked (agent)), or delete a job or part from it. A job opened from the library, or saved into it, saves over its own record; saving it books its sheets and remnants against the stock as the window's save does, and the reply says what was booked. A save over a job or library part someone else saved since this job file read it is refused, saying who and when, and takes nothing from stock (LB7, LB8, LB10). A job someone has in use can't be saved over or deleted (CU12, LB17).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do. open: this job file becomes the library job (its own changes are dropped; it holds what the record holds, and leaves the stock alone until it's saved). save-job: over the job's own record, or a new record, booking the stock as the window's save does (its sheets taken, the ones it no longer uses given back, remnants stored under their automatic names; LB10); a job file booked with stock-book hands its booking to the record, nothing taken twice, and no longer follows the stock by itself; job names are unique across the Library, whatever their capitals; list marks old jobs that share a name (same_name_as). delete: a library job or part (kind=, with id or name); the stock is left as it is, as in the window (LB17)", choices: &["list", "open", "add", "save-part", "save-job", "delete"] },
@@ -2913,6 +2919,26 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, name: &str, args: &Value) -> Result<Out
                 changed: done.changed,
                 files: vec![],
             })
+        }
+        "check-part" => {
+            // AG17: the part against the customer's drawing, read as drawn.
+            let i = one_part(job, &a)?;
+            let path = PathBuf::from(a.need_str("drawing")?);
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext != "dxf" {
+                return Err(format!("check-part reads a DXF drawing; {} isn't one. A model (STEP) isn't read yet (FEATURES AGT-40): save the flat pattern as DXF.", path.display()));
+            }
+            let roles = super::partcheck::Roles::parse(&a.str("roles").unwrap_or_default())?;
+            let tol = a.num("tol")?.unwrap_or(0.3);
+            if !(0.01..=2.0).contains(&tol) {
+                return Err(format!("tol={tol} mm is outside 0.01 to 2 mm."));
+            }
+            let unit = if a.str("units").as_deref() == Some("inch") { 25.4 } else { 1.0 };
+            let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).to_string()).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+            let d = crate::dxf::read_in(&text, unit).map_err(|e| format!("{}: {e}", path.display()))?;
+            let ck = super::partcheck::check(&d, &job.parts[i], &roles, tol);
+            let file = path.file_name().map_or(String::new(), |f| f.to_string_lossy().to_string());
+            Ok(Outcome::read(ck.message(&job.parts[i].name, &file), ck.json()))
         }
         "export-part-dxf" => {
             let i = one_part(job, &a)?;

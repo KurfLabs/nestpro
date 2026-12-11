@@ -168,6 +168,15 @@ impl Builder {
         if let Some(t) = r.s(6).map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("BYLAYER")) {
             self.db.ltypes.insert(handle, t.to_string());
         }
+        // DX5: its own colour (62: 0 BYBLOCK, 256 BYLAYER, left out BYLAYER;
+        // 420 a true colour). DX6: its handle (5), else its place in the file.
+        let aci = r.f(62).map_or(256, |v| v as i64);
+        let rgb = r.f(420).map(|v| (v as i64 & 0xFF_FFFF) as u32);
+        if aci != 256 || rgb.is_some() {
+            self.db.colours.insert(handle, (aci, rgb));
+        }
+        let name = r.s(5).map(|h| h.trim().to_ascii_uppercase()).filter(|h| !h.is_empty()).unwrap_or_else(|| format!("#{}", self.db.order.len() + 1));
+        self.db.names.insert(handle, name);
         self.db.order.push(handle);
         self.db.objs.insert(handle, Obj { handle, kind, entmode, owner, layer, invisible, next: None });
         handle
@@ -194,6 +203,9 @@ impl Builder {
                         // A negative colour number is how a layer is turned off.
                         off: r.i(62) < 0,
                         ltype: r.s(6).unwrap_or("").trim().to_string(),
+                        // DX5: the colour its BYLAYER objects take (the number
+                        // without the sign that turns the layer off).
+                        colour: crate::dxf::Colour { aci: u8::try_from(r.i(62).unsigned_abs()).ok().filter(|a| *a >= 1), rgb: r.f(420).map(|v| (v as i64 & 0xFF_FFFF) as u32) },
                     };
                     self.db.layer_info.insert(name.chars().take(255).collect::<String>().to_uppercase(), info);
                 }
@@ -666,6 +678,74 @@ mod tests {
         assert_eq!(d.texts.len(), 1);
         assert_eq!(d.texts[0].1, "DEMO-001");
         assert!(d.report.skipped.is_empty(), "{:?}", d.report.skipped);
+        // DX7: the dimension is counted where a check reads it, not in the import's notes.
+        assert_eq!(d.dropped.iter().map(|x| (x.what.as_str(), x.count)).collect::<Vec<_>>(), [("DIMENSION", 1)]);
+    }
+
+    #[test]
+    fn each_object_keeps_its_colour_and_its_name() {
+        // DX5: a layer table (CUTL is colour 3, OFFL turned off in colour 5).
+        // DX6: objects without a handle are named by their place in the file,
+        // the block's own objects (in BLOCKS, before ENTITIES) counted first.
+        let tables = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\n0\n70\n0\n62\n7\n0\nLAYER\n2\nCUTL\n70\n0\n62\n3\n0\nLAYER\n2\nOFFL\n70\n0\n62\n-5\n0\nENDTAB\n0\nENDSEC\n";
+        // A block whose circle is BYBLOCK and whose line is on layer 0, BYLAYER.
+        let blocks = "0\nBLOCK\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n0\nCIRCLE\n5\nC1\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n40\n2\n0\nLINE\n5\nC2\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDBLK\n";
+        let line = |extra: &str, layer: &str| format!("0\nLINE\n{extra}8\n{layer}\n10\n0\n20\n0\n11\n10\n21\n0\n");
+        let ents = [
+            line("5\n1A\n62\n142\n", "0"),
+            line("", "CUTL"),
+            line("62\n7\n420\n16744448\n", "0"),
+            line("", "OFFL"),
+            line("62\n0\n", "0"),
+            // Inserted on CUTL in colour 1: once, then as a 1 × 2 grid.
+            "0\nINSERT\n5\n2B\n8\nCUTL\n62\n1\n2\nB\n10\n50\n20\n50\n30\n0\n".to_string(),
+            "0\nINSERT\n8\nCUTL\n2\nB\n10\n50\n20\n80\n30\n0\n70\n2\n44\n10\n".to_string(),
+        ]
+        .concat();
+        let d = read(&format!("{tables}{}", dxf(blocks, &ents))).unwrap();
+        let got: Vec<(String, String, String)> = d.pieces.iter().map(|p| (p.id.clone(), p.layer.clone(), p.colour.to_string())).collect();
+        let want = [
+            ("1A", "0", "aci:142"),
+            ("#4", "CUTL", "aci:3"),
+            ("#5", "0", "rgb:FF8000"),
+            ("#6", "OFFL [off]", "aci:5"),
+            // BYBLOCK outside a block: the drawing doesn't say.
+            ("#7", "0", "unknown"),
+            // In the block: BYBLOCK takes the insert's colour, BYLAYER on layer 0 the insert's layer's.
+            ("2B/C1", "CUTL", "aci:1"),
+            ("2B/C2", "CUTL", "aci:3"),
+            ("#9[0,0]/C1", "CUTL", "aci:3"),
+            ("#9[0,0]/C2", "CUTL", "aci:3"),
+            ("#9[0,1]/C1", "CUTL", "aci:3"),
+            ("#9[0,1]/C2", "CUTL", "aci:3"),
+        ]
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+        assert_eq!(got, want);
+        // Without a layer table, a BYLAYER object's colour isn't known.
+        let bare = read(&dxf("", &line("", "CUTL"))).unwrap();
+        assert_eq!(bare.pieces[0].colour, crate::dxf::Colour::default());
+        // A text keeps its colour and name too.
+        let t = read(&dxf("", &format!("{}0\nTEXT\n5\nT9\n8\nMARK\n62\n2\n10\n1\n20\n1\n40\n3\n1\nDEMO\n", line("", "0")))).unwrap();
+        assert_eq!(t.text_meta, vec![(crate::dxf::Colour { aci: Some(2), rgb: None }, "T9".to_string())]);
+    }
+
+    #[test]
+    fn what_is_read_but_not_drawn_is_counted_by_layer_and_colour() {
+        // DX7: a hatch and an attribute (annotations, left out of the import's
+        // notes as before), a damaged line, a polyline of one corner and a
+        // line of the file that isn't a group code.
+        let ents = "0\nCIRCLE\n8\n0\n10\n0\n20\n0\n30\n0\n40\n5\n0\nHATCH\n5\nH1\n8\nETCH\n62\n7\n0\nATTDEF\n8\n0\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\nbad\n21\n5\n0\nLWPOLYLINE\n8\nCUT\n90\n1\n10\n5\n20\n5\n";
+        let text = dxf("", ents).replacen("0\nCIRCLE", "x\nnot a code\n0\nCIRCLE", 1);
+        let d = read(&text).unwrap();
+        let got: Vec<(&str, &str, String, usize)> = d.dropped.iter().map(|x| (x.what.as_str(), x.layer.as_str(), x.colour.to_string(), x.count)).collect();
+        assert_eq!(got.len(), 5, "{got:?}");
+        assert!(got.contains(&("HATCH", "ETCH", "aci:7".into(), 1)) && d.dropped.iter().any(|x| x.what == "HATCH" && x.ids == ["H1"]), "{got:?}");
+        assert!(got.contains(&("ATTDEF", "0", "unknown".into(), 1)), "{got:?}");
+        assert!(got.contains(&("damaged LINE", "0", "unknown".into(), 1)), "{got:?}");
+        assert!(got.contains(&("objects with fewer than two points", "CUT", "unknown".into(), 1)), "{got:?}");
+        assert!(got.iter().any(|x| x.0.contains("aren't one") && x.3 == 1), "{got:?}");
+        // The import's notes are as before: the damaged line only.
+        assert_eq!(d.report.skipped, ["damaged LINE"]);
     }
 
     /// IMP-2: an MTEXT's point is its attachment point (71: 1–3 top row,
