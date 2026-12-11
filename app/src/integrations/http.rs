@@ -20,16 +20,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str, token: String, system: &'static str) -> Self {
-        #[cfg(windows)]
-        let provider = ureq::tls::TlsProvider::NativeTls;
-        #[cfg(not(windows))]
-        let provider = ureq::tls::TlsProvider::Rustls;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(ureq::tls::TlsConfig::builder().provider(provider).build())
+        let agent: ureq::Agent = crate::shared::web_config()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent(concat!("nestpro/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
         Client { agent, base: base.trim_end_matches('/').to_string(), token, system }

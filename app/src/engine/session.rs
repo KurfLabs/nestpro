@@ -4,7 +4,7 @@
 //! previous version kept beside it as `<job>.snjob~` for one-step undo across
 //! runs. Inside one session every step can be undone.
 
-use super::ops::{self, Kind, Outcome};
+use super::ops::{self, refuse_if, Kind, Outcome};
 use super::*;
 use serde_json::{json, Value};
 use std::time::SystemTime;
@@ -232,9 +232,7 @@ impl Session {
         let followed = self.follow_library();
         if let Some((said, Some(closed))) = &followed {
             let needs_job = ops::find(name).is_some_and(|o| !matches!(o.kind, Kind::Global | Kind::Create));
-            if job.is_none() && needs_job {
-                return Err(format!("{said} The job open in this session ({}) was closed: it belongs to the Library this PC left. Nothing was changed. Open it again (job=) to work on it.", closed.display()));
-            }
+            refuse_if!(job.is_none() && needs_job, format!("{said} The job open in this session ({}) was closed: it belongs to the Library this PC left. Nothing was changed. Open it again (job=) to work on it.", closed.display()));
         }
         // SH11: setup looks at a folder before it changes anything, so it
         // writes no Library's material list first; a join writes the shop's
@@ -318,9 +316,7 @@ impl Session {
                 _ => return Err(format!("{} machines are named {name}, so which one is meant isn't known and nothing was changed. Give them different names in Settings → Machines.", here.len().max(saved.len()))),
             };
             let (was, is) = (self.ctx.cfg.machines[j].output, now.machines[i].output);
-            if was != is {
-                return Err(format!("{name} writes {} programs as saved now but {} programs in this session (changed in the window since it started), so nothing was changed. Start the session again to work with the settings as they are.", is.key(), was.key()));
-            }
+            refuse_if!(was != is, format!("{name} writes {} programs as saved now but {} programs in this session (changed in the window since it started), so nothing was changed. Start the session again to work with the settings as they are.", is.key(), was.key()));
             let mut on_disk = args.clone();
             on_disk["machine"] = json!((i + 1).to_string());
             let (o, changed) = ops::machine_switches_on(&mut now, &ops::Args(&on_disk))?;
@@ -360,14 +356,12 @@ impl Session {
                 // agent may have changed its material since it was read): a
                 // material it uses isn't deleted (MA20, JOB-88).
                 let now = if name == "material" { self.path.as_deref().and_then(|p| jobfile::load(p).ok()) } else { None };
-                return ops::run_global(&self.ctx, name, &args, now.as_ref().or(self.job.as_ref())).map(done);
+                return ops::run_global(&self.ctx, op, &args, now.as_ref().or(self.job.as_ref())).map(done);
             }
             Kind::Create => {
                 let p = job_path(job.ok_or_else(|| format!("{name} needs the job file to make (job)"))?);
                 let force = ops::Args(&args).bool("force")?.unwrap_or(false);
-                if p.exists() && !force {
-                    return Err(format!("{} already exists — pick another name, or force=true to overwrite it.", p.display()));
-                }
+                refuse_if!(p.exists() && !force, format!("{} already exists — pick another name, or force=true to overwrite it.", p.display()));
                 // UP7: force never writes over a job a newer version saved.
                 let file = p.file_name().map_or_else(String::new, |f| f.to_string_lossy().into_owned());
                 crate::shared::may_write_over(&p, &self.ctx.versions(), &format!("The job file {file}"))?;
@@ -376,7 +370,7 @@ impl Session {
                 if let Some(m) = a.as_object_mut() {
                     m.remove("force");
                 }
-                let (j, message) = ops::create(&self.ctx, op.name, &stem, &a)?;
+                let (j, message) = ops::create(&self.ctx, op, &stem, &a)?;
                 if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -386,12 +380,7 @@ impl Session {
                 self.read_only = None;
                 self.undo.clear();
                 self.save(None, lock.as_ref(), false)?;
-                return Ok(done(Outcome {
-                    message,
-                    data: Value::Null,
-                    changed: true,
-                    files: vec![p],
-                }));
+                return Ok(done(Outcome::msg(message).with_files(vec![p])));
             }
             _ => {}
         }
@@ -445,7 +434,7 @@ impl Session {
         };
         let job = self.job.as_mut().unwrap();
         let before = job.clone();
-        let mut out = match ops::run(job, &self.ctx, name, &args) {
+        let mut out = match ops::run(job, &self.ctx, op, &args) {
             Ok(o) => o,
             Err(e) => {
                 // Refused: nothing it changed before refusing stays, or the
@@ -506,9 +495,7 @@ impl Session {
             }
             // The record couldn't be written: the booking is kept in the job
             // file (LB13), but the call failed and says so.
-            if out.data.get("saved") == Some(&json!(false)) {
-                return Err(format!("{} Undo can't go back past it: this job file holds what was booked.", out.message));
-            }
+            refuse_if!(out.data.get("saved") == Some(&json!(false)), format!("{} Undo can't go back past it: this job file holds what was booked.", out.message));
             out.message.push_str(" Undo can't go back past this save: the record keeps it.");
         }
         let mut reply = done(out);
@@ -595,26 +582,18 @@ impl Session {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
         let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
-        if !given("tube") && (given("view") || given("run")) {
-            return Err("view= and run= are for a tube part: name it with tube=… (its number or name).".into());
-        }
+        refuse_if!(!given("tube") && (given("view") || given("run")), "view= and run= are for a tube part: name it with tube=… (its number or name).");
         let (scene, what, default_out) = if given("tube") {
-            if given("part") || given("sheet") {
-                return Err("Give tube (a tube part) or part / sheet (the sheet work), not both.".into());
-            }
+            refuse_if!(given("part") || given("sheet"), "Give tube (a tube part) or part / sheet (the sheet work), not both.");
             let i = super::tube::find_part(&job.tube_parts, &a.str("tube").unwrap_or_default())?;
             let view = render::TubeView::parse(a.str("view").as_deref())?;
             let p = &job.tube_parts[i];
             let run_at = a.num("run")?;
             let mut what = format!("tube part {} '{}' ({})", i + 1, p.name, view.says());
             if let Some(t) = run_at {
-                if view == render::TubeView::Back {
-                    return Err("run= draws the head above the tube: use view=front (the default) or view=unrolled.".into());
-                }
+                refuse_if!(view == render::TubeView::Back, "run= draws the head above the tube: use view=front (the default) or view=unrolled.");
                 let run = super::tube::run(p);
-                if !t.is_finite() || t < 0.0 {
-                    return Err(format!("run= is seconds into the cutting run: 0 to {:.2} for this part.", run.total));
-                }
+                refuse_if!(!t.is_finite() || t < 0.0, format!("run= is seconds into the cutting run: 0 to {:.2} for this part.", run.total));
                 let doing = match run.at(&p.section, t) {
                     Some(s) => match s.doing {
                         super::tube::Doing::Done => "every cut made".to_string(),
@@ -633,9 +612,7 @@ impl Session {
             (render::part_scene(job, i, width, path), format!("part {} '{}'", i + 1, job.parts[i].name), dir.join(format!("{stem}-part{}.png", i + 1)))
         } else {
             let k = a.int("sheet")?.unwrap_or(1);
-            if k < 1 {
-                return Err("sheets are numbered from 1".into());
-            }
+            refuse_if!(k < 1, "sheets are numbered from 1");
             let k = k as usize - 1;
             (render::sheet_scene(job, k, width, path, &self.ctx.plans)?, format!("sheet {}", k + 1), dir.join(format!("{stem}-sheet{}.png", k + 1)))
         };
@@ -660,12 +637,7 @@ impl Session {
         } else {
             "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
         };
-        let o = Outcome {
-            message: format!("Drew {what} to {}. {colours}", out.display()),
-            data: Value::Null,
-            changed: false,
-            files: vec![out],
-        };
+        let o = Outcome::read(format!("Drew {what} to {}. {colours}", out.display()), Value::Null).with_files(vec![out]);
         Ok(Reply { json: o.to_json(), image })
     }
 }

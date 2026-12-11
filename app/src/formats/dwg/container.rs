@@ -50,11 +50,11 @@ pub fn version(bytes: &[u8]) -> Result<(Ver, &'static str), String> {
     })
 }
 
-fn u32_at(b: &[u8], at: usize) -> Result<u32, String> {
+pub(super) fn u32_at(b: &[u8], at: usize) -> Result<u32, String> {
     b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| cut_short())
 }
 
-fn u64_at(b: &[u8], at: usize) -> Result<u64, String> {
+pub(super) fn u64_at(b: &[u8], at: usize) -> Result<u64, String> {
     b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap_or([0; 8]))).ok_or_else(|| cut_short())
 }
 
@@ -161,41 +161,32 @@ pub fn decompress_r18(src: &[u8], out_size: usize) -> Result<Vec<u8>, String> {
         *i += 1;
         Ok(b)
     };
+    // A length byte of 0 is followed by more: 0xff for each 0 byte, then the
+    // first other byte, added to `start`.
+    let more = |i: &mut usize, start: usize| -> Result<usize, String> {
+        let mut total = start;
+        loop {
+            match byte(i)? {
+                0 => total += 0xff,
+                b => return Ok(total + b as usize),
+            }
+        }
+    };
     let lit_len = |i: &mut usize| -> Result<usize, String> {
         let b = *src.get(*i).ok_or_else(bad)?;
         if b & 0xf0 != 0 {
             return Ok(0);
         }
         *i += 1;
-        if b != 0 {
-            return Ok(b as usize + 3);
-        }
-        let mut total = 0x0f;
-        loop {
-            let b = *src.get(*i).ok_or_else(bad)?;
-            *i += 1;
-            if b == 0 {
-                total += 0xff;
-            } else {
-                return Ok(total + b as usize + 3);
-            }
+        match b {
+            0 => Ok(more(i, 0x0f)? + 3),
+            b => Ok(b as usize + 3),
         }
     };
     let long_len = |i: &mut usize| -> Result<usize, String> {
-        let b = *src.get(*i).ok_or_else(bad)?;
-        *i += 1;
-        if b != 0 {
-            return Ok(b as usize);
-        }
-        let mut total = 0xff;
-        loop {
-            let b = *src.get(*i).ok_or_else(bad)?;
-            *i += 1;
-            if b == 0 {
-                total += 0xff;
-            } else {
-                return Ok(total + b as usize);
-            }
+        match byte(i)? {
+            0 => more(i, 0xff),
+            b => Ok(b as usize),
         }
     };
     let two_byte = |i: &mut usize| -> Result<(usize, usize), String> {
@@ -290,10 +281,8 @@ pub fn sections_r2004(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> 
     if security & 1 != 0 {
         return Err("This DWG is password-protected (encrypted). Open it in AutoCAD and save it without a password, or save it as DXF.".into());
     }
-    let page_map_id = u32_at(&hdr, 0x50)?;
     let page_map_addr = u64_at(&hdr, 0x54)? as usize + 0x100;
     let section_map_id = u32_at(&hdr, 0x5c)? as i32;
-    let _ = page_map_id;
 
     // Page map: (page number, size) pairs; pages follow each other from 0x100.
     let pm = system_page(bytes, page_map_addr, 0x41630e3b)?;

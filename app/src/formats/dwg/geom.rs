@@ -20,11 +20,8 @@ impl Mat {
     pub const ID: Mat = Mat { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0], o: [0.0; 3] };
 
     pub fn apply(&self, p: V3) -> V3 {
-        let mut r = self.o;
-        for i in 0..3 {
-            r[i] += self.x[i] * p[0] + self.y[i] * p[1] + self.z[i] * p[2];
-        }
-        r
+        let d = self.dir(p);
+        [self.o[0] + d[0], self.o[1] + d[1], self.o[2] + d[2]]
     }
 
     pub fn dir(&self, v: V3) -> V3 {
@@ -271,11 +268,10 @@ pub fn spline_pts(s: &Spline, scale: f64, limit: usize) -> (Vec<V3>, bool) {
         let wmax = s.weights.iter().copied().fold(0.0, f64::max);
         let weights = if wmax > 0.0 { s.weights.iter().map(|w| w / wmax).collect() } else { s.weights.clone() };
         let s = &Spline { knots: s.knots.iter().map(|k| (k - k0) / (k1 - k0)).collect(), weights, ..s.clone() };
-        let (lo, hi) = (0.0, 1.0);
-        if hi > lo && s.knots.windows(2).all(|w| w[1] >= w[0] - 1e-12) {
+        if s.knots.windows(2).all(|w| w[1] >= w[0] - 1e-12) {
             let f = |t: f64| nurbs_at(s, t);
-            out.push(f(lo));
-            let mut prev = lo;
+            out.push(f(0.0));
+            let mut prev = 0.0;
             for &k in &s.knots[s.degree + 1..=n] {
                 if out.len() > limit {
                     break;
@@ -499,24 +495,6 @@ pub struct LayerInfo {
     pub colour: Colour,
 }
 
-/// Why the objects of a layer row start as "Leave out" (DX3): the drawing
-/// hides them, or draws them in a centre / hidden / dashed line type. Ours.
-pub fn hidden_reason(frozen: bool, off: bool, invisible: bool, ltype: Option<&str>) -> Vec<String> {
-    let mut tags = vec![];
-    if let Some(t) = ltype {
-        tags.push(t.to_string());
-    }
-    if frozen {
-        tags.push("frozen".into());
-    } else if off {
-        tags.push("off".into());
-    }
-    if invisible {
-        tags.push("invisible".into());
-    }
-    tags
-}
-
 pub struct Ctx<'a> {
     pub db: &'a Db,
     pub d: Drawing,
@@ -576,6 +554,28 @@ impl<'a> Ctx<'a> {
             )
         })
     }
+}
+
+/// Draw the drawing's top-level objects at `u` mm per unit: model space, and
+/// paper space when asked (DW6, DX1); blocks only through their inserts. Gives
+/// the drawing and whether blocks were nested too deep.
+pub fn draw(db: &Db, u: f64, paper_space: bool, explode: bool, skip_invisible: bool) -> Result<(Drawing, bool), String> {
+    let mut ctx = Ctx::new(db, explode, skip_invisible);
+    let unit = Mat { x: [u, 0.0, 0.0], y: [0.0, u, 0.0], z: [0.0, 0.0, u], o: [0.0; 3] };
+    for h in &db.order {
+        if ctx.over {
+            break;
+        }
+        let o = &db.objs[h];
+        if o.entmode == 2 || (paper_space && o.entmode == 1) {
+            ctx.entity(o, &unit, None, 0);
+        }
+    }
+    // Over a limit, part of the drawing is missing: refuse it whole.
+    if let Some(e) = ctx.refusal() {
+        return Err(e);
+    }
+    Ok((ctx.d, ctx.depth_hit))
 }
 
 const MAX_DEPTH: u32 = 16;
@@ -666,28 +666,24 @@ impl<'a> Ctx<'a> {
     fn row(&mut self, o: &Obj, layer: &str) -> String {
         let info = self.info(layer).cloned().unwrap_or_default();
         let t = self.ltype_of(o, layer);
-        let lt = self.broken(&t).then_some(t.as_str());
-        let tags = hidden_reason(info.frozen || self.in_frozen, info.off, o.invisible || self.in_invisible, lt);
+        let frozen = info.frozen || self.in_frozen;
+        // Each tag of the row, with why the drawing hides the objects (or why
+        // they are drafting lines).
+        let tags: Vec<(&str, String)> = [
+            self.broken(&t).then(|| (t.as_str(), format!("drawn in the {t} line type"))),
+            frozen.then(|| ("frozen", "layer frozen in the drawing".into())),
+            (!frozen && info.off).then(|| ("off", "layer turned off in the drawing".into())),
+            (o.invisible || self.in_invisible).then(|| ("invisible", "invisible in the drawing".into())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if tags.is_empty() {
             return layer.to_string();
         }
         // Joined by "/" (agents list layers split by commas).
-        let row = format!("{layer} [{}]", tags.join("/"));
-        if !self.d.hidden.contains_key(&row) {
-            let mut why = vec![];
-            if let Some(t) = lt {
-                why.push(format!("drawn in the {t} line type"));
-            }
-            if info.frozen || self.in_frozen {
-                why.push("layer frozen in the drawing".into());
-            } else if info.off {
-                why.push("layer turned off in the drawing".into());
-            }
-            if o.invisible || self.in_invisible {
-                why.push("invisible in the drawing".into());
-            }
-            self.d.hidden.insert(row.clone(), why.join(", "));
-        }
+        let row = format!("{layer} [{}]", tags.iter().map(|t| t.0).collect::<Vec<_>>().join("/"));
+        self.d.hidden.entry(row.clone()).or_insert_with(|| tags.iter().map(|t| t.1.as_str()).collect::<Vec<_>>().join(", "));
         row
     }
 
@@ -747,40 +743,38 @@ impl<'a> Ctx<'a> {
             }
             return owned.iter().map(is_vertex).collect();
         }
-        let mut list: Vec<u64> = vec![];
-        {
-            if let (Some(f), Some(l)) = (first, last) {
-                // Each step counts toward the drawing's work budget, and a chain
-                // that comes back to a vertex it passed is damaged at once.
-                let mut h = *f;
-                let mut seen = std::collections::HashSet::new();
-                loop {
-                    if !seen.insert(h) {
-                        return None;
-                    }
-                    list.push(h);
-                    self.visits += 1;
-                    if h == *l {
-                        break;
-                    }
-                    if self.visits > MAX_VISITS {
-                        self.over = true;
-                        return None;
-                    }
-                    match db.objs.get(&h).and_then(|v| v.next) {
-                        Some(n) if db.objs.get(&n).is_some_and(|v| matches!(v.kind, Kind::Vertex { .. })) => h = n,
-                        _ => break,
-                    }
-                }
-                // A chain that doesn't reach its last vertex has one missing.
-                if list.last() != Some(l) {
+        if let (Some(f), Some(l)) = (first, last) {
+            // Each step counts toward the drawing's work budget, and a chain
+            // that comes back to a vertex it passed is damaged at once.
+            let mut list: Vec<u64> = vec![];
+            let mut h = *f;
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                if !seen.insert(h) {
                     return None;
                 }
-                return list.iter().map(is_vertex).collect();
+                list.push(h);
+                self.visits += 1;
+                if h == *l {
+                    break;
+                }
+                if self.visits > MAX_VISITS {
+                    self.over = true;
+                    return None;
+                }
+                match db.objs.get(&h).and_then(|v| v.next) {
+                    Some(n) if db.objs.get(&n).is_some_and(|v| matches!(v.kind, Kind::Vertex { .. })) => h = n,
+                    _ => break,
+                }
             }
+            // A chain that doesn't reach its last vertex has one missing.
+            if list.last() != Some(l) {
+                return None;
+            }
+            return list.iter().map(is_vertex).collect();
         }
         // Neither list nor chain: the vertices the file files under the polyline.
-        list = db.owned.get(&o.handle).cloned().unwrap_or_default();
+        let list = db.owned.get(&o.handle).cloned().unwrap_or_default();
         self.visits = self.visits.saturating_add(list.len());
         if self.visits > MAX_VISITS {
             self.over = true;

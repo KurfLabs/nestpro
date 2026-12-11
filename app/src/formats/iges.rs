@@ -22,22 +22,11 @@
 //! - IG8: a drawing that is flat but not in the XY plane is laid flat.
 
 use super::{Meta, ReadPart};
-use crate::dxf::{ARC_CHORD_ERR, Drawing, Piece};
+use crate::dxf::{ARC_CHORD_ERR, Drawing, Piece, arc_segments};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug, Clone)]
-pub struct Options {
-    /// IG7: longest straight segment a spline becomes, in mm (original default 10).
-    pub spline_segment: f64,
-    /// IG6: leave out entities marked hidden (blanked).
-    pub skip_hidden: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options { spline_segment: 10.0, skip_hidden: true }
-    }
-}
+/// IG7: longest straight segment a spline becomes, in mm (original default 10).
+const SPLINE_SEGMENT: f64 = 10.0;
 
 type V3 = [f64; 3];
 
@@ -118,7 +107,6 @@ struct File {
     params: HashMap<usize, Vec<String>>,
     /// Millimetres per file unit (IG2).
     mm: f64,
-    opts: Options,
     skipped: BTreeMap<&'static str, usize>,
     /// Entities being expanded right now (a composite that holds itself stops).
     active: Vec<usize>,
@@ -142,9 +130,8 @@ const MAX_VISITS: usize = 500_000;
 const MAX_POINTS: usize = 5_000_000;
 
 /// Read an IGES file's flat drawing as one part.
-pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
-    let f = File::parse(bytes, opts)?;
-    let mut f = f;
+pub fn read(bytes: &[u8]) -> Result<Vec<ReadPart>, String> {
+    let mut f = File::parse(bytes)?;
     let drawing = f.drawing()?;
     Ok(vec![ReadPart { drawing, meta: Meta::default(), mark_layers: vec![] }])
 }
@@ -231,45 +218,40 @@ fn num(s: &str) -> Option<f64> {
 
 /// IG2: millimetres per unit for the Global section's units flag / name.
 fn unit_mm(flag: i64, name: &str) -> f64 {
-    let by_name = |n: &str| match n.trim().to_ascii_uppercase().as_str() {
-        "IN" | "INCH" | "INCHES" => Some(25.4),
-        "MM" => Some(1.0),
-        "FT" => Some(304.8),
-        "MI" => Some(1_609_344.0),
-        "M" => Some(1000.0),
-        "KM" => Some(1_000_000.0),
-        "MIL" => Some(0.0254),
-        "UM" | "MICRON" => Some(0.001),
-        "CM" => Some(10.0),
-        "UIN" => Some(0.0000254),
-        _ => None,
-    };
-    match flag {
-        1 => 25.4,
-        2 => 1.0,
-        4 => 304.8,
-        5 => 1_609_344.0,
-        6 => 1000.0,
-        7 => 1_000_000.0,
-        8 => 0.0254,
-        9 => 0.001,
-        10 => 10.0,
-        11 => 0.0000254,
-        _ => by_name(name).unwrap_or(1.0),
-    }
+    // Units flag, unit names, millimetres per unit; a flag not listed here
+    // (3: named) goes by the name, and an unknown unit is mm.
+    const UNITS: [(i64, &[&str], f64); 10] = [
+        (1, &["IN", "INCH", "INCHES"], 25.4),
+        (2, &["MM"], 1.0),
+        (4, &["FT"], 304.8),
+        (5, &["MI"], 1_609_344.0),
+        (6, &["M"], 1000.0),
+        (7, &["KM"], 1_000_000.0),
+        (8, &["MIL"], 0.0254),
+        (9, &["UM", "MICRON"], 0.001),
+        (10, &["CM"], 10.0),
+        (11, &["UIN"], 0.0000254),
+    ];
+    let name = name.trim().to_ascii_uppercase();
+    let by_flag = UNITS.iter().find(|u| u.0 == flag);
+    by_flag.or_else(|| UNITS.iter().find(|u| u.1.contains(&name.as_str()))).map_or(1.0, |u| u.2)
 }
 
 fn dist(a: V3, b: V3) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-/// Segments for an arc of radius `r_mm` and sweep `sweep` within the arc smoothness.
-fn arc_segments(r_mm: f64, sweep: f64) -> usize {
-    crate::dxf::arc_segments(r_mm, sweep)
+/// The sweep from a start to an end angle `sweep` apart, going the positive
+/// way round; a full turn when `full`.
+fn positive_sweep(mut sweep: f64, full: bool) -> f64 {
+    while sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+    if full { std::f64::consts::TAU } else { sweep }
 }
 
 impl File {
-    fn parse(bytes: &[u8], opts: &Options) -> Result<File, String> {
+    fn parse(bytes: &[u8]) -> Result<File, String> {
         let text = String::from_utf8_lossy(bytes);
         let mut lines: Vec<String> = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
         // Some writers leave out line breaks: 80-column records back to back.
@@ -356,7 +338,7 @@ impl File {
             raw.entry(back).or_default().push_str(&data);
         }
         let params = raw.into_iter().map(|(k, v)| (k, fields(&v, pd, rd))).collect();
-        Ok(File { des, order, params, mm, opts: opts.clone(), skipped: BTreeMap::new(), active: vec![], visits: 0, points: 0, over: false, text_bytes: 0, damage_seen: Default::default() })
+        Ok(File { des, order, params, mm, skipped: BTreeMap::new(), active: vec![], visits: 0, points: 0, over: false, text_bytes: 0, damage_seen: Default::default() })
     }
 
     fn p(&self, seq: usize) -> &[String] {
@@ -435,15 +417,11 @@ impl File {
 
     /// The drawing items of one entity, with its own matrix applied. `k` is mm per
     /// unit at this depth (for the arc smoothness); `parent` the inherited layer.
-    /// An entity's drawing items. One that is already being expanded higher up
-    /// (a composite or subfigure holding itself) gives nothing, and the whole
-    /// file has a budget of entities and points.
+    /// One that is already being expanded higher up (a composite or subfigure
+    /// holding itself) gives nothing, and the whole file has a budget of
+    /// entities and points.
     fn items(&mut self, seq: usize, k: f64, parent: &str, depth: u32) -> Vec<Item> {
-        if self.visits >= MAX_VISITS || self.points >= MAX_POINTS {
-            self.over = true;
-            return vec![];
-        }
-        if depth > 24 {
+        if self.visits >= MAX_VISITS || self.points >= MAX_POINTS || depth > 24 {
             self.over = true;
             return vec![];
         }
@@ -467,12 +445,7 @@ impl File {
     /// with zeros or with points missing. Returns the reason, if any.
     fn damage(&self, seq: usize, typ: i32) -> Option<&'static str> {
         // Checked once per entity: one referenced many times isn't rescanned.
-        if let Some(r) = self.damage_seen.borrow().get(&(seq, typ)) {
-            return *r;
-        }
-        let r = self.damage_of(seq, typ);
-        self.damage_seen.borrow_mut().insert((seq, typ), r);
-        r
+        super::memo(&self.damage_seen, (seq, typ), || self.damage_of(seq, typ))
     }
 
     fn damage_of(&self, seq: usize, typ: i32) -> Option<&'static str> {
@@ -579,13 +552,7 @@ impl File {
                     let a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
                     // IG3: start and end within 0.01 mm make a full circle.
                     let full = ((s[0] - e[0]).powi(2) + (s[1] - e[1]).powi(2)).sqrt() * kk <= crate::dxf::JOIN_TOL;
-                    let mut sweep = a1 - a0;
-                    while sweep <= 0.0 {
-                        sweep += std::f64::consts::TAU;
-                    }
-                    if full {
-                        sweep = std::f64::consts::TAU;
-                    }
+                    let sweep = positive_sweep(a1 - a0, full);
                     let n = arc_segments(r * kk, sweep);
                     let mut pts: Vec<V3> = (0..=n)
                         .map(|i| {
@@ -642,14 +609,9 @@ impl File {
                     _ => {}
                 }
             }
-            112 => {
-                let pts = self.spline112(seq, tol, kk, MAX_POINTS.saturating_sub(self.points));
-                if pts.len() >= 2 {
-                    out.push(curve(pts, false));
-                }
-            }
-            126 => {
-                let pts = self.nurbs(seq, tol, kk, MAX_POINTS.saturating_sub(self.points));
+            112 | 126 => {
+                let room = MAX_POINTS.saturating_sub(self.points);
+                let pts = if de.typ == 112 { self.spline112(seq, tol, kk, room) } else { self.nurbs(seq, tol, kk, room) };
                 if pts.len() >= 2 {
                     out.push(curve(pts, false));
                 }
@@ -789,13 +751,7 @@ impl File {
         };
         let (t0, t1) = (param(s), param(en));
         let full = ((s[0] - en[0]).powi(2) + (s[1] - en[1]).powi(2)).sqrt() <= 1e-9 * ra.max(1.0);
-        let mut sweep = t1 - t0;
-        while sweep <= 0.0 {
-            sweep += std::f64::consts::TAU;
-        }
-        if full {
-            sweep = std::f64::consts::TAU;
-        }
+        let sweep = positive_sweep(t1 - t0, full);
         // Segment count from the tighter end of the ellipse.
         let rmin = ra.min(rb).max(1e-12);
         let rcurv = (ra.max(rb).powi(2) / rmin).max(rmin);
@@ -816,8 +772,8 @@ impl File {
         vec![Item::Curve { pts, closed: full, layer: layer.to_string() }]
     }
 
-    /// Parametric spline (112): cubic segments over the break points.
-    /// Parametric spline (112); stops after more than `room` points (refused).
+    /// Parametric spline (112): cubic segments over the break points; stops
+    /// after more than `room` points (refused).
     fn spline112(&self, seq: usize, tol: f64, k: f64, room: usize) -> Vec<V3> {
         // n segments take n + 1 break points and 12 coefficients each.
         let n = self.p(seq).len().saturating_sub(6).checked_div(13).map_or(0, |have| self.count(seq, 4, 0, 1).min(have));
@@ -826,7 +782,7 @@ impl File {
         }
         let t: Vec<f64> = (0..=n).map(|i| self.f(seq, 5 + i)).collect();
         let base = 5 + n + 1;
-        let max_seg = self.opts.spline_segment / k;
+        let max_seg = SPLINE_SEGMENT / k;
         let mut pts: Vec<V3> = vec![];
         for i in 0..n {
             let c: Vec<f64> = (0..12).map(|j| self.f(seq, base + 12 * i + j)).collect();
@@ -849,8 +805,7 @@ impl File {
         pts
     }
 
-    /// Rational B-spline curve (126).
-    /// Rational B-spline (126); stops after more than `room` points (refused).
+    /// Rational B-spline curve (126); stops after more than `room` points (refused).
     fn nurbs(&self, seq: usize, tol: f64, k: f64, room: usize) -> Vec<V3> {
         let kk = self.f(seq, 1) as i64;
         let m = self.f(seq, 2) as i64;
@@ -910,7 +865,7 @@ impl File {
             }
         }
         breaks.push(v1);
-        let max_seg = self.opts.spline_segment / k;
+        let max_seg = SPLINE_SEGMENT / k;
         let mut pts: Vec<V3> = vec![];
         for w2 in breaks.windows(2) {
             if pts.len() > room {
@@ -970,7 +925,8 @@ impl File {
         let mut counted = 0;
         for seq in order {
             let de = self.des[&seq].clone();
-            if child.contains(&seq) || (self.opts.skip_hidden && de.blank == 1) || de.sub == 1 || de.sub == 3 || de.use_ == 5 || de.typ == 308 {
+            // IG6: entities marked hidden (blanked) are left out too.
+            if child.contains(&seq) || de.blank == 1 || de.sub == 1 || de.sub == 3 || de.use_ == 5 || de.typ == 308 {
                 continue;
             }
             let its = self.items(seq, self.mm, "", 0);
@@ -1046,9 +1002,8 @@ impl File {
     }
 }
 
-/// IG7: points along a curve within `tol` of it, no segment longer than `max_seg`.
-/// Points along `f` within `tol` and no further apart than `max_seg`; stops
-/// adding once it has more than `limit` points.
+/// IG7: points along a curve `f` within `tol` of it, no segment longer than
+/// `max_seg`; stops adding once it has more than `limit` points.
 fn flatten(f: &dyn Fn(f64) -> V3, t0: f64, t1: f64, tol: f64, max_seg: f64, limit: usize) -> Vec<V3> {
     #[allow(clippy::too_many_arguments)]
     fn rec(f: &dyn Fn(f64) -> V3, a: f64, pa: V3, b: f64, pb: V3, tol: f64, max_seg: f64, depth: u32, out: &mut Vec<V3>, limit: usize) {
@@ -1120,7 +1075,7 @@ mod tests {
     const INCH: &str = "1H,,1H;,4HDEMO,8HDEMO.IGS,4HDEMO,4HDEMO,32,38,6,308,15,4HDEMO,1.0,1,4HINCH,1,0.01,13H260101.120000,0.001,1000.0,4HDEMO,4HDEMO,11,0;";
 
     fn geo(text: &str) -> crate::dxf::CustomGeo {
-        let parts = read(text.as_bytes(), &Options::default()).unwrap();
+        let parts = read(text.as_bytes()).unwrap();
         crate::dxf::build(&parts[0].drawing, &BTreeMap::new()).unwrap().0
     }
 
@@ -1151,7 +1106,7 @@ mod tests {
         let mut e = square(3);
         e.push((106, 3, 0, "00000000", 1, "106,1,1000000000000,0.,10.,10.,20.,10.;"));
         e.push((102, 3, 0, "00000000", 0, "102,1000000000000,1;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let longest = parts[0].drawing.pieces.iter().map(|p| p.pts.len()).max().unwrap();
         assert!(longest < 1000, "{longest}");
     }
@@ -1162,7 +1117,7 @@ mod tests {
         let mut e = square(3);
         e.push((102, 3, 0, "00000000", 0, "102,3,9,9,1;"));
         e.push((102, 3, 0, "00000000", 0, "102,3,9,9,9;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let total: usize = parts[0].drawing.pieces.iter().map(|p| p.pts.len()).sum();
         assert!(total < 100, "{total}");
     }
@@ -1174,7 +1129,7 @@ mod tests {
         let mut e = square(3);
         e.push((106, 3, 0, "00000000", 63, "106,1,4,0.,10.,10.,20.,10.,20.,20.;"));
         e.push((110, 3, 0, "00000000", 0, "110,0.,0.,0.,ABC,0.,0.;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         assert_eq!(parts[0].drawing.pieces.len(), 4);
         assert!(parts[0].drawing.report.skipped.iter().any(|s| s.contains("damaged entities (2)")), "{:?}", parts[0].drawing.report.skipped);
     }
@@ -1185,7 +1140,7 @@ mod tests {
         e.push((408, 3, 0, "00000000", 0, "408,999;"));
         e.push((102, 3, 0, "00000000", 0, "102,1,999;"));
         e.push((104, 3, 0, "00000000", 1, "104,1.,0.,1.,0.,0.,1.,0.,1.,0.,1.,0.;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let sk = &parts[0].drawing.report.skipped;
         assert!(sk.iter().any(|s| s.contains("aren't in the file")), "{sk:?}");
         assert!(sk.iter().any(|s| s.contains("damaged entities")), "{sk:?}");
@@ -1200,7 +1155,7 @@ mod tests {
             (100, 1, 0, "00000000", 0, "100,0.,0.,0.,10.,0.,10.,0.;"),
             (144, 1, 0, "00000000", 0, "144,0,1,0,0;"),
         ];
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         assert_eq!(parts[0].drawing.pieces.len(), 2);
     }
 
@@ -1210,7 +1165,7 @@ mod tests {
         // not drawn at its unmoved position.
         let mut e = square(3);
         e.push((100, 3, 999, "00000000", 0, "100,0.,50.,25.,60.,25.,60.,25.;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         assert_eq!(parts[0].drawing.pieces.len(), 4);
         assert!(parts[0].drawing.report.skipped.iter().any(|s| s.contains("placement")), "{:?}", parts[0].drawing.report.skipped);
     }
@@ -1229,7 +1184,7 @@ mod tests {
     fn a_cut_off_arc_is_named() {
         let mut e = square(3);
         e.push((100, 3, 0, "00000000", 0, "100;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         assert!(parts[0].drawing.report.skipped.iter().any(|s| s.contains("damaged entities")), "{:?}", parts[0].drawing.report.skipped);
     }
 
@@ -1243,7 +1198,7 @@ mod tests {
     fn levels_become_layers() {
         let mut e = square(1);
         e.push((110, 7, 0, "00000000", 0, "110,10.,10.,0.,20.,10.,0.;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let names: Vec<String> = parts[0].drawing.layers().keys().cloned().collect();
         assert_eq!(names, vec!["1", "7"]);
     }
@@ -1258,7 +1213,7 @@ mod tests {
         for (t, l, _, s, f, p) in square(0) {
             e.push((t, l, 3, s, f, p));
         }
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let d = &parts[0].drawing;
         // (100, 0) rotated 90° is (0, 100), then moved to (1000, 100).
         let p = d.pieces[0].pts[1];
@@ -1274,7 +1229,7 @@ mod tests {
         for (t, l, _, s, f, p) in square(0) {
             e.push((t, l, 1, s, f, p));
         }
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let d = &parts[0].drawing;
         // Columns turned: x' = -x + 900, y' = -y + 1300 (the part turned 180°).
         let p = d.pieces[0].pts[1];
@@ -1293,7 +1248,7 @@ mod tests {
         e.push((102, 0, 0, "00000000", 0, "102,4,1,3,5,7;"));
         // A hidden extra line.
         e.push((110, 0, 0, "01000000", 0, "110,0.,0.,0.,500.,500.,0.;"));
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         assert_eq!(parts[0].drawing.pieces.len(), 1);
         assert!(parts[0].drawing.pieces[0].closed);
         let g = crate::dxf::build(&parts[0].drawing, &BTreeMap::new()).unwrap().0;
@@ -1315,7 +1270,7 @@ mod tests {
             (308, 0, 0, "00000200", 0, "308,0,4HDEMO,1,5;"),
             (408, 0, 0, "00000000", 0, "408,7,1000.,0.,0.,2.;"),
         ];
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let d = &parts[0].drawing;
         assert_eq!(d.pieces.len(), 3, "{:?}", d.pieces.iter().map(|p| p.pts.len()).collect::<Vec<_>>());
         for p in &d.pieces[0].pts {
@@ -1343,7 +1298,7 @@ mod tests {
             (110, 0, 0, "00000000", 0, "110,0.,5.,50.,0.,5.,0.;"),
             (212, 0, 0, "00000000", 0, "212,1,8,40.,5.,1,0.,0.,0,0,10.,5.,10.,8HDEMO-001;"),
         ];
-        let parts = read(make(MM, &e).as_bytes(), &Options::default()).unwrap();
+        let parts = read(make(MM, &e).as_bytes()).unwrap();
         let g = crate::dxf::build(&parts[0].drawing, &BTreeMap::new()).unwrap().0;
         assert!((g.w - 100.0).abs() < 1e-9 && (g.h - 50.0).abs() < 1e-9);
         assert_eq!(parts[0].drawing.texts.len(), 1);
@@ -1361,10 +1316,10 @@ mod tests {
     #[test]
     fn surfaces_only_and_junk_are_refused_in_plain_words() {
         let e = vec![(128, 0, 0, "00000000", 0, "128,1,1,1,1,0,0,1,0,0;")];
-        let err = read(make(MM, &e).as_bytes(), &Options::default()).unwrap_err();
+        let err = read(make(MM, &e).as_bytes()).unwrap_err();
         assert!(err.contains("3D model"), "{err}");
-        assert!(read(b"hello", &Options::default()).is_err());
-        let _ = read(&make(MM, &square(0)).as_bytes()[..300], &Options::default());
+        assert!(read(b"hello").is_err());
+        let _ = read(&make(MM, &square(0)).as_bytes()[..300]);
     }
 
     /// Reads every sample IGES that ships with the original program, if installed.
@@ -1377,7 +1332,7 @@ mod tests {
             let p = e.path();
             if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("igs") || x.eq_ignore_ascii_case("iges")) {
                 let bytes = std::fs::read(&p).unwrap();
-                let parts = read(&bytes, &Options::default()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                let parts = read(&bytes).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
                 crate::dxf::build(&parts[0].drawing, &BTreeMap::new()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             }
         }

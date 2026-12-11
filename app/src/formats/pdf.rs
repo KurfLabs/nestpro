@@ -88,7 +88,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
     let mut x_off = 0.0;
     // One budget of operations and points for the whole file, not per page
     // (PD8): many pages sharing one drawing can't add up past the limits.
-    let (mut budget, mut points, mut read) = (None, 0usize, 0usize);
+    let (mut budget, mut points, mut read) = (MAX_OPS, 0usize, 0usize);
     for (n, page) in pages.iter().enumerate() {
         // PD1: a page may set its own unit (UserUnit, in points; default 1),
         // which scales everything on it, its size included.
@@ -101,9 +101,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         };
         let k = k * unit;
         let mut p = Painter::new(&doc, opts, k, page.media, x_off);
-        if let Some(b) = budget {
-            p.budget = b;
-        }
+        p.budget = budget;
         p.points = points;
         p.read_bytes = read;
         let content = doc.page_content(&page.dict)?;
@@ -112,7 +110,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         } else {
             p.run(&content, &page.resources, 0);
         }
-        budget = Some(p.budget);
+        budget = p.budget;
         points = p.points;
         read = p.read_bytes;
         if p.bad_transform {
@@ -552,19 +550,17 @@ fn decode_stream(dict: &Dict, raw: &[u8], doc: &Doc) -> Result<Vec<u8>, String> 
 const STREAM_MAX: usize = 256 << 20;
 
 fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
-    use miniz_oxide::inflate::{decompress_to_vec_with_limit as decompress_to_vec_l, decompress_to_vec_zlib_with_limit as decompress_to_vec_zlib_l};
-    let decompress_to_vec_zlib = |d: &[u8]| decompress_to_vec_zlib_l(d, STREAM_MAX);
-    let decompress_to_vec = |d: &[u8]| decompress_to_vec_l(d, STREAM_MAX);
-    if let Ok(v) = decompress_to_vec_zlib(data) {
+    use miniz_oxide::inflate::{decompress_to_vec_with_limit, decompress_to_vec_zlib_with_limit};
+    if let Ok(v) = decompress_to_vec_zlib_with_limit(data, STREAM_MAX) {
         return Ok(v);
     }
     // Damaged checksum or a missing zlib header: read the raw deflate data.
     if data.len() > 2
-        && let Ok(v) = decompress_to_vec(&data[2..])
+        && let Ok(v) = decompress_to_vec_with_limit(&data[2..], STREAM_MAX)
     {
         return Ok(v);
     }
-    decompress_to_vec(data).map_err(|_| "a compressed stream is damaged".to_string())
+    decompress_to_vec_with_limit(data, STREAM_MAX).map_err(|_| "a compressed stream is damaged".to_string())
 }
 
 fn predict(data: Vec<u8>, parms: &Obj, doc: &Doc) -> Vec<u8> {
@@ -806,6 +802,7 @@ enum Loc {
 /// in file order, and each object number's first offset for direct look-up.
 struct ObjStm(Vec<u8>, Vec<(u32, usize)>, HashMap<u32, usize>);
 
+#[derive(Default)]
 struct Doc<'a> {
     data: &'a [u8],
     /// Where `%PDF-` starts; offsets in the file are counted from here.
@@ -824,7 +821,7 @@ struct Doc<'a> {
     /// Each form's own resources, resolved once.
     form_res: RefCell<HashMap<u32, Rc<Dict>>>,
     /// Fonts built once (a font used by many texts isn't read again).
-    fonts: RefCell<HashMap<u32, Font>>,
+    fonts: RefCell<HashMap<u32, Option<Font>>>,
     /// PDF layer names worked out once per referenced layer.
     oc_names: RefCell<HashMap<u32, Option<String>>>,
     /// Bytes of decoded object streams kept, and whether that went over budget.
@@ -873,25 +870,7 @@ const MAX_PAGE_BYTES: usize = 256 << 20;
 
 impl<'a> Doc<'a> {
     fn open(data: &'a [u8], base: usize) -> Result<Doc<'a>, String> {
-        let mut doc = Doc {
-            data,
-            base,
-            xref: HashMap::new(),
-            scanned: RefCell::new(None),
-            cache: RefCell::new(HashMap::new()),
-            objstm: RefCell::new(HashMap::new()),
-            busy: RefCell::new(HashSet::new()),
-            trailer: Dict::new(),
-            forms: RefCell::new(HashMap::new()),
-            dicts: RefCell::new(HashMap::new()),
-            form_res: RefCell::new(HashMap::new()),
-            fonts: RefCell::new(HashMap::new()),
-            oc_names: RefCell::new(HashMap::new()),
-            objstm_bytes: std::cell::Cell::new(0),
-            too_big: std::cell::Cell::new(false),
-            too_complex: std::cell::Cell::new(false),
-            decoded: std::cell::Cell::new(0),
-        };
+        let mut doc = Doc { data, base, ..Default::default() };
         let ok = doc.load_xref();
         if !ok || !doc.trailer.contains_key("Root") {
             // Broken cross-reference data: find the objects by scanning.
@@ -933,7 +912,6 @@ impl<'a> Doc<'a> {
         let Some(Obj::Num(off)) = lx.obj(false) else { return false };
         let mut todo = vec![off as usize];
         let mut seen = HashSet::new();
-        let mut first = true;
         while let Some(off) = todo.pop() {
             if !seen.insert(off) || seen.len() > 64 {
                 continue;
@@ -982,12 +960,10 @@ impl<'a> Doc<'a> {
                 }
                 trailer = (*d).clone();
             }
+            // The newest trailer's entries win (an older one only fills gaps).
             for (k, v) in &trailer {
-                if first || !self.trailer.contains_key(k) {
-                    self.trailer.entry(k.clone()).or_insert(v.clone());
-                }
+                self.trailer.entry(k.clone()).or_insert_with(|| v.clone());
             }
-            first = false;
             if let Some(Obj::Num(p)) = trailer.get("Prev") {
                 todo.push(*p as usize);
             }
@@ -1173,9 +1149,7 @@ impl<'a> Doc<'a> {
                 break;
             }
             if let Some(Obj::Dict(d)) = o {
-                for (k, v) in d {
-                    t.insert(k, v);
-                }
+                t.extend(d);
             }
         }
         if !t.contains_key("Root") {
@@ -1295,12 +1269,7 @@ impl<'a> Doc<'a> {
     /// reference is resolved once and shared.
     fn rdict_rc(&self, o: Option<&Obj>) -> Rc<Dict> {
         if let Some(Obj::Ref(n)) = o {
-            if let Some(d) = self.dicts.borrow().get(n) {
-                return d.clone();
-            }
-            let d = Rc::new(self.rdict(o));
-            self.dicts.borrow_mut().insert(*n, d.clone());
-            return d;
+            return super::memo(&self.dicts, *n, || Rc::new(self.rdict(o)));
         }
         Rc::new(self.rdict(o))
     }
@@ -1415,14 +1384,12 @@ impl<'a> Doc<'a> {
             let Obj::Stream(d, raw) = self.resolve(&p) else {
                 return Err("A page of this PDF points to content that isn't in the file; nothing was imported, so no contour goes missing. Save it again from a PDF viewer, or export DXF.".into());
             };
-            {
-                let v = decode_stream(&d, &raw, self).map_err(|e| format!("A page of this PDF can't be read ({e}); nothing was imported. Save it again from a PDF viewer, or export DXF."))?;
-                if out.len().saturating_add(v.len()) > STREAM_MAX {
-                    return Err("A page of this PDF is bigger than the import reads; nothing was imported. Export the part as DXF, or simplify the PDF.".into());
-                }
-                out.extend_from_slice(&v);
-                out.push(b'\n');
+            let v = decode_stream(&d, &raw, self).map_err(|e| format!("A page of this PDF can't be read ({e}); nothing was imported. Save it again from a PDF viewer, or export DXF."))?;
+            if out.len().saturating_add(v.len()) > STREAM_MAX {
+                return Err("A page of this PDF is bigger than the import reads; nothing was imported. Export the part as DXF, or simplify the PDF.".into());
             }
+            out.extend_from_slice(&v);
+            out.push(b'\n');
         }
         Ok(out)
     }
@@ -1449,8 +1416,9 @@ fn apply(m: &Mat, x: f64, y: f64) -> P {
     [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum Space {
+    #[default]
     Gray,
     Rgb,
     Cmyk,
@@ -1461,15 +1429,19 @@ enum Space {
     Pattern,
 }
 
+/// The colour lines are stroked or shapes filled with: black at first.
+#[derive(Clone, Default)]
+struct Ink {
+    rgb: [f64; 3],
+    cs: Space,
+    pattern: bool,
+}
+
 #[derive(Clone)]
 struct Gs {
     ctm: Mat,
-    stroke: [f64; 3],
-    fill: [f64; 3],
-    stroke_cs: Space,
-    fill_cs: Space,
-    stroke_pattern: bool,
-    fill_pattern: bool,
+    /// The stroke ink (0) and the fill ink (1).
+    ink: [Ink; 2],
 }
 
 #[derive(Default, Clone)]
@@ -1489,20 +1461,8 @@ impl Skipped {
         self.damaged_paths += o.damaged_paths;
     }
     fn list(&self) -> Vec<String> {
-        let mut v = vec![];
-        if self.fills > 0 {
-            v.push(format!("filled areas ({})", self.fills));
-        }
-        if self.images > 0 {
-            v.push(format!("pictures ({})", self.images));
-        }
-        if self.cid_text > 0 {
-            v.push(format!("text in embedded fonts ({})", self.cid_text));
-        }
-        if self.damaged_paths > 0 {
-            v.push(format!("damaged paths ({})", self.damaged_paths));
-        }
-        v
+        let counts = [("filled areas", self.fills), ("pictures", self.images), ("text in embedded fonts", self.cid_text), ("damaged paths", self.damaged_paths)];
+        counts.iter().filter(|(_, n)| *n > 0).map(|(what, n)| format!("{what} ({n})")).collect()
     }
 }
 
@@ -1571,13 +1531,16 @@ struct Painter<'d, 'a> {
     /// tables live as long as the page is drawn.
     font_cache: RefCell<HashMap<(usize, String), Option<Font>>>,
     /// Layer names found by (resource table, name) while drawing this page.
-    oc_cache: HashMap<(usize, String), Option<String>>,
+    oc_cache: RefCell<HashMap<(usize, String), Option<String>>>,
     /// Colour spaces found by (resource table, name) while drawing this page.
     space_cache: RefCell<HashMap<(usize, String), Space>>,
     /// Form resource tables used on this page, kept until the page is done so
     /// none is freed and its address reused by another (the font cache's key).
     kept: HashMap<usize, Rc<Dict>>,
 }
+
+/// Most content operations and operands one PDF may give (PD8).
+const MAX_OPS: usize = 20_000_000;
 
 /// Most path points one PDF may give (PD8).
 const MAX_POINTS: usize = 5_000_000;
@@ -1620,15 +1583,7 @@ impl<'d, 'a> Painter<'d, 'a> {
             k,
             origin: [media[0], media[1]],
             x_off,
-            gs: Gs {
-                ctm: ID,
-                stroke: [0.0; 3],
-                fill: [0.0; 3],
-                stroke_cs: Space::Gray,
-                fill_cs: Space::Gray,
-                stroke_pattern: false,
-                fill_pattern: false,
-            },
+            gs: Gs { ctm: ID, ink: Default::default() },
             stack: vec![],
             path: vec![],
             cur: None,
@@ -1637,7 +1592,7 @@ impl<'d, 'a> Painter<'d, 'a> {
             oc: vec![],
             out: Drawing::default(),
             skipped: Skipped::default(),
-            budget: 20_000_000,
+            budget: MAX_OPS,
             points: 0,
             read_bytes: 0,
             over: false,
@@ -1645,7 +1600,7 @@ impl<'d, 'a> Painter<'d, 'a> {
             path_bad: false,
             bad_transform: false,
             font_cache: RefCell::new(HashMap::new()),
-            oc_cache: HashMap::new(),
+            oc_cache: RefCell::new(HashMap::new()),
             space_cache: RefCell::new(HashMap::new()),
             kept: HashMap::new(),
         }
@@ -1663,12 +1618,8 @@ impl<'d, 'a> Painter<'d, 'a> {
             // A PDF layer's name, at most 255 characters as in CAD programs.
             Layers::PdfLayers => self.oc.iter().rev().flatten().next().map(|n| n.chars().take(255).collect()).unwrap_or_else(|| "0".into()),
             Layers::Colour => {
-                let pattern = if stroke { self.gs.stroke_pattern } else { self.gs.fill_pattern };
-                if pattern {
-                    "Pattern".into()
-                } else {
-                    colour_name(if stroke { self.gs.stroke } else { self.gs.fill })
-                }
+                let ink = &self.gs.ink[!stroke as usize];
+                if ink.pattern { "Pattern".into() } else { colour_name(ink.rgb) }
             }
         };
         // (Each piece's copy of the name is charged where the piece is made.)
@@ -1679,13 +1630,7 @@ impl<'d, 'a> Painter<'d, 'a> {
     /// table, name) for the page, so selecting it again unpacks nothing.
     fn space(&self, o: &Obj, res: &Dict) -> Space {
         let Obj::Name(n) = o else { return self.space_at(o, res, 0) };
-        let ck = (res as *const Dict as usize, n.clone());
-        if let Some(sp) = self.space_cache.borrow().get(&ck) {
-            return sp.clone();
-        }
-        let sp = self.space_at(o, res, 0);
-        self.space_cache.borrow_mut().insert(ck, sp.clone());
-        sp
+        super::memo(&self.space_cache, (res as *const Dict as usize, n.clone()), || self.space_at(o, res, 0))
     }
 
     /// A colour space; one built on another (Indexed on its base, a named one
@@ -1770,22 +1715,19 @@ impl<'d, 'a> Painter<'d, 'a> {
     /// resource table and name while drawing (inline fonts too), so a font
     /// selected many times isn't read again.
     fn font(&self, name: &str, res: &Dict) -> Option<Font> {
-        let ck = (res as *const Dict as usize, name.to_string());
-        if let Some(f) = self.font_cache.borrow().get(&ck) {
-            return f.clone();
-        }
-        let f = self.font_uncached(name, res);
-        self.font_cache.borrow_mut().insert(ck, f.clone());
-        f
+        super::memo(&self.font_cache, (res as *const Dict as usize, name.to_string()), || self.font_uncached(name, res))
     }
 
     fn font_uncached(&self, name: &str, res: &Dict) -> Option<Font> {
         let fref = self.doc.entry(res.get("Font"), name)?;
-        let key = if let Obj::Ref(n) = fref { Some(n) } else { None };
-        if let Some(f) = key.and_then(|n| self.doc.fonts.borrow().get(&n).cloned()) {
-            return Some(f);
-        }
-        let f = self.doc.rdict(Some(&fref));
+        let Obj::Ref(n) = fref else { return self.font_in(&fref) };
+        super::memo(&self.doc.fonts, n, || self.font_in(&fref))
+    }
+
+    /// A font from its dictionary (in place or behind a reference); none when
+    /// the dictionary is empty or missing.
+    fn font_in(&self, fref: &Obj) -> Option<Font> {
+        let f = self.doc.rdict(Some(fref));
         if f.is_empty() {
             return None;
         }
@@ -1797,11 +1739,7 @@ impl<'d, 'a> Painter<'d, 'a> {
             Some(Obj::Arr(a)) => a.iter().take(256).map(|w| self.doc.resolve(w).num().unwrap_or(0.0)).collect(),
             _ => vec![],
         };
-        let font = Font { cid, first, widths: Rc::new(widths) };
-        if let Some(n) = key {
-            self.doc.fonts.borrow_mut().insert(n, font.clone());
-        }
-        Some(font)
+        Some(Font { cid, first, widths: Rc::new(widths) })
     }
 
     fn move_to(&mut self, p: P) {
@@ -1857,7 +1795,7 @@ impl<'d, 'a> Painter<'d, 'a> {
         let (layer, keep) = if stroke {
             (self.layer(true), true)
         } else if fill {
-            let keep = self.opts.fills && !white(&self.gs.fill);
+            let keep = self.opts.fills && !white(&self.gs.ink[1].rgb);
             (self.layer(false), keep)
         } else {
             (String::new(), false)
@@ -2001,56 +1939,37 @@ impl<'d, 'a> Painter<'d, 'a> {
                     }
                 }
                 // A drawing command must have all its numbers.
-                b"m" | b"l" | b"c" | b"v" | b"y" | b"re" if nums(&ops, match op.as_slice() { b"m" | b"l" => 2, b"c" => 6, _ => 4 }).is_none() => {
-                    self.path_bad = true;
-                }
-                b"m" => {
-                    if let Some(v) = nums(&ops, 2) {
-                        let p = self.tp(v[0], v[1]);
-                        self.move_to(p);
-                    }
-                }
-                b"l" => {
-                    if let Some(v) = nums(&ops, 2) {
-                        let p = self.tp(v[0], v[1]);
-                        self.line_to(p);
-                    }
-                }
-                b"c" => {
-                    if let Some(v) = nums(&ops, 6) {
-                        let (a, b, c) = (self.tp(v[0], v[1]), self.tp(v[2], v[3]), self.tp(v[4], v[5]));
-                        self.curve_to(a, b, c);
-                    }
-                }
-                b"v" => {
-                    if let Some(v) = nums(&ops, 4) {
-                        let (b, c) = (self.tp(v[0], v[1]), self.tp(v[2], v[3]));
-                        let a = self.cur.unwrap_or(b);
-                        self.curve_to(a, b, c);
-                    }
-                }
-                b"y" => {
-                    if let Some(v) = nums(&ops, 4) {
-                        let (a, c) = (self.tp(v[0], v[1]), self.tp(v[2], v[3]));
-                        self.curve_to(a, c, c);
-                    }
-                }
-                b"re" => {
-                    if let Some(v) = nums(&ops, 4) {
-                        let (x, y, w, h) = (v[0], v[1], v[2], v[3]);
-                        // A rectangle's four corners count like any other points.
-                        self.points = self.points.saturating_add(4);
-                        if self.points > MAX_POINTS {
-                            self.over = true;
-                            return;
+                b"m" | b"l" | b"c" | b"v" | b"y" | b"re" => match nums(&ops, match op.as_slice() { b"m" | b"l" => 2, b"c" => 6, _ => 4 }) {
+                    None => self.path_bad = true,
+                    Some(v) => match op.as_slice() {
+                        b"m" => self.move_to(self.tp(v[0], v[1])),
+                        b"l" => self.line_to(self.tp(v[0], v[1])),
+                        b"c" => self.curve_to(self.tp(v[0], v[1]), self.tp(v[2], v[3]), self.tp(v[4], v[5])),
+                        b"v" => {
+                            let (b, c) = (self.tp(v[0], v[1]), self.tp(v[2], v[3]));
+                            let a = self.cur.unwrap_or(b);
+                            self.curve_to(a, b, c);
                         }
-                        let pts = vec![self.tp(x, y), self.tp(x + w, y), self.tp(x + w, y + h), self.tp(x, y + h)];
-                        let p0 = pts[0];
-                        self.path.push(Sub { pts, closed: true });
-                        self.cur = Some(p0);
-                        self.start = p0;
-                    }
-                }
+                        b"y" => {
+                            let (a, c) = (self.tp(v[0], v[1]), self.tp(v[2], v[3]));
+                            self.curve_to(a, c, c);
+                        }
+                        _ => {
+                            let (x, y, w, h) = (v[0], v[1], v[2], v[3]);
+                            // A rectangle's four corners count like any other points.
+                            self.points = self.points.saturating_add(4);
+                            if self.points > MAX_POINTS {
+                                self.over = true;
+                                return;
+                            }
+                            let pts = vec![self.tp(x, y), self.tp(x + w, y), self.tp(x + w, y + h), self.tp(x, y + h)];
+                            let p0 = pts[0];
+                            self.path.push(Sub { pts, closed: true });
+                            self.cur = Some(p0);
+                            self.start = p0;
+                        }
+                    },
+                },
                 b"h" => self.close_path(),
                 b"S" => self.paint(true, false, false),
                 // `s`, `b`, `b*` close the current subpath only, then paint
@@ -2077,54 +1996,32 @@ impl<'d, 'a> Painter<'d, 'a> {
                         _ => 4,
                     };
                     if let Some(v) = nums(&ops, n) {
-                        let sp = match n {
+                        let cs = match n {
                             1 => Space::Gray,
                             3 => Space::Rgb,
                             _ => Space::Cmyk,
                         };
-                        let c = Self::to_rgb(&sp, &v);
-                        if op[0].is_ascii_uppercase() {
-                            self.gs.stroke = c;
-                            self.gs.stroke_cs = sp;
-                            self.gs.stroke_pattern = false;
-                        } else {
-                            self.gs.fill = c;
-                            self.gs.fill_cs = sp;
-                            self.gs.fill_pattern = false;
-                        }
+                        // Upper case sets the stroke ink, lower case the fill ink.
+                        self.gs.ink[op[0].is_ascii_lowercase() as usize] = Ink { rgb: Self::to_rgb(&cs, &v), cs, pattern: false };
                     }
                 }
                 b"CS" | b"cs" => {
                     if let Some(o) = ops.last() {
-                        let sp = self.space(o, res);
-                        let pat = matches!(sp, Space::Pattern);
-                        let c = Self::to_rgb(&sp, &[0.0, 0.0, 0.0, 1.0]);
-                        let c = if matches!(sp, Space::Cmyk) { [0.0; 3] } else { c };
-                        if op[0] == b'C' {
-                            self.gs.stroke_cs = sp;
-                            self.gs.stroke = c;
-                            self.gs.stroke_pattern = pat;
-                        } else {
-                            self.gs.fill_cs = sp;
-                            self.gs.fill = c;
-                            self.gs.fill_pattern = pat;
-                        }
+                        let cs = self.space(o, res);
+                        let pattern = matches!(cs, Space::Pattern);
+                        let rgb = Self::to_rgb(&cs, &[0.0, 0.0, 0.0, 1.0]);
+                        let rgb = if matches!(cs, Space::Cmyk) { [0.0; 3] } else { rgb };
+                        self.gs.ink[(op[0] == b'c') as usize] = Ink { rgb, cs, pattern };
                     }
                 }
                 b"SC" | b"SCN" | b"sc" | b"scn" => {
                     let v: Vec<f64> = ops.iter().rev().take_while(|o| o.num().is_some()).filter_map(Obj::num).collect::<Vec<_>>().into_iter().rev().collect();
                     let named = ops.last().is_some_and(|o| o.name().is_some());
-                    if op[0] == b'S' {
-                        if !named || !v.is_empty() {
-                            self.gs.stroke = Self::to_rgb(&self.gs.stroke_cs, &v);
-                        }
-                        self.gs.stroke_pattern = named;
-                    } else {
-                        if !named || !v.is_empty() {
-                            self.gs.fill = Self::to_rgb(&self.gs.fill_cs, &v);
-                        }
-                        self.gs.fill_pattern = named;
+                    let ink = &mut self.gs.ink[(op[0] == b's') as usize];
+                    if !named || !v.is_empty() {
+                        ink.rgb = Self::to_rgb(&ink.cs, &v);
                     }
+                    ink.pattern = named;
                 }
                 b"BDC" | b"BMC" => {
                     let mut name = None;
@@ -2132,17 +2029,7 @@ impl<'d, 'a> Painter<'d, 'a> {
                         name = match &ops[ops.len() - 1] {
                             // A named layer: worked out once per (resource table,
                             // name) for the page — inline properties too.
-                            Obj::Name(n) => {
-                                let ck = (res as *const Dict as usize, n.clone());
-                                match self.oc_cache.get(&ck) {
-                                    Some(v) => v.clone(),
-                                    None => {
-                                        let v = self.oc_name_of(self.doc.entry(res.get("Properties"), n));
-                                        self.oc_cache.insert(ck, v.clone());
-                                        v
-                                    }
-                                }
-                            }
+                            Obj::Name(n) => super::memo(&self.oc_cache, (res as *const Dict as usize, n.clone()), || self.oc_name_of(self.doc.entry(res.get("Properties"), n))),
                             o => self.oc_name_of(Some(o.clone())),
                         };
                     }
@@ -2203,34 +2090,17 @@ impl<'d, 'a> Painter<'d, 'a> {
                     }
                 }
                 b"T*" => self.next_line(),
-                b"TL" => {
+                b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts" | b"Tr" => {
                     if let Some(v) = nums(&ops, 1) {
-                        self.text.leading = v[0];
-                    }
-                }
-                b"Tc" => {
-                    if let Some(v) = nums(&ops, 1) {
-                        self.text.char_sp = v[0];
-                    }
-                }
-                b"Tw" => {
-                    if let Some(v) = nums(&ops, 1) {
-                        self.text.word_sp = v[0];
-                    }
-                }
-                b"Tz" => {
-                    if let Some(v) = nums(&ops, 1) {
-                        self.text.hscale = v[0] / 100.0;
-                    }
-                }
-                b"Ts" => {
-                    if let Some(v) = nums(&ops, 1) {
-                        self.text.rise = v[0];
-                    }
-                }
-                b"Tr" => {
-                    if let Some(v) = nums(&ops, 1) {
-                        self.text.mode = v[0] as i64;
+                        let t = &mut self.text;
+                        match op.as_slice() {
+                            b"TL" => t.leading = v[0],
+                            b"Tc" => t.char_sp = v[0],
+                            b"Tw" => t.word_sp = v[0],
+                            b"Tz" => t.hscale = v[0] / 100.0,
+                            b"Ts" => t.rise = v[0],
+                            _ => t.mode = v[0] as i64,
+                        }
                     }
                 }
                 b"Tj" => {
@@ -2284,26 +2154,14 @@ impl<'d, 'a> Painter<'d, 'a> {
         self.text.tm = self.text.tlm;
     }
 
-    fn ocg_name(&self, prop: &Dict) -> Option<String> {
-        self.ocg_name_at(prop, 0)
-    }
-
     /// A PDF layer's name from its properties (in place or behind a
     /// reference), at most 255 characters, worked out once per referenced
     /// layer (a layer marked many times isn't read again).
     fn oc_name_of(&self, o: Option<Obj>) -> Option<String> {
         let o = o?;
-        let key = if let Obj::Ref(n) = o { Some(n) } else { None };
-        if let Some(n) = key {
-            if let Some(v) = self.doc.oc_names.borrow().get(&n) {
-                return v.clone();
-            }
-        }
-        let v = self.ocg_name(&self.doc.rdict(Some(&o))).map(|s| s.chars().take(255).collect::<String>());
-        if let Some(n) = key {
-            self.doc.oc_names.borrow_mut().insert(n, v.clone());
-        }
-        v
+        let name = || self.ocg_name_at(&self.doc.rdict(Some(&o)), 0).map(|s| s.chars().take(255).collect::<String>());
+        let Obj::Ref(n) = o else { return name() };
+        super::memo(&self.doc.oc_names, n, name)
     }
 
     /// A membership dictionary is named after its first group; a file whose
@@ -2355,34 +2213,19 @@ impl<'d, 'a> Painter<'d, 'a> {
                 // No matrix means none; one given must be six readable numbers,
                 // or the form's drawing can't be placed and the file is refused.
                 let m = match d.get("Matrix").map(|o| self.doc.resolve(o)) {
-                    None => ID,
-                    Some(Obj::Arr(a)) if a.len() == 6 => {
-                        let v: Option<Vec<f64>> = a.iter().map(|x| self.doc.resolve(x).num().filter(|v| v.is_finite())).collect();
-                        match v {
-                            Some(v) => [v[0], v[1], v[2], v[3], v[4], v[5]],
-                            None => {
-                                self.bad_transform = true;
-                                return;
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        self.bad_transform = true;
-                        return;
-                    }
+                    None => Some(ID),
+                    Some(Obj::Arr(a)) if a.len() == 6 => a.iter().map(|x| self.doc.resolve(x).num().filter(|v| v.is_finite())).collect::<Option<Vec<f64>>>().map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]),
+                    Some(_) => None,
+                };
+                let Some(m) = m else {
+                    self.bad_transform = true;
+                    return;
                 };
                 // The form's own resources, resolved once per form; without its
                 // own it uses the caller's (shared, not copied).
                 let own: Option<Rc<Dict>> = match (d.get("Resources"), key) {
                     (None, _) => None,
-                    (Some(o), Some(n)) => {
-                        let cached = self.doc.form_res.borrow().get(&n).cloned();
-                        Some(cached.unwrap_or_else(|| {
-                            let r = self.doc.rdict_rc(Some(o));
-                            self.doc.form_res.borrow_mut().insert(n, r.clone());
-                            r
-                        }))
-                    }
+                    (Some(o), Some(n)) => Some(super::memo(&self.doc.form_res, n, || self.doc.rdict_rc(Some(o)))),
                     (Some(o), None) => Some(self.doc.rdict_rc(Some(o))),
                 };
                 let oc = self.oc_name_of(d.get("OC").cloned());
@@ -2512,6 +2355,15 @@ mod tests {
         crate::dxf::build(&part.drawing, &BTreeMap::new()).unwrap().0
     }
 
+    /// `pdf` with a form `/F1` (object 9: `dict` entries and `body` content)
+    /// in its page's resources.
+    fn with_form(pdf: &[u8], dict: &str, body: &str) -> String {
+        let form = format!("9 0 obj\n<< /Type /XObject /Subtype /Form {dict} /Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len());
+        String::from_utf8_lossy(pdf)
+            .replace("/Resources << /Font", "/Resources << /XObject << /F1 9 0 R >> /Font")
+            .replace("trailer", &format!("{form}trailer"))
+    }
+
     #[test]
     fn a_stroked_plate_with_a_round_hole_is_read_in_millimetres() {
         // 72 pt = 25.4 mm. A 144 × 72 pt plate and a circle made of 4 Béziers.
@@ -2561,11 +2413,7 @@ mod tests {
         // file's read budget, so refused rather than holding up the window.
         let calls = "/F1 Do ".repeat(100);
         let pdf = make_pdf(&[&format!("0 0 m 72 0 l 72 72 l 0 72 l h S {calls}")], false);
-        let blank = " ".repeat(8 << 20);
-        let form = format!("9 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\n{blank}\nendstream\nendobj\n", blank.len());
-        let text = String::from_utf8_lossy(&pdf)
-            .replace("/Resources << /Font", "/Resources << /XObject << /F1 9 0 R >> /Font")
-            .replace("trailer", &format!("{form}trailer"));
+        let text = with_form(&pdf, "/BBox [0 0 10 10]", &" ".repeat(8 << 20));
         assert!(read(text.as_bytes(), &Options::default()).unwrap_err().contains("bigger or deeper"));
     }
 
@@ -2607,11 +2455,7 @@ mod tests {
         // A form whose matrix has five numbers, or one that isn't a number.
         for m in ["[1 0 0 1 50]", "[1 0 0 1 /bad 0]"] {
             let pdf = make_pdf(&["0 0 m 72 0 l 72 72 l 0 72 l h S /F1 Do"], false);
-            let body = "0 0 m 10 0 l 10 10 l h S";
-            let form = format!("9 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Matrix {m} /Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len());
-            let text = String::from_utf8_lossy(&pdf)
-                .replace("/Resources << /Font", "/Resources << /XObject << /F1 9 0 R >> /Font")
-                .replace("trailer", &format!("{form}trailer"));
+            let text = with_form(&pdf, &format!("/BBox [0 0 10 10] /Matrix {m}"), "0 0 m 10 0 l 10 10 l h S");
             assert!(read(text.as_bytes(), &Options::default()).unwrap_err().contains("position change"), "{m}");
         }
     }
@@ -2630,11 +2474,7 @@ mod tests {
     fn a_form_in_the_middle_of_a_path_leaves_the_path_whole() {
         // The caller's square goes on after the form is drawn.
         let pdf = make_pdf(&["0 0 m 100 0 l /F1 Do 100 100 l 0 100 l h S"], false);
-        let body = "10 10 m 20 10 l 20 20 l h S";
-        let form = format!("9 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 30 30] /Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len());
-        let text = String::from_utf8_lossy(&pdf)
-            .replace("/Resources << /Font", "/Resources << /XObject << /F1 9 0 R >> /Font")
-            .replace("trailer", &format!("{form}trailer"));
+        let text = with_form(&pdf, "/BBox [0 0 30 30]", "10 10 m 20 10 l 20 20 l h S");
         let g = build(&read(text.as_bytes(), &Options::default()).unwrap()[0]);
         assert!((g.w - 100.0 * MM_PER_PT).abs() < 1e-6, "{}", g.w);
     }

@@ -11,31 +11,13 @@ use crate::folders::{self, Refused, Tree, TOP};
 use crate::library::{auto_ref, Entry, Kind, Library};
 use serde_json::{json, Value};
 
-fn done(message: String, data: Value) -> Outcome {
-    Outcome { message, data, changed: false, files: vec![] }
-}
-
-/// "jobs" or "parts": what a tree holds, as list names it.
-fn plural(kind: Kind) -> &'static str {
+/// What a tree holds, as list names it ("jobs" or "parts"); the argument
+/// naming the record to move (`saved_job` or `library_part`); and the record
+/// in words ("saved job" or "library part").
+fn words(kind: Kind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        Kind::Job => "jobs",
-        Kind::Product => "parts",
-    }
-}
-
-/// The argument naming the record to move: `saved_job` or `library_part`.
-fn record_arg(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Job => "saved_job",
-        Kind::Product => "library_part",
-    }
-}
-
-/// "saved job" or "library part".
-fn record_words(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Job => "saved job",
-        Kind::Product => "library part",
+        Kind::Job => ("jobs", "saved_job", "saved job"),
+        Kind::Product => ("parts", "library_part", "library part"),
     }
 }
 
@@ -47,14 +29,14 @@ fn listing(kind: Kind, t: &Tree, records: &[Entry]) -> Value {
         .iter()
         .map(|f| {
             let mut v = json!({"folder": format!("#{}", f.id), "path": t.path(f.id), "name": f.name, "folders": t.children(f.id).len()});
-            v[plural(kind)] = json!(t.records_in(f.id, records).len());
+            v[words(kind).0] = json!(t.records_in(f.id, records).len());
             v
         })
         .collect();
     fs.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_lowercase());
     let rs: Vec<Value> = records.iter().map(|e| json!({"ref": auto_ref(kind, e.id), "record": e.id, "name": e.name, "folder": t.path(t.folder_of(e.id))})).collect();
     let mut out = json!({"folders": fs, "outline": t.outline(records)});
-    out[plural(kind)] = json!(rs);
+    out[words(kind).0] = json!(rs);
     out
 }
 
@@ -78,11 +60,11 @@ fn saved_record(kind: Kind, records: &[Entry], t: &Tree, s: &str) -> Result<u64,
     let named: Vec<&Entry> = records.iter().filter(|e| e.name.trim().to_lowercase() == s.to_lowercase()).collect();
     match named.as_slice() {
         [e] => Ok(e.id),
-        [] => Err(format!("No {} in the Library is called or numbered '{s}'. `{} mode=list` lists them with their references ({}).", record_words(kind), folders::op_name(kind), auto_ref(kind, 12))),
+        [] => Err(format!("No {} in the Library is called or numbered '{s}'. `{} mode=list` lists them with their references ({}).", words(kind).2, folders::op_name(kind), auto_ref(kind, 12))),
         many => Err(format!(
             "{} {}s are called '{s}': {}. Give its reference instead.",
             many.len(),
-            record_words(kind),
+            words(kind).2,
             many.iter().map(|e| format!("{} in {}", auto_ref(kind, e.id), t.place(t.folder_of(e.id)))).collect::<Vec<_>>().join(", ")
         )),
     }
@@ -102,12 +84,12 @@ pub fn run(ctx: &Ctx, a: &Args, kind: Kind) -> Result<Outcome, String> {
         let message = folders::change(&lib, kind, |t, es| f(t, es)).map_err(|e| e.say(kind, true))?;
         // The tree as it is now (`list` gives the details).
         let t = folders::load(&lib, kind)?;
-        Ok(Outcome { message, data: json!({"outline": t.outline(&records(&lib))}), changed: false, files: vec![] })
+        Ok(Outcome::read(message, json!({"outline": t.outline(&records(&lib))})))
     };
     match mode.as_str() {
         "list" => {
             let rs = records(&lib);
-            Ok(done(format!("{} folder(s) and {} {}(s) in the Library.", now.folders.len(), rs.len(), record_words(kind)), listing(kind, &now, &rs)))
+            Ok(Outcome::read(format!("{} folder(s) and {} {}(s) in the Library.", now.folders.len(), rs.len(), words(kind).2), listing(kind, &now, &rs)))
         }
         "new" => {
             let parent = folder_at(kind, &now, &a.str("folder").unwrap_or_default())?;
@@ -147,9 +129,9 @@ pub fn run(ctx: &Ctx, a: &Args, kind: Kind) -> Result<Outcome, String> {
         }
         "move" => {
             let to = folder_at(kind, &now, &a.str("to").ok_or("move needs where to (to): a folder's path or #number, or \"/\" for the top of the Library")?)?;
-            let arg = record_arg(kind);
+            let arg = words(kind).1;
             match (a.str(arg), a.str("folder")) {
-                (Some(_), Some(_)) => Err(format!("move takes one thing at a time: a {} ({arg}) or a folder (folder), not both.", record_words(kind))),
+                (Some(_), Some(_)) => Err(format!("move takes one thing at a time: a {} ({arg}) or a folder (folder), not both.", words(kind).2)),
                 (Some(s), None) => {
                     let r = saved_record(kind, &records(&lib), &now, &s)?;
                     let what = format!("{} {}", if kind == Kind::Job { "Job" } else { "Part" }, auto_ref(kind, r));
@@ -174,7 +156,7 @@ pub fn run(ctx: &Ctx, a: &Args, kind: Kind) -> Result<Outcome, String> {
                         Ok(format!("Moved the folder to '{}'.", t.path(id)))
                     })
                 }
-                (None, None) => Err(format!("move needs what to move: a {} ({arg}: its reference, e.g. {}) or a folder (folder: its path or #number).", record_words(kind), auto_ref(kind, 12))),
+                (None, None) => Err(format!("move needs what to move: a {} ({arg}: its reference, e.g. {}) or a folder (folder: its path or #number).", words(kind).2, auto_ref(kind, 12))),
             }
         }
         m => Err(format!("{op} mode '{m}'? list, new, rename, delete or move")),

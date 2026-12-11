@@ -16,7 +16,8 @@
 
 use crate::cnc::ManualCut;
 use crate::dxf::{self, Contour, ContourState, CustomGeo};
-use crate::nest::{oriented, Part, Placed, Shape, ELEMENT_CORNER_DEG, P};
+use crate::nest::{angle_num, dist, Part, Placed, Shape, ELEMENT_CORNER_DEG, P};
+use crate::shared::cap;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,10 +30,6 @@ pub const STRAIGHT_DEG: f64 = 1e-4;
 /// How near a pick must be to an element (mm) when an agent doesn't say
 /// (BE1). The Part view uses its capture square instead.
 pub const PICK_TOL: f64 = 1.0;
-
-fn dist(a: P, b: P) -> f64 {
-    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
-}
 
 fn cross(a: P, b: P) -> f64 {
     a[0] * b[1] - a[1] * b[0]
@@ -225,14 +222,7 @@ impl Drawing {
     /// The element nearest `p` within `tol` mm, and how far along its
     /// contour's track `p` falls (BE1).
     fn pick(&self, p: P, tol: f64, what: &str) -> Result<(Elem, f64), String> {
-        let mut best: Option<(Elem, f64, f64)> = None;
-        for e in &self.elems {
-            let (d, s) = self.tracks[e.contour].nearest(e.i0, e.i1, p);
-            if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
-                best = Some((*e, d, s));
-            }
-        }
-        best.map(|b| (b.0, b.2)).ok_or_else(|| format!("No line, arc or circle of the part within {} mm of {what} ({}, {}): pick on the element itself (part-info gives the part's contours).", num(tol), num(p[0]), num(p[1])))
+        self.nearest_elem(p, tol, &[]).ok_or_else(|| format!("No line, arc or circle of the part within {} mm of {what} ({}, {}): pick on the element itself (part-info gives the part's contours).", angle_num(tol), angle_num(p[0]), angle_num(p[1])))
     }
 
     /// Element `e` and its neighbours on the same straight line: a straight
@@ -286,6 +276,12 @@ impl Drawing {
     /// no other element is within reach (BE14): the second click of Cut,
     /// Join and Bridges lands on the other line where the two meet.
     fn pick_other(&self, p: P, tol: f64, what: &str, avoid: &[Elem]) -> Result<(Elem, f64), String> {
+        self.nearest_elem(p, tol, avoid).map_or_else(|| self.pick(p, tol, what), Ok)
+    }
+
+    /// The element nearest `p` within `tol` mm, other than those in
+    /// `avoid` (the first of two as near), and how far along its track.
+    fn nearest_elem(&self, p: P, tol: f64, avoid: &[Elem]) -> Option<(Elem, f64)> {
         let mut best: Option<(Elem, f64, f64)> = None;
         for e in self.elems.iter().filter(|e| !avoid.contains(e)) {
             let (d, s) = self.tracks[e.contour].nearest(e.i0, e.i1, p);
@@ -293,10 +289,7 @@ impl Drawing {
                 best = Some((*e, d, s));
             }
         }
-        match best {
-            Some(b) => Ok((b.0, b.2)),
-            None => self.pick(p, tol, what),
-        }
+        best.map(|b| (b.0, b.2))
     }
 
     fn range(&self, e: &Elem) -> (f64, f64) {
@@ -386,17 +379,8 @@ impl Drawing {
     }
 }
 
-fn num(v: f64) -> String {
-    crate::nest::angle_num(v)
-}
-
 fn at(p: P) -> String {
-    format!("{}, {}", num(p[0]), num(p[1]))
-}
-
-/// The message's first letter in capitals.
-fn cap(s: &str) -> String {
-    s.chars().take(1).flat_map(char::to_uppercase).chain(s.chars().skip(1)).collect()
+    format!("{}, {}", angle_num(p[0]), angle_num(p[1]))
 }
 
 /// One contour while an edit is put together.
@@ -416,6 +400,8 @@ struct Item {
     /// Every piece of it came from an open line (or a bridge's side): only
     /// such a chain is cut once it closes (BE9).
     from_open: bool,
+    /// The edit made it: only such a piece joins others anew (BE9).
+    fresh: bool,
 }
 
 /// What an edit does to the contour list before it is tidied (BE9).
@@ -526,30 +512,22 @@ fn tidy(d: &Drawing, ch: Change) -> Result<(Vec<Contour>, Vec<Option<usize>>), S
     let old = &d.list;
     let old_outline = dxf::outline_index(old);
     let mut items: Vec<Item> = vec![];
-    let mut fresh: Vec<bool> = vec![];
     for (k, c) in old.iter().enumerate() {
-        let item = |pts: Vec<P>, closed: bool, was: Option<usize>| Item { pts, closed, state: c.state, quality: c.quality, was, from: k, of_outline: Some(k) == old_outline, from_open: !c.closed };
+        let item = |pts: Vec<P>, closed: bool, was: Option<usize>, fresh: bool| Item { pts, closed, state: c.state, quality: c.quality, was, from: k, of_outline: Some(k) == old_outline, from_open: !c.closed, fresh };
         if let Some(cuts) = ch.cut.get(&k) {
             for p in kept(&d.tracks[k], cuts) {
-                items.push(item(p, false, None));
-                fresh.push(true);
+                items.push(item(p, false, None, true));
             }
         } else if let Some(parts) = ch.split.get(&k) {
             for p in parts {
-                items.push(item(p.clone(), false, None));
-                fresh.push(false);
+                items.push(item(p.clone(), false, None, false));
             }
-        } else if let Some(pts) = ch.redrawn.get(&k) {
-            items.push(item(pts.clone(), c.closed, Some(k)));
-            fresh.push(false);
         } else {
-            items.push(item(c.pts.clone(), c.closed, Some(k)));
-            fresh.push(false);
+            items.push(item(ch.redrawn.get(&k).unwrap_or(&c.pts).clone(), c.closed, Some(k), false));
         }
     }
     for (pts, state) in ch.added {
-        items.push(Item { pts, closed: false, state, quality: None, was: None, from: usize::MAX, of_outline: false, from_open: true });
-        fresh.push(true);
+        items.push(Item { pts, closed: false, state, quality: None, was: None, from: usize::MAX, of_outline: false, from_open: true, fresh: true });
     }
     if ch.rejoin {
         // Join open pieces of the same state end to end where one of them is
@@ -558,7 +536,7 @@ fn tidy(d: &Drawing, ch: Change) -> Result<(Vec<Contour>, Vec<Option<usize>>), S
             let mut joined = false;
             // Only pairs with a piece the edit made can meet anew; any of
             // their four pairs of ends may meet.
-            'find: for i in (0..items.len()).filter(|&i| fresh[i]) {
+            'find: for i in (0..items.len()).filter(|&i| items[i].fresh) {
                 for j in 0..items.len() {
                     if i == j || items[i].closed || items[j].closed || items[i].pts.is_empty() || items[j].pts.is_empty() || items[i].state != items[j].state {
                         continue;
@@ -590,9 +568,7 @@ fn tidy(d: &Drawing, ch: Change) -> Result<(Vec<Contour>, Vec<Option<usize>>), S
                     }
                     let (hi, lo) = (i.max(j), i.min(j));
                     items.remove(hi);
-                    fresh.remove(hi);
                     items[lo] = it;
-                    fresh[lo] = true;
                     joined = true;
                     break 'find;
                 }
@@ -601,8 +577,8 @@ fn tidy(d: &Drawing, ch: Change) -> Result<(Vec<Contour>, Vec<Option<usize>>), S
                 break;
             }
         }
-        for (it, &f) in items.iter_mut().zip(&fresh) {
-            if f && !it.closed && it.pts.len() >= 4 && dist(it.pts[0], it.pts[it.pts.len() - 1]) < JOIN {
+        for it in items.iter_mut() {
+            if it.fresh && !it.closed && it.pts.len() >= 4 && dist(it.pts[0], it.pts[it.pts.len() - 1]) < JOIN {
                 it.pts.pop();
                 it.closed = true;
                 // Open lines on a cut layer come in as No cut only because
@@ -701,14 +677,8 @@ fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<Manu
     let outline_cut = dxf::outline_index(&list).and_then(|o| after.iter().position(|&a| a == o));
     // Where the outline's box starts now: the drawing moves back to 0, 0.
     let o = dxf::outline_index(&list).map(|k| list[k].pts.clone()).unwrap_or_default();
-    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    for q in &o {
-        for a in 0..2 {
-            lo[a] = lo[a].min(q[a]);
-            hi[a] = hi[a].max(q[a]);
-        }
-    }
-    let shift = if lo[0].abs() > 1e-9 || lo[1].abs() > 1e-9 { lo } else { [0.0, 0.0] };
+    let b = crate::nest::bbox_of(&o);
+    let shift = if b[0].abs() > 1e-9 || b[1].abs() > 1e-9 { [b[0], b[1]] } else { [0.0, 0.0] };
     let mv = |q: &mut P| {
         q[0] -= shift[0];
         q[1] -= shift[1];
@@ -718,7 +688,7 @@ fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<Manu
     geo.texts.iter_mut().for_each(|t| mv(&mut t.at));
     p.texts.iter_mut().for_each(|t| mv(&mut t.at));
     geo.hand_order = geo.hand_order.iter().map(|step| step.iter().filter_map(|&k| map.get(k).copied().flatten()).collect::<Vec<usize>>()).filter(|s| !s.is_empty()).collect();
-    (geo.w, geo.h) = (hi[0] - lo[0], hi[1] - lo[1]);
+    (geo.w, geo.h) = (b[2] - b[0], b[3] - b[1]);
     geo.apply_states();
     if let Some(t) = p.tech.as_mut() {
         let follow = |s: &mut Option<(u8, P)>| {
@@ -734,15 +704,7 @@ fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<Manu
     (p.w, p.h) = (geo.w, geo.h);
     p.custom = Some(Arc::new(geo));
     // Nested copies keep their place: the same points land on the same spots.
-    let mut nested = false;
-    for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == i) {
-        nested = true;
-        let mut np = oriented(&p, i, pl.angle(), pl.mirror);
-        let (want, got) = (pl.map(shift), np.map([0.0, 0.0]));
-        np.x += want[0] - got[0];
-        np.y += want[1] - got[1];
-        *pl = np;
-    }
+    let nested = super::keep_in_place(sheets, &p, i, Placed::angle, shift, [0.0, 0.0]);
     parts[i] = p;
     // Hand picks on the sheets follow their contours; a part taken whole
     // by a sweep or box stays taken, on its new outline (BE12).
@@ -793,11 +755,6 @@ fn finish(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<Manu
     let mut short = cap(&what);
     short.push_str(&now);
     Ok(Edited { message, short, nested })
-}
-
-fn part_drawing(parts: &[Part], i: usize) -> Result<Drawing, String> {
-    let p = parts.get(i).ok_or_else(|| format!("There is no part {} (the job has {}).", i + 1, parts.len()))?;
-    Ok(drawing_of(p))
 }
 
 /// An element the tools pick (BE1, BE2): its points, and the point on it
@@ -862,19 +819,12 @@ fn plan(d: &Drawing, edit: &Edit, tol: f64) -> Result<(Change, String), String> 
 }
 
 /// Make the edit on part `i` (one of the tools below), with messages for
-/// agents (contour numbers and points).
-pub fn apply(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, edit: &Edit, tol: f64) -> Result<Edited, String> {
-    apply_as(parts, sheets, manual, i, edit, tol, false)
-}
-
-/// The same, with messages for the Part view: lines named by what they are.
-pub fn apply_in_view(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, edit: &Edit, tol: f64) -> Result<Edited, String> {
-    apply_as(parts, sheets, manual, i, edit, tol, true)
-}
-
+/// agents (contour numbers and points), or with `view` for the Part view:
+/// lines named by what they are.
 #[allow(clippy::too_many_arguments)]
-fn apply_as(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, edit: &Edit, tol: f64, view: bool) -> Result<Edited, String> {
-    let mut d = part_drawing(parts, i)?;
+pub fn apply(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, edit: &Edit, tol: f64, view: bool) -> Result<Edited, String> {
+    let p = parts.get(i).ok_or_else(|| format!("There is no part {} (the job has {}).", i + 1, parts.len()))?;
+    let mut d = drawing_of(p);
     d.view = view;
     let (ch, what) = plan(&d, edit, tol)?;
     finish(parts, sheets, manual, i, &d, ch, what)
@@ -911,10 +861,6 @@ pub fn preview(part: &Part, edit: &Edit, tol: f64) -> Result<Preview, String> {
 /// Break (BE5): split the element picked at `p` there. An open line becomes
 /// two lines that each keep its state; a closed contour stays closed and cut
 /// the same, with an element end at the point.
-pub fn break_at(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, p: P, tol: f64) -> Result<Edited, String> {
-    apply(parts, sheets, manual, i, &Edit::Break(p), tol)
-}
-
 fn plan_break(d: &Drawing, p: P, tol: f64) -> Result<(Change, String), String> {
     let (e, mut s) = d.pick(p, tol, "the break point")?;
     let k = e.contour;
@@ -957,10 +903,6 @@ fn plan_break(d: &Drawing, p: P, tol: f64) -> Result<(Change, String), String> {
 /// crosses the base element picked at `base` — an overhanging line is
 /// snipped back to the line it should stop on. Contours left with loose ends
 /// that meet join again (BE9).
-pub fn cut(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, base: P, pieces: &[P], tol: f64) -> Result<Edited, String> {
-    apply(parts, sheets, manual, i, &Edit::Cut { base, pieces: pieces.to_vec() }, tol)
-}
-
 fn plan_cut(d: &Drawing, base: P, pieces: &[P], tol: f64) -> Result<(Change, String), String> {
     if pieces.is_empty() {
         return Err("Pick the base element, then the piece (or pieces) to cut away.".into());
@@ -986,15 +928,11 @@ fn plan_cut(d: &Drawing, base: P, pieces: &[P], tol: f64) -> Result<(Change, Str
         ch.cut.entry(e.contour).or_default().extend(cuts);
     }
     let what = if pieces.len() == 1 { "1 piece".to_string() } else { format!("{} pieces", pieces.len()) };
-    Ok((ch, format!("cut away {what} ({} mm) past the {}.", num(len), if d.view { "line to stop at" } else { "base element" })))
+    Ok((ch, format!("cut away {what} ({} mm) past the {}.", angle_num(len), if d.view { "line to stop at" } else { "base element" })))
 }
 
 /// Join (BE6): two crossing elements become a corner. The piece of each
 /// element round its pick, up to where they cross, is taken away.
-pub fn join(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, first: P, second: P, tol: f64) -> Result<Edited, String> {
-    apply(parts, sheets, manual, i, &Edit::Join(first, second), tol)
-}
-
 fn plan_join(d: &Drawing, first: P, second: P, tol: f64) -> Result<(Change, String), String> {
     let (a, sa) = d.pick(first, tol, "the first element")?;
     let (b, sb) = d.pick_other(second, tol, "the second element", &d.straight_run(a))?;
@@ -1059,13 +997,9 @@ fn stretch(d: &Drawing, e: &Elem, x: f64, y: f64, s: f64) -> Vec<(f64, f64)> {
 /// elements between the sides are taken away. Across a hole it leaves a strip
 /// of material holding the hole's two halves apart (two holes); from a hole
 /// to the outline it opens the hole to the outside.
-pub fn bridge(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, first: P, second: P, width: f64, tol: f64) -> Result<Edited, String> {
-    apply(parts, sheets, manual, i, &Edit::Bridge { first, second, width }, tol)
-}
-
 fn plan_bridge(d: &Drawing, first: P, second: P, width: f64, tol: f64) -> Result<(Change, String), String> {
     if !(width.is_finite() && width > JOIN) {
-        return Err(format!("Give the bridge's width in mm (more than {} mm).", num(JOIN)));
+        return Err(format!("Give the bridge's width in mm (more than {} mm).", angle_num(JOIN)));
     }
     let (a, sa) = d.pick(first, tol, "the first element")?;
     let (b, sb) = d.pick_other(second, tol, "the second element", &d.straight_run(a))?;
@@ -1109,7 +1043,7 @@ fn plan_bridge(d: &Drawing, first: P, second: P, width: f64, tol: f64) -> Result
             _ => {
                 return Err(format!(
                     "A bridge {} mm wide doesn't fit there: one of its sides runs off the end of an element. Pick nearer the middle of the elements, or make it narrower.",
-                    num(width)
+                    angle_num(width)
                 ))
             }
         }
@@ -1128,7 +1062,7 @@ fn plan_bridge(d: &Drawing, first: P, second: P, width: f64, tol: f64) -> Result
     let c = [(a1.1[0] + b1.1[0] + a2.1[0] + b2.1[0]) / 4.0, (a1.1[1] + b1.1[1] + a2.1[1] + b2.1[1]) / 4.0];
     let o = dxf::outline_index(&d.list);
     let solid = o.is_some_and(|o| inside(&d.list[o].pts, c)) && !d.list.iter().enumerate().any(|(k, h)| Some(k) != o && h.closed && h.state == ContourState::Cut && inside(&h.pts, c));
-    let what = if solid { format!("{} mm strip cut out {whom}.", num(width)) } else { format!("bridge {} mm wide left {whom}: the strip between stays as material.", num(width)) };
+    let what = if solid { format!("{} mm strip cut out {whom}.", angle_num(width)) } else { format!("bridge {} mm wide left {whom}: the strip between stays as material.", angle_num(width)) };
     Ok((ch, what))
 }
 
@@ -1155,11 +1089,11 @@ mod tests {
         Contour::new(pts, false, ContourState::NoCut)
     }
 
-    fn run<F: FnOnce(&mut [Part], &mut [Vec<Placed>], &mut [Vec<ManualCut>]) -> Result<Edited, String>>(p: Part, f: F) -> (Result<Edited, String>, Part) {
+    fn run(p: Part, edit: Edit, tol: f64) -> (Result<Edited, String>, Part) {
         let mut parts = vec![p];
         let mut sheets: Vec<Vec<Placed>> = vec![vec![]];
         let mut manual: Vec<Vec<ManualCut>> = vec![vec![]];
-        let r = f(&mut parts, &mut sheets, &mut manual);
+        let r = apply(&mut parts, &mut sheets, &mut manual, 0, &edit, tol, false);
         (r, parts.remove(0))
     }
 
@@ -1171,7 +1105,7 @@ mod tests {
     fn cut_one_snips_a_line_hanging_past_the_outline_edge() {
         // BE4: a line from inside the part runs 10 mm past the hole's top edge.
         let p = part_of(vec![cut_c(rect(20.0, 10.0, 60.0, 30.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[40.0, 20.0], [40.0, 40.0]])]);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [40.0, 30.0], &[[40.0, 35.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [40.0, 30.0], pieces: vec![[40.0, 35.0]] }, PICK_TOL);
         let r = r.unwrap();
         assert!(r.message.contains("cut away 1 piece (10 mm)"), "{}", r.message);
         let l = contours(&p);
@@ -1184,7 +1118,7 @@ mod tests {
     fn cut_removes_a_stub_that_only_touches_the_base() {
         // A stub standing on the hole's edge goes whole (BE3: touching counts).
         let p = part_of(vec![cut_c(rect(20.0, 10.0, 60.0, 30.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[30.0, 30.0], [30.0, 45.0]])]);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [25.0, 30.0], &[[30.0, 40.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [25.0, 30.0], pieces: vec![[30.0, 40.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("open lines 1 → 0"));
         assert_eq!(contours(&p).len(), 2);
     }
@@ -1217,7 +1151,7 @@ mod tests {
         let picked = element_at(&p, [30.5, 30.2], PICK_TOL, &[[25.0, 30.0]]).unwrap();
         assert_eq!(picked.pts, vec![[30.0, 30.0], [30.0, 45.0]]);
         assert_eq!(picked.at, [30.0, 30.2]);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [25.0, 30.0], &[[30.5, 30.2]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [25.0, 30.0], pieces: vec![[30.5, 30.2]] }, PICK_TOL);
         assert!(r.unwrap().short.starts_with("Cut away 1 piece"));
         assert_eq!(contours(&p).len(), 2);
     }
@@ -1229,7 +1163,7 @@ mod tests {
         let p = part_of(vec![cut_c(vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [50.0, 50.0], [0.0, 50.0]]), line(vec![[20.0, 40.0], [20.0, 60.0]])]);
         let b = base_at(&p, [80.0, 50.0], PICK_TOL).unwrap();
         assert_eq!(b.pts.first().zip(b.pts.last()), Some((&[100.0, 50.0], &[0.0, 50.0])), "{:?}", b.pts);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [80.0, 50.0], &[[20.0, 55.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [80.0, 50.0], pieces: vec![[20.0, 55.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("cut away 1 piece (10 mm)"));
         assert_eq!(contours(&p)[1].pts, vec![[20.0, 40.0], [20.0, 50.0]]);
     }
@@ -1243,7 +1177,7 @@ mod tests {
     fn join_takes_two_lines_that_both_start_at_the_crossing() {
         // BE6, BE9: the kept pieces both start at the corner; they become one line.
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[30.0, 20.0], [30.0, 40.0]]), line(vec![[20.0, 30.0], [40.0, 30.0]])]);
-        let (r, p) = run(p, |ps, sh, m| join(ps, sh, m, 0, [30.0, 25.0], [25.0, 30.0], PICK_TOL));
+        let (r, p) = run(p, Edit::Join([30.0, 25.0], [25.0, 30.0]), PICK_TOL);
         r.unwrap();
         let open: Vec<Contour> = contours(&p).into_iter().filter(|c| !c.closed).collect();
         assert_eq!(open.len(), 1, "{open:?}");
@@ -1253,7 +1187,7 @@ mod tests {
     #[test]
     fn a_pick_right_on_the_crossing_is_refused() {
         let p = part_of(vec![cut_c(rect(20.0, 10.0, 60.0, 30.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[40.0, 20.0], [40.0, 40.0]])]);
-        let (r, _) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [25.0, 30.0], &[[40.0, 30.0]], PICK_TOL));
+        let (r, _) = run(p, Edit::Cut { base: [25.0, 30.0], pieces: vec![[40.0, 30.0]] }, PICK_TOL);
         assert!(r.unwrap_err().contains("right on the crossing"));
     }
 
@@ -1261,7 +1195,7 @@ mod tests {
     fn a_line_touching_a_round_hole_once_cuts_nothing_off_it() {
         // BE3: one touch at the circle's own start is one, not two.
         let p = part_of(vec![cut_c(round(10.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[60.0, 10.0], [60.0, 40.0]])]);
-        let (r, _) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [60.0, 35.0], &[[40.0, 25.0]], PICK_TOL));
+        let (r, _) = run(p, Edit::Cut { base: [60.0, 35.0], pieces: vec![[40.0, 25.0]] }, PICK_TOL);
         assert!(r.unwrap_err().contains("only touches"));
     }
 
@@ -1270,7 +1204,7 @@ mod tests {
         // BE5: a point of a circle drawn in short lines can't be an element end.
         let p = part_of(vec![cut_c(round(10.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
         let at = round(10.0)[9];
-        let (r, p) = run(p, |ps, sh, m| break_at(ps, sh, m, 0, at, PICK_TOL));
+        let (r, p) = run(p, Edit::Break(at), PICK_TOL);
         assert!(r.unwrap().message.contains("stays closed"));
         assert_eq!(contours(&p)[0].pts.len(), 37);
     }
@@ -1288,7 +1222,7 @@ mod tests {
         let (g, _) = dxf::parse(&d).unwrap();
         let p = Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, custom: Some(Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
         assert!(contours(&p).iter().any(|c| !c.closed && c.state == ContourState::NoCut), "the hole comes in open");
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [20.0, 20.0], &[[17.0, 30.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [20.0, 20.0], pieces: vec![[17.0, 30.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("holes cut 0 → 1"));
         let l = contours(&p);
         assert_eq!(l.len(), 2);
@@ -1300,14 +1234,14 @@ mod tests {
         // A line through the circle's start: a pick 0.005 mm before it is on it.
         let p = part_of(vec![cut_c(round(10.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[30.0, 25.0], [70.0, 25.0]])]);
         let a: f64 = -0.0005;
-        let (r, _) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [35.0, 25.0], &[[50.0 + 10.0 * a.cos(), 25.0 + 10.0 * a.sin()]], PICK_TOL));
+        let (r, _) = run(p, Edit::Cut { base: [35.0, 25.0], pieces: vec![[50.0 + 10.0 * a.cos(), 25.0 + 10.0 * a.sin()]] }, PICK_TOL);
         assert!(r.unwrap_err().contains("right on the crossing"));
     }
 
     #[test]
     fn break_at_a_round_hole_start_breaks_beside_it() {
         let p = part_of(vec![cut_c(round(10.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, p) = run(p, |ps, sh, m| break_at(ps, sh, m, 0, [60.0, 25.0], PICK_TOL));
+        let (r, p) = run(p, Edit::Break([60.0, 25.0]), PICK_TOL);
         r.unwrap();
         assert_eq!(contours(&p)[0].pts.len(), 37);
     }
@@ -1315,7 +1249,7 @@ mod tests {
     #[test]
     fn a_bridge_between_two_holes_through_a_third_is_refused() {
         let p = part_of(vec![cut_c(rect(40.0, 5.0, 60.0, 15.0)), cut_c(rect(45.0, 20.0, 60.0, 30.0)), cut_c(rect(40.0, 35.0, 60.0, 45.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, _) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 15.0], [50.0, 35.0], 3.0, PICK_TOL));
+        let (r, _) = run(p, Edit::Bridge { first: [50.0, 15.0], second: [50.0, 35.0], width: 3.0 }, PICK_TOL);
         assert!(r.unwrap_err().contains("another hole"));
     }
 
@@ -1323,7 +1257,7 @@ mod tests {
     fn a_bridge_across_a_no_cut_contour_leaves_it_no_cut() {
         // BE9: only chains of open lines become cut when they close.
         let p = part_of(vec![Contour::new(rect(40.0, 20.0, 60.0, 30.0), true, ContourState::NoCut), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, p) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 30.0], [50.0, 20.0], 3.0, PICK_TOL));
+        let (r, p) = run(p, Edit::Bridge { first: [50.0, 30.0], second: [50.0, 20.0], width: 3.0 }, PICK_TOL);
         r.unwrap();
         let l = contours(&p);
         assert_eq!(l.iter().filter(|c| c.closed && c.state == ContourState::NoCut).count(), 2, "{l:?}");
@@ -1333,14 +1267,14 @@ mod tests {
     fn a_bridge_through_a_second_hole_is_refused() {
         // BE10: from the outline down to one hole, crossing another on the way.
         let p = part_of(vec![cut_c(rect(40.0, 10.0, 60.0, 20.0)), cut_c(rect(46.0, 30.0, 60.0, 40.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, _) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 50.0], [50.0, 20.0], 3.0, PICK_TOL));
+        let (r, _) = run(p, Edit::Bridge { first: [50.0, 50.0], second: [50.0, 20.0], width: 3.0 }, PICK_TOL);
         assert!(r.unwrap_err().contains("another hole"));
     }
 
     #[test]
     fn cut_several_takes_a_piece_of_each_pick() {
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[10.0, 10.0], [90.0, 10.0]]), line(vec![[20.0, 5.0], [20.0, 20.0]]), line(vec![[50.0, 5.0], [50.0, 20.0]])]);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [70.0, 10.0], &[[20.0, 7.0], [50.0, 7.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [70.0, 10.0], pieces: vec![[20.0, 7.0], [50.0, 7.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("2 pieces (10 mm)"));
         let l = contours(&p);
         assert!(l.iter().any(|c| c.pts == vec![[20.0, 10.0], [20.0, 20.0]]));
@@ -1354,7 +1288,7 @@ mod tests {
         let u = Contour::new(vec![[60.0, 30.0], [60.0, 10.0], [20.0, 10.0], [20.0, 30.0]], false, ContourState::Cut);
         let top = Contour::new(vec![[20.0, 30.0], [65.0, 30.0]], false, ContourState::Cut);
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), u, top]);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [60.0, 20.0], &[[63.0, 30.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [60.0, 20.0], pieces: vec![[63.0, 30.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("holes cut 0 → 1"));
         let l = contours(&p);
         assert_eq!(l.len(), 2);
@@ -1368,7 +1302,7 @@ mod tests {
         // BE10: the base is the line, the pick on the outline: that would open it.
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[50.0, -10.0], [50.0, 20.0]])]);
         let before = contours(&p);
-        let (r, p) = run(p, |ps, sh, m| cut(ps, sh, m, 0, [50.0, 10.0], &[[30.0, 0.0]], PICK_TOL));
+        let (r, p) = run(p, Edit::Cut { base: [50.0, 10.0], pieces: vec![[30.0, 0.0]] }, PICK_TOL);
         assert!(r.unwrap_err().contains("open the part's outline"));
         assert_eq!(contours(&p), before);
     }
@@ -1378,7 +1312,7 @@ mod tests {
         // BE10: a hole doesn't take the opened outline's place, so the
         // refusal names the outline, not a split part.
         let p = part_of(vec![cut_c(rect(120.0, 20.0, 180.0, 60.0)), cut_c(rect(40.0, 20.0, 60.0, 40.0)), cut_c(rect(0.0, 0.0, 200.0, 100.0)), line(vec![[100.0, 100.0], [100.0, 80.0]])]);
-        let (r, _) = run(p, |ps, sh, m| join(ps, sh, m, 0, [100.0, 85.0], [60.0, 100.0], PICK_TOL));
+        let (r, _) = run(p, Edit::Join([100.0, 85.0], [60.0, 100.0]), PICK_TOL);
         assert!(r.unwrap_err().contains("open the part's outline"));
     }
 
@@ -1387,7 +1321,7 @@ mod tests {
         // BE6: the help's picture: a cross; the left of the level line and the
         // top of the upright go, a corner is left.
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[10.0, 20.0], [50.0, 20.0]]), line(vec![[30.0, 5.0], [30.0, 40.0]])]);
-        let (r, p) = run(p, |ps, sh, m| join(ps, sh, m, 0, [15.0, 20.0], [30.0, 35.0], PICK_TOL));
+        let (r, p) = run(p, Edit::Join([15.0, 20.0], [30.0, 35.0]), PICK_TOL);
         assert!(r.unwrap().message.contains("corner at 30, 20"));
         let l = contours(&p);
         assert_eq!(l.len(), 2, "the two pieces left meet, so they are one line");
@@ -1401,12 +1335,12 @@ mod tests {
     #[test]
     fn break_splits_an_open_line_and_keeps_a_closed_contour_closed() {
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0)), line(vec![[10.0, 20.0], [50.0, 20.0]])]);
-        let (r, p) = run(p, |ps, sh, m| break_at(ps, sh, m, 0, [30.0, 20.2], PICK_TOL));
+        let (r, p) = run(p, Edit::Break([30.0, 20.2]), PICK_TOL);
         assert!(r.unwrap().message.contains("into two lines"));
         let l = contours(&p);
         assert_eq!(l.len(), 3, "the two halves stay apart (BE5)");
         assert_eq!((l[1].pts.clone(), l[2].pts.clone()), (vec![[10.0, 20.0], [30.0, 20.0]], vec![[30.0, 20.0], [50.0, 20.0]]));
-        let (r, p) = run(p, |ps, sh, m| break_at(ps, sh, m, 0, [100.0, 25.0], PICK_TOL));
+        let (r, p) = run(p, Edit::Break([100.0, 25.0]), PICK_TOL);
         assert!(r.unwrap().message.contains("stays closed"));
         let l = contours(&p);
         assert!(l[0].closed && l[0].pts.len() == 5);
@@ -1420,7 +1354,7 @@ mod tests {
         // BE7: the help's picture: picks on a slot's top and bottom, a bridge
         // 4 mm wide: two holes with a strip of material between them.
         let p = part_of(vec![cut_c(rect(20.0, 10.0, 80.0, 30.0)), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, p) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 30.0], [48.0, 10.0], 4.0, PICK_TOL));
+        let (r, p) = run(p, Edit::Bridge { first: [50.0, 30.0], second: [48.0, 10.0], width: 4.0 }, PICK_TOL);
         assert!(r.unwrap().message.contains("holes cut 1 → 2"));
         let l = contours(&p);
         assert_eq!(l.len(), 3);
@@ -1437,7 +1371,7 @@ mod tests {
             [50.0 + 15.0 * a.cos(), 25.0 + 15.0 * a.sin()]
         }).collect();
         let p = part_of(vec![cut_c(circle), cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, p) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 40.0], [50.0, 10.0], 3.0, PICK_TOL));
+        let (r, p) = run(p, Edit::Bridge { first: [50.0, 40.0], second: [50.0, 10.0], width: 3.0 }, PICK_TOL);
         assert!(r.unwrap().message.contains("holes cut 1 → 2"));
         assert_eq!(p.geometry().holes.len(), 2);
     }
@@ -1446,7 +1380,7 @@ mod tests {
     fn a_bridge_splitting_the_part_is_refused() {
         // BE10: across the outline itself the part would fall in two.
         let p = part_of(vec![cut_c(rect(0.0, 0.0, 100.0, 50.0))]);
-        let (r, _) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [50.0, 50.0], [50.0, 0.0], 4.0, PICK_TOL));
+        let (r, _) = run(p, Edit::Bridge { first: [50.0, 50.0], second: [50.0, 0.0], width: 4.0 }, PICK_TOL);
         assert!(r.unwrap_err().contains("separate pieces"));
     }
 
@@ -1458,7 +1392,7 @@ mod tests {
         let hole = contours(&p)[0].pts.clone();
         let (cx, cy) = (hole.iter().map(|q| q[0]).sum::<f64>() / hole.len() as f64, hole.iter().map(|q| q[1]).sum::<f64>() / hole.len() as f64);
         let r = hole.iter().map(|q| dist(*q, [cx, cy])).fold(0.0, f64::max);
-        let (res, p) = run(p, |ps, sh, m| bridge(ps, sh, m, 0, [cx, cy + r], [cx, cy - r], 2.0, 0.5));
+        let (res, p) = run(p, Edit::Bridge { first: [cx, cy + r], second: [cx, cy - r], width: 2.0 }, 0.5);
         res.unwrap();
         assert_eq!(p.shape, Shape::Custom);
         assert_eq!(contours(&p).len(), n + 1);
@@ -1471,12 +1405,12 @@ mod tests {
         let mut t = crate::nest::PartTech::default();
         t.starts[0] = Some((0, [40.0, 10.0]));
         p.tech = Some(t);
-        let pl = oriented(&p, 0, 90.0, false);
+        let pl = crate::nest::oriented(&p, 0, 90.0, false);
         let mut parts = vec![p];
         let mut sheets = vec![vec![Placed { x: 300.0, y: 200.0, ..pl }]];
         let mut manual: Vec<Vec<ManualCut>> = vec![vec![]];
         let spot = sheets[0][0].map([20.0, 10.0]);
-        cut(&mut parts, &mut sheets, &mut manual, 0, [25.0, 30.0], &[[30.0, 40.0]], PICK_TOL).unwrap();
+        apply(&mut parts, &mut sheets, &mut manual, 0, &Edit::Cut { base: [25.0, 30.0], pieces: vec![[30.0, 40.0]] }, PICK_TOL, false).unwrap();
         assert_eq!(sheets[0][0].map([20.0, 10.0]), spot);
         assert_eq!(parts[0].tech.as_ref().unwrap().starts[0], Some((0, [40.0, 10.0])));
     }

@@ -35,8 +35,47 @@ const VERSION: u32 = 1;
 /// The stock file's layout, as a roll out records it (UP20).
 pub const LAYOUT: u32 = VERSION;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// A list to choose from: the enum, `ALL` (its variants in order) and each
+/// one's `label`, written `Variant => "Label"`. Written
+/// `Variant => ("Label", "Hover text", "key")`, it also has `help` and `key`.
+macro_rules! labelled {
+    ($(#[$m:meta])* pub enum $E:ident { $($(#[$vm:meta])* $V:ident => ($label:literal, $help:literal, $key:literal),)+ }) => {
+        labelled!($(#[$m])* pub enum $E { $($(#[$vm])* $V => $label,)+ });
+
+        impl $E {
+            pub fn help(self) -> &'static str {
+                match self {
+                    $($E::$V => $help,)+
+                }
+            }
+
+            pub fn key(self) -> &'static str {
+                match self {
+                    $($E::$V => $key,)+
+                }
+            }
+        }
+    };
+    ($(#[$m:meta])* pub enum $E:ident { $($(#[$vm:meta])* $V:ident => $label:literal,)+ }) => {
+        $(#[$m])*
+        pub enum $E {
+            $($(#[$vm])* $V,)+
+        }
+
+        impl $E {
+            pub const ALL: [$E; [$($label),+].len()] = [$($E::$V),+];
+            pub fn label(self) -> &'static str {
+                match self {
+                    $($E::$V => $label,)+
+                }
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Kind {
+    #[default]
     Sheet,
     /// Left over from a nesting; `origin` names the sheet it came from.
     NestRemnant,
@@ -100,26 +139,16 @@ impl Outline {
     }
 }
 
-/// "Remnants can be rotated" (manual p. 559): how a remnant is turned when
-/// it's loaded for nesting (ST10, RE26).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-pub enum RemnantRotation {
-    NotAllowed,
-    #[default]
-    Allowed,
-    PreferHorizontal,
-    PreferVertical,
-}
-
-impl RemnantRotation {
-    pub const ALL: [RemnantRotation; 4] = [RemnantRotation::NotAllowed, RemnantRotation::Allowed, RemnantRotation::PreferHorizontal, RemnantRotation::PreferVertical];
-    pub fn label(self) -> &'static str {
-        match self {
-            RemnantRotation::NotAllowed => "Not allow rotations",
-            RemnantRotation::Allowed => "Allow rotations",
-            RemnantRotation::PreferHorizontal => "Prioritize horizontal",
-            RemnantRotation::PreferVertical => "Prioritize vertically",
-        }
+labelled! {
+    /// "Remnants can be rotated" (manual p. 559): how a remnant is turned when
+    /// it's loaded for nesting (ST10, RE26).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+    pub enum RemnantRotation {
+        NotAllowed => "Not allow rotations",
+        #[default]
+        Allowed => "Allow rotations",
+        PreferHorizontal => "Prioritize horizontal",
+        PreferVertical => "Prioritize vertically",
     }
 }
 
@@ -204,7 +233,7 @@ pub fn orient_for_machine(o: &Outline, rot: RemnantRotation, turn_over: bool) ->
 }
 
 /// One stock item (SS1).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub reference: String,
     pub kind: Kind,
@@ -276,28 +305,15 @@ impl Item {
     pub fn sheet(reference: &str, material: usize, thickness: f64, length: f64, width: f64, qty: i32) -> Self {
         Item {
             reference: reference.into(),
-            kind: Kind::Sheet,
             material,
             material_name: crate::engine::material::stored_name(material, ""),
             thickness,
             length,
             width,
-            outline: None,
             qty: qty.clamp(0, MAX_QTY),
             priority: DEFAULT_PRIORITY,
-            locked: false,
-            quote: false,
-            origin: String::new(),
-            from_job: String::new(),
-            user_data: Default::default(),
-            description: String::new(),
-            remnant_margin: 0.0,
-            price_kg: 0.0,
-            remnant_pct: 0.0,
-            scrap_pct: 0.0,
             created: today(),
-            changed: None,
-            taken: None,
+            ..Default::default()
         }
     }
 
@@ -409,49 +425,30 @@ impl Criteria {
     }
 }
 
-/// The order automatic nesting takes sheets in (Jobs config → Do All → Order of
-/// sheets; its three sheet orders, SS6).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-pub enum Order {
-    #[default]
-    LargestFirst,
-    SmallestFirst,
-    /// Priority 1 first.
-    ByPriority,
-}
-
-impl Order {
-    pub const ALL: [Order; 3] = [Order::LargestFirst, Order::SmallestFirst, Order::ByPriority];
-    pub fn label(self) -> &'static str {
-        match self {
-            Order::LargestFirst => "Largest to smallest",
-            Order::SmallestFirst => "Smallest to largest",
-            Order::ByPriority => "By priority",
-        }
+labelled! {
+    /// The order automatic nesting takes sheets in (Jobs config → Do All → Order of
+    /// sheets; its three sheet orders, SS6).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+    pub enum Order {
+        #[default]
+        LargestFirst => "Largest to smallest",
+        SmallestFirst => "Smallest to largest",
+        /// Priority 1 first.
+        ByPriority => "By priority",
     }
 }
 
-/// How "used area" is counted when Do All checks a sheet's efficiency
-/// (the original's four efficiency modes, SS7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-pub enum EffMode {
-    #[default]
-    RealArea,
-    ExternalArea,
-    RectangularArea,
-    /// maxX × maxY of the parts, from the sheet origin.
-    PartsBox,
-}
-
-impl EffMode {
-    pub const ALL: [EffMode; 4] = [EffMode::RealArea, EffMode::ExternalArea, EffMode::RectangularArea, EffMode::PartsBox];
-    pub fn label(self) -> &'static str {
-        match self {
-            EffMode::RealArea => "Real area",
-            EffMode::ExternalArea => "External area",
-            EffMode::RectangularArea => "Rectangular area",
-            EffMode::PartsBox => "All parts bounding box",
-        }
+labelled! {
+    /// How "used area" is counted when Do All checks a sheet's efficiency
+    /// (the original's four efficiency modes, SS7).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+    pub enum EffMode {
+        #[default]
+        RealArea => "Real area",
+        ExternalArea => "External area",
+        RectangularArea => "Rectangular area",
+        /// maxX × maxY of the parts, from the sheet origin.
+        PartsBox => "All parts bounding box",
     }
 }
 
@@ -518,46 +515,20 @@ pub struct StockSettings {
     pub lines_after_nesting: bool,
 }
 
-/// Where Nest all takes its sheets (STK-22): the Do All options "Nest on
-/// sheets from stock" and "When stock runs out, use the job's sheet size",
-/// read as one shop-wide choice (the Sheet tab and Sheet stock → Options
-/// change the same two settings).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StockMode {
-    /// The stock first, then the job's sheet size when it runs out.
-    First,
-    /// The stock only: what doesn't fit stays unnested.
-    Only,
-    /// The job's sheet size only; the stock isn't used.
-    Off,
-}
-
-impl StockMode {
-    pub const ALL: [StockMode; 3] = [StockMode::First, StockMode::Only, StockMode::Off];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            StockMode::First => "Stock first, then this size",
-            StockMode::Only => "Stock only",
-            StockMode::Off => "This size only",
-        }
-    }
-
-    pub fn help(self) -> &'static str {
-        match self {
-            StockMode::First => "Nest all takes the sheets and remnants in stock for this material and thickness, then this job's sheet size when they run out.",
-            StockMode::Only => "Nest all takes only sheets and remnants from stock; parts that don't fit stay unnested.",
-            StockMode::Off => "Nest all uses this job's sheet size and never takes sheets from stock.",
-        }
-    }
-
-    /// The name agents use (`nest stock=`: auto is the shop's choice).
-    pub fn key(self) -> &'static str {
-        match self {
-            StockMode::First => "first",
-            StockMode::Only => "only",
-            StockMode::Off => "off",
-        }
+labelled! {
+    /// Where Nest all takes its sheets (STK-22): the Do All options "Nest on
+    /// sheets from stock" and "When stock runs out, use the job's sheet size",
+    /// read as one shop-wide choice (the Sheet tab and Sheet stock → Options
+    /// change the same two settings). Each with its label, its hover text and
+    /// the name agents use (`nest stock=`: auto is the shop's choice).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum StockMode {
+        /// The stock first, then the job's sheet size when it runs out.
+        First => ("Stock first, then this size", "Nest all takes the sheets and remnants in stock for this material and thickness, then this job's sheet size when they run out.", "first"),
+        /// The stock only: what doesn't fit stays unnested.
+        Only => ("Stock only", "Nest all takes only sheets and remnants from stock; parts that don't fit stay unnested.", "only"),
+        /// The job's sheet size only; the stock isn't used.
+        Off => ("This size only", "Nest all uses this job's sheet size and never takes sheets from stock.", "off"),
     }
 }
 
@@ -746,18 +717,7 @@ pub fn expand_format(format: &str, v: &RefValues, mut counter: impl FnMut() -> S
 }
 
 pub fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    let days = secs.div_euclid(86_400);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let (y, m, d, ..) = crate::shared::civil(crate::shared::now_secs() as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -802,18 +762,6 @@ impl Stock {
         let Ok(s) = Stock::load(library_dir) else { return Stock::default() };
         CACHE.with(|c| *c.borrow_mut() = Some((f, mtime, s.clone())));
         s
-    }
-
-    /// Store this whole stock over what's there (a new or replaced stock).
-    /// A change goes through `update`, which re-reads it first.
-    /// Refused, naming the folder, when the Library can't be reached or the
-    /// folder holds no Library: never a new stock file there (LB11, LB12).
-    pub fn save(&self, library_dir: &Path) -> Result<(), String> {
-        crate::library::usable(library_dir)?;
-        let lock = crate::shared::WriteLock::take(library_dir)?;
-        let versions = crate::shop::versions(library_dir, crate::updates::VERSION);
-        Self::may_change(library_dir, &versions)?;
-        self.store(library_dir, &lock, &versions.this)
     }
 
     /// UP7: the stock may be changed by a program on `versions`: not when a
@@ -937,21 +885,14 @@ impl Stock {
     /// smallest real area (strictly better wins, so ties keep list order), or
     /// the lowest priority number.
     pub fn next_sheet<'a>(&'a self, candidates: &[&'a Item], order: Order) -> Option<&'a Item> {
-        let mut best: Option<&Item> = None;
-        for &it in candidates {
-            let better = match best {
-                None => true,
-                Some(b) => match order {
-                    Order::LargestFirst => it.area_m2() > b.area_m2(),
-                    Order::SmallestFirst => it.area_m2() < b.area_m2(),
-                    Order::ByPriority => it.priority < b.priority,
-                },
+        candidates.iter().copied().reduce(|b, it| {
+            let better = match order {
+                Order::LargestFirst => it.area_m2() > b.area_m2(),
+                Order::SmallestFirst => it.area_m2() < b.area_m2(),
+                Order::ByPriority => it.priority < b.priority,
             };
-            if better {
-                best = Some(it);
-            }
-        }
-        best
+            if better { it } else { b }
+        })
     }
 
     /// Take `n` of an item for a nesting (SS10, SS11). Fails when the stock
@@ -1118,27 +1059,20 @@ impl Stock {
         self.items.push(Item {
             reference: reference.clone(),
             kind: Kind::NestRemnant,
-            material: parent.material,
-            material_name: parent.material_name.clone(),
-            thickness: parent.thickness,
             length,
             width,
             outline: Some(outline),
             qty: qty.min(MAX_QTY),
-            priority: parent.priority,
             locked,
-            quote: parent.quote,
             origin: parent.reference.clone(),
             from_job: job.into(),
-            user_data: parent.user_data.clone(),
             description: String::new(),
-            remnant_margin: parent.remnant_margin,
-            price_kg: parent.price_kg,
-            remnant_pct: parent.remnant_pct,
-            scrap_pct: parent.scrap_pct,
             created: today(),
             changed: None,
             taken: None,
+            // Material, thickness, priority, quotation, user data, remnant
+            // margin and prices as the sheet it came from.
+            ..parent.clone()
         });
         reference
     }
@@ -1152,6 +1086,20 @@ fn ref_order(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Stock {
+        /// Store this whole stock over what's there (a new or replaced stock,
+        /// for tests; a change goes through `update`, which re-reads it first).
+        /// Refused, naming the folder, when the Library can't be reached or the
+        /// folder holds no Library: never a new stock file there (LB11, LB12).
+        pub(crate) fn save(&self, library_dir: &Path) -> Result<(), String> {
+            crate::library::usable(library_dir)?;
+            let lock = crate::shared::WriteLock::take(library_dir)?;
+            let versions = crate::shop::versions(library_dir, crate::updates::VERSION);
+            Self::may_change(library_dir, &versions)?;
+            self.store(library_dir, &lock, &versions.this)
+        }
+    }
 
     /// The Library in `dir`, as sam on PROG-1 changes it.
     fn as_sam(dir: &Path) -> crate::library::Library {
@@ -1329,7 +1277,6 @@ mod tests {
         assert_eq!(Stock::load(&dir).unwrap(), s);
         let r = Stock::update(&as_sam(&dir), |s| Ok(s.add_sheet(Item::sheet("", 0, 10.0, 1.0, 1.0, 1), true)?)).unwrap();
         assert!(Stock::load(&dir).unwrap().get(&r).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// SV9: a change records who made it and when, on the stock and on each
@@ -1378,7 +1325,6 @@ mod tests {
         Stock::update(&prog1, |_| Ok(())).unwrap();
         let s1 = Stock::load(&dir).unwrap().get("S-1").cloned().unwrap();
         assert_eq!((s1.changed.map(|c| (c.by.label(), c.at)), s1.taken.map(|t| t.by.label())), (Some(("sam on PROG-1".to_string(), 1_794_216_660)), Some("kim on PROG-2".to_string())));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// SV10: what a save that can't take what it needs says: who took the
@@ -1422,6 +1368,5 @@ mod tests {
         }
         // One on the rack to start with, plus every change from both PCs.
         assert_eq!(Stock::load(&dir).unwrap().get("S1").unwrap().qty, 121);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

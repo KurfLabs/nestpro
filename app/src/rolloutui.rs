@@ -11,6 +11,7 @@ use crate::engine::updates::{FromShop, Offer, Release};
 use crate::settings_ui::{card, page_button, row, Fetch};
 use crate::theme::th;
 use crate::updates::{self, Chosen, Source, Why};
+use crate::widgets::ask;
 use crate::App;
 use eframe::egui;
 use egui::{RichText, Stroke};
@@ -129,28 +130,25 @@ pub fn trial_steps(src: &Source, shop: &Path, releases: &Path, root: &Path, vers
 pub use crate::engine::rollout::trials_root;
 
 impl App {
+    /// This PC's folder `name` in the test's own folder, or in the
+    /// screenshot run's; None for the usual place.
+    fn own_dir(&self, name: &str) -> Option<PathBuf> {
+        if let Some(l) = &self.rollout.local {
+            return Some(l.join(name));
+        }
+        self.shot_mode_now().then(|| crate::settings_ui::shop_demo_dir().and_then(|d| d.parent().map(|p| p.join(name))).unwrap_or_default())
+    }
+
     /// The release folders fetched on this PC (UP16, UP19): beside its
     /// settings, or in the screenshot run's own folder.
     fn releases_dir(&self) -> PathBuf {
-        if let Some(l) = &self.rollout.local {
-            return l.join("Releases");
-        }
-        if self.shot_mode_now() {
-            return crate::settings_ui::shop_demo_dir().and_then(|d| d.parent().map(|p| p.join("Releases"))).unwrap_or_default();
-        }
-        crate::settings::AppSettings::file().parent().map(|p| p.join("Releases")).unwrap_or_default()
+        self.own_dir("Releases").unwrap_or_else(|| crate::settings::AppSettings::file().parent().map(|p| p.join("Releases")).unwrap_or_default())
     }
 
     /// Where trial copies go on this PC (UP16, S4): its own app data, never
     /// a Library folder (`trials_root`).
     fn trials_dir(&self) -> PathBuf {
-        if let Some(l) = &self.rollout.local {
-            return l.join("Trials");
-        }
-        if self.shot_mode_now() {
-            return crate::settings_ui::shop_demo_dir().and_then(|d| d.parent().map(|p| p.join("Trials"))).unwrap_or_default();
-        }
-        trials_root()
+        self.own_dir("Trials").unwrap_or_else(trials_root)
     }
 
     /// Where a release this PC fetches is downloaded from: a made-up one in
@@ -269,21 +267,11 @@ impl App {
             self.rollout.next_look = self.clock.now() + SHOP_LOOK_EVERY;
         }
         self.shop_look_timer(&dir);
-        self.poll_shop_fetch();
-        if let Some(rx) = &self.rollout.checking {
-            match rx.try_recv() {
-                Ok(r) => {
-                    self.rollout.releases = Some(r);
-                    self.rollout.checking = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => {
-                    self.rollout.releases = Some(Err(updates::COULDNT_CHECK.into()));
-                    self.rollout.checking = None;
-                }
-            }
+        self.rollout.fetch.poll("get");
+        if let Some(r) = crate::shared::take_done(&mut self.rollout.checking) {
+            self.rollout.releases = Some(r.unwrap_or_else(|_| Err(updates::COULDNT_CHECK.into())));
         }
-        self.poll_busy();
+        self.poll_busy(false);
         if self.rollout.checking.is_some() || self.rollout.busy.is_some() || self.rollout.shop_look.is_some() || matches!(self.rollout.fetch, Fetch::Running(..)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -441,19 +429,11 @@ impl App {
         }
     }
 
-    fn poll_shop_fetch(&mut self) {
-        let Fetch::Running(v, rx) = &self.rollout.fetch else { return };
-        match rx.try_recv() {
-            Ok(Ok(())) => self.rollout.fetch = Fetch::Ready(v.clone()),
-            Ok(Err(e)) => self.rollout.fetch = Fetch::Failed(v.clone(), e),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(_) => self.rollout.fetch = Fetch::Failed(v.clone(), format!("Couldn't get version {v}.")),
-        }
-    }
-
-    fn poll_busy(&mut self) {
+    /// Take in what the step in the background answered; `wait`: wait for
+    /// it (screenshots).
+    fn poll_busy(&mut self, wait: bool) {
         let Some((_, rx)) = &self.rollout.busy else { return };
-        let got = match rx.try_recv() {
+        let got = match if wait { rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { rx.try_recv() } {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => Err("It stopped before it was done. Nothing was changed.".into()),
@@ -473,16 +453,15 @@ impl App {
             Ok(Step::Trial(t)) => self.trial_begun(t),
             Ok(Step::RolledOut(r)) => {
                 let shop = self.real_shop();
+                self.setui.shop = None;
                 // N1: never back to the shop with a job from the trial open.
                 if self.trial_mark().is_some() && self.trial_jobs_open() {
                     self.rollout.note = Some((false, format!("Rolled out {}. This PC stays on its trial copy while jobs from it are open: close them and reopen the program, and it works on the shop again.", r.version)));
-                    self.setui.shop = None;
                     return;
                 }
                 if self.trial_mark().is_some() {
                     if let Err(e) = self.switch_library(&shop) {
                         self.rollout.note = Some((false, format!("Rolled out {}, but this PC stays on its trial copy: {e} Point it back at {} in Settings → Folders.", r.version, shop.display())));
-                        self.setui.shop = None;
                         return;
                     }
                 } else {
@@ -491,7 +470,6 @@ impl App {
                 let prev = r.previous.as_ref().map_or(String::new(), |p| format!(" {p} is kept beside it for roll back."));
                 let changes = if r.changes.is_empty() { String::new() } else { format!(" One-time changes made: {}.", r.changes.join("; ")) };
                 self.rollout.note = Some((true, format!("Rolled out {}: it is the shop version now, and every PC installs it from the shop folder when its program closes.{prev}{changes}", r.version)));
-                self.setui.shop = None;
             }
         }
     }
@@ -561,16 +539,22 @@ impl App {
             return;
         }
         let (shop, releases, root, who, clock, own) = (self.real_shop(), self.releases_dir(), self.trials_dir(), self.who.clone(), self.clock.clone(), self.cfg.backups.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let v = version.clone();
+        self.rollout.note = None;
         // S2: it backs the shop up: closing the program waits for it.
-        let working = self.handoff.begin(updates::Work::Backup);
+        self.run_busy(format!("Getting {version} ready to try: fetching it, backing up the shop and copying it to this PC…"), Some(updates::Work::Backup), move || trial_steps(&src, &shop, &releases, &root, &version, &who, &clock, &own).map(Step::Trial));
+    }
+
+    /// Run `step` in the background, saying `say` meanwhile. S2: with
+    /// `work`, closing the program waits for it: taken here, before its
+    /// thread starts, and held by that thread until it has answered.
+    fn run_busy(&mut self, say: String, work: Option<updates::Work>, step: impl FnOnce() -> Result<Step, String> + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let working = work.map(|w| self.handoff.begin(w));
         std::thread::spawn(move || {
             let _working = working;
-            let _ = tx.send(trial_steps(&src, &shop, &releases, &root, &v, &who, &clock, &own).map(Step::Trial));
+            let _ = tx.send(step());
         });
-        self.rollout.note = None;
-        self.rollout.busy = Some((format!("Getting {version} ready to try: fetching it, backing up the shop and copying it to this PC…"), rx));
+        self.rollout.busy = Some((say, rx));
     }
 
     /// UP17: Stop trying: back to the shop folder at once (read-only until
@@ -604,9 +588,9 @@ impl App {
         }
         let v = updates::VERSION.to_string();
         let (shop, into) = (self.real_shop(), self.releases_dir().join(&v));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let r = updates::fetch_release(&src, &v, &into).and_then(|()| {
+        self.rollout.note = None;
+        self.run_busy(format!("Getting {} ready to roll out…", updates::VERSION), None, move || {
+            updates::fetch_release(&src, &v, &into).and_then(|()| {
                 let st = crate::engine::shop::status(&shop)?.ok_or_else(|| format!("{} isn't a shop.", shop.display()))?;
                 // S8: the shop version's own package, copied again.
                 let lines = if st.shop.shop_version() == Some(v.as_str()) {
@@ -615,11 +599,8 @@ impl App {
                     rollout::warning(&st, &v, &rollout::layouts()).lines()
                 };
                 Ok(Step::Ready(WarnAsk { version: v.clone(), shop: shop.clone(), name: st.shop.name.clone(), release: into.clone(), lines }))
-            });
-            let _ = tx.send(r);
+            })
         });
-        self.rollout.note = None;
-        self.rollout.busy = Some((format!("Getting {} ready to roll out…", updates::VERSION), rx));
     }
 
     /// UP19: Yes on the warning: roll out, in the background.
@@ -629,16 +610,9 @@ impl App {
             return;
         }
         let who = self.who.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let v = w.version.clone();
         self.rollout.rolling = true;
         // S2: closing the program waits for it.
-        let working = self.handoff.begin(updates::Work::RollOut);
-        std::thread::spawn(move || {
-            let _working = working;
-            let _ = tx.send(rollout::rollout(&w.shop, &w.release, &who, &w.version).map(Step::RolledOut));
-        });
-        self.rollout.busy = Some((format!("Rolling out {v}…"), rx));
+        self.run_busy(format!("Rolling out {}…", w.version), Some(updates::Work::RollOut), move || rollout::rollout(&w.shop, &w.release, &who, &w.version).map(Step::RolledOut));
     }
 
     /// UP24: Roll back: look whether the shop may go back (in the
@@ -646,27 +620,16 @@ impl App {
     /// or say why not.
     fn prepare_rollback(&mut self) {
         let (shop, who) = (self.real_shop(), self.who.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(rollout::rollback_ask(&shop, &who, updates::VERSION).map(|a| Step::BackReady(shop.clone(), a)));
-        });
         self.rollout.note = None;
-        self.rollout.busy = Some(("Looking whether the shop can go back…".into(), rx));
+        self.run_busy("Looking whether the shop can go back…".into(), None, move || rollout::rollback_ask(&shop, &who, updates::VERSION).map(|a| Step::BackReady(shop.clone(), a)));
     }
 
     /// UP23: Yes on the warning: roll back, in the background.
     fn roll_back(&mut self, shop: PathBuf, ask: rollout::RollBackAsk) {
         let who = self.who.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let to = ask.to.clone();
-        // S2: closing the program waits for it.
-        let working = self.handoff.begin(updates::Work::RollBack);
-        // S4: only the roll back the person confirmed (from and to).
-        std::thread::spawn(move || {
-            let _working = working;
-            let _ = tx.send(rollout::rollback_as_asked(&shop, &who, updates::VERSION, &ask).map(Step::RolledBack));
-        });
-        self.rollout.busy = Some((format!("Rolling back to {to}…"), rx));
+        // S2: closing the program waits for it. S4: only the roll back the
+        // person confirmed (from and to).
+        self.run_busy(format!("Rolling back to {}…", ask.to), Some(updates::Work::RollBack), move || rollout::rollback_as_asked(&shop, &who, updates::VERSION, &ask).map(Step::RolledBack));
     }
 
     /// UP16, UP21: the banners: a trial, and what this PC installs from its
@@ -877,36 +840,20 @@ impl App {
     pub fn rollout_window(&mut self, ctx: &egui::Context) {
         let Some(w) = self.rollout.warn.clone() else { return };
         let t = th();
-        let (mut yes, mut no) = (false, false);
-        let mut open = true;
-        egui::Window::new(RichText::new(format!("Roll out {} to the shop?", w.version)).size(16.0).strong())
-            .id(egui::Id::unique("rollout_question"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(540.0);
-                ui.label(RichText::new(format!("{} becomes the shop version of {}. Every PC installs it from the shop folder when its program closes, never while a job is open.", w.version, w.name)).color(t.text_strong));
-                ui.add_space(6.0);
-                for l in &w.lines {
-                    ui.label(RichText::new(format!("• {l}")).size(12.5).color(t.text));
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new("The previous release stays in the shop folder for roll back.").size(11.5).color(t.text_dim));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    yes = ui.add(egui::Button::new(RichText::new("Roll out to the shop").color(egui::Color32::WHITE)).fill(t.accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                    no = ui.add(egui::Button::new("Cancel — keep the shop version").min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                });
-            });
-        if yes {
+        let yes = ask(ctx, "rollout_question", format!("Roll out {} to the shop?", w.version), 540.0, "Roll out to the shop", "Cancel — keep the shop version", |ui| {
+            ui.label(RichText::new(format!("{} becomes the shop version of {}. Every PC installs it from the shop folder when its program closes, never while a job is open.", w.version, w.name)).color(t.text_strong));
+            ui.add_space(6.0);
+            for l in &w.lines {
+                ui.label(RichText::new(format!("• {l}")).size(12.5).color(t.text));
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("The previous release stays in the shop folder for roll back.").size(11.5).color(t.text_dim));
+        });
+        if let Some(yes) = yes {
             self.rollout.warn = None;
-            self.roll_out(w);
-        } else if no || !open {
-            self.rollout.warn = None;
+            if yes {
+                self.roll_out(w);
+            }
         }
     }
 
@@ -914,36 +861,20 @@ impl App {
     pub fn rollback_window(&mut self, ctx: &egui::Context) {
         let Some((shop, a)) = self.rollout.back.clone() else { return };
         let t = th();
-        let (mut yes, mut no) = (false, false);
-        let mut open = true;
-        egui::Window::new(RichText::new(format!("Roll the shop back to {}?", a.to)).size(16.0).strong())
-            .id(egui::Id::unique("rollback_question"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(540.0);
-                ui.label(RichText::new(format!("{} becomes the shop version again, in place of {}. Every PC goes back to it from the shop folder when its program closes, never while a job is open.", a.to, a.from)).color(t.text_strong));
-                ui.add_space(6.0);
-                for (i, l) in a.lines.iter().enumerate() {
-                    // The first line is what may be lost: it stands out.
-                    let (size, colour) = if i == 0 { (13.0, t.warn_fg) } else { (12.5, t.text) };
-                    ui.label(RichText::new(format!("• {l}")).size(size).color(colour));
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    yes = ui.add(egui::Button::new(RichText::new(format!("Roll back to {}", a.to)).color(egui::Color32::WHITE)).fill(t.accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                    no = ui.add(egui::Button::new(format!("Cancel — keep {}", a.from)).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                });
-            });
-        if yes {
+        let yes = ask(ctx, "rollback_question", format!("Roll the shop back to {}?", a.to), 540.0, &format!("Roll back to {}", a.to), &format!("Cancel — keep {}", a.from), |ui| {
+            ui.label(RichText::new(format!("{} becomes the shop version again, in place of {}. Every PC goes back to it from the shop folder when its program closes, never while a job is open.", a.to, a.from)).color(t.text_strong));
+            ui.add_space(6.0);
+            for (i, l) in a.lines.iter().enumerate() {
+                // The first line is what may be lost: it stands out.
+                let (size, colour) = if i == 0 { (13.0, t.warn_fg) } else { (12.5, t.text) };
+                ui.label(RichText::new(format!("• {l}")).size(size).color(colour));
+            }
+        });
+        if let Some(yes) = yes {
             self.rollout.back = None;
-            self.roll_back(shop, a);
-        } else if no || !open {
-            self.rollout.back = None;
+            if yes {
+                self.roll_back(shop, a);
+            }
         }
     }
 
@@ -1015,13 +946,7 @@ impl App {
                 let _ = crate::engine::shop::record_pc(&dir, &sam, &Clock::at(now), v);
                 let _ = crate::engine::shop::record_pc(&dir, &Who::new("kim", "PC-B"), &Clock::at(now - 1200), older);
                 self.prepare_rollout();
-                if let Some((_, rx)) = self.rollout.busy.take() {
-                    match rx.recv() {
-                        Ok(Ok(Step::Ready(w))) => self.rollout.warn = Some(w),
-                        Ok(Err(e)) => self.rollout.note = Some((false, e)),
-                        _ => {}
-                    }
-                }
+                self.poll_busy(true);
             }
             "rollback" | "rollback-refused" => {
                 self.who = sam.clone();
@@ -1031,13 +956,7 @@ impl App {
                 let _ = crate::engine::shop::record_pc(&dir, &sam, &Clock::at(now), v);
                 let _ = crate::engine::shop::record_pc(&dir, &Who::new("kim", "PC-B"), &Clock::at(now - 1200), v);
                 self.prepare_rollback();
-                if let Some((_, rx)) = self.rollout.busy.take() {
-                    match rx.recv() {
-                        Ok(Ok(Step::BackReady(d, a))) => self.rollout.back = Some((d, a)),
-                        Ok(Err(e)) => self.rollout.note = Some((false, e)),
-                        _ => {}
-                    }
-                }
+                self.poll_busy(true);
             }
             "trial" | "trial-stop" => {
                 self.who = sam.clone();
@@ -1148,7 +1067,6 @@ mod tests {
         });
         assert_eq!(r, Ok(Some("9.0.0".into())));
         assert_eq!(applied, Some(("9.0.0".into(), Why::Trial)));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S3: when this PC's settings can't be saved, the trial doesn't begin:
@@ -1167,7 +1085,6 @@ mod tests {
         assert_eq!(a.handoff.take_ready(Duration::ZERO), None);
         let note = a.rollout.note.clone().unwrap();
         assert!(!note.0 && note.1.contains("couldn't be saved") && note.1.contains("Not trying 9.0.0"), "{note:?}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S4: the first trial on a new shop (no shop version yet) makes the
@@ -1183,7 +1100,6 @@ mod tests {
         assert_eq!(s.shop_version(), Some(updates::VERSION));
         assert_eq!(t.mark.shop_version.as_deref(), Some(updates::VERSION));
         rollout::current_release_ok(&lib, updates::VERSION).unwrap();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S5: this window's holds on jobs in the shop are let go before the
@@ -1212,7 +1128,6 @@ mod tests {
         assert!(here.get(), "the hold was let go in the background");
         assert!(!hold.exists(), "the hold is still there when the trial has begun");
         assert_ne!(a.library_dir(), lib);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S6: when the program opens on a trial the shop moved on from, the
@@ -1234,7 +1149,6 @@ mod tests {
         assert_eq!(a.library_dir(), lib, "still on the copy");
         assert_eq!(a.job_lib_id, Some(id), "the active job isn't the shop's");
         assert!(a.rollout.note.as_ref().is_some_and(|n| n.1.contains("rolled out 9.1.0")), "{:?}", a.rollout.note);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Decision on #185: Roll out waits while a job from the trial copy is
@@ -1255,7 +1169,6 @@ mod tests {
         a.export();
         assert!(a.status.contains("this PC is trying a release on a copy of the shop"), "{}", a.status);
         assert!(!lib.join("Programs").exists());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S3: Stop trying waits while a job from the trial is open, as Roll out
@@ -1293,7 +1206,6 @@ mod tests {
         assert_eq!(a.library_dir(), lib, "{:?}", a.rollout.note);
         assert!(a.held.is_empty() && a.result.formats.iter().all(|f| f.stock_ref.is_empty() && f.made.is_empty()), "a job kept the trial's stock");
         assert!(a.undo.is_empty() && a.redo.is_empty(), "undo could bring the trial's stock back");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S2: Roll out and Roll back hold the close while they write the shop
@@ -1325,7 +1237,6 @@ mod tests {
         assert!(matches!(r, Some(Ok(Step::RolledBack(_)))), "{:?}", r.map(|r| r.err()));
         a.handoff.wait_for_work();
         assert_eq!(a.handoff.working(), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S8: a PC left open with auto-refresh off (the default) finds a roll
@@ -1355,7 +1266,6 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(&a.rollout.from, Some(Ok(FromShop::Update { version, .. })) if version == "9.0.0"), "{:?}", a.rollout.from);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S4: Try on this PC refuses a trial folder inside the shop before it
@@ -1370,7 +1280,6 @@ mod tests {
         assert_eq!(crate::shop::read(&lib).unwrap().unwrap().shop_version(), None, "the shop version was rolled out for a refused trial");
         assert!(!a.releases_dir().exists() && !lib.join("Trials").exists());
         assert!(!crate::shared::inside(&trials_root(), &crate::library::documents_dir()), "{}", trials_root().display());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S8: the admin PC on the shop version finds its package damaged in
@@ -1398,7 +1307,6 @@ mod tests {
         a.rollout.look = true;
         a.shop_update_tick(&ctx);
         assert!(!a.repair_needed());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// N1: from Yes on the warning until the roll out is done, no job is
@@ -1423,7 +1331,7 @@ mod tests {
         // Done (here it failed: no release there): jobs open again.
         let until = Instant::now() + Duration::from_secs(60);
         while a.rollout.busy.is_some() {
-            a.poll_busy();
+            a.poll_busy(false);
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1435,10 +1343,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(Step::RolledOut(rollout::RolledOut { version: "9.0.0".into(), previous: None, removed: vec![], changes: vec![], repaired: false }))).unwrap();
         a.rollout.busy = Some((String::new(), rx));
-        a.poll_busy();
+        a.poll_busy(false);
         assert_eq!(a.library_dir(), copy);
         assert!(a.rollout.note.as_ref().is_some_and(|n| n.1.contains("stays on its trial copy")), "{:?}", a.rollout.note);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S9: opening a Library job on a PC ahead of the shop version takes no
@@ -1461,7 +1368,6 @@ mod tests {
         assert_eq!(a.job_lib_id, Some(id));
         assert!(a.inuse.held.is_empty() && !crate::engine::inuse::path(&lib, id).exists(), "a hold was taken in the shop");
         assert!(a.read_only().is_some());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S9: a PC on a release newer than the shop version starts no backup of
@@ -1478,7 +1384,6 @@ mod tests {
         assert!(r.since.is_none() && r.note.as_ref().is_some_and(|n| n.1.contains("No backup was taken")), "{:?}", r.note);
         drop(r);
         assert!(std::fs::read_dir(lib.join("Backups")).unwrap().next().is_none());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// UP24 (review S4): the warning asked "0.1.0 back to 0.0.9"; the shop
@@ -1501,7 +1406,7 @@ mod tests {
         a.roll_back(lib.clone(), ask);
         let until = Instant::now() + Duration::from_secs(60);
         while a.rollout.busy.is_some() {
-            a.poll_busy();
+            a.poll_busy(false);
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1509,6 +1414,5 @@ mod tests {
         assert_eq!(crate::shop::read(&lib).unwrap().unwrap().shop_version(), Some(next));
         let note = a.rollout.note.clone().unwrap_or_default().1;
         assert!(note.contains(&format!("the shop version is {next} now")) && note.contains("Nothing was rolled back") && note.contains("ask again"), "{note}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -33,7 +33,6 @@ importui.rs/Cut technology
 importui.rs/Show
 jobs.rs/+ Add product
 jobs.rs/Connect
-jobs.rs/Settings…
 jobs.rs/New
 jobs.rs/▣ Sheet View
 jobs.rs/≡ Sheet list

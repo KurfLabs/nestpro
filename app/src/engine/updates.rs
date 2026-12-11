@@ -321,7 +321,6 @@ mod tests {
         let e = std::fs::metadata(&odd).unwrap_err();
         assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
         assert!(shop_of(&odd, &odd).is_err());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

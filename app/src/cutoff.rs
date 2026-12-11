@@ -3,7 +3,7 @@
 //! drawn by hand — the original's Remnants group (see MECHANICS.md
 //! "Remnants and free cut lines").
 
-use crate::nest::{self, Part, Placed, SheetSpec, P};
+use crate::nest::{self, dist, seg_point_dist, Part, Placed, SheetSpec, P};
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
@@ -48,17 +48,6 @@ pub enum CutTool {
     Semi(crate::remline::SemiMode),
 }
 
-fn dist(a: P, b: P) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
-}
-
-fn seg_point(p: P, a: P, b: P) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 < 1e-18 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
-    dist(p, [a[0] + t * dx, a[1] + t * dy])
-}
-
 /// Distance from a point to a polyline.
 /// The turns Rotate remnants offers (multiples of 90°, or a mirror).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,7 +73,7 @@ impl RemnantTurn {
 }
 
 pub fn polyline_dist(p: P, pts: &[P]) -> f64 {
-    pts.windows(2).map(|w| seg_point(p, w[0], w[1])).fold(f64::MAX, f64::min)
+    pts.windows(2).map(|w| seg_point_dist(p, w[0], w[1])).fold(f64::MAX, f64::min)
 }
 
 /// How near an end of a cut line must be to another line to stop on it (mm).
@@ -363,7 +352,7 @@ impl App {
         &mut self.cut_lines[s]
     }
 
-    fn sheet_now(&self) -> &[Placed] {
+    pub(crate) fn sheet_now(&self) -> &[Placed] {
         self.result.sheets.get(self.cur_sheet).map_or(&[][..], |v| v.as_slice())
     }
 
@@ -646,11 +635,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 let mut shape = self.cfg.stock.line.shape;
-                egui::ComboBox::from_id_salt("remline_shape").width(150.0).selected_text(shape.label()).show_ui(ui, |ui| {
-                    for s in crate::remline::LineShape::ALL {
-                        ui.selectable_value(&mut shape, s, s.label());
-                    }
-                });
+                crate::widgets::pick_list(ui, "remline_shape", Some(150.0), shape.label(), &mut shape, crate::remline::LineShape::ALL, |s| s.label());
                 if shape != self.cfg.stock.line.shape {
                     self.cfg.stock.line.shape = shape;
                     let _ = self.cfg.save();

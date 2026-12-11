@@ -45,13 +45,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn folder(self) -> &'static str {
+    pub(crate) fn folder(self) -> &'static str {
         match self {
             Kind::Product => "Products",
             Kind::Job => "Jobs",
         }
     }
-    fn ext(self) -> &'static str {
+    pub(crate) fn ext(self) -> &'static str {
         match self {
             Kind::Product => "json",
             Kind::Job => crate::jobfile::EXT,
@@ -495,16 +495,19 @@ pub fn usable(dir: &Path) -> Result<(), String> {
 /// folder that already holds a Library is left as it is.
 pub fn create(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("A new Library can't be made in {} ({e}). Check the network or the server, or pick another folder.", dir.display()))?;
+    make_empty(dir, |lib, lock| lib.write_index(&[], lock))
+}
+
+/// An empty list written in `dir` by `write`, under the write lock, unless
+/// `dir` holds a Library (looked at again under the lock).
+fn make_empty(dir: &Path, write: impl FnOnce(&Library, &WriteLock) -> Result<(), String>) -> Result<(), String> {
     if holds_library(dir) {
         return Ok(());
     }
     // An empty list records no save, so who and the clock don't matter here.
     let lib = Library::at(dir, &Who::this_pc(), &Clock::pc());
     let lock = lib.lock()?;
-    if !holds_library(dir) {
-        lib.write_index(&[], &lock)?;
-    }
-    Ok(())
+    if holds_library(dir) { Ok(()) } else { write(&lib, &lock) }
 }
 
 /// SH16: make a new, empty Library in `dir`, a folder that is there (a
@@ -515,16 +518,10 @@ pub fn create_in_existing(dir: &Path) -> Result<(), String> {
     if !reachable(dir) {
         return Err(format!("{} can't be reached any more. Nothing was made; check the network or the server and try again.", dir.display()));
     }
-    if holds_library(dir) {
-        return Ok(());
-    }
-    let lib = Library::at(dir, &Who::this_pc(), &Clock::pc());
-    let lock = lib.lock()?;
-    if !holds_library(dir) {
+    make_empty(dir, |lib, lock| {
         let i = Index { format: FORMAT.into(), version: VERSION, entries: vec![] };
-        shared::write_existing(&dir.join(INDEX), shared::stamped(&i, &lib.version)?.as_bytes(), &lock)?;
-    }
-    Ok(())
+        shared::write_existing(&dir.join(INDEX), shared::stamped(&i, &lib.version)?.as_bytes(), lock)
+    })
 }
 
 impl Library {
@@ -556,13 +553,14 @@ impl Library {
     pub fn may_store(&self, kind: Kind, id: Option<u64>) -> Result<(), String> {
         let record = match id {
             None => None,
-            Some(id) => match std::fs::read(self.path(kind, id)) {
-                Ok(b) => Some(b),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("{} can't be read before saving over it ({e}). Nothing was saved.", record_words(kind, id))),
-            },
+            Some(id) => self.read_record(kind, id).map_err(|e| format!("{} can't be read before saving over it ({e}). Nothing was saved.", record_words(kind, id)))?,
         };
         self.may_write_record(kind, id, record.as_deref())
+    }
+
+    /// Record `id`'s file as it is now: None when it isn't there.
+    fn read_record(&self, kind: Kind, id: u64) -> std::io::Result<Option<Vec<u8>>> {
+        std::fs::read(self.path(kind, id)).map(Some).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(e) })
     }
 
     /// UP7: a save over record `id` (and the list's line for it) is refused
@@ -775,11 +773,7 @@ impl Library {
         // this save fails.
         let before = match to.id() {
             None => None,
-            Some(id) => match std::fs::read(self.path(kind, id)) {
-                Ok(b) => Some(b),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(Refused::Failed(format!("can't read record {id} before saving over it ({e}). Nothing was saved"))),
-            },
+            Some(id) => self.read_record(kind, id).map_err(|e| Refused::Failed(format!("can't read record {id} before saving over it ({e}). Nothing was saved")))?,
         };
         // UP7: never over a record or list a newer version wrote.
         self.may_write_record(kind, to.id(), before.as_deref()).map_err(Refused::Failed)?;
@@ -939,13 +933,7 @@ impl Library {
     /// (LB7). Returns its record. A new record goes into the top-level
     /// folder named like the job's folder (JX15).
     pub fn save_job(&self, job: &JobFile, to: SaveTo) -> Result<Record, Refused> {
-        self.save_job_in(job, to, None)
-    }
-
-    /// `save_job`, a new record going into the folder `folder` while that is
-    /// still there (JX15).
-    pub fn save_job_in(&self, job: &JobFile, to: SaveTo, folder: Option<u64>) -> Result<Record, Refused> {
-        self.save_job_with(to, &job.name, folder, job.spec.material, || Ok(job.clone()))
+        self.save_job_with(to, &job.name, None, job.spec.material, || Ok(job.clone()))
     }
 
     /// Save the job `job` makes, under the name `name`, while the write lock
@@ -1189,19 +1177,15 @@ fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-/// "with no folder", or "in folder W12".
-fn folder_words(folder: &str) -> String {
-    if folder.trim().is_empty() { "with no folder".into() } else { format!("in folder {folder}") }
-}
-
 /// The refusal of a name `other` holds (JX16): which job, and its folder
-/// (`folder`, its path in the folder tree).
+/// (`folder`, its path in the folder tree): "with no folder", or "in folder
+/// W12".
 fn name_taken(other: &Entry, folder: &str) -> String {
+    let at = if folder.trim().is_empty() { "with no folder".to_string() } else { format!("in folder {folder}") };
     format!(
-        "the job '{}' ({}) {} already has that name, and job names are unique across the Library, whatever their capitals: pick another name",
+        "the job '{}' ({}) {at} already has that name, and job names are unique across the Library, whatever their capitals: pick another name",
         other.name,
-        auto_ref(Kind::Job, other.id),
-        folder_words(folder)
+        auto_ref(Kind::Job, other.id)
     )
 }
 
@@ -1459,7 +1443,6 @@ mod library_tests {
         assert_eq!(lib.rebuild_index().unwrap(), 3);
         lib.delete(Kind::Product, p1).unwrap();
         assert_eq!(lib.entries().iter().filter(|x| x.kind == Kind::Product).count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A new, empty Library of the test's own.
@@ -1498,7 +1481,6 @@ mod library_tests {
             assert!(list.iter().any(|e| e.kind == Kind::Job && e.id == id && e.name == *name), "{name} (record {id}) is missing from the Library's list");
         }
         assert_eq!(list.iter().filter(|e| e.kind == Kind::Job).count(), pcs * saves);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11, LB12: a Library folder that isn't there (the share is down, or
@@ -1581,7 +1563,6 @@ mod library_tests {
         let list = lib.entries();
         assert_eq!(list.iter().filter(|e| e.name == "Brackets").count(), 1);
         assert_eq!(list.iter().filter(|e| e.kind == Kind::Job).count(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB3: when the record itself can't be written, the save says so, even
@@ -1611,7 +1592,6 @@ mod library_tests {
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.is_err(), "a save that wrote nothing was reported as saved: {r:?}");
         assert_eq!(lib.load_job(first).unwrap().week, "W12");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// PROG-2 takes the write lock over (as abandoned) and saves `name` into
@@ -1668,7 +1648,6 @@ mod library_tests {
         shared::hooks::clear();
         assert_eq!(lib.load_job(first + 1).map(|j| j.week), Ok("W15".to_string()), "this PC's failed save removed PROG-2's newer save ({r:?})");
         assert_eq!(r, Ok(first + 1));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 2026-11-09 09:20 UTC: a test clock shows UTC.
@@ -1699,7 +1678,6 @@ mod library_tests {
         let before = prog1.entries();
         prog1.rebuild_index().unwrap();
         assert_eq!(prog1.entries(), before);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB5: a save that waits for another PC's write lock is signed with
@@ -1735,7 +1713,6 @@ mod library_tests {
         assert_eq!(prog1.load_job(j).unwrap().saved.map(|s| s.at), Some(at));
         assert_eq!(prog1.load_product(p).unwrap().saved.map(|s| s.at), Some(at));
         assert!(prog1.entries().iter().all(|e| e.updated == at), "{:?}", prog1.entries());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB5: a Library from before saves recorded who saved them. Its list
@@ -1778,7 +1755,6 @@ mod library_tests {
         lib.save_job(&lib.load_job(1).unwrap(), SaveTo::Over(1)).unwrap();
         let e = lib.entries().into_iter().find(|e| e.kind == Kind::Job).unwrap();
         assert_eq!(e.saved_note(&clock), "Saved by sam on PROG-1, 9 Nov 10:20");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB6: dates read "9 Nov 09:20", with the year when it isn't this year.
@@ -1830,7 +1806,6 @@ mod library_tests {
         again.week = "W13".into();
         assert_eq!(prog2.save_job(&again, SaveTo::Read(again.library.unwrap())).unwrap().id, first.id);
         assert_eq!(prog1.entries().iter().filter(|e| e.kind == Kind::Job).count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB7, LB16: a deleted record's number is never given to a new record,
@@ -1857,7 +1832,6 @@ mod library_tests {
         let p = prog1.save_product(&part, "", 0, 3.0, SaveTo::New).unwrap();
         prog2.delete(Kind::Product, p.id).unwrap();
         assert_ne!(prog2.save_product(&Part { name: "DEMO-P2".into(), ..part }, "", 0, 3.0, SaveTo::New).unwrap().id, p.id);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB1: Rescan reads the records without the write lock, then takes it
@@ -1886,7 +1860,6 @@ mod library_tests {
         let mut names: Vec<String> = lib.entries().into_iter().map(|e| e.name).collect();
         names.sort();
         assert_eq!(names, ["Brackets", "Frames, second batch", "Gussets"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX16, JX17: no two jobs in the Library share a name, in any folder,
@@ -1932,7 +1905,6 @@ mod library_tests {
         lib.save_job(&frames, SaveTo::Over(frames_id)).unwrap();
         // The old name is free once its job has another.
         assert!(lib.save_job(&new, SaveTo::New).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX17: a Library saved before names were unique, where two jobs in
@@ -1976,6 +1948,5 @@ mod library_tests {
         second.name = "DEMO-004 frames, second batch".into();
         lib.save_job(&second, SaveTo::Over(2)).unwrap();
         assert_eq!(marked(&lib), vec![]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

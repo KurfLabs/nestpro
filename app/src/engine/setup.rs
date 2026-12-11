@@ -18,8 +18,6 @@ pub enum Way {
 }
 
 impl Way {
-    pub const ALL: [Way; 3] = [Way::Start, Way::Join, Way::ThisPc];
-
     /// Its title and its one short line.
     pub fn words(self) -> (&'static str, &'static str) {
         match self {
@@ -37,19 +35,12 @@ impl Way {
             Way::ThisPc => "Trying the program, or a one-PC shop",
         }
     }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Way::Start => "start",
-            Way::Join => "join",
-            Way::ThisPc => "this_pc",
-        }
-    }
 }
 
 /// One screen of the set-up (SH17).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Step {
+    #[default]
     Welcome,
     Way,
     Library,

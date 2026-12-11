@@ -12,39 +12,24 @@
 //! - the layout is saved as "ExpertLayout" and loaded at start (D6).
 
 use crate::theme::th;
-use crate::ui_parts::with_alpha;
+use crate::ui_parts::{menu_pick, with_alpha};
 use crate::{App, Screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Order, Pos2, Rect, Sense, Shape as EShape, Stroke, UiBuilder, Vec2};
 
+// Option 4 (not floatable) marks only the main work panes, never these
+// side panes (D4). The docking-manager switches the original sets up are
+// always on here (D1): the translucent dock preview, the stickers, contents
+// shown while dragging and keyboard stepping (see the module notes).
 /// Pane options of the original (the docking toolkit's option bits it tests).
 pub const OPT_NO_CLOSEABLE: u32 = 1; // D5: the last open pane
-pub const OPT_NO_FLOATABLE: u32 = 4; // D4: main work panes
 pub const OPT_HAS_MENU_BUTTON: u32 = 16; // D1: default pane options 16
 pub const OPT_NO_DOCKABLE: u32 = 32; // 0x20, D3 (menu "Floating")
-/// Docking-manager switches the original sets up (D1).
-pub const ALPHA_DOCKING_CONTEXT: bool = true;
-pub const SHOW_DOCKING_STICKERS: bool = true;
-pub const SHOW_CONTENTS_WHILE_DRAGGING: bool = true;
-pub const KEYBOARD_NAVIGATE: u32 = 15;
 /// Size of a pane the original creates on demand: 250 × 140 (D4).
 pub const NEW_PANE_W: f32 = 250.0;
 pub const NEW_PANE_H: f32 = 140.0;
 /// Name the layout is saved under (D6).
 pub const LAYOUT_NAME: &str = "ExpertLayout";
-/// Pane actions after which the original posts its layout command 0x385
-/// (D11: action <= 0x12 and bit set in 0x61501).
-pub const LAYOUT_ACTIONS_MASK: u32 = 0x61501;
-/// Action numbers of the rebuild's own menu actions (inferred from the toolkit's order:
-/// floating 0, pinning 8, collapsing 10, expanding 12).
-pub const ACTION_FLOATING: u32 = 0;
-pub const ACTION_PINNING: u32 = 8;
-pub const ACTION_COLLAPSING: u32 = 10;
-pub const ACTION_EXPANDING: u32 = 12;
-
-pub fn action_posts_layout(action: u32) -> bool {
-    action <= 0x12 && (LAYOUT_ACTIONS_MASK >> action) & 1 == 1
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PaneId {
@@ -90,19 +75,10 @@ impl PaneId {
         }
     }
 
-    fn key(self) -> &'static str {
-        match self {
-            PaneId::NestTree => "NestTree",
-            PaneId::NestProps => "NestProps",
-            PaneId::PartList => "PartList",
-            PaneId::PartProps => "PartProps",
-            PaneId::JobTree => "JobTree",
-            PaneId::JobSummary => "JobSummary",
-        }
-    }
-
+    /// A pane's key in "ExpertLayout" is its name here (`{:?}`): renaming a
+    /// pane changes the saved layout file.
     fn from_key(s: &str) -> Option<PaneId> {
-        ALL.into_iter().find(|p| p.key() == s)
+        ALL.into_iter().find(|p| format!("{p:?}") == s)
     }
 }
 
@@ -226,21 +202,13 @@ impl Dock {
         self.order.iter().copied().filter(move |id| set.contains(id))
     }
 
-    /// Open docked (not auto-hidden) panes of a workspace on one side, in order.
-    pub fn docked(&self, ws: Screen, side: Side) -> Vec<PaneId> {
+    /// Open, not floating panes of a workspace on one side, in order: the
+    /// auto-hidden ones (`auto_hide`) or the docked ones.
+    pub fn side_panes(&self, ws: Screen, side: Side, auto_hide: bool) -> Vec<PaneId> {
         self.in_ws(ws)
             .filter(|&id| {
                 let s = self.get(id);
-                s.open && !s.floating && !s.auto_hide && s.side == side
-            })
-            .collect()
-    }
-
-    pub fn auto_hidden(&self, ws: Screen, side: Side) -> Vec<PaneId> {
-        self.in_ws(ws)
-            .filter(|&id| {
-                let s = self.get(id);
-                s.open && !s.floating && s.auto_hide && s.side == side
+                s.open && !s.floating && s.auto_hide == auto_hide && s.side == side
             })
             .collect()
     }
@@ -366,8 +334,8 @@ impl Dock {
         if !a.is_positive() {
             return out;
         }
-        let left_n = self.docked(ws, Side::Left).into_iter().filter(|&x| x != id).count();
-        let right_n = self.docked(ws, Side::Right).into_iter().filter(|&x| x != id).count();
+        let left_n = self.side_panes(ws, Side::Left, false).into_iter().filter(|&x| x != id).count();
+        let right_n = self.side_panes(ws, Side::Right, false).into_iter().filter(|&x| x != id).count();
         out.push((Rect::from_center_size(Pos2::new(a.left() + 30.0, a.center().y), Vec2::splat(STICKER)), Drop::Dock(Side::Left, left_n), "left"));
         out.push((Rect::from_center_size(Pos2::new(a.right() - 30.0, a.center().y), Vec2::splat(STICKER)), Drop::Dock(Side::Right, right_n), "right"));
         for side in [Side::Left, Side::Right] {
@@ -404,7 +372,7 @@ impl Dock {
                 s.float_pos = p;
             }
             Drop::Dock(side, n) => {
-                let list: Vec<PaneId> = self.docked(ws, side).into_iter().filter(|&x| x != id).collect();
+                let list: Vec<PaneId> = self.side_panes(ws, side, false).into_iter().filter(|&x| x != id).collect();
                 self.order.retain(|&x| x != id);
                 let at = match list.get(n) {
                     Some(next) => self.order.iter().position(|x| x == next).unwrap_or(self.order.len()),
@@ -440,11 +408,11 @@ impl Dock {
     // ---- "ExpertLayout": save and load ----
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("{LAYOUT_NAME} 1\norder {}\n", self.order.iter().map(|p| p.key()).collect::<Vec<_>>().join(","));
+        let mut s = format!("{LAYOUT_NAME} 1\norder {}\n", self.order.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(","));
         for &(id, st) in &self.states {
             s += &format!(
-                "pane {} {} {} {} {} {} {} {:.1} {:.1} {:.1}\n",
-                id.key(),
+                "pane {:?} {} {} {} {} {} {} {:.1} {:.1} {:.1}\n",
+                id,
                 if st.side == Side::Left { "L" } else { "R" },
                 st.open as u8,
                 st.collapsed as u8,
@@ -557,8 +525,8 @@ impl App {
         self.dock_keys(ui.ctx());
         // Take the layout as it is now; changes made while drawing show next frame.
         self.dock.drawn.clear();
-        let snap_auto = [self.dock.auto_hidden(ws, Side::Left), self.dock.auto_hidden(ws, Side::Right)];
-        let snap_docked = [self.dock.docked(ws, Side::Left), self.dock.docked(ws, Side::Right)];
+        let snap_auto = [self.dock.side_panes(ws, Side::Left, true), self.dock.side_panes(ws, Side::Right, true)];
+        let snap_docked = [self.dock.side_panes(ws, Side::Left, false), self.dock.side_panes(ws, Side::Right, false)];
         let snap_float = self.dock.floating(ws);
         let snap_slide = self.dock.slide;
         // Auto-hide tab strips on the outer edges.
@@ -623,7 +591,7 @@ impl App {
 
     /// Ctrl+Tab / Alt+F6 step through the panes (Shift goes back).
     fn dock_keys(&mut self, ctx: &egui::Context) {
-        if KEYBOARD_NAVIGATE == 0 || ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let (step, back) = ctx.input(|i| {
@@ -776,7 +744,7 @@ impl App {
         let st = self.dock.get(id);
         let dragged = self.dock.dragging.is_some_and(|d| d.id == id);
         let frame = egui::Frame::new()
-            .fill(if dragged && ALPHA_DOCKING_CONTEXT { with_alpha(th().panel, 235) } else { th().panel })
+            .fill(if dragged { with_alpha(th().panel, 235) } else { th().panel })
             .stroke(Stroke::new(1.0, if dragged { th().accent } else { th().border }))
             .corner_radius(CornerRadius::same(10))
             .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(70) });
@@ -840,29 +808,20 @@ impl App {
                     self.dock.get_mut(id).float_pos = hdr.min + Vec2::new(hdr.width() + 24.0, 0.0);
                 }
                 self.dock.menu_floating(id);
-                if action_posts_layout(ACTION_FLOATING) {
-                    self.dock.dirty = true;
-                }
+                // D11: the layout is saved after Floating, Auto Hide and
+                // Collapse/Expand (the last two change it through `get_mut`).
+                self.dock.dirty = true;
                 self.status = format!("'{}' floats and won't dock until you choose Docking.", id.title());
             }
             Some(MenuAct::Docking) => {
                 self.dock.menu_docking(id);
                 self.status = format!("'{}' can dock again — drag it onto a sticker or double-click its title.", id.title());
             }
-            Some(MenuAct::AutoHide) => {
-                self.dock.toggle_auto_hide(id);
-                if action_posts_layout(ACTION_PINNING) {
-                    self.dock.dirty = true;
-                }
-            }
+            Some(MenuAct::AutoHide) => self.dock.toggle_auto_hide(id),
             Some(MenuAct::Hide) => self.hide_pane(id),
             Some(MenuAct::Collapse) => {
                 let s = self.dock.get_mut(id);
                 s.collapsed = !s.collapsed;
-                let act = if s.collapsed { ACTION_COLLAPSING } else { ACTION_EXPANDING };
-                if action_posts_layout(act) {
-                    self.dock.dirty = true;
-                }
             }
             Some(MenuAct::Toggle(p)) => {
                 if self.dock.get(p).open {
@@ -884,7 +843,7 @@ impl App {
                 self.dock.slide = None;
             }
             // Show contents while dragging: the pane itself follows the pointer.
-            if SHOW_CONTENTS_WHILE_DRAGGING && !self.dock.get(id).floating {
+            if !self.dock.get(id).floating {
                 let p = ctx.pointer_latest_pos().unwrap_or(hdr.min);
                 let s = self.dock.get_mut(id);
                 s.floating = true;
@@ -928,14 +887,14 @@ impl App {
         // The pane follows the pointer.
         self.dock.get_mut(d.id).float_pos = p - d.grab;
         ctx.set_cursor_icon(CursorIcon::Grabbing);
-        if self.dock.get(d.id).no_dock || !SHOW_DOCKING_STICKERS {
+        if self.dock.get(d.id).no_dock {
             return;
         }
         let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("dock_overlay")));
         let t = th();
         let target = self.dock.drop_target(ws, d.id, p, d.grab);
         // Translucent preview of where it will dock.
-        if let (Drop::Dock(side, n), true) = (target, ALPHA_DOCKING_CONTEXT) {
+        if let Drop::Dock(side, n) = target {
             let a = self.dock.area;
             let k = side as usize;
             let others: Vec<Rect> = self.dock.pane_rects.iter().filter(|(pid, s, _)| *s == side && *pid != d.id).map(|x| x.2).collect();
@@ -1031,24 +990,24 @@ impl App {
         // Buttons right to left: × (hide), pin (auto hide; not on floating panes), ▾ menu.
         let y = hdr.center().y;
         let mut slot = 0.0;
-        let mut button = |tag: &str, tip: &str, enabled: bool| -> (bool, Rect, bool) {
+        let mut button = |tag: &str, tip: &str, enabled: bool| -> (bool, Rect, bool, egui::Response) {
             let r = Rect::from_center_size(Pos2::new(hdr.right() - 13.0 - slot * 22.0, y), Vec2::splat(20.0));
             slot += 1.0;
             let b = ui.interact(r, Id::unique(("pane_btn", id, tag)), if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
             if b.hovered() && enabled {
                 p.rect_filled(r, CornerRadius::same(5), with_alpha(t.accent, 40));
             }
-            (b.clicked() && enabled, r, b.hovered() && enabled)
+            (b.clicked() && enabled, r, b.hovered() && enabled, b)
         };
         let can_close = opts & OPT_NO_CLOSEABLE == 0;
-        let (close, rc, hc) = button("close", if can_close { "Hide this panel" } else { "The last open panel can't be hidden" }, can_close);
+        let (close, rc, hc, _) = button("close", if can_close { "Hide this panel" } else { "The last open panel can't be hidden" }, can_close);
         let col = |h: bool, en: bool| Stroke::new(1.4, if !en { with_alpha(t.text_dim, 90) } else if h { t.accent_fg } else { t.text_dim });
         let c = rc.center();
         p.line_segment([c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)], col(hc, can_close));
         p.line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], col(hc, can_close));
         let mut pin = false;
         if !st.floating {
-            let (clicked, rp, hp) = button("pin", if st.auto_hide { "Dock (turn Auto Hide off)" } else { "Auto Hide" }, true);
+            let (clicked, rp, hp, _) = button("pin", if st.auto_hide { "Dock (turn Auto Hide off)" } else { "Auto Hide" }, true);
             pin = clicked;
             let c = rp.center();
             let s = col(hp, true);
@@ -1064,20 +1023,14 @@ impl App {
                 p.line_segment([c + Vec2::new(0.0, 2.5), c + Vec2::new(0.0, 6.0)], s);
             }
         }
-        let has_menu = opts & OPT_HAS_MENU_BUTTON != 0;
+        // D1: every pane has the menu button (options() always sets it).
         let mut menu = None;
-        if has_menu {
-            let r = Rect::from_center_size(Pos2::new(hdr.right() - 13.0 - slot * 22.0, y), Vec2::splat(20.0));
-            let b = ui.interact(r, Id::unique(("pane_btn", id, "menu")), Sense::click()).on_hover_text("Window position");
-            if b.hovered() {
-                p.rect_filled(r, CornerRadius::same(5), with_alpha(t.accent, 40));
-            }
-            let c = r.center();
-            p.add(EShape::convex_polygon(vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 2.5)], col(b.hovered(), true).color, Stroke::NONE));
-            egui::Popup::menu(&b).show(|ui| {
-                menu = pane_menu_items(ui, st, opts);
-            });
-        }
+        let (_, rm, hm, b) = button("menu", "Window position", true);
+        let c = rm.center();
+        p.add(EShape::convex_polygon(vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 2.5)], col(hm, true).color, Stroke::NONE));
+        egui::Popup::menu(&b).show(|ui| {
+            menu = pane_menu_items(ui, st, opts);
+        });
 
         acts.close = close;
         acts.pin = pin;
@@ -1102,16 +1055,10 @@ impl App {
             for &pid in PaneId::for_screen(ws) {
                 let on = self.dock.get(pid).open;
                 let last = self.dock.options(ws, pid) & OPT_NO_CLOSEABLE != 0;
-                if ui.add_enabled(!last, egui::Checkbox::new(&mut on.clone(), pid.title())).clicked() {
-                    ctx_menu = Some(MenuAct::Toggle(pid));
-                    ui.close();
-                }
+                menu_pick(ui.add_enabled(!last, egui::Checkbox::new(&mut on.clone(), pid.title())).clicked(), ui, &mut ctx_menu, || MenuAct::Toggle(pid));
             }
             ui.separator();
-            if ui.button("Reset panel layout").clicked() {
-                ctx_menu = Some(MenuAct::Reset);
-                ui.close();
-            }
+            menu_pick(ui.button("Reset panel layout").clicked(), ui, &mut ctx_menu, || MenuAct::Reset);
         });
         if ctx_menu.is_some() {
             acts.menu = ctx_menu;
@@ -1134,7 +1081,7 @@ impl App {
     /// The contents of each pane.
     pub fn pane_body(&mut self, ui: &mut egui::Ui, id: PaneId) {
         match id {
-            PaneId::NestProps | PaneId::PartProps => self.props_body(ui),
+            PaneId::NestProps | PaneId::PartProps => egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| self.part_editor(ui)).inner,
             _ => {
                 egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 4, top: 0, bottom: 0 }).show(ui, |ui| match id {
                     PaneId::NestTree => self.nest_tree_body(ui),
@@ -1155,18 +1102,18 @@ mod tests {
     fn panes_reorder_move_sides_float_and_reset() {
         let ws = Screen::Part;
         let mut d = Dock::default();
-        assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartList, PaneId::PartProps]);
+        assert_eq!(d.side_panes(ws, Side::Left, false), vec![PaneId::PartList, PaneId::PartProps]);
         d.apply_drop(ws, PaneId::PartProps, Drop::Dock(Side::Left, 0));
-        assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartProps, PaneId::PartList]);
+        assert_eq!(d.side_panes(ws, Side::Left, false), vec![PaneId::PartProps, PaneId::PartList]);
         d.apply_drop(ws, PaneId::PartList, Drop::Dock(Side::Right, 0));
-        assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartProps]);
-        assert_eq!(d.docked(ws, Side::Right), vec![PaneId::PartList]);
+        assert_eq!(d.side_panes(ws, Side::Left, false), vec![PaneId::PartProps]);
+        assert_eq!(d.side_panes(ws, Side::Right, false), vec![PaneId::PartList]);
         d.apply_drop(ws, PaneId::PartProps, Drop::Float(Pos2::new(400.0, 300.0)));
-        assert!(d.docked(ws, Side::Left).is_empty());
+        assert!(d.side_panes(ws, Side::Left, false).is_empty());
         assert_eq!(d.floating(ws), vec![PaneId::PartProps]);
-        assert_eq!(d.docked(Screen::Nesting, Side::Left), vec![PaneId::NestTree, PaneId::NestProps]);
+        assert_eq!(d.side_panes(Screen::Nesting, Side::Left, false), vec![PaneId::NestTree, PaneId::NestProps]);
         d.reset(ws);
-        assert_eq!(d.docked(ws, Side::Left), vec![PaneId::PartList, PaneId::PartProps]);
+        assert_eq!(d.side_panes(ws, Side::Left, false), vec![PaneId::PartList, PaneId::PartProps]);
         assert!(d.floating(ws).is_empty());
     }
 
@@ -1209,8 +1156,8 @@ mod tests {
         d.get_mut(PaneId::JobSummary).open = true;
         assert_eq!(d.options(ws, PaneId::JobTree) & OPT_NO_CLOSEABLE, 0);
         d.toggle_auto_hide(PaneId::JobTree);
-        assert_eq!(d.docked(ws, Side::Left), vec![PaneId::JobSummary]);
-        assert_eq!(d.auto_hidden(ws, Side::Left), vec![PaneId::JobTree]);
+        assert_eq!(d.side_panes(ws, Side::Left, false), vec![PaneId::JobSummary]);
+        assert_eq!(d.side_panes(ws, Side::Left, true), vec![PaneId::JobTree]);
         assert_ne!(d.options(ws, PaneId::JobTree) & OPT_HAS_MENU_BUTTON, 0);
     }
 
@@ -1227,6 +1174,11 @@ mod tests {
         }
         assert_eq!(back.order, d.order);
         assert!(Dock::from_text("something else").is_none());
+        // The file names each pane by its key.
+        assert_eq!(
+            Dock::default().to_text(),
+            "ExpertLayout 1\norder NestTree,NestProps,PartList,PartProps,JobTree,JobSummary\npane NestTree L 1 0 0 0 0 320.0 180.0 240.0\npane NestProps L 1 0 0 0 0 320.0 180.0 260.0\npane PartList L 1 0 0 0 0 320.0 180.0 240.0\npane PartProps L 1 0 0 0 0 320.0 180.0 260.0\npane JobTree L 1 0 0 0 0 320.0 180.0 330.0\npane JobSummary L 1 0 0 0 0 320.0 180.0 260.0\n"
+        );
         let mut d = Dock::default();
         assert_eq!(d.next_pane(ws, false), Some(PaneId::PartList));
         d.active = Some(PaneId::PartList);
@@ -1238,16 +1190,11 @@ mod tests {
 /// A scripted mouse session over the panes (`--drag-test`): drag a pane onto the
 /// right sticker, drag one out to float, drop the floating one back on a pane's
 /// sticker, pin one to Auto Hide, point at its tab, and step with Ctrl+Tab.
+#[derive(Default)]
 pub struct DragTest {
     from: Pos2,
     to: Pos2,
     pub log: Vec<String>,
-}
-
-impl Default for DragTest {
-    fn default() -> Self {
-        DragTest { from: Pos2::ZERO, to: Pos2::ZERO, log: vec![] }
-    }
 }
 
 impl App {
@@ -1352,9 +1299,8 @@ impl App {
 fn pane_menu_items(ui: &mut egui::Ui, st: PaneState, opts: u32) -> Option<MenuAct> {
     let mut act = None;
     let hidden = st.auto_hide;
-    let can_float = !hidden && opts & OPT_NO_FLOATABLE == 0; // option 4: only the main work panes
     let can_close = opts & OPT_NO_CLOSEABLE == 0;
-    if ui.add_enabled(can_float, egui::Button::selectable(st.no_dock && !hidden, "Floating")).clicked() {
+    if ui.add_enabled(!hidden, egui::Button::selectable(st.no_dock && !hidden, "Floating")).clicked() {
         act = Some(MenuAct::Floating);
     }
     if ui.add_enabled(!hidden, egui::Button::selectable(!st.no_dock && !hidden, "Docking")).clicked() {
@@ -1401,8 +1347,17 @@ mod notify_tests {
 
 #[cfg(test)]
 mod action_tests {
-    use super::*;
+    /// Pane actions after which the original posts its layout command 0x385
+    /// (D11: action <= 0x12 and bit set in 0x61501).
+    const LAYOUT_ACTIONS_MASK: u32 = 0x61501;
 
+    fn action_posts_layout(action: u32) -> bool {
+        action <= 0x12 && (LAYOUT_ACTIONS_MASK >> action) & 1 == 1
+    }
+
+    /// The menu's actions in the toolkit's order (inferred): floating 0,
+    /// pinning 8, collapsing 10, expanding 12. All of them save the layout,
+    /// as `handle_header` does.
     #[test]
     fn layout_action_mask_matches_the_original() {
         let on: Vec<u32> = (0..=0x12).filter(|&a| action_posts_layout(a)).collect();

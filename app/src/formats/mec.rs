@@ -243,17 +243,12 @@ fn source_keys(s: &KeySource) -> Result<Keys, String> {
 /// Looks like the start of a plain Lantek file: a record number followed by
 /// numbers only (the first record is always numeric, MF8–MF9).
 fn plausible(b: &[u8]) -> bool {
-    let t: &[u8] = {
-        let mut e = b.len();
-        while e > 0 && (b[e - 1] == b' ' || b[e - 1] == 0) {
-            e -= 1;
-        }
-        &b[..e]
-    };
+    let t = trim_pad(b);
     !t.is_empty() && t[0].is_ascii_digit() && t.iter().all(|&c| c.is_ascii_digit() || b" .-+eEA\t\r\n".contains(&c))
 }
 
-fn latin1(b: &[u8]) -> String {
+/// Text of bytes, one byte a character (ISO-8859-1).
+pub(crate) fn latin1(b: &[u8]) -> String {
     b.iter().map(|&c| c as char).collect()
 }
 
@@ -617,10 +612,7 @@ fn closed_loops(el: &[Elem]) -> Result<Vec<(Vec<P>, Vec<usize>)>, String> {
                 out.push((chain, members));
                 break;
             }
-            let next = ends.first(end, |j| !used[j], |j| close_pt(el[j].pts[0], end) || close_pt(*el[j].pts.last().unwrap(), end));
-            if ends.work > crate::dxf::JOIN_WORK {
-                return Err(crate::dxf::join_too_complex());
-            }
+            let next = ends.first(end, |j| !used[j], |j| close_pt(el[j].pts[0], end) || close_pt(*el[j].pts.last().unwrap(), end))?;
             let Some(j) = next else { break };
             used[j] = true;
             members.push(j);
@@ -658,8 +650,6 @@ fn shape_key(el: &[&Elem]) -> Vec<Vec<(i64, i64)>> {
     k
 }
 
-/// MF14: one group of element indices per part. A file with one outer
-/// contour (or with splitting off) is one group.
 /// Loops' boxes filed by grid cell, for finding the loops that may hold a point.
 /// A loop over many cells goes on a short list that is always looked at.
 struct BoxGrid {
@@ -682,7 +672,7 @@ impl BoxGrid {
         let cell = side / (loops.len() as f64).sqrt().clamp(1.0, 1024.0);
         let mut g = BoxGrid { lo: [all[0], all[1]], cell, map: Default::default(), big: vec![], boxes };
         for (k, b) in g.boxes.iter().enumerate() {
-            let (x0, y0, x1, y1) = (g.kx(b[0]), g.ky(b[1]), g.kx(b[2]), g.ky(b[3]));
+            let (x0, y0, x1, y1) = (g.k(b[0], 0), g.k(b[1], 1), g.k(b[2], 0), g.k(b[3], 1));
             if (x1 - x0 + 1) * (y1 - y0 + 1) > 64 {
                 g.big.push(k);
             } else {
@@ -695,15 +685,13 @@ impl BoxGrid {
         }
         g
     }
-    fn kx(&self, v: f64) -> i64 {
-        ((v - self.lo[0]) / self.cell).floor() as i64
-    }
-    fn ky(&self, v: f64) -> i64 {
-        ((v - self.lo[1]) / self.cell).floor() as i64
+    /// The cell column (`axis` 0) or row (1) of coordinate `v`.
+    fn k(&self, v: f64, axis: usize) -> i64 {
+        ((v - self.lo[axis]) / self.cell).floor() as i64
     }
     /// Loops whose box holds `p`.
     fn at(&self, p: P) -> impl Iterator<Item = usize> + '_ {
-        let cell = (self.kx(p[0]), self.ky(p[1]));
+        let cell = (self.k(p[0], 0), self.k(p[1], 1));
         self.map.get(&cell).into_iter().flatten().chain(self.big.iter()).copied().filter(move |&k| {
             let b = self.boxes[k];
             p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3]
@@ -715,6 +703,8 @@ impl BoxGrid {
 /// refused whole rather than holding up the window.
 const SPLIT_WORK: usize = 200_000_000;
 
+/// MF14: one group of element indices per part. A file with one outer
+/// contour (or with splitting off) is one group.
 fn split_parts(pl: &Plain, opts: &Options) -> Result<Vec<Vec<usize>>, String> {
     let all: Vec<usize> = (0..pl.elems.len()).collect();
     if !opts.split_nest {
@@ -837,15 +827,8 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         }
     }
     let mut skipped = pl.skipped.clone();
-    if pl.leads > 0 {
-        skipped.push(format!("lead-ins ({}, left out)", pl.leads));
-    }
-    if pl.stripped > 0 {
-        skipped.push(format!("elements without coordinates ({})", pl.stripped));
-    }
-    if pl.no_radius > 0 {
-        skipped.push(format!("arcs or circles without a radius ({}, damaged)", pl.no_radius));
-    }
+    let notes = [(pl.leads, "lead-ins", ", left out"), (pl.stripped, "elements without coordinates", ""), (pl.no_radius, "arcs or circles without a radius", ", damaged")];
+    skipped.extend(notes.iter().filter(|n| n.0 > 0).map(|(n, what, how)| format!("{what} ({n}{how})")));
     let name = (pl.names.len() == 1 || (!pl.names.is_empty() && pl.names.iter().all(|n| n == &pl.names[0]))).then(|| pl.names[0].clone());
     Ok(parts
         .into_iter()

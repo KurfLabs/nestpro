@@ -5,11 +5,11 @@
 /// One gas of the list, numbered the way the machine knows it (GS10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gas {
-    Nitrogen,
-    Air,
-    Oxygen,
-    Argon,
-    Water,
+    Nitrogen = 1,
+    Air = 2,
+    Oxygen = 3,
+    Argon = 4,
+    Water = 5,
 }
 
 impl Gas {
@@ -18,13 +18,7 @@ impl Gas {
 
     /// GS10: the number the LC5 program writes (`;IDGAS=`, `<GasId>`).
     pub fn number(self) -> u32 {
-        match self {
-            Gas::Nitrogen => 1,
-            Gas::Air => 2,
-            Gas::Oxygen => 3,
-            Gas::Argon => 4,
-            Gas::Water => 5,
-        }
+        self as u32
     }
 
     /// GS10: the name nestpro shows people (info, replies, screens).

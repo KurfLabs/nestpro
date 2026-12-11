@@ -70,71 +70,38 @@ pub fn xml_import(cfg: &AppSettings, lib: Option<&crate::library::Library>, path
                     let fp = if fp.is_absolute() { fp } else { dir.join(fp) };
                     // Any drawing format, one part per product: a file holding several
                     // parts (a Lantek nesting, a VULCAN program) can't stand for one.
-                    let one = crate::formats::read_file(&fp, None, cfg).and_then(|mut v| {
-                        if v.len() == 1 {
-                            Ok(v.swap_remove(0))
-                        } else {
-                            Err(format!("{} holds {} parts, and a product takes one drawing — import the file with Import drawings instead", fp.display(), v.len()))
-                        }
-                    });
-                    match one {
+                    // The message of a drawing that can't be used already names its file.
+                    crate::formats::read_file(&fp, None, cfg)
+                        .and_then(|mut v| {
+                            if v.len() == 1 {
+                                Ok(v.swap_remove(0))
+                            } else {
+                                Err(format!("{} holds {} parts, and a product takes one drawing — import the file with Import drawings instead", fp.display(), v.len()))
+                            }
+                        })
                         // Every layer cut, except a format's marking layers and what the drawing hides (DX3).
-                        Ok(rp) => match dxf::build(&rp.drawing, &crate::formats::default_roles([&rp])) {
-                            Ok((mut g, rep)) => {
-                                // What the drawing's import left out, named per product.
-                                out.notes.extend(super::import_notes(&p.reference, &rep));
-                                out.notes.extend(super::smooth::on_import(&mut g, &cfg.smooth, &p.reference));
-                                Some(Part {
-                                name: name.clone(),
-                                shape: Shape::Custom,
-                                w: g.w,
-                                h: g.h,
-                                qty: p.quantity,
-                                rotate: true,
-                                color,
-                                tech: None,
-                                texts: g.texts.clone(),
-                                custom: Some(std::sync::Arc::new(g)),
-                                rots: Default::default(),
-                                group: String::new(),
-                                erp: vec![],
-                            })
-                            }
-                            Err(e) => {
-                                out.notes.push(format!("{}: {e}", p.reference));
-                                None
-                            }
-                        },
-                        Err(e) => {
-                            // The message already names the drawing's file.
-                            out.notes.push(format!("{}: {e}", p.reference));
-                            None
-                        }
-                    }
+                        .and_then(|rp| dxf::build(&rp.drawing, &crate::formats::default_roles([&rp])))
+                        .map(|(mut g, rep)| {
+                            // What the drawing's import left out, named per product.
+                            out.notes.extend(super::import_notes(&p.reference, &rep));
+                            out.notes.extend(super::smooth::on_import(&mut g, &cfg.smooth, &p.reference));
+                            Part::from_geo(name.clone(), g, p.quantity, color)
+                        })
                 }
                 // Parts Import: the part from the database (here: the library).
-                None => match lib.and_then(|l| l.find_product(&p.reference).and_then(|id| l.load_product(id).ok())) {
-                    Some(pf) => {
-                        let mut part = pf.part;
-                        part.name = name.clone();
-                        part.qty = p.quantity;
-                        part.color = color;
-                        Some(part)
-                    }
-                    None => {
-                        out.notes.push(format!("{}: no drawing (Fich) and not in the library", p.reference));
-                        None
-                    }
-                },
+                None => lib.and_then(|l| l.find_product(&p.reference).and_then(|id| l.load_product(id).ok())).map(|pf| Part { name: name.clone(), qty: p.quantity, color, ..pf.part }).ok_or_else(|| "no drawing (Fich) and not in the library".to_string()),
             };
-            if let Some(mut part) = part {
-                if let Some(r) = p.rotations {
-                    part.rots = r;
-                    part.rotate = r.plain[1] || r.plain[3] || r.mirrored[1] || r.mirrored[3];
+            match part {
+                Ok(mut part) => {
+                    if let Some(r) = p.rotations {
+                        part.rots = r;
+                        part.rotate = r.plain[1] || r.plain[3] || r.mirrored[1] || r.mirrored[3];
+                    }
+                    job.parts.push(part);
+                    color += 1;
+                    out.added += 1;
                 }
-                job.parts.push(part);
-                color += 1;
-                out.added += 1;
+                Err(e) => out.notes.push(format!("{}: {e}", p.reference)),
             }
         }
         out.jobs.push(job);
@@ -322,7 +289,7 @@ pub fn bvc_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usize) 
     }
     spec.material = program_material(&n.material);
     let mut notes = vec![];
-    if !n.material.is_empty() && cfg.material_for(&n.material).is_none() {
+    if !n.material.is_empty() && material::find(&n.material).is_none() {
         notes.push(format!("material \"{}\" taken as {}", n.material, crate::engine::material::name_or(spec.material, "?")));
     }
     if !n.gas.is_empty() {
@@ -423,21 +390,7 @@ pub fn program_job(cfg: &AppSettings, base: &SheetSpec, path: &Path, color0: usi
         .parts
         .iter()
         .enumerate()
-        .map(|(k, (pname, _sub, g))| Part {
-            name: pname.clone(),
-            shape: Shape::Custom,
-            w: g.w,
-            h: g.h,
-            qty: im.placed.iter().filter(|p| p.0 == k).count() as u32,
-            rotate: true,
-            color: color0 + k,
-            tech: Some(kept),
-            texts: vec![],
-            group: String::new(),
-            erp: vec![],
-            custom: Some(std::sync::Arc::new(g.clone())),
-            rots: Default::default(),
-        })
+        .map(|(k, (pname, _sub, g))| Part { tech: Some(kept), texts: vec![], ..Part::from_geo(pname.clone(), g.clone(), im.placed.iter().filter(|p| p.0 == k).count() as u32, color0 + k) })
         .collect();
     // Each call at its turn, the part's own origin where the call puts it.
     let sheet: Vec<Placed> = im
@@ -544,23 +497,9 @@ pub fn drawing_preview(cfg: &AppSettings, spec: &SheetSpec, path: &Path) -> Resu
     let parts = reads
         .iter()
         .map(|inc| {
-            let (mut min, mut max) = ([f64::MAX; 2], [f64::MIN; 2]);
-            let pieces = inc
-                .part
-                .drawing
-                .pieces
-                .iter()
-                .map(|p| {
-                    for q in &p.pts {
-                        min = [min[0].min(q[0]), min[1].min(q[1])];
-                        max = [max[0].max(q[0]), max[1].max(q[1])];
-                    }
-                    (roles.get(&p.layer).copied().unwrap_or(dxf::LayerRole::Cut), p.pts.clone(), p.closed)
-                })
-                .collect();
-            if min[0] > max[0] {
-                (min, max) = ([0.0; 2], [0.0; 2]);
-            }
+            let pieces = inc.part.drawing.pieces.iter().map(|p| (roles.get(&p.layer).copied().unwrap_or(dxf::LayerRole::Cut), p.pts.clone(), p.closed)).collect();
+            let b = crate::nest::bbox_of(inc.part.drawing.pieces.iter().flat_map(|p| &p.pts));
+            let (min, max) = if b[0] > b[2] { ([0.0; 2], [0.0; 2]) } else { ([b[0], b[1]], [b[2], b[3]]) };
             let part = part_from_read(cfg, spec, &inc.file, &inc.name, &inc.part.drawing, &inc.part.meta, &roles, 0);
             PreviewPart { name: inc.name.clone(), pieces, min, max, layers: inc.part.drawing.layers().len(), part }
         })

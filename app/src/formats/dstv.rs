@@ -158,9 +158,6 @@ impl Cur<'_> {
             }
         }
     }
-    fn more(&self) -> bool {
-        self.s.get(self.i + 1..).is_some_and(|r| r.iter().any(|c| *c != ' '))
-    }
     fn rest(&self) -> String {
         self.s.get(self.i..).map(|r| r.iter().collect::<String>()).unwrap_or_default().trim().to_string()
     }
@@ -183,6 +180,12 @@ fn parse(text: &str) -> Result<File, String> {
     let mut block = Block::None;
     // DS3: an empty face letter or x note repeats the one of the line before.
     let mut last_face = ' ';
+    let mut fill = |face: char| {
+        if face != ' ' {
+            last_face = face;
+        }
+        last_face
+    };
     for (ln, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches('\r');
         if line.starts_with("**") {
@@ -223,7 +226,7 @@ fn parse(text: &str) -> Result<File, String> {
                 }
             }
             Block::Holes => {
-                let mut face = c.ch();
+                let face = fill(c.ch());
                 let x = c.req();
                 c.ch();
                 let y = c.req();
@@ -237,14 +240,10 @@ fn parse(text: &str) -> Result<File, String> {
                 let slot_wid = c.num();
                 c.ch();
                 let slot_ang = c.num();
-                if face == ' ' {
-                    face = last_face;
-                }
-                last_face = face;
                 f.holes.push(Hole { face, x, y, kind, dia, slot, slot_len, slot_wid, slot_ang });
             }
             Block::Text => {
-                let mut face = c.ch();
+                let face = fill(c.ch());
                 let x = c.req();
                 c.ch();
                 let y = c.req();
@@ -254,25 +253,16 @@ fn parse(text: &str) -> Result<File, String> {
                 let height = c.num();
                 c.ch();
                 let text = c.rest();
-                if face == ' ' {
-                    face = last_face;
-                }
-                last_face = face;
                 f.texts.push(Text { face, x, y, angle, height, text });
             }
             Block::Outer | Block::Inner | Block::Powder | Block::Mark => {
-                let mut face = c.ch();
+                let face = fill(c.ch());
                 let x = c.req();
                 c.ch();
                 let y = c.req();
                 let y_note = c.ch();
                 let r = c.num();
                 // Weld preparation (bevel angles and lands) may follow: not used.
-                let _bevel = c.more();
-                if face == ' ' {
-                    face = last_face;
-                }
-                last_face = face;
                 if let Some(k) = f.contours.last_mut() {
                     k.pts.push(Pt { face, x, y, y_note, r });
                 }
@@ -372,7 +362,6 @@ fn slot(c: P, r: f64, len: f64, wid: f64, ang: f64) -> Vec<P> {
         let arc = arc_between(*pts.last().unwrap(), tf(arc_end), tf(corner), true);
         pts.extend(arc.into_iter().skip(1));
     }
-    pts.pop();
     pts
 }
 
@@ -482,17 +471,12 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         let r = h.dia / 2.0;
         let c = [h.x, h.y];
         if h.slot == 'l' {
-            let pts = slot(c, r, h.slot_len, h.slot_wid, h.slot_ang);
-            pen.d.report.entities += 1;
-            pen.closed_piece(BO, pts);
+            pen.circle(BO, slot(c, r, h.slot_len, h.slot_wid, h.slot_ang));
         } else if r <= opts.point_radius + 1e-9 {
             pen.skipped("hole too small (point)");
         } else {
             let layer = if h.kind == 'm' { BO_MARK } else { BO };
-            let mut pts = crate::dxf::arc_points(c, r, 0.0, std::f64::consts::TAU);
-            pts.pop();
-            pen.d.report.entities += 1;
-            pen.closed_piece(layer, pts);
+            pen.circle(layer, crate::dxf::arc_points(c, r, 0.0, std::f64::consts::TAU));
         }
     }
     // DS10: numbering texts.
@@ -503,12 +487,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         let h = if opts.text_height >= 0.0 { opts.text_height } else { t.height };
         pen.d.texts.push((SI.into(), t.text.clone(), [t.x, t.y], h.max(0.1), t.angle));
     }
-    if let Some(e) = pen.refusal() {
-        return Err(e);
-    }
-    if pen.d.pieces.is_empty() {
-        return Err("This DSTV plate has no contour, holes or size to draw.".into());
-    }
+    let drawing = pen.finish("This DSTV plate has no contour, holes or size to draw.")?;
     let name = name_from(&f, &opts.name_from, opts.quote);
     let qty = head_num(&f, 6);
     let meta = Meta {
@@ -519,7 +498,7 @@ pub fn read(bytes: &[u8], opts: &Options) -> Result<Vec<ReadPart>, String> {
         qty: opts.read_quantity.then_some(qty).filter(|q| *q >= 1.0).map(|q| q as u32),
     };
     let mark_layers = [BO_MARK, PU, KO, SI].iter().map(|s| s.to_string()).collect();
-    Ok(vec![ReadPart { drawing: pen.d, meta, mark_layers }])
+    Ok(vec![ReadPart { drawing, meta, mark_layers }])
 }
 
 #[cfg(test)]
@@ -578,10 +557,6 @@ KO
 EN
 "#;
 
-    fn roles(p: &ReadPart) -> BTreeMap<String, crate::dxf::LayerRole> {
-        p.mark_layers.iter().map(|l| (l.clone(), crate::dxf::LayerRole::Mark)).collect()
-    }
-
     #[test]
     fn plate_with_round_corner_window_holes_slot_and_marking() {
         let parts = read(PLATE.as_bytes(), &Options::default()).unwrap();
@@ -590,7 +565,7 @@ EN
         assert_eq!(p.meta.thickness, Some(10.0));
         assert_eq!(p.meta.qty, Some(3));
         assert_eq!(p.meta.name, None);
-        let (g, _) = crate::dxf::build(&p.drawing, &roles(p)).unwrap();
+        let (g, _) = crate::dxf::build(&p.drawing, &crate::formats::roles(p)).unwrap();
         assert!((g.w - 300.0).abs() < 1e-6 && (g.h - 200.0).abs() < 1e-6);
         // Window, round hole, slot; the marked hole is marking.
         assert_eq!(g.holes.len(), 3);

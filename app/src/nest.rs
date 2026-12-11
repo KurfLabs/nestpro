@@ -78,6 +78,12 @@ impl Part {
     pub fn may_turn_90(&self) -> bool {
         self.rotate && !self.rots.grain
     }
+
+    /// A part read from a drawing: its outline, holes and texts, free to
+    /// turn, cut with the sheet's technology.
+    pub fn from_geo(name: String, g: crate::dxf::CustomGeo, qty: u32, color: usize) -> Part {
+        Part { name, shape: Shape::Custom, w: g.w, h: g.h, qty, rotate: true, color, tech: None, texts: g.texts.clone(), group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }
+    }
 }
 
 /// Allowed rotations: 0/90/180/270°, plain and mirrored — the eight flags the
@@ -104,29 +110,30 @@ impl Default for Rotations {
 /// What a text on a part is. The original's text types (rule T1): type 1 is a
 /// marking text, types 2–4 are special marking texts (filled in from the part's
 /// data), anything else is a drawing note that isn't machined.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum TextKind {
     Note,
     Mark,
+    #[default]
     Special,
 }
 
 impl TextKind {
     pub const ALL: [TextKind; 3] = [TextKind::Mark, TextKind::Special, TextKind::Note];
-    pub fn label(self) -> &'static str {
+    /// The label and the original's text type code.
+    fn info(self) -> (&'static str, u8) {
         match self {
-            TextKind::Note => "Note (not machined)",
-            TextKind::Mark => "Marking text",
-            TextKind::Special => "Special text (#REF, #QTY…)",
+            TextKind::Note => ("Note (not machined)", 0),
+            TextKind::Mark => ("Marking text", 1),
+            TextKind::Special => ("Special text (#REF, #QTY…)", 2),
         }
+    }
+    pub fn label(self) -> &'static str {
+        self.info().0
     }
     /// The original's text type code.
     pub fn code(self) -> u8 {
-        match self {
-            TextKind::Note => 0,
-            TextKind::Mark => 1,
-            TextKind::Special => 2,
-        }
+        self.info().1
     }
     /// Marked by the machine (rule T1: type 1, or a special type 2–4).
     pub fn machined(self) -> bool {
@@ -536,7 +543,7 @@ pub const JOINT_NEAR_TOL: f64 = 1e-6;
 /// the others are one of the original's lead types with the part's own lead-in
 /// and lead-out distances. The first three keep their saved names (old .snjob
 /// files load unchanged).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum LeadType {
     /// Inclined lead-in and lead-out at 45° (type 5).
     Line,
@@ -545,6 +552,7 @@ pub enum LeadType {
     /// Tangent arc in, inclined out (type 8).
     Arc,
     /// From the machine's tables, per contour class (automatic leads).
+    #[default]
     Machine,
     /// Perpendicular in and out (type 1).
     Perpendicular,
@@ -554,26 +562,27 @@ pub enum LeadType {
 
 impl LeadType {
     pub const ALL: [LeadType; 6] = [LeadType::Machine, LeadType::Perpendicular, LeadType::Line, LeadType::Arc, LeadType::LineArc, LeadType::Corner];
-    pub fn label(self) -> &'static str {
+    /// The label, the original's lead type number and the key agents name it by.
+    fn info(self) -> (&'static str, u8, &'static str) {
         match self {
-            LeadType::Line => "Inclined",
-            LeadType::LineArc => "Line + arc",
-            LeadType::Arc => "Arc",
-            LeadType::Machine => "Machine tables",
-            LeadType::Perpendicular => "Perpendicular",
-            LeadType::Corner => "Corner",
+            LeadType::Line => ("Inclined", 5, "line"),
+            LeadType::LineArc => ("Line + arc", 13, "line-arc"),
+            LeadType::Arc => ("Arc", 8, "arc"),
+            LeadType::Machine => ("Machine tables", 0, "machine"),
+            LeadType::Perpendicular => ("Perpendicular", 1, "perpendicular"),
+            LeadType::Corner => ("Corner", 10, "corner"),
         }
+    }
+    pub fn label(self) -> &'static str {
+        self.info().0
     }
     /// The original's lead type number (0 for `Machine`: it varies by contour class).
     pub fn code(self) -> u8 {
-        match self {
-            LeadType::Line => 5,
-            LeadType::LineArc => 13,
-            LeadType::Arc => 8,
-            LeadType::Machine => 0,
-            LeadType::Perpendicular => 1,
-            LeadType::Corner => 10,
-        }
+        self.info().1
+    }
+    /// The key agents and the screenshots flag name it by.
+    pub fn key(self) -> &'static str {
+        self.info().2
     }
 }
 
@@ -652,6 +661,14 @@ impl PartTech {
         }
         found
     }
+
+    /// Every point picked on the part (lead starts, joints, leads moved by
+    /// hand) moved by `f`.
+    pub fn map_points(&mut self, f: impl Fn(P) -> P) {
+        self.starts.iter_mut().flatten().for_each(|s| s.1 = f(s.1));
+        self.joint_picks.iter_mut().flatten().for_each(|s| s.1 = f(s.1));
+        self.lead_edits.iter_mut().flatten().for_each(|e| e.at = f(e.at));
+    }
 }
 
 /// Joint leads, from the original's defaults (rules A2, J1): lead-in distance
@@ -682,22 +699,21 @@ pub enum JointType {
 
 impl JointType {
     pub const ALL: [JointType; 4] = [JointType::Gap, JointType::Leads, JointType::LeadsInclined, JointType::Corner];
-    pub fn label(self) -> &'static str {
+    /// The label and the original's type number.
+    fn info(self) -> (&'static str, i32) {
         match self {
-            JointType::Gap => "Plain gap",
-            JointType::Leads => "Leads, perpendicular",
-            JointType::LeadsInclined => "Leads, inclined",
-            JointType::Corner => "At corners, with leads",
+            JointType::Gap => ("Plain gap", 9),
+            JointType::Leads => ("Leads, perpendicular", 3),
+            JointType::LeadsInclined => ("Leads, inclined", 4),
+            JointType::Corner => ("At corners, with leads", 1),
         }
+    }
+    pub fn label(self) -> &'static str {
+        self.info().0
     }
     /// The original's type number this matches.
     pub fn code(self) -> i32 {
-        match self {
-            JointType::Gap => 9,
-            JointType::Leads => 3,
-            JointType::Corner => 1,
-            JointType::LeadsInclined => 4,
-        }
+        self.info().1
     }
     /// Our type for one of the original's numbers (CT1 F000): 1/2/7/8 corner,
     /// 3 perpendicular leads, 4–6 inclined leads, 9–11 plain gap.
@@ -993,6 +1009,11 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<P> {
     vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 }
 
+/// A plain w × h plate with these holes.
+fn plate(w: f64, h: f64, holes: Vec<Vec<P>>) -> Geo {
+    Geo { outline: rect(0.0, 0.0, w, h), fills: vec![rect(0.0, 0.0, w, h)], holes }
+}
+
 fn slot(cx: f64, cy: f64, len: f64, r: f64) -> Vec<P> {
     let half = (len / 2.0 - r).max(0.0);
     let mut pts = Vec::new();
@@ -1013,11 +1034,7 @@ impl Part {
         let (w, h) = (self.w, self.h);
         let m = w.min(h);
         match self.shape {
-            Shape::Rectangle => Geo {
-                outline: rect(0.0, 0.0, w, h),
-                fills: vec![rect(0.0, 0.0, w, h)],
-                holes: vec![],
-            },
+            Shape::Rectangle => plate(w, h, vec![]),
             Shape::LBracket => {
                 let t = 0.4 * m;
                 let r = (t * 0.18).max(2.0);
@@ -1041,17 +1058,13 @@ impl Part {
             Shape::Flange => {
                 let inset = m * 0.12;
                 let r = m * 0.05;
-                Geo {
-                    outline: rect(0.0, 0.0, w, h),
-                    fills: vec![rect(0.0, 0.0, w, h)],
-                    holes: vec![
-                        circle(inset, inset, r, 24),
-                        circle(w - inset, inset, r, 24),
-                        circle(w - inset, h - inset, r, 24),
-                        circle(inset, h - inset, r, 24),
-                        circle(w / 2.0, h / 2.0, m * 0.25, 48),
-                    ],
-                }
+                plate(w, h, vec![
+                    circle(inset, inset, r, 24),
+                    circle(w - inset, inset, r, 24),
+                    circle(w - inset, h - inset, r, 24),
+                    circle(inset, h - inset, r, 24),
+                    circle(w / 2.0, h / 2.0, m * 0.25, 48),
+                ])
             }
             Shape::Triangle => {
                 let o = vec![[0.0, 0.0], [w, 0.0], [0.0, h]];
@@ -1069,22 +1082,14 @@ impl Part {
                         if w >= h { circle(t, h / 2.0, r, 16) } else { circle(w / 2.0, t, r, 16) }
                     })
                     .collect();
-                Geo { outline: rect(0.0, 0.0, w, h), fills: vec![rect(0.0, 0.0, w, h)], holes }
+                plate(w, h, holes)
             }
             Shape::Custom => match &self.custom {
                 Some(c) => Geo { outline: c.outline.clone(), fills: c.fills.clone(), holes: c.holes.clone() },
-                None => Geo { outline: rect(0.0, 0.0, w, h), fills: vec![rect(0.0, 0.0, w, h)], holes: vec![] },
+                None => plate(w, h, vec![]),
             },
-            Shape::PlateHole => Geo {
-                outline: rect(0.0, 0.0, w, h),
-                fills: vec![rect(0.0, 0.0, w, h)],
-                holes: vec![circle(w / 2.0, h / 2.0, m * 0.2, 40)],
-            },
-            Shape::SlottedPlate => Geo {
-                outline: rect(0.0, 0.0, w, h),
-                fills: vec![rect(0.0, 0.0, w, h)],
-                holes: vec![slot(w / 2.0, h / 2.0, w * 0.6, (h * 0.12).max(2.0))],
-            },
+            Shape::PlateHole => plate(w, h, vec![circle(w / 2.0, h / 2.0, m * 0.2, 40)]),
+            Shape::SlottedPlate => plate(w, h, vec![slot(w / 2.0, h / 2.0, w * 0.6, (h * 0.12).max(2.0))]),
         }
     }
 
@@ -1123,15 +1128,10 @@ impl Part {
     }
 }
 
-pub fn area(poly: &[P]) -> f64 {
-    let n = poly.len();
-    let mut s = 0.0;
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        s += a[0] * b[1] - b[0] * a[1];
-    }
-    (s / 2.0).abs()
+/// Area of a closed polygon (shoelace), mm².
+pub fn area(p: &[P]) -> f64 {
+    let n = p.len();
+    ((0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>() / 2.0).abs()
 }
 
 pub fn perimeter(poly: &[P]) -> f64 {
@@ -1347,7 +1347,7 @@ pub fn placed_circle(parts: &[Part], pl: &Placed) -> Option<(P, f64)> {
     Some((pl.map(c), r))
 }
 
-fn dist(a: P, b: P) -> f64 {
+pub(crate) fn dist(a: P, b: P) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
@@ -1500,8 +1500,8 @@ pub(crate) fn seg_seg_dist(a: P, b: P, c: P, d: P) -> f64 {
     seg_point_dist(a, c, d).min(seg_point_dist(b, c, d)).min(seg_point_dist(c, a, b)).min(seg_point_dist(d, a, b))
 }
 
-pub(crate) fn bbox_of(poly: &[P]) -> [f64; 4] {
-    poly.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
+pub(crate) fn bbox_of<'a>(poly: impl IntoIterator<Item = &'a P>) -> [f64; 4] {
+    poly.into_iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
 }
 
 /// The placement's stored footprint grown to take in its part's outline as
@@ -1521,45 +1521,85 @@ pub fn contours_within(a: &[P], b: &[P], gap: f64) -> bool {
     if a.len().saturating_mul(b.len()) <= 1024 {
         return contours_within_all(a, b, gap);
     }
-    // The same pair tests on the same numbers, but each edge of `a` looks only
-    // at the edges of `b` whose height, grown by the gap, meets its own: every
-    // other pair is one the box test below skips anyway. `b`'s edges are filed
-    // by that grown height range, in cells of equal height.
-    let bb = bbox_of(b);
-    let nb = b.len();
-    let grown: Vec<[f64; 2]> = (0..nb)
-        .map(|j| {
-            let (r, s) = (b[j], b[(j + 1) % nb]);
-            let (lo, hi) = (r[1].min(s[1]) - gap, r[1].max(s[1]) + gap);
-            [lo.min(hi), lo.max(hi)]
-        })
-        .collect();
-    let cells = Cells::new(&grown, nb / 2);
-    let first: Vec<usize> = grown.iter().map(|g| cells.cell(g[0])).collect();
-    for i in 0..a.len() {
-        let (p, q) = (a[i], a[(i + 1) % a.len()]);
-        if p[0].max(q[0]) < bb[0] - gap || p[0].min(q[0]) > bb[2] + gap || p[1].max(q[1]) < bb[1] - gap || p[1].min(q[1]) > bb[3] + gap {
-            continue;
+    EdgeIndex::new(b, gap).near(a)
+}
+
+/// A closed ring's edges filed by their height range grown by `gap`, in cells
+/// of equal height, so a contour or a point is checked against the edges at
+/// its own height instead of the whole ring. Edge k runs from point k to
+/// point k + 1.
+pub(crate) struct EdgeIndex<'a> {
+    ring: &'a [P],
+    gap: f64,
+    bb: [f64; 4],
+    cells: Cells,
+    /// Each edge's first cell.
+    first: Vec<usize>,
+}
+
+impl<'a> EdgeIndex<'a> {
+    pub(crate) fn new(ring: &'a [P], gap: f64) -> Self {
+        let nb = ring.len();
+        let grown: Vec<[f64; 2]> = (0..nb)
+            .map(|j| {
+                let (r, s) = (ring[j], ring[(j + 1) % nb]);
+                let (lo, hi) = (r[1].min(s[1]) - gap, r[1].max(s[1]) + gap);
+                [lo.min(hi), lo.max(hi)]
+            })
+            .collect();
+        let cells = Cells::new(&grown, nb / 2);
+        let first = grown.iter().map(|g| cells.cell(g[0])).collect();
+        EdgeIndex { ring, gap, bb: bbox_of(ring), cells, first }
+    }
+
+    /// Is the point inside the ring? The same even-odd count as
+    /// point_in_poly: only an edge spanning the point's height can be
+    /// crossed, and those are all filed in the cell of that height.
+    pub(crate) fn holds(&self, p: P) -> bool {
+        let n = self.ring.len();
+        let mut inside = false;
+        for &k in self.cells.at(self.cells.cell(p[1])) {
+            let k = k as usize;
+            let (a, b) = (self.ring[(k + 1) % n], self.ring[k]);
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+                inside = !inside;
+            }
         }
-        let (c0, c1) = (cells.cell(p[1].min(q[1])), cells.cell(p[1].max(q[1])));
-        for c in c0..=c1 {
-            for &j in cells.at(c) {
-                let j = j as usize;
-                // Each pair once: in the first cell both ranges share.
-                if first[j].max(c0) != c {
-                    continue;
-                }
-                let (r, s) = (b[j], b[(j + 1) % nb]);
-                if p[0].max(q[0]) < r[0].min(s[0]) - gap || p[0].min(q[0]) > r[0].max(s[0]) + gap || p[1].max(q[1]) < r[1].min(s[1]) - gap || p[1].min(q[1]) > r[1].max(s[1]) + gap {
-                    continue;
-                }
-                if seg_seg_dist(p, q, r, s) < gap {
-                    return true;
+        inside
+    }
+
+    /// `contours_within(a, ring, gap)`: the same pair tests on the same
+    /// numbers, but each edge of `a` looks only at the ring's edges whose
+    /// grown height range meets its own: every other pair is one the box
+    /// test below skips anyway.
+    pub(crate) fn near(&self, a: &[P]) -> bool {
+        let (b, bb, gap, cells, first) = (self.ring, self.bb, self.gap, &self.cells, &self.first);
+        let nb = b.len();
+        for i in 0..a.len() {
+            let (p, q) = (a[i], a[(i + 1) % a.len()]);
+            if p[0].max(q[0]) < bb[0] - gap || p[0].min(q[0]) > bb[2] + gap || p[1].max(q[1]) < bb[1] - gap || p[1].min(q[1]) > bb[3] + gap {
+                continue;
+            }
+            let (c0, c1) = (cells.cell(p[1].min(q[1])), cells.cell(p[1].max(q[1])));
+            for c in c0..=c1 {
+                for &j in cells.at(c) {
+                    let j = j as usize;
+                    // Each pair once: in the first cell both ranges share.
+                    if first[j].max(c0) != c {
+                        continue;
+                    }
+                    let (r, s) = (b[j], b[(j + 1) % nb]);
+                    if p[0].max(q[0]) < r[0].min(s[0]) - gap || p[0].min(q[0]) > r[0].max(s[0]) + gap || p[1].max(q[1]) < r[1].min(s[1]) - gap || p[1].min(q[1]) > r[1].max(s[1]) + gap {
+                        continue;
+                    }
+                    if seg_seg_dist(p, q, r, s) < gap {
+                        return true;
+                    }
                 }
             }
         }
+        false
     }
-    false
 }
 
 /// Items filed by a range of one coordinate into cells of equal size, for
@@ -1797,53 +1837,24 @@ pub fn contact_along_filed(a: &[P], ia: &AcrossIx, b: &[P], ib: &AcrossIx, u: P)
     if ia.hi < ib.lo || ib.hi < ia.lo {
         return None;
     }
-    let mut best: Option<f64> = None;
-    let mut take = |t: Option<f64>| {
-        if let Some(t) = t {
-            if best.is_none_or(|b| t < b) {
-                best = Some(t);
-            }
-        }
-    };
-    let (na, nb) = (a.len(), b.len());
-    for &p in a {
-        for j in ib.edges_at(p) {
-            take(contact_ray(p, u, b[j], b[(j + 1) % nb]));
-        }
-    }
-    let back = [-u[0], -u[1]];
-    for &p in b {
-        for j in ia.edges_at(p) {
-            take(contact_ray(p, back, a[j], a[(j + 1) % na]));
-        }
-    }
-    best
+    nearest_contact(a, b, u, |p| ib.edges_at(p), |p| ia.edges_at(p))
 }
 
 /// `contact_along` trying every corner against every edge (the plain search;
 /// small contours and slanted moves use it as it is).
 pub(crate) fn contact_along_all(a: &[P], b: &[P], u: P) -> Option<f64> {
-    let ray = contact_ray;
-    let mut best: Option<f64> = None;
-    let mut take = |t: Option<f64>| {
-        if let Some(t) = t {
-            if best.is_none_or(|b| t < b) {
-                best = Some(t);
-            }
-        }
-    };
-    for &p in a {
-        for j in 0..b.len() {
-            take(ray(p, u, b[j], b[(j + 1) % b.len()]));
-        }
-    }
+    nearest_contact(a, b, u, |_| 0..b.len(), |_| 0..a.len())
+}
+
+/// The nearest contact moving `a` along `u` towards `b`: each corner of `a`
+/// against the edges of `b` that `eb` gives for it, then each corner of `b`
+/// moving back against the edges of `a` that `ea` gives. The first of the
+/// smallest wins.
+fn nearest_contact<I: Iterator<Item = usize>, J: Iterator<Item = usize>>(a: &[P], b: &[P], u: P, eb: impl Fn(P) -> I, ea: impl Fn(P) -> J) -> Option<f64> {
     let back = [-u[0], -u[1]];
-    for &p in b {
-        for j in 0..a.len() {
-            take(ray(p, back, a[j], a[(j + 1) % a.len()]));
-        }
-    }
-    best
+    let ahead = a.iter().flat_map(|&p| eb(p).map(move |j| contact_ray(p, u, b[j], b[(j + 1) % b.len()])));
+    let behind = b.iter().flat_map(|&p| ea(p).map(move |j| contact_ray(p, back, a[j], a[(j + 1) % a.len()])));
+    ahead.chain(behind).flatten().fold(None, |best: Option<f64>, t| if best.is_none_or(|b| t < b) { Some(t) } else { best })
 }
 
 /// `free_slide_with` for one slide on its own.
@@ -2108,7 +2119,7 @@ pub fn pocket_points(c1: P, r1: f64, c2: P, r2: f64, r: f64, gap: f64) -> Vec<P>
     vec![[m[0] - uy * h, m[1] + ux * h], [m[0] + uy * h, m[1] - ux * h]]
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SheetSpec {
     pub w: f64,
     pub h: f64,
@@ -2385,11 +2396,7 @@ impl NestResult {
     /// One format per sheet: missing ones (jobs saved before sheets had their
     /// own formats) are the job's sheet size, extra ones are dropped.
     pub fn normalise(&mut self, spec: &SheetSpec) {
-        let n = self.sheets.len();
-        self.formats.truncate(n);
-        while self.formats.len() < n {
-            self.formats.push(SheetFormat::rect(spec.w, spec.h));
-        }
+        self.formats.resize(self.sheets.len(), SheetFormat::rect(spec.w, spec.h));
     }
     /// Add an empty sheet of this format.
     pub fn push_sheet(&mut self, f: SheetFormat) {
@@ -2500,39 +2507,6 @@ pub fn norm_angle(a: f64) -> f64 {
         a += 360.0;
     }
     a
-}
-
-/// Special rotations (rule R3): mode 0 never,
-/// 1 always, otherwise only for angles that aren't 0/90/180/270 within `tol`.
-#[cfg_attr(not(test), allow(dead_code))] // original rule; the rebuild's nester only turns by quarters
-pub fn special_rotation_possible(mode: u8, angle: f64, tol: f64) -> bool {
-    match mode {
-        0 => false,
-        1 => true,
-        _ => [0.0, 90.0, 180.0, 270.0].iter().all(|q| (angle - q).abs() > tol),
-    }
-}
-
-/// Nesting corner after the sheet axes are turned (rule R5): `rot` 1/2/3 = 90/180/270°, corner as (right?, top?).
-#[cfg_attr(not(test), allow(dead_code))] // original rule; the rebuild only turns by quarters
-pub fn corner_after_axes(rot: u8, corner: (bool, bool)) -> (bool, bool) {
-    let (x, y) = corner;
-    match rot {
-        1 => match (x, y) {
-            (false, false) => (true, false),
-            (false, true) => (false, false),
-            (true, false) => (true, true),
-            (true, true) => (false, true),
-        },
-        2 => (!x, !y),
-        3 => match (x, y) {
-            (false, false) => (false, true),
-            (false, true) => (true, true),
-            (true, false) => (false, false),
-            (true, true) => (true, false),
-        },
-        _ => (x, y),
-    }
 }
 
 /// One part inside an item, relative to the item's corner.
@@ -2811,12 +2785,6 @@ fn regular_block(parts: &[Part], i: usize, count: usize, gap: f64, uw: f64, uh: 
         }
     }
     best.map(|b| b.2)
-}
-
-/// Area of a closed polygon (shoelace), mm².
-pub fn polygon_area(p: &[P]) -> f64 {
-    let n = p.len();
-    ((0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>() / 2.0).abs()
 }
 
 // ---------------------------------------------------------------------------
@@ -3131,7 +3099,7 @@ impl<'a> Engine<'a> {
             let g = self.parts[m.part].geometry();
             let pl = Placed { part: m.part, x: m.dx, y: m.dy, w: m.w, h: m.h, turns: m.turns, mirror: m.mirror, spin: Default::default() };
             polys.push(g.outline.iter().map(|&q| pl.map(q)).collect());
-            for hole in g.holes.iter().filter(|h| polygon_area(h) > self.min_hole) {
+            for hole in g.holes.iter().filter(|h| area(h) > self.min_hole) {
                 polys.push(hole.iter().map(|&q| pl.map(q)).collect());
             }
         }
@@ -4083,7 +4051,7 @@ mod level_tests {
         let plate = r.sheets[0].iter().find(|p| p.part == 0).copied().unwrap();
         assert!(r.sheets[0].iter().any(|p| p.part == 1 && plate.contains([p.x, p.y]) && plate.contains([p.x + p.w, p.y + p.h])));
         check_no_overlap(&parts, &r, &spec(3));
-        assert!((polygon_area(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]) - 50.0).abs() < 1e-9);
+        assert!((area(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]) - 50.0).abs() < 1e-9);
     }
 
     #[test]
@@ -4102,6 +4070,40 @@ mod level_tests {
             assert_eq!(n, 23, "level {lv}");
             assert_eq!(r.tried, LEVELS[lv as usize - 1].methods);
             check_no_overlap(&parts, &r, &sp);
+        }
+    }
+
+    // The original's rules R3 and R5, kept here: the rebuild's nester only
+    // turns by quarters.
+
+    /// Special rotations (rule R3): mode 0 never,
+    /// 1 always, otherwise only for angles that aren't 0/90/180/270 within `tol`.
+    fn special_rotation_possible(mode: u8, angle: f64, tol: f64) -> bool {
+        match mode {
+            0 => false,
+            1 => true,
+            _ => [0.0, 90.0, 180.0, 270.0].iter().all(|q| (angle - q).abs() > tol),
+        }
+    }
+
+    /// Nesting corner after the sheet axes are turned (rule R5): `rot` 1/2/3 = 90/180/270°, corner as (right?, top?).
+    fn corner_after_axes(rot: u8, corner: (bool, bool)) -> (bool, bool) {
+        let (x, y) = corner;
+        match rot {
+            1 => match (x, y) {
+                (false, false) => (true, false),
+                (false, true) => (false, false),
+                (true, false) => (true, true),
+                (true, true) => (false, true),
+            },
+            2 => (!x, !y),
+            3 => match (x, y) {
+                (false, false) => (false, true),
+                (false, true) => (true, true),
+                (true, false) => (false, false),
+                (true, true) => (true, false),
+            },
+            _ => (x, y),
         }
     }
 
@@ -4367,26 +4369,13 @@ mod readable_text_tests {
 /// parts must land in the same places, to the last bit.
 #[cfg(test)]
 mod same_nest_tests {
+    use super::geo_demo::Rng;
     use super::*;
 
-    /// Made-up numbers, the same on every run.
-    struct Rng(u64);
-
     impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-        }
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() >> 33) as usize % n.max(1)
-        }
-        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
-            of[self.below(of.len())]
-        }
+        /// A whole number of mm in [lo, hi].
         fn mm(&mut self, lo: f64, hi: f64) -> f64 {
-            (lo + (hi - lo) * (self.next() >> 11) as f64 / (1u64 << 53) as f64).round()
+            self.f(lo, hi).round()
         }
     }
 

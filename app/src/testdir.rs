@@ -90,10 +90,8 @@ fn writable(p: &Path) {
 /// A folder of one test's own: `name` in the run's folder, with nothing there
 /// yet (not made: the test makes it, or checks what happens when it's
 /// missing). Deleted when the test passes, kept when it fails.
-#[cfg(test)]
 pub struct TestDir(PathBuf);
 
-#[cfg(test)]
 impl TestDir {
     pub fn new(name: &str) -> TestDir {
         let p = run_dir().join(name);
@@ -109,7 +107,6 @@ impl TestDir {
     }
 }
 
-#[cfg(test)]
 impl std::ops::Deref for TestDir {
     type Target = Path;
     fn deref(&self) -> &Path {
@@ -117,14 +114,12 @@ impl std::ops::Deref for TestDir {
     }
 }
 
-#[cfg(test)]
 impl AsRef<Path> for TestDir {
     fn as_ref(&self) -> &Path {
         &self.0
     }
 }
 
-#[cfg(test)]
 impl Drop for TestDir {
     fn drop(&mut self) {
         if std::thread::panicking() {

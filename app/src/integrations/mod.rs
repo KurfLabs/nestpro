@@ -25,9 +25,10 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// The systems the app can talk to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
+    #[default]
     Fulcrum,
 }
 
@@ -87,12 +88,6 @@ impl Units {
     }
     pub fn from_key(s: &str) -> Self {
         if s.trim().eq_ignore_ascii_case("mm") { Units::Millimeter } else { Units::Inch }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Units::Inch => "inches",
-            Units::Millimeter => "millimetres",
-        }
     }
     /// mm per unit.
     pub fn mm(self) -> f64 {
@@ -437,7 +432,7 @@ pub struct WorkOrderRef {
 
 /// A job's link to its system: the material + operation group it came from,
 /// and once sent, the work order holding its nest.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ErpJob {
     pub provider: Provider,
     #[serde(default)]
@@ -482,13 +477,6 @@ pub fn may_send(link: &ErpJob) -> Result<(), String> {
         return Err(format!("This job is past work order{wo} opened again to try an agent on: it was cut already, so its nest is never sent. Nothing was sent."));
     }
     Ok(())
-}
-
-impl ErpJob {
-    /// A job's link with nothing on it yet.
-    pub fn new(provider: Provider) -> ErpJob {
-        ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -837,11 +825,7 @@ pub struct Task<T> {
 
 impl<T: Send + 'static> Task<T> {
     pub fn spawn(what: impl Into<String>, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("the request stopped unexpectedly".into()));
-            let _ = tx.send(r);
-        });
+        let rx = crate::shared::in_background(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("the request stopped unexpectedly".into())));
         Task { rx, what: what.into() }
     }
     /// The result once it has come.
@@ -851,6 +835,16 @@ impl<T: Send + 'static> Task<T> {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("the request stopped unexpectedly".into())),
         }
+    }
+    /// The result of the request in `slot` once it has come, emptying the
+    /// slot; sets `busy` while a request is in it.
+    pub fn done(slot: &mut Option<Self>, busy: &mut bool) -> Option<Result<T, String>> {
+        *busy |= slot.is_some();
+        let r = slot.as_ref()?.poll();
+        if r.is_some() {
+            *slot = None;
+        }
+        r
     }
 }
 
@@ -1021,17 +1015,8 @@ pub fn nest_report(provider: Provider, job_name: &str, machine: &str, parts: &[P
     // Unique part numbers.
     let mut numbers: Vec<String> = vec![];
     for p in parts {
-        let mut n = p.name.trim().to_string();
-        if n.is_empty() {
-            n = "Part".into();
-        }
-        let base = n.clone();
-        let mut k = 1;
-        while numbers.contains(&n) {
-            k += 1;
-            n = format!("{base} #{k}");
-        }
-        numbers.push(n);
+        let n = p.name.trim();
+        unique_number(&mut numbers, if n.is_empty() { "Part" } else { n });
     }
     // SR1: a sheet cut several times places its parts each time.
     let placed: Vec<u32> = (0..parts.len()).map(|i| crate::nest::placed_on(sheets, formats, i) as u32).collect();
@@ -1072,6 +1057,19 @@ pub fn nest_report(provider: Provider, job_name: &str, machine: &str, parts: &[P
         r.sheets.push(NestSheet { w_mm: f.w, h_mm: f.h, count: count as u32, runtime_s: seconds.get(first).copied().unwrap_or(0.0), name: format!("{job_name}-{}", g + 1), parts: on, item: String::new() });
     }
     r
+}
+
+/// The first of `base`, "`base` #2", "`base` #3"… that isn't `taken` yet,
+/// added to `taken`.
+fn unique_number(taken: &mut Vec<String>, base: &str) -> String {
+    let mut n = base.to_string();
+    let mut k = 1;
+    while taken.contains(&n) {
+        k += 1;
+        n = format!("{base} #{k}");
+    }
+    taken.push(n.clone());
+    n
 }
 
 /// Every (job id, job operation id) the job's parts are made for, once each,
@@ -1155,13 +1153,7 @@ pub fn combine_reports(shares: &[Share]) -> NestReport {
     for s in shares {
         let mut renamed: std::collections::HashMap<String, String> = Default::default();
         for p in &s.report.parts {
-            let mut n = p.number.clone();
-            let mut k = 1;
-            while numbers.contains(&n) {
-                k += 1;
-                n = format!("{} #{k}", p.number);
-            }
-            numbers.push(n.clone());
+            let n = unique_number(&mut numbers, &p.number);
             if n != p.number {
                 renamed.insert(p.number.clone(), n.clone());
             }
@@ -1205,11 +1197,6 @@ pub fn step_not_ready(provider: Provider, expected: &[(String, String)], jobs: &
         return None;
     }
     Some(format!("Nothing sent. {} keeps one nest per work-order step and a send replaces all of it, so every material on the step goes together. Not ready — {}.", provider.name(), gaps.join("; ")))
-}
-
-/// Seconds since 1970.
-pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Show an ISO date-time as its date.

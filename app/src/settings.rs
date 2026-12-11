@@ -24,23 +24,10 @@ pub enum Output {
 
 impl Output {
     pub fn key(self) -> &'static str {
-        match self {
-            Output::Iso => "iso",
-            Output::BlmSiemens => "blm",
-            Output::ByStar => "bystar",
-            Output::Omax => "omax",
-        }
+        crate::engine::posts::of(self).id
     }
     pub fn from_key(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("blm") {
-            Output::BlmSiemens
-        } else if s.eq_ignore_ascii_case("bystar") {
-            Output::ByStar
-        } else if s.eq_ignore_ascii_case("omax") {
-            Output::Omax
-        } else {
-            Output::Iso
-        }
+        crate::engine::posts::POSTS.iter().find(|p| p.id.eq_ignore_ascii_case(s)).map_or(Output::Iso, |p| p.output)
     }
 }
 
@@ -477,16 +464,6 @@ impl AppSettings {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("nestpro").join(FILE_NAME)
-    }
-
-    /// The app's material for a name from outside (an import, a program, a
-    /// file name): the material's own name, its name in programs, its code or
-    /// one of its aliases, without case. As in the original (MA6), an
-    /// alias gives its main material; an unknown name gives None. Asked of
-    /// the material list (`engine::material::find`), which these settings
-    /// only seed (MA15).
-    pub fn material_for(&self, name: &str) -> Option<usize> {
-        crate::engine::material::find(name)
     }
 
     pub fn conn(&self) -> Option<&Connection> {
@@ -935,15 +912,8 @@ pub fn protect(password: &str) -> Result<String, String> {
         return Err("remembering passwords needs Windows (DPAPI)".into());
     }
     let script = "$ProgressPreference='SilentlyContinue'; $s = ConvertTo-SecureString $env:NESTPRO_PW -AsPlainText -Force; [Console]::Out.Write(($s | ConvertFrom-SecureString))";
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let out = crate::dbquery::no_window(&mut std::process::Command::new("powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::dbquery::base64(&utf16)])
-        .env("NESTPRO_PW", password)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if out.status.success() && !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) {
+    let (ok, s) = powershell(script, "NESTPRO_PW", password)?;
+    if ok && !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(s)
     } else {
         Err("couldn't encrypt the password".into())
@@ -962,20 +932,27 @@ pub fn unprotect(enc: &str) -> Result<String, String> {
     }
     read_once(enc, |enc| {
         let script = "$ProgressPreference='SilentlyContinue'; $ss = ConvertTo-SecureString $env:NESTPRO_PWENC; [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)))";
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let out = crate::dbquery::no_window(&mut std::process::Command::new("powershell.exe"))
-            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::dbquery::base64(&utf16)])
-            .env("NESTPRO_PWENC", enc)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() && !s.is_empty() {
+        let (ok, s) = powershell(script, "NESTPRO_PWENC", enc)?;
+        if ok && !s.is_empty() {
             Ok(s)
         } else {
             Err("couldn't read the remembered token (saved by another Windows user or PC?) — enter it again".into())
         }
     })
+}
+
+/// Run PowerShell `script` (hidden, no profile, nothing on its input) with
+/// `val` in the environment variable `var`: whether it succeeded, and what
+/// it wrote, trimmed.
+fn powershell(script: &str, var: &str, val: &str) -> Result<(bool, String), String> {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let out = crate::dbquery::no_window(&mut std::process::Command::new("powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::mcp::base64(&utf16)])
+        .env(var, val)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
 /// `read` a remembered secret the first time it is asked for; after that,
@@ -1117,15 +1094,14 @@ mod settings_tests {
     fn material_names_and_aliases_give_the_main_material() {
         // MA6: an alias gives its
         // main material; an unknown name gives none.
-        let s = AppSettings::default();
-        assert_eq!(s.material_for("Mild steel"), Some(0));
-        assert_eq!(s.material_for("s355"), Some(0));
-        assert_eq!(s.material_for(" AISI316 "), Some(1));
-        assert_eq!(s.material_for("0100"), Some(1), "the program code");
-        assert_eq!(s.material_for("STAINLESS"), Some(1), "the name in programs");
-        assert_eq!(s.material_for("5754"), Some(2));
-        assert_eq!(s.material_for("Copper"), None);
-        assert_eq!(s.material_for(""), None);
+        assert_eq!(crate::engine::material::find("Mild steel"), Some(0));
+        assert_eq!(crate::engine::material::find("s355"), Some(0));
+        assert_eq!(crate::engine::material::find(" AISI316 "), Some(1));
+        assert_eq!(crate::engine::material::find("0100"), Some(1), "the program code");
+        assert_eq!(crate::engine::material::find("STAINLESS"), Some(1), "the name in programs");
+        assert_eq!(crate::engine::material::find("5754"), Some(2));
+        assert_eq!(crate::engine::material::find("Copper"), None);
+        assert_eq!(crate::engine::material::find(""), None);
     }
 
     #[test]
@@ -1143,15 +1119,13 @@ mod settings_tests {
     /// (Z076, whole minutes, 0 = off), kept in 1–1440.
     #[test]
     fn importing_a_lantek_install_takes_its_auto_refresh_period() {
-        let dir = crate::testdir::TestDir::new("z076");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::made("z076");
         for (line, want) in [("Z076 5                     ; auto-refresh", 5), ("Z076 0 ; off", 0), ("Z076 9000", 1440)] {
             std::fs::write(dir.join("LANTEKIN.CNI"), format!("R001 \"srv\\SQL\" ; server\r\nR002 \"DEMO\" ; db\r\n{line}\r\n")).unwrap();
             let mut s = AppSettings { refresh_minutes: 7, ..Default::default() };
             s.import_lantek(&dir.display().to_string());
             assert_eq!(s.refresh_minutes, want, "{line}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tests start from the defaults even on a PC with a Lantek install:
@@ -1163,8 +1137,7 @@ mod settings_tests {
             assert_eq!(AppSettings::load().to_text(), AppSettings::default().to_text(), "the Lantek install in LANTEK_DIR was imported");
             return;
         }
-        let dir = crate::testdir::TestDir::new("load_install");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::made("load_install");
         std::fs::write(dir.join("LANTEKIN.CNI"), "R001 \"srv\\SQL\" ; server\r\nR002 \"DEMO\" ; db\r\nZ076 5 ; auto-refresh\r\n").unwrap();
         // Imported on purpose, the install does change the settings.
         let mut imported = AppSettings::default();
@@ -1174,7 +1147,6 @@ mod settings_tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1"]).env("LANTEK_DIR", dir.as_os_str()).env("NESTPRO_LOAD_CHILD", "1").output().unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && said.contains("1 passed"), "{said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1217,7 +1189,6 @@ mod settings_tests {
         s.save_unless_pending(&f).unwrap();
         let back = AppSettings::read_from(&f).unwrap();
         assert!(!back.setup_pending && back.recent_jobs == ["DEMO-001.snjob"]);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1357,7 +1328,6 @@ mod settings_tests {
         let s = AppSettings::read_from(&path).unwrap();
         assert_eq!((in_use(&s.machines[0]), in_use(&s.machines[1])), (file, b));
         assert_eq!(file_order(&s.machines[1]), file, "the file's own values stay the file's");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1383,7 +1353,6 @@ mod settings_tests {
         // Settings with no changes save back exactly as they were read.
         let old = AppSettings::default().to_text();
         assert_eq!(AppSettings::parse(&old).to_text(), old);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

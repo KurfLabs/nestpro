@@ -24,6 +24,9 @@ impl Converter {
     }
 }
 
+/// The ODA File Converter's program file.
+const ODA_EXE: &str = if cfg!(windows) { "ODAFileConverter.exe" } else { "ODAFileConverter" };
+
 fn on_path(exe: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
@@ -43,14 +46,13 @@ fn oda_installed() -> Option<PathBuf> {
         roots.push(PathBuf::from("/opt"));
         roots.push(PathBuf::from("/usr/lib"));
     }
-    let exe = if cfg!(windows) { "ODAFileConverter.exe" } else { "ODAFileConverter" };
     let mut found: Vec<PathBuf> = vec![];
     for root in roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if name.starts_with("odafileconverter") {
-                let p = e.path().join(exe);
+                let p = e.path().join(ODA_EXE);
                 if p.is_file() {
                     found.push(p);
                 }
@@ -63,8 +65,7 @@ fn oda_installed() -> Option<PathBuf> {
 }
 
 pub fn find() -> Option<Converter> {
-    let oda_exe = if cfg!(windows) { "ODAFileConverter.exe" } else { "ODAFileConverter" };
-    if let Some(p) = oda_installed().or_else(|| on_path(oda_exe)) {
+    if let Some(p) = oda_installed().or_else(|| on_path(ODA_EXE)) {
         return Some(Converter::Oda(p));
     }
     let lib_exe = if cfg!(windows) { "dwg2dxf.exe" } else { "dwg2dxf" };
@@ -105,18 +106,13 @@ pub fn run(conv: &Converter, bytes: &[u8], unit_mm: f64) -> Result<Drawing, Stri
         std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
         let src = inp.join("part.dwg");
         std::fs::write(&src, bytes).map_err(|e| e.to_string())?;
-        let mut cmd;
+        let (Converter::Oda(exe) | Converter::LibreDwg(exe)) = conv;
+        let mut cmd = Command::new(exe);
         match conv {
-            Converter::Oda(exe) => {
-                // Folder in, folder out, R12 DXF like the original's converter (DW1).
-                cmd = Command::new(exe);
-                cmd.arg(&inp).arg(&out).arg("ACAD12").arg("DXF").arg("0").arg("1").arg("*.dwg");
-            }
-            Converter::LibreDwg(exe) => {
-                cmd = Command::new(exe);
-                cmd.arg("-y").arg("-o").arg(out.join("part.dxf")).arg(&src);
-            }
-        }
+            // Folder in, folder out, R12 DXF like the original's converter (DW1).
+            Converter::Oda(_) => cmd.arg(&inp).arg(&out).arg("ACAD12").arg("DXF").arg("0").arg("1").arg("*.dwg"),
+            Converter::LibreDwg(_) => cmd.arg("-y").arg("-o").arg(out.join("part.dxf")).arg(&src),
+        };
         run_with_timeout(cmd, Duration::from_secs(60))?;
         let dxf = find_dxf(&out).ok_or("it wrote no DXF")?;
         let text = std::fs::read(&dxf).map_err(|e| e.to_string())?;

@@ -130,13 +130,9 @@ fn part_json(job: &JobFile, i: usize) -> Value {
         "contours": contour_counts(p),
         "orders": p.erp.iter().map(|d| {
             let mut o = json!({"job": d.job_name, "customer": d.customer, "due": d.due, "qty": d.qty});
-            for (k, t) in [("purchase_order", &d.order.po), ("sales_order", &d.order.sales_order), ("job_notes", &d.order.job_notes), ("routing_notes", &d.order.routing_notes)] {
-                if !t.is_empty() {
-                    o[k] = json!(t);
-                }
-            }
-            // F38: the sales order's own line for the part.
-            for (k, t) in [("sales_order_line_notes", &d.order.line_notes), ("customer_part_number", &d.order.customer_part)] {
+            // The order's own words; F38: and the sales order's own line for
+            // the part (its line notes and the customer's part number).
+            for (k, t) in [("purchase_order", &d.order.po), ("sales_order", &d.order.sales_order), ("job_notes", &d.order.job_notes), ("routing_notes", &d.order.routing_notes), ("sales_order_line_notes", &d.order.line_notes), ("customer_part_number", &d.order.customer_part)] {
                 if !t.is_empty() {
                     o[k] = json!(t);
                 }
@@ -237,6 +233,7 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     for f in &files {
         jobfile::may_save(f, &versions)?;
     }
+    let parts: usize = made.jobs.iter().map(|j| j.parts.len()).sum();
     let mut jobs = vec![];
     for (nj, f) in made.jobs.into_iter().zip(&files) {
         let mut j = JobFile::new_job(&nj.name, nj.spec);
@@ -276,7 +273,6 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
             None => notes_push(&mut data, format!("{} maps to machine \"{m}\", which isn't in Settings → Machines any more", if im.equipment.name.is_empty() { &im.operation.name } else { &im.equipment.name })),
         }
     }
-    let parts: usize = jobs_parts(&data);
     let mut o = Outcome::read(
         format!(
             "Opened {}work order {} ({}): {} job file(s), one per material, {parts} part kind(s), in {}. Each waits for a programmer's review.{machine} Papers are in {}.{}",
@@ -298,10 +294,6 @@ fn notes_push(data: &mut Value, line: String) {
     if let Some(n) = data["notes"].as_array_mut() {
         n.push(json!(line));
     }
-}
-
-fn jobs_parts(data: &Value) -> usize {
-    data["jobs"].as_array().map_or(0, |j| j.iter().map(|x| x["parts"].as_array().map_or(0, Vec::len)).sum())
 }
 
 /// The questions as an agent sees them, numbered from 1.

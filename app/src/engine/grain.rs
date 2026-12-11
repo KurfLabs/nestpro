@@ -7,7 +7,7 @@
 //! runs the same way along the grain), or only at 0° when it is fixed.
 
 use crate::dxf::{triangulate, CustomGeo};
-use crate::nest::{oriented, Part, Placed, Shape, Spin, P};
+use crate::nest::{Part, Placed, Shape, Spin, P};
 
 /// How a part may be turned against the sheet's grain (GR2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,13 +23,16 @@ pub enum Lock {
 impl Lock {
     pub const ALL: [Lock; 3] = [Lock::Free, Lock::Grain, Lock::Fixed];
 
+    /// Each lock's key, label and help, in `ALL`'s order.
+    const NAMES: [(&'static str, &'static str, &'static str); 3] = [
+        ("free", "Free", "No grain direction: the nester turns the part any way its rotations allow."),
+        ("grain", "Keep grain (0°, 180°)", "The grain runs along the part's X as drawn: the nester uses 0° or 180° only, never across the grain."),
+        ("fixed", "Fixed (0° only)", "The grain runs along the part's X as drawn, and the part is never turned: 0° only."),
+    ];
+
     /// The word agents use.
     pub fn key(self) -> &'static str {
-        match self {
-            Lock::Free => "free",
-            Lock::Grain => "grain",
-            Lock::Fixed => "fixed",
-        }
+        Lock::NAMES[self as usize].0
     }
 
     pub fn from_key(s: &str) -> Option<Lock> {
@@ -38,20 +41,12 @@ impl Lock {
 
     /// For people.
     pub fn label(self) -> &'static str {
-        match self {
-            Lock::Free => "Free",
-            Lock::Grain => "Keep grain (0°, 180°)",
-            Lock::Fixed => "Fixed (0° only)",
-        }
+        Lock::NAMES[self as usize].1
     }
 
     /// What it does, in a sentence.
     pub fn help(self) -> &'static str {
-        match self {
-            Lock::Free => "No grain direction: the nester turns the part any way its rotations allow.",
-            Lock::Grain => "The grain runs along the part's X as drawn: the nester uses 0° or 180° only, never across the grain.",
-            Lock::Fixed => "The grain runs along the part's X as drawn, and the part is never turned: 0° only.",
-        }
+        Lock::NAMES[self as usize].2
     }
 }
 
@@ -145,15 +140,7 @@ pub fn turn_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, deg: 
     p.texts.iter_mut().for_each(turn_text);
     (geo.w, geo.h) = (nw, nh);
     if let Some(tech) = p.tech.as_mut() {
-        for s in tech.starts.iter_mut().flatten() {
-            s.1 = f(s.1);
-        }
-        for s in tech.joint_picks.iter_mut().flatten() {
-            s.1 = f(s.1);
-        }
-        for e in tech.lead_edits.iter_mut().flatten() {
-            e.at = f(e.at);
-        }
+        tech.map_points(f);
     }
     p.shape = Shape::Custom;
     p.custom = Some(std::sync::Arc::new(geo));
@@ -166,16 +153,8 @@ pub fn turn_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, deg: 
     // Copies on sheets keep their place: the same points land on the same
     // spots, the placement turning the other way to make up for it (a
     // mirrored copy the same way, as the mirror comes first).
-    let mut nested = false;
-    for pl in sheets.iter_mut().flatten().filter(|pl| pl.part == i) {
-        nested = true;
-        let angle = if pl.mirror { pl.angle() + 90.0 * k as f64 } else { pl.angle() - 90.0 * k as f64 };
-        let mut np = oriented(&p, i, angle, pl.mirror);
-        let (want, got) = (pl.map([0.0, 0.0]), np.map(f([0.0, 0.0])));
-        np.x += want[0] - got[0];
-        np.y += want[1] - got[1];
-        *pl = np;
-    }
+    let angle = |pl: &Placed| if pl.mirror { pl.angle() + 90.0 * k as f64 } else { pl.angle() - 90.0 * k as f64 };
+    let nested = super::keep_in_place(sheets, &p, i, angle, [0.0, 0.0], f([0.0, 0.0]));
     parts[i] = p;
 
     let p = &parts[i];
@@ -205,15 +184,10 @@ pub(crate) fn drawn(p: &Part) -> CustomGeo {
         hole_fills: g.holes.iter().flat_map(|q| triangulate(q)).collect(),
         outline: g.outline,
         holes: g.holes,
-        marks: vec![],
         texts: p.texts.clone(),
         w,
         h,
-        contours: vec![],
-        hand_order: vec![],
-        program_leads: vec![],
-        program_ends: vec![],
-        program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![],
+        ..Default::default()
     }
 }
 
@@ -272,7 +246,7 @@ mod tests {
         let spot = |pl: &Placed, p: &Part| p.geometry().outline.iter().map(|&q| pl.map(q)).collect::<Vec<P>>();
         for (turns, mirror) in [(0, false), (1, false), (2, true), (3, true)] {
             let mut ps = parts.clone();
-            let mut pl = oriented(&ps[0], 0, turns as f64 * 90.0, mirror);
+            let mut pl = crate::nest::oriented(&ps[0], 0, turns as f64 * 90.0, mirror);
             (pl.x, pl.y) = (500.0, 300.0);
             let mut sheets = vec![vec![pl]];
             let want = spot(&pl, &ps[0]);

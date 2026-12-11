@@ -44,7 +44,7 @@ pub fn install_note() -> Option<&'static str> {
 
 use crate::engine::updates::Release;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,14 +119,7 @@ pub fn release_list(src: &Source, deadline: Instant) -> Result<Vec<Release>, Str
 /// read now (off the window's thread), to find a release to try. A PC in a
 /// shop never reads them by itself (UP11).
 pub fn releases_in_background(src: Source) -> Receiver<Result<Vec<Release>, String>> {
-    let (tx, rx) = channel();
-    let tx2 = tx.clone();
-    if let Err(e) = spawn("release list", move || {
-        let _ = tx.send(release_list(&src, Instant::now() + CHECK_TIMEOUT));
-    }) {
-        let _ = tx2.send(Err(format!("{COULDNT_CHECK} ({e}).")));
-    }
-    rx
+    in_background("release list", |e| Err(format!("{COULDNT_CHECK} ({e}).")), move || release_list(&src, Instant::now() + CHECK_TIMEOUT))
 }
 
 /// UP16, UP19: how long fetching a release's packages may take.
@@ -225,6 +218,19 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| format!("couldn't start a thread: {e}"))
 }
 
+/// `f` on a thread of its own named `name`: its answer comes on the
+/// receiver, or `failed`'s (with why) when the system can't start one.
+fn in_background<T: Send + 'static>(name: &str, failed: impl FnOnce(String) -> T, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let tx2 = tx.clone();
+    if let Err(e) = spawn(name, move || {
+        let _ = tx.send(f());
+    }) {
+        let _ = tx2.send(failed(e));
+    }
+    rx
+}
+
 /// UP11: check for releases: whether this PC's Library (`dir`) is a shop's,
 /// then the release list. The whole check, the shop lookup included, has
 /// `timeout`: one that takes longer counts as no connection, and no request
@@ -261,14 +267,7 @@ pub fn check_with(lookup: impl FnOnce() -> Result<(), NotStandalone> + Send + 's
 
 /// UP11: `check`, off the window's thread: the answer comes on the receiver.
 pub fn check_in_background(dir: PathBuf, own: PathBuf, src: Source) -> Receiver<Found> {
-    let (tx, rx) = channel();
-    let tx2: Sender<Found> = tx.clone();
-    if let Err(e) = spawn("update check", move || {
-        let _ = tx.send(check(&dir, &own, &src, CHECK_TIMEOUT));
-    }) {
-        let _ = tx2.send(Found::NotChecked(format!("{COULDNT_CHECK} ({e}).")));
-    }
-    rx
+    in_background("update check", |e| Found::NotChecked(format!("{COULDNT_CHECK} ({e}).")), move || check(&dir, &own, &src, CHECK_TIMEOUT))
 }
 
 // --- Update when I close: from the click to the install (UP14) ----------
@@ -342,39 +341,31 @@ pub struct Handoff {
     /// folder, so the close can look at its shop once more.
     place: Mutex<Option<(PathBuf, PathBuf)>>,
     /// S2: backups, restores, roll outs and roll backs under way (how many
-    /// of each, by `Work::slot`): the window doesn't close, and nothing
+    /// of each, in `Work::ALL`'s order): the window doesn't close, and nothing
     /// installs, until they are done.
     work: Mutex<[u32; 4]>,
     work_done: Condvar,
 }
 
 /// S2: work on the Library's files that must never stop halfway when the
-/// program closes.
+/// program closes. Declared in `Work::ALL`'s order: `as usize` is where it
+/// is counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work {
-    /// A backup being taken (the day's, Back up now, or Try on this PC's).
-    Backup,
     /// A restore putting a backup's files back (BK8).
     Restore,
+    /// Roll back writing the shop version back (UP23).
+    RollBack,
     /// Roll out writing the release and the shop version into the shop
     /// folder (UP19).
     RollOut,
-    /// Roll back writing the shop version back (UP23).
-    RollBack,
+    /// A backup being taken (the day's, Back up now, or Try on this PC's).
+    Backup,
 }
 
 impl Work {
     /// Where it is counted; the window names the first that runs.
     const ALL: [Work; 4] = [Work::Restore, Work::RollBack, Work::RollOut, Work::Backup];
-
-    fn slot(self) -> usize {
-        match self {
-            Work::Restore => 0,
-            Work::RollBack => 1,
-            Work::RollOut => 2,
-            Work::Backup => 3,
-        }
-    }
 
     /// What the window says while closing waits for it.
     pub fn closing_text(self) -> &'static str {
@@ -396,7 +387,7 @@ pub struct WorkGuard {
 impl Drop for WorkGuard {
     fn drop(&mut self) {
         let mut n = self.h.work.lock().unwrap_or_else(|p| p.into_inner());
-        n[self.w.slot()] = n[self.w.slot()].saturating_sub(1);
+        n[self.w as usize] = n[self.w as usize].saturating_sub(1);
         self.h.work_done.notify_all();
     }
 }
@@ -404,6 +395,13 @@ impl Drop for WorkGuard {
 /// The program's own handoff: the window fills it, `install_on_close`
 /// empties it once the window has closed.
 pub static HANDOFF: Handoff = Handoff::new();
+
+/// A window's handoff, unless it is given one of its own: the program's.
+impl Default for &'static Handoff {
+    fn default() -> Self {
+        &HANDOFF
+    }
+}
 
 impl Handoff {
     pub const fn new() -> Handoff {
@@ -415,14 +413,14 @@ impl Handoff {
     /// thread until it is done.
     pub fn begin(&'static self, w: Work) -> WorkGuard {
         let mut n = self.work.lock().unwrap_or_else(|p| p.into_inner());
-        n[w.slot()] += 1;
+        n[w as usize] += 1;
         WorkGuard { h: self, w }
     }
 
     /// S2: what runs now that closing must wait for (a restore first).
     pub fn working(&self) -> Option<Work> {
         let n = *self.work.lock().unwrap_or_else(|p| p.into_inner());
-        Work::ALL.into_iter().find(|w| n[w.slot()] > 0)
+        Work::ALL.into_iter().find(|&w| n[w as usize] > 0)
     }
 
     /// S2: wait until none of that work runs (however long it takes:
@@ -479,15 +477,6 @@ impl Handoff {
         }
     }
 
-    /// Withdraw the choice (S2: the Library changed, or is a shop's now):
-    /// nothing is installed, and its download's end is ignored.
-    pub fn withdraw(&self) {
-        let mut s = self.slot();
-        s.0 += 1;
-        s.1 = Stage::Idle;
-        self.changed.notify_all();
-    }
-
     /// S1: withdraw the choice only when it is `why`'s (or there is none):
     /// a PC of its own's public release is withdrawn without touching the
     /// shop's or a trial's, and the other way round.
@@ -524,10 +513,12 @@ impl Handoff {
 /// installs when the program closes (`install_on_close`), never before. A
 /// made-up list fetches nothing.
 pub fn download_in_background(h: &'static Handoff, c: Chosen) -> Receiver<Result<(), String>> {
-    let (tx, rx) = channel();
-    let tx2 = tx.clone();
     let n = h.start(c.clone());
-    let started = spawn("update download", move || {
+    let failed = move |e: String| {
+        h.done(n, false);
+        Err(format!("Couldn't download the update ({e})."))
+    };
+    in_background("update download", failed, move || {
         let r = match c.stands() {
             Err(NotStandalone::InShop(name)) => Err(format!("Not downloaded: this PC is in shop {name} now, and updates from the shop folder.")),
             Err(NotStandalone::Unknown(e) | NotStandalone::Moved(e)) => Err(e),
@@ -539,13 +530,8 @@ pub fn download_in_background(h: &'static Handoff, c: Chosen) -> Receiver<Result
             },
         };
         h.done(n, r.is_ok());
-        let _ = tx.send(r);
-    });
-    if let Err(e) = started {
-        h.done(n, false);
-        let _ = tx2.send(Err(format!("Couldn't download the update ({e}).")));
-    }
-    rx
+        r
+    })
 }
 
 /// UP14, UP21 (S3): what happens once the window has closed: wait up to
@@ -682,9 +668,8 @@ pub fn install_on_close() {
         Source::Folder(_) => installer::apply_fetched(&c.version),
         _ => Ok(()),
     };
-    match finish_on_close(&HANDOFF, CLOSE_WAIT, apply) {
-        Ok(_) => {}
-        Err(e) => eprintln!("{e}"),
+    if let Err(e) = finish_on_close(&HANDOFF, CLOSE_WAIT, apply) {
+        eprintln!("{e}");
     }
 }
 
@@ -702,48 +687,28 @@ mod github {
     /// The installer's index in each release (the Windows channel).
     pub const INDEX: &str = "releases.win.json";
 
-    /// GET `url`, giving up at `deadline`; never starts after it.
+    /// GET `url` accepting `accept`, giving up at `deadline`; never starts after it.
     #[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
-    pub fn get(url: &str, deadline: Instant) -> Result<String, String> {
+    fn call(url: &str, accept: &str, deadline: Instant) -> Result<ureq::http::Response<ureq::Body>, String> {
         let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or("no answer in time")?;
-        #[cfg(windows)]
-        let provider = ureq::tls::TlsProvider::NativeTls;
-        #[cfg(not(windows))]
-        let provider = ureq::tls::TlsProvider::Rustls;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(ureq::tls::TlsConfig::builder().provider(provider).build())
-            .timeout_global(Some(left))
-            .user_agent(concat!("nestpro/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
-        let mut r = agent.get(url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
+        let agent: ureq::Agent = crate::shared::web_config().timeout_global(Some(left)).build().into();
+        agent.get(url).header("Accept", accept).call().map_err(|e| match e {
             ureq::Error::Timeout(_) => "no answer in time".to_string(),
             ureq::Error::StatusCode(c) => format!("GitHub answered {c}"),
             e => e.to_string(),
-        })?;
-        r.body_mut().with_config().limit(10 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())
+        })
+    }
+
+    /// GET `url`, giving up at `deadline`; never starts after it.
+    #[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
+    pub fn get(url: &str, deadline: Instant) -> Result<String, String> {
+        call(url, "application/vnd.github+json", deadline)?.body_mut().with_config().limit(10 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())
     }
 
     /// GET `url` as bytes (a package), giving up at `deadline`.
     #[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
     pub fn get_bytes(url: &str, deadline: Instant) -> Result<Vec<u8>, String> {
-        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or("no answer in time")?;
-        #[cfg(windows)]
-        let provider = ureq::tls::TlsProvider::NativeTls;
-        #[cfg(not(windows))]
-        let provider = ureq::tls::TlsProvider::Rustls;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(ureq::tls::TlsConfig::builder().provider(provider).build())
-            .timeout_global(Some(left))
-            .user_agent(concat!("nestpro/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
-        let mut r = agent.get(url).header("Accept", "application/octet-stream").call().map_err(|e| match e {
-            ureq::Error::Timeout(_) => "no answer in time".to_string(),
-            ureq::Error::StatusCode(c) => format!("GitHub answered {c}"),
-            e => e.to_string(),
-        })?;
-        r.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
+        call(url, "application/octet-stream", deadline)?.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
     }
 
     /// UP16, UP19: the published release `version`'s index and full
@@ -936,7 +901,6 @@ mod tests {
         // A new install, whose own Library isn't made yet, isn't in a shop.
         let own = d.join("no Library yet");
         assert!(matches!(check(&own, &own, &src, T), Found::Releases(_)));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -949,7 +913,6 @@ mod tests {
         // The list would say "no connection" if it were read.
         let f = check(&lib, &d.join("elsewhere"), &Source::Fake(d.join("offline")), T);
         assert!(matches!(&f, Found::InShop(n) if n == "Acme"), "{f:?}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -959,7 +922,6 @@ mod tests {
         crate::library::create(&lib).unwrap();
         let f = check(&lib, &d.join("elsewhere"), &Source::Fake(d.join("offline")), T);
         assert!(matches!(&f, Found::NotChecked(e) if e.starts_with(COULDNT_CHECK)), "{f:?}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -969,7 +931,6 @@ mod tests {
         let gone = d.join("srv").join("Nesting");
         let f = check(&gone, &d.join("own"), &fake(&d, r#"[{"version": "9.0.0"}]"#), T);
         assert!(matches!(&f, Found::NotChecked(e) if e.contains(&gone.display().to_string())), "{f:?}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1016,7 +977,6 @@ mod tests {
         });
         assert_eq!(r, Ok(Some("0.2.0".into())));
         assert_eq!(applied.as_deref(), Some("0.2.0"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S1: a download not done in time installs nothing (the next start
@@ -1034,7 +994,6 @@ mod tests {
         let n = h.start(chosen(&d, &l, "0.2.0"));
         h.done(n, false);
         assert_eq!(finish_on_close(h, Duration::from_secs(1), |_| panic!("installed a failed download")), Ok(None));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S2: a choice withdrawn (the Library changed or became a shop's)
@@ -1045,10 +1004,9 @@ mod tests {
         let l = lib(&d);
         let h = handoff();
         let n = h.start(chosen(&d, &l, "0.2.0"));
-        h.withdraw();
+        h.withdraw_for(Why::Public);
         h.done(n, true);
         assert_eq!(h.take_ready(Duration::ZERO), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S2: once the window has closed, a restore (or a backup, a roll out or
@@ -1104,7 +1062,6 @@ mod tests {
         assert_eq!(r, Ok(Some("0.2.0".into())));
         assert_eq!(applied.as_deref(), Some("0.2.0"));
         assert!(!own.exists(), "the close made a Library");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S1: withdrawing a public choice leaves a trial's (or the shop's)
@@ -1127,7 +1084,6 @@ mod tests {
         h.start(chosen(&d, &l, "0.3.0"));
         h.withdraw_for(Why::Public);
         assert_eq!(h.take_ready(Duration::ZERO), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S2: a PC that joined a shop after choosing installs nothing on close,
@@ -1147,7 +1103,6 @@ mod tests {
         let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(&r, Err(e) if e.contains("Acme")), "{r:?}");
         assert_eq!(h.take_ready(Duration::ZERO), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn gh_release(tag: &str, pre: bool, index: bool) -> serde_json::Value {
@@ -1246,6 +1201,5 @@ mod tests {
         let r = finish_on_close_with(h, Duration::from_secs(1), stall, Duration::from_millis(100), |_| panic!("fetched without knowing whether this PC is in a shop"), |_| panic!("installed without knowing whether this PC is in a shop"));
         assert!(matches!(&r, Err(e) if e.contains("didn't answer")), "{r:?}");
         assert!(t.elapsed() < Duration::from_millis(350), "waited for the share: {:?}", t.elapsed());
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

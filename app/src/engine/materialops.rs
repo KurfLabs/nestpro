@@ -10,10 +10,6 @@ use super::ops::{Args, Outcome};
 use super::Ctx;
 use serde_json::{json, Value};
 
-fn done(message: String, data: Value) -> Outcome {
-    Outcome { message, data, changed: false, files: vec![] }
-}
-
 /// One material as `list` shows it: each value, and whether it is the
 /// material's own or its standard's.
 pub fn material_json(m: &Material) -> Value {
@@ -93,7 +89,7 @@ pub fn run(ctx: &Ctx, a: &Args, open: Option<&crate::jobfile::JobFile>) -> Resul
                 let by_kind: Vec<String> = groups.iter().map(|g| format!("{}: {}", g.group.label(), g.choices.iter().map(shown).collect::<Vec<_>>().join(", "))).collect();
                 format!("{n} material{} match{} '{}': {}.", if n == 1 { "" } else { "s" }, if n == 1 { "es" } else { "" }, find.trim(), by_kind.join("; "))
             };
-            Ok(done(
+            Ok(Outcome::read(
                 message,
                 json!({
                     "groups": groups_json,
@@ -121,7 +117,7 @@ pub fn run(ctx: &Ctx, a: &Args, open: Option<&crate::jobfile::JobFile>) -> Resul
             let (done_, l) = change(ctx, &home, Change::Add(m), None)?;
             let Some(Done::Added(id)) = done_.into_iter().next() else { unreachable!() };
             let m = l.get(id).cloned().unwrap();
-            Ok(done(format!("Added material {} ({}), based on {}: it is {} list now.", m.name, m.id, catalogue::label(m.standard), home.label()), material_json(&m)))
+            Ok(Outcome::read(format!("Added material {} ({}), based on {}: it is {} list now.", m.name, m.id, catalogue::label(m.standard), home.label()), material_json(&m)))
         }
         "edit" => {
             let which = a.str("material").ok_or("material mode=edit needs the material to change (material: its name, another name or its number; see material mode=list)")?;
@@ -140,14 +136,14 @@ pub fn run(ctx: &Ctx, a: &Args, open: Option<&crate::jobfile::JobFile>) -> Resul
             } else {
                 format!("Material {} ({}) changed.", m.name, m.id)
             };
-            Ok(done(msg, material_json(&m)))
+            Ok(Outcome::read(msg, material_json(&m)))
         }
         "delete" => {
             let which = a.str("material").ok_or("material mode=delete needs the material to delete (material: its name, another name or its number; see material mode=list)")?;
             let id = super::ops::material_from(&which, &ctx.cfg)?;
             let (done_, _) = change(ctx, &home, Change::Delete(id), open)?;
             let Some(Done::Deleted(m)) = done_.into_iter().next() else { unreachable!() };
-            Ok(done(format!("Deleted material {} ({}) from {} list. Its number is never given to another material.", m.name, m.id, home.label()), material_json(&m)))
+            Ok(Outcome::read(format!("Deleted material {} ({}) from {} list. Its number is never given to another material.", m.name, m.id, home.label()), material_json(&m)))
         }
         m => Err(format!("material mode={m}: list, add, edit or delete")),
     }

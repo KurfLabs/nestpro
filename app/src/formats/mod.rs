@@ -45,49 +45,35 @@ pub enum Format {
     Geo,
 }
 
+/// Each format's operation-argument name, label and extensions, in the order
+/// the formats are declared.
+const INFO: [(&str, &str, &[&str]); 8] = [
+    ("dxf", "DXF drawing", &["dxf"]),
+    ("dwg", "DWG drawing (AutoCAD)", &["dwg"]),
+    ("mec", "Lantek part (MEC)", &["mec"]),
+    ("iges", "IGES drawing", &["igs", "iges"]),
+    ("pdf", "PDF drawing (vector)", &["pdf"]),
+    ("essi", "ESSI cutting program", &["cnc", "esi", "ess", "essi", "mpg", "los", "dat"]),
+    ("dstv", "DSTV plate (NC1)", &["nc1", "nc"]),
+    ("geo", "GEO drawing (Trumpf)", &["geo"]),
+];
+
 impl Format {
     pub const ALL: [Format; 8] = [Format::Dxf, Format::Dwg, Format::Mec, Format::Iges, Format::Pdf, Format::Essi, Format::Dstv, Format::Geo];
 
     /// What the file picker and messages call it.
     pub fn label(self) -> &'static str {
-        match self {
-            Format::Dxf => "DXF drawing",
-            Format::Dwg => "DWG drawing (AutoCAD)",
-            Format::Mec => "Lantek part (MEC)",
-            Format::Iges => "IGES drawing",
-            Format::Pdf => "PDF drawing (vector)",
-            Format::Essi => "ESSI cutting program",
-            Format::Dstv => "DSTV plate (NC1)",
-            Format::Geo => "GEO drawing (Trumpf)",
-        }
+        INFO[self as usize].1
     }
 
     /// File extensions, lower case.
     pub fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Format::Dxf => &["dxf"],
-            Format::Dwg => &["dwg"],
-            Format::Mec => &["mec"],
-            Format::Iges => &["igs", "iges"],
-            Format::Pdf => &["pdf"],
-            Format::Essi => &["cnc", "esi", "ess", "essi", "mpg", "los", "dat"],
-            Format::Dstv => &["nc1", "nc"],
-            Format::Geo => &["geo"],
-        }
+        INFO[self as usize].2
     }
 
     /// The operation-argument name (`format=` for agents).
     pub fn key(self) -> &'static str {
-        match self {
-            Format::Dxf => "dxf",
-            Format::Dwg => "dwg",
-            Format::Mec => "mec",
-            Format::Iges => "iges",
-            Format::Pdf => "pdf",
-            Format::Essi => "essi",
-            Format::Dstv => "dstv",
-            Format::Geo => "geo",
-        }
+        INFO[self as usize].0
     }
 
     pub fn from_key(k: &str) -> Option<Format> {
@@ -133,12 +119,8 @@ impl Format {
 
 /// Which format a file is: by its extension, checked against its content.
 pub fn detect(path: &Path, bytes: &[u8]) -> Option<Format> {
-    let by_ext = path.extension().and_then(|e| e.to_str()).and_then(Format::from_ext);
-    match (by_ext, Format::sniff(bytes)) {
-        // The content wins when it's unmistakable (a DWG saved as .dxf, a DXF as .cnc…).
-        (_, Some(s)) => Some(s),
-        (e, None) => e,
-    }
+    // The content wins when it's unmistakable (a DWG saved as .dxf, a DXF as .cnc…).
+    Format::sniff(bytes).or_else(|| path.extension().and_then(|e| e.to_str()).and_then(Format::from_ext))
 }
 
 /// Every extension the import picker offers, in both cases.
@@ -207,7 +189,7 @@ fn read_unguarded(fmt: Format, bytes: &[u8], cfg: &crate::settings::AppSettings,
             }
             mec::read(bytes, &o)
         }
-        Format::Iges => iges::read(bytes, &Default::default()),
+        Format::Iges => iges::read(bytes),
         Format::Pdf => {
             let mut o = pdf::Options::default();
             if let Some(s) = opts.pdf_scale {
@@ -233,16 +215,12 @@ pub fn read_file(path: &Path, format: Option<Format>, cfg: &crate::settings::App
 
 /// `read_file` with reading choices (the extension is filled in from the path).
 pub fn read_file_with(path: &Path, format: Option<Format>, cfg: &crate::settings::AppSettings, opts: ReadOpts) -> Result<Vec<ReadPart>, String> {
-    read_path(path, format, cfg, opts).map(|(_, parts)| parts)
-}
-
-/// `read_file_with`, also saying which format the file was read as.
-pub fn read_path(path: &Path, format: Option<Format>, cfg: &crate::settings::AppSettings, opts: ReadOpts) -> Result<(Format, Vec<ReadPart>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: couldn't read ({e})", path.display()))?;
-    read_path_bytes(path, &bytes, format, cfg, opts)
+    read_path_bytes(path, &bytes, format, cfg, opts).map(|(_, parts)| parts)
 }
 
-/// `read_path` on the file's bytes, already read.
+/// `read_file_with` on the file's bytes, already read, also saying which
+/// format the file was read as.
 pub fn read_path_bytes(path: &Path, bytes: &[u8], format: Option<Format>, cfg: &crate::settings::AppSettings, mut opts: ReadOpts) -> Result<(Format, Vec<ReadPart>), String> {
     opts.ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
     let fmt = format.or_else(|| detect(path, bytes)).ok_or_else(|| {
@@ -299,6 +277,23 @@ pub fn default_roles<'a>(parts: impl IntoIterator<Item = &'a ReadPart>) -> BTree
         }
     }
     roles
+}
+
+/// Tests: the part's marking layers as Mark; other layers are left to `dxf::build`.
+#[cfg(test)]
+pub(crate) fn roles(p: &ReadPart) -> BTreeMap<String, crate::dxf::LayerRole> {
+    p.mark_layers.iter().map(|l| (l.clone(), crate::dxf::LayerRole::Mark)).collect()
+}
+
+/// The value kept in `cache` under `key`, worked out by `make` the first time.
+/// The cache isn't borrowed while `make` runs, so `make` may use it too.
+pub(crate) fn memo<K: Eq + std::hash::Hash, V: Clone>(cache: &std::cell::RefCell<std::collections::HashMap<K, V>>, key: K, make: impl FnOnce() -> V) -> V {
+    if let Some(v) = cache.borrow().get(&key) {
+        return v.clone();
+    }
+    let v = make();
+    cache.borrow_mut().insert(key, v.clone());
+    v
 }
 
 #[cfg(test)]

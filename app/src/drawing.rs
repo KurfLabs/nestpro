@@ -52,40 +52,33 @@ pub enum Modify {
 }
 
 impl Modify {
+    /// The tool's name, its old name and what it is for, then the clicks.
+    fn info(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Modify::Break => ("Split at point", "Break", "Split a line, arc or circle in two where you click. Nothing is cut away: use it to trim or bridge from that spot afterwards.\n1. Click the line where it should split."),
+            Modify::Cut1 => ("Trim overhang", "Cut 1", "Cut back a line that runs past another.\n1. Click the line it should stop at.\n2. Click the bit sticking out past it.\nRed dashes show what will be cut before you click."),
+            Modify::CutSeveral => ("Trim several", "Cut several", "Cut back several lines to the same line.\n1. Click the line they should stop at.\n2. Click each bit sticking out past it, one after another.\nEsc picks a new line to stop at; Esc again puts the tool down."),
+            Modify::Join => ("Make corner", "Join", "Two lines that cross become a clean corner.\n1. Click the first line, on the bit past the crossing.\n2. Click the second line, on the bit past the crossing.\nBoth bits are cut away."),
+            Modify::Bridge => ("Add bridge", "Bridges", "Leave a strip of material across a hole or slot, so it is cut as two holes.\n1. Click the edge where the bridge starts.\n2. Click the edge across from it.\nThe width is set below. From a hole to the outline it opens the hole to the outside instead."),
+        }
+    }
+
     /// The tool's name, as on its button: what it does, in plain words
     /// (the original's names are in `old_name`).
     pub fn label(self) -> &'static str {
-        match self {
-            Modify::Break => "Split at point",
-            Modify::Cut1 => "Trim overhang",
-            Modify::CutSeveral => "Trim several",
-            Modify::Join => "Make corner",
-            Modify::Bridge => "Add bridge",
-        }
+        self.info().0
     }
 
     /// The original program's name for the tool, given in its tooltip for
     /// those who know it by that name.
     pub fn old_name(self) -> &'static str {
-        match self {
-            Modify::Break => "Break",
-            Modify::Cut1 => "Cut 1",
-            Modify::CutSeveral => "Cut several",
-            Modify::Join => "Join",
-            Modify::Bridge => "Bridges",
-        }
+        self.info().1
     }
 
     /// The tooltip on the tool's button: what it is for, then the clicks.
     pub fn help(self) -> String {
-        let how = match self {
-            Modify::Break => "Split a line, arc or circle in two where you click. Nothing is cut away: use it to trim or bridge from that spot afterwards.\n1. Click the line where it should split.",
-            Modify::Cut1 => "Cut back a line that runs past another.\n1. Click the line it should stop at.\n2. Click the bit sticking out past it.\nRed dashes show what will be cut before you click.",
-            Modify::CutSeveral => "Cut back several lines to the same line.\n1. Click the line they should stop at.\n2. Click each bit sticking out past it, one after another.\nEsc picks a new line to stop at; Esc again puts the tool down.",
-            Modify::Join => "Two lines that cross become a clean corner.\n1. Click the first line, on the bit past the crossing.\n2. Click the second line, on the bit past the crossing.\nBoth bits are cut away.",
-            Modify::Bridge => "Leave a strip of material across a hole or slot, so it is cut as two holes.\n1. Click the edge where the bridge starts.\n2. Click the edge across from it.\nThe width is set below. From a hole to the outline it opens the hole to the outside instead.",
-        };
-        format!("{how}\nOld name: {}.", self.old_name())
+        let (_, old, how) = self.info();
+        format!("{how}\nOld name: {old}.")
     }
 
     /// What to click next, after `picks` clicks (the note in the Part view
@@ -256,6 +249,15 @@ impl Default for DrawView {
             shot_hover: None,
             bridge_width: BRIDGE_WIDTH,
         }
+    }
+}
+
+impl DrawView {
+    /// A Break elements tool's clicks, note and marks go (BE1).
+    pub fn forget_modify_clicks(&mut self) {
+        self.modify_picks.clear();
+        self.modify_note = None;
+        self.modify_marks.clear();
     }
 }
 
@@ -503,7 +505,7 @@ fn holes_outside(outline: &[P], holes: &[Vec<P>]) -> Vec<bool> {
     if outline.iter().any(|q| !(q[0].is_finite() && q[1].is_finite())) {
         return holes.iter().map(one_by_one).collect();
     }
-    let edges = OutlineEdges::new(outline);
+    let edges = nest::EdgeIndex::new(outline, HOLE_EDGE_GAP);
     holes
         .iter()
         .map(|h| {
@@ -513,75 +515,6 @@ fn holes_outside(outline: &[P], holes: &[Vec<P>]) -> Vec<bool> {
             !h.iter().all(|&q| edges.holds(q)) || edges.near(h)
         })
         .collect()
-}
-
-/// A closed outline's edges filed by height (each edge grown by
-/// HOLE_EDGE_GAP), so a hole is checked against the outline edges at its
-/// own height instead of the whole outline. Edge k runs from point k to
-/// point k + 1.
-struct OutlineEdges<'a> {
-    outline: &'a [P],
-    bb: [f64; 4],
-    cells: nest::Cells,
-}
-
-impl<'a> OutlineEdges<'a> {
-    fn new(outline: &'a [P]) -> Self {
-        let n = outline.len();
-        let gap = HOLE_EDGE_GAP;
-        let grown: Vec<[f64; 2]> = (0..n)
-            .map(|j| {
-                let (r, s) = (outline[j], outline[(j + 1) % n]);
-                let (lo, hi) = (r[1].min(s[1]) - gap, r[1].max(s[1]) + gap);
-                [lo.min(hi), lo.max(hi)]
-            })
-            .collect();
-        OutlineEdges { outline, bb: nest::bbox_of(outline), cells: nest::Cells::new(&grown, n / 2) }
-    }
-
-    /// Is the point inside the outline? The same even-odd count as
-    /// nest::point_in_poly: only an edge spanning the point's height can be
-    /// crossed, and those are all filed in the cell of that height.
-    fn holds(&self, p: P) -> bool {
-        let n = self.outline.len();
-        let mut inside = false;
-        for &k in self.cells.at(self.cells.cell(p[1])) {
-            let k = k as usize;
-            let (a, b) = (self.outline[(k + 1) % n], self.outline[k]);
-            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
-                inside = !inside;
-            }
-        }
-        inside
-    }
-
-    /// Does the closed contour `h` come closer than HOLE_EDGE_GAP to the
-    /// outline anywhere? The same edge pairs and tests as
-    /// nest::contours_within(h, outline, HOLE_EDGE_GAP); pairs whose heights
-    /// (grown by the gap) don't meet fail its box test and are not looked at.
-    fn near(&self, h: &[P]) -> bool {
-        let (o, bb, gap) = (self.outline, self.bb, HOLE_EDGE_GAP);
-        let n = o.len();
-        for i in 0..h.len() {
-            let (p, q) = (h[i], h[(i + 1) % h.len()]);
-            if p[0].max(q[0]) < bb[0] - gap || p[0].min(q[0]) > bb[2] + gap || p[1].max(q[1]) < bb[1] - gap || p[1].min(q[1]) > bb[3] + gap {
-                continue;
-            }
-            for c in self.cells.cell(p[1].min(q[1]))..=self.cells.cell(p[1].max(q[1])) {
-                for &j in self.cells.at(c) {
-                    let j = j as usize;
-                    let (r, s) = (o[j], o[(j + 1) % n]);
-                    if p[0].max(q[0]) < r[0].min(s[0]) - gap || p[0].min(q[0]) > r[0].max(s[0]) + gap || p[1].max(q[1]) < r[1].min(s[1]) - gap || p[1].min(q[1]) > r[1].max(s[1]) + gap {
-                        continue;
-                    }
-                    if nest::seg_seg_dist(p, q, r, s) < gap {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
 }
 
 /// The largest loop a self-crossing may close off and still be cut as drawn
@@ -685,12 +618,11 @@ pub fn verify_machining(plan: &cnc::SheetPlan) -> Vec<String> {
     }
     // CO2: a part cut after a hole it sits in drops with the hole's scrap.
     for (k, c) in plan.contours.iter().enumerate().filter(|(_, c)| c.inner) {
-        let lo = c.points.iter().fold([f64::MAX; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
-        let hi = c.points.iter().fold([f64::MIN; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
+        let bb = nest::bbox_of(&c.points);
         let mut late: Vec<usize> = vec![];
         for o in &plan.contours[k + 1..] {
             let Some(&q) = o.points.first() else { continue };
-            if o.part_no != c.part_no && !late.contains(&o.part_no) && q[0] >= lo[0] && q[0] <= hi[0] && q[1] >= lo[1] && q[1] <= hi[1] && nest::point_in_poly(&c.points, q) {
+            if o.part_no != c.part_no && !late.contains(&o.part_no) && q[0] >= bb[0] && q[0] <= bb[2] && q[1] >= bb[1] && q[1] <= bb[3] && nest::point_in_poly(&c.points, q) {
                 late.push(o.part_no);
             }
         }
@@ -762,7 +694,7 @@ impl App {
         ribbon_group(ui, "Draw", |ui| {
             let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.meas.snap.label()));
             egui::Popup::menu(&r).show(|ui| {
-                self.snap_menu(ui);
+                self.dv.meas.snap_menu(ui);
                 let more: &[&str] = if self.dv.show_unbuilt { &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point"] } else { &[] };
                 if !more.is_empty() {
                     ui.separator();
@@ -820,9 +752,7 @@ impl App {
         ribbon_group(ui, "Fix lines", |ui| {
             // The labels are written out (the agent-parity check reads them);
             // a test keeps them the same as Modify::label.
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            crate::theme::small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Trim, "Trim overhang", cur == Some(Modify::Cut1), true).on_hover_text(Modify::Cut1.help()).clicked() {
                     chose = Some(Modify::Cut1);
                 }
@@ -833,19 +763,14 @@ impl App {
                     chose = Some(Modify::Break);
                 }
             });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            crate::theme::small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Corner, "Make corner", cur == Some(Modify::Join), true).on_hover_text(Modify::Join.help()).clicked() {
                     chose = Some(Modify::Join);
                 }
                 if ribbon_small(ui, Icon::Bridge, "Add bridge", cur == Some(Modify::Bridge), true).on_hover_text(Modify::Bridge.help()).clicked() {
                     chose = Some(Modify::Bridge);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Width").size(12.0).color(th().text_dim));
-                    crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Add bridge keeps it for the next one)");
-                });
+                crate::widgets::hrow(ui, RichText::new("Width").size(12.0).color(th().text_dim), |ui| crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Add bridge keeps it for the next one)"));
             });
         });
         if let Some(m) = chose {
@@ -859,10 +784,8 @@ impl App {
     /// click (BE1).
     pub fn set_modify(&mut self, m: Option<Modify>) {
         self.dv.modify = m;
-        self.dv.modify_picks.clear();
+        self.dv.forget_modify_clicks();
         self.dv.modify_base_kept = false;
-        self.dv.modify_note = None;
-        self.dv.modify_marks.clear();
         if let Some(m) = m {
             self.dv.meas.stop();
             self.dv.zoom_window = false;
@@ -917,15 +840,13 @@ impl App {
         let mut parts = self.parts.clone();
         let mut sheets = self.result.sheets.clone();
         let mut manual = self.manual_cuts.clone();
-        match be::apply_in_view(&mut parts, &mut sheets, &mut manual, i, &edit, tol) {
+        match be::apply(&mut parts, &mut sheets, &mut manual, i, &edit, tol, true) {
             Ok(e) => {
                 self.checkpoint();
                 self.parts = parts;
                 self.result.sheets = sheets;
                 self.manual_cuts = manual;
-                if e.nested {
-                    self.stale = true;
-                }
+                self.stale |= e.nested;
                 self.refresh();
                 // Cut several keeps its base for the next piece (the second
                 // click's line when the two were taken the other way round);
@@ -1022,11 +943,18 @@ impl App {
         probs.extend(crate::engine::contours::cut_at_marking(&self.parts[i], &crate::ct1::for_spec(&self.spec), crate::engine::contours::marking_quality(&self.cfg.machine())));
         let g = self.parts[i].geometry();
         let summary = format!("{} contour(s), {} element(s), {} text(s)", g.holes.len() + 1, nest::elements_of(&g).len(), self.parts[i].texts.len());
-        self.dv.check = Some((i, "Verify part".into(), probs.is_empty(), if probs.is_empty() { vec![format!("No problems — {summary}.")] } else { probs.clone() }));
+        self.show_check(i, "Verify part", "Verify Part", probs, summary);
+    }
+
+    /// A check's answer on part `i`: its window (`title`) lists the problems,
+    /// or says there are none and what was checked (`ok`); the status line
+    /// says the same after the check's `name`.
+    fn show_check(&mut self, i: usize, title: &str, name: &str, probs: Vec<String>, ok: String) {
+        self.dv.check = Some((i, title.into(), probs.is_empty(), if probs.is_empty() { vec![format!("No problems — {ok}.")] } else { probs.clone() }));
         self.status = if probs.is_empty() {
-            format!("Verify Part: OK — {} contour(s), {} element(s), {} text(s).", g.holes.len() + 1, nest::elements_of(&g).len(), self.parts[i].texts.len())
+            format!("{name}: OK — {ok}.")
         } else {
-            format!("Verify Part: {}.", probs.join("; "))
+            format!("{name}: {}.", probs.join("; "))
         };
     }
 
@@ -1158,9 +1086,7 @@ impl App {
             if ribbon_button(ui, Icon::Verify, "Verify\nmachining", false, self.dv.machining).on_hover_text("Check pierces are in the scrap and holes are cut first").clicked() {
                 self.verify_machining_now();
             }
-            if ribbon_button(ui, Icon::Info, "Current\nstatus", self.dv.info, true).on_hover_text("Show the machining summary on the drawing").clicked() {
-                self.dv.info = !self.dv.info;
-            }
+            self.dv.info ^= ribbon_button(ui, Icon::Info, "Current\nstatus", self.dv.info, true).on_hover_text("Show the machining summary on the drawing").clicked();
         });
         // The part can be measured while machining it, too (DR7–DR11).
         self.measure_group(ui, true);
@@ -1214,9 +1140,7 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button("Add or change machines…").on_hover_text("Settings → Machines & output: each machine's name, what it does and its program format").clicked() {
-                setup = true;
-            }
+            setup |= ui.button("Add or change machines…").on_hover_text("Settings → Machines & output: each machine's name, what it does and its program format").clicked();
         })
         .response
         .on_hover_text("The machine this job is cut on. Its process (laser, plasma, punch…) decides how parts are machined, and Export CNC writes its program format.");
@@ -1262,18 +1186,8 @@ impl App {
     pub fn verify_machining_now(&mut self) {
         let Some(i) = self.shown_part() else { return };
         let plan = cnc::plan_part(&self.parts, i, &self.spec);
-        let probs = verify_machining(&plan);
-        self.dv.check = Some((
-            i,
-            "Verify machining".into(),
-            probs.is_empty(),
-            if probs.is_empty() { vec![format!("No problems — {} contour(s), every pierce in the scrap, holes before the outside.", plan.contours.len())] } else { probs.clone() },
-        ));
-        self.status = if probs.is_empty() {
-            format!("Verify the Machining: OK — {} contour(s), every pierce in the scrap, holes before the outside.", plan.contours.len())
-        } else {
-            format!("Verify the Machining: {}.", probs.join("; "))
-        };
+        let ok = format!("{} contour(s), every pierce in the scrap, holes before the outside", plan.contours.len());
+        self.show_check(i, "Verify machining", "Verify the Machining", verify_machining(&plan), ok);
     }
 
     fn ribbon_draw_view(&mut self, ui: &mut egui::Ui) {
@@ -1317,9 +1231,7 @@ impl App {
         });
         ribbon_group(ui, "Zoom", |ui| {
             if ribbon_button(ui, Icon::Fit, "Zoom\nall", false, true).clicked() {
-                self.push_part_view();
-                self.part_zoom = 1.0;
-                self.part_pan = Vec2::ZERO;
+                self.zoom_part(None);
             }
             let items = [
                 toggle("Zoom window", self.dv.zoom_window, "Drag a box to zoom to it"),
@@ -1333,14 +1245,8 @@ impl App {
                     self.dv.meas.stop();
                 }
                 Some(1) => self.previous_part_view(),
-                Some(2) => {
-                    self.push_part_view();
-                    self.part_zoom = (self.part_zoom * crate::partview::ZOOM_STEP).min(crate::partview::PART_ZOOM_MAX);
-                }
-                Some(3) => {
-                    self.push_part_view();
-                    self.part_zoom = (self.part_zoom * (1.0 / crate::partview::ZOOM_STEP)).max(crate::partview::PART_ZOOM_MIN);
-                }
+                Some(2) => self.zoom_part(Some(true)),
+                Some(3) => self.zoom_part(Some(false)),
                 _ => {}
             }
         });
@@ -1424,9 +1330,7 @@ impl App {
 
     fn ribbon_draw_notes(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Dimension notes", |ui| {
-            if ribbon_button(ui, Icon::Dimension, "Auto\ndimensions", self.dv.dims, true).on_hover_text("Overall width and height of the part").clicked() {
-                self.dv.dims = true;
-            }
+            self.dv.dims |= ribbon_button(ui, Icon::Dimension, "Auto\ndimensions", self.dv.dims, true).on_hover_text("Overall width and height of the part").clicked();
             if ribbon_button(ui, Icon::Remove, "Delete", false, self.dv.dims).clicked() {
                 self.dv.dims = false;
             }
@@ -1445,9 +1349,7 @@ impl App {
             }
         });
         ribbon_group(ui, "View", |ui| {
-            if ribbon_button(ui, Icon::Text, "Texts and\ndimensions", self.dv.texts_dims, true).clicked() {
-                self.dv.texts_dims = !self.dv.texts_dims;
-            }
+            self.dv.texts_dims ^= ribbon_button(ui, Icon::Text, "Texts and\ndimensions", self.dv.texts_dims, true).clicked();
         });
     }
 

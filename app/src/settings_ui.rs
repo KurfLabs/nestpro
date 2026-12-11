@@ -3,6 +3,7 @@
 //! editable and saved (settings.rs); Lantek Expert is only an import source.
 
 use crate::settings::{AppSettings, Connection, Machine, Output};
+use crate::shared::cap;
 
 /// A machine's post, for machine lists (PO1).
 pub fn output_name(o: Output) -> &'static str {
@@ -10,6 +11,7 @@ pub fn output_name(o: Output) -> &'static str {
 }
 use crate::theme::th;
 use crate::ui_parts::*;
+use crate::widgets::{clip, grid_head, grid_row, hrow, pick_list};
 use crate::App;
 use eframe::egui;
 use egui::{CornerRadius, RichText, Stroke};
@@ -45,56 +47,23 @@ impl Section {
         ("INTEGRATIONS", &[Section::Integrations, Section::Agents]),
         ("INFO", &[Section::About]),
     ];
-    fn title(self) -> &'static str {
+    /// The title, hint and icon of its navigation entry.
+    fn info(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Section::Shop => "Shop",
-            Section::General => "General",
-            Section::Appearance => "Appearance",
-            Section::Shortcuts => "Shortcuts",
-            Section::Connections => "Connections",
-            Section::Machines => "Machines & output",
-            Section::Posts => "Posts",
-            Section::Nesting => "Nesting",
-            Section::Materials => "Materials",
-            Section::Folders => "Folders",
-            Section::Integrations => "ERP / MES",
-            Section::Agents => "Agents",
-            Section::About => "About",
-        }
-    }
-    fn hint(self) -> &'static str {
-        match self {
-            Section::Shop => "This shop and its PCs",
-            Section::General => "Warnings and commands",
-            Section::Appearance => "Light, dark or Windows",
-            Section::Shortcuts => "Keys and mouse",
-            Section::Connections => "Databases to open",
-            Section::Machines => "How programs are written",
-            Section::Posts => "Which posts are on",
-            Section::Nesting => "Units, part gap, moving parts",
-            Section::Materials => "The shop's material list",
-            Section::Folders => "Imports and exports",
-            Section::Integrations => "Fulcrum and other systems",
-            Section::Agents => "Connect Claude and others",
-            Section::About => "Version and files",
-        }
-    }
-    fn icon(self) -> &'static str {
-        match self {
-            Section::Shop => "🏭",
-            Section::General => "🔧",
-            Section::Appearance => "🌓",
-            Section::Shortcuts => "⌨",
-            Section::Connections => "🗄",
-            Section::Machines => "⚙",
-            Section::Posts => "📄",
-            Section::Nesting => "▣",
-            Section::Materials => "🔩",
-            Section::Folders => "📁",
-            Section::Integrations => "🔗",
-            // In both bundled emoji fonts (a robot isn't).
-            Section::Agents => "🔌",
-            Section::About => "ℹ",
+            Section::Shop => ("Shop", "This shop and its PCs", "🏭"),
+            Section::General => ("General", "Warnings and commands", "🔧"),
+            Section::Appearance => ("Appearance", "Light, dark or Windows", "🌓"),
+            Section::Shortcuts => ("Shortcuts", "Keys and mouse", "⌨"),
+            Section::Connections => ("Connections", "Databases to open", "🗄"),
+            Section::Machines => ("Machines & output", "How programs are written", "⚙"),
+            Section::Posts => ("Posts", "Which posts are on", "📄"),
+            Section::Nesting => ("Nesting", "Units, part gap, moving parts", "▣"),
+            Section::Materials => ("Materials", "The shop's material list", "🔩"),
+            Section::Folders => ("Folders", "Imports and exports", "📁"),
+            Section::Integrations => ("ERP / MES", "Fulcrum and other systems", "🔗"),
+            // The icon is in both bundled emoji fonts (a robot isn't).
+            Section::Agents => ("Agents", "Connect Claude and others", "🔌"),
+            Section::About => ("About", "Version and files", "ℹ"),
         }
     }
 }
@@ -333,18 +302,6 @@ impl UpdateState {
         self.fetch = Fetch::Running(o.version.clone(), crate::updates::download_in_background(h, c));
         self.chosen = Some(o);
     }
-
-    /// UP14: pick up the download's answer. True while it runs.
-    pub fn poll_fetch(&mut self) -> bool {
-        let Fetch::Running(v, rx) = &self.fetch else { return false };
-        match rx.try_recv() {
-            Ok(Ok(())) => self.fetch = Fetch::Ready(v.clone()),
-            Ok(Err(e)) => self.fetch = Fetch::Failed(v.clone(), e),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.fetch = Fetch::Failed(v.clone(), format!("Couldn't download version {v}.")),
-        }
-        false
-    }
 }
 
 /// UP14: the release chosen with Update when I close.
@@ -357,6 +314,21 @@ pub enum Fetch {
     /// Downloaded: it installs when the program closes.
     Ready(String),
     Failed(String, String),
+}
+
+impl Fetch {
+    /// UP14: pick up the download's answer; `verb`: what a download that
+    /// stopped couldn't do. True while it runs.
+    pub fn poll(&mut self, verb: &str) -> bool {
+        let Fetch::Running(v, rx) = self else { return false };
+        match rx.try_recv() {
+            Ok(Ok(())) => *self = Fetch::Ready(v.clone()),
+            Ok(Err(e)) => *self = Fetch::Failed(v.clone(), e),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Fetch::Failed(v.clone(), format!("Couldn't {verb} version {v}.")),
+        }
+        false
+    }
 }
 
 /// A backup taken in the background (BK3, BK7): it's never taken on the
@@ -384,12 +356,6 @@ pub struct BackupRun {
 pub struct RestoreAsk {
     pub pick: Option<String>,
     pub sure: bool,
-}
-
-/// "lower left" → "Lower left".
-fn cap(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
 /// A small "changed" tag after a value changed for this machine, with the
@@ -461,21 +427,38 @@ fn file_row(ui: &mut egui::Ui, label: &str, path: &mut String, filter: (&str, &[
     let mut changed = false;
     row(ui, label, |ui| {
         changed |= ui.add(egui::TextEdit::singleline(path).desired_width(360.0).hint_text("built-in values")).changed();
-        if ui.button("Browse…").clicked() {
-            let mut d = rfd::FileDialog::new().add_filter(filter.0, filter.1);
-            if !start.is_empty() {
-                d = d.set_directory(start);
-            }
-            if let Some(f) = d.pick_file() {
-                *path = f.display().to_string();
-                changed = true;
-            }
+        changed |= browse_clear(ui, path, Some(filter), start, "", "Use the built-in values");
+    });
+    changed
+}
+
+/// Browse… for a file of `filter` (starting in `start` when set) or, without
+/// a filter, a folder (the dialog titled `title` when set) into `path`; and
+/// ✖ to empty `path` while it isn't (`clear_hover` on hover when set).
+/// Gives whether `path` changed.
+pub(crate) fn browse_clear(ui: &mut egui::Ui, path: &mut String, filter: Option<(&str, &[&str])>, start: &str, title: &str, clear_hover: &str) -> bool {
+    let mut changed = false;
+    if ui.button("Browse…").clicked() {
+        let d = rfd::FileDialog::new();
+        let d = if title.is_empty() { d } else { d.set_title(title) };
+        let d = if start.is_empty() { d } else { d.set_directory(start) };
+        let picked = match filter {
+            Some((name, exts)) => d.add_filter(name, exts).pick_file(),
+            None => d.pick_folder(),
+        };
+        if let Some(f) = picked {
+            *path = f.display().to_string();
+            changed = true;
         }
-        if !path.is_empty() && ui.small_button("✖").on_hover_text("Use the built-in values").clicked() {
+    }
+    if !path.is_empty() {
+        let x = ui.small_button("✖");
+        let x = if clear_hover.is_empty() { x } else { x.on_hover_text(clear_hover) };
+        if x.clicked() {
             path.clear();
             changed = true;
         }
-    });
+    }
     changed
 }
 
@@ -487,7 +470,6 @@ pub(crate) fn tile(ui: &mut egui::Ui, selected: bool, active: bool, title: &str,
     let hover = resp.hovered();
     let fill = if selected { t.accent_soft } else if hover { t.hover } else { t.card };
     ui.painter().rect(r, CornerRadius::same(9), fill, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { t.accent } else { t.border }), egui::StrokeKind::Inside);
-    let clip = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() };
     ui.painter().text(r.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, clip(title, 24), egui::FontId::proportional(13.5), if selected { t.accent_fg } else { t.text_strong });
     ui.painter().text(r.left_top() + egui::vec2(12.0, 30.0), egui::Align2::LEFT_TOP, clip(sub, 30), egui::FontId::proportional(11.0), t.text_dim);
     if active {
@@ -622,6 +604,15 @@ impl App {
         self.shot.is_some() || std::env::args().any(|a| a == "--screenshot")
     }
 
+    /// Scrolls the page to here once `flag` is set. A screenshot keeps it
+    /// in view; a person can scroll on.
+    fn scroll_once(&mut self, ui: &mut egui::Ui, flag: impl Fn(&mut SettingsUi) -> &mut bool) {
+        if *flag(&mut self.setui) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+            *flag(&mut self.setui) = self.shot_mode_now();
+        }
+    }
+
     pub fn settings_window(&mut self, ctx: &egui::Context) {
         // SH4: this PC adding itself to its shop, whether Settings is open
         // or not (it starts when the program opens).
@@ -669,6 +660,7 @@ impl App {
                         ui.label(RichText::new(g).size(11.0).strong().color(th().text_dim));
                         ui.add_space(2.0);
                         for &s in items {
+                            let (title, full_hint, icon) = s.info();
                             let sel = self.setui.section == s;
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(196.0, 46.0), egui::Sense::click());
                             let t = th();
@@ -678,12 +670,12 @@ impl App {
                             if sel {
                                 ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 28.0)), CornerRadius::same(2), t.accent);
                             }
-                            ui.painter().text(r.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, s.icon(), egui::FontId::proportional(18.0), if sel { t.accent_fg } else { t.text_dim });
-                            ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, s.title(), egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
+                            ui.painter().text(r.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(18.0), if sel { t.accent_fg } else { t.text_dim });
+                            ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
                             // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
-                            let (hint, cut) = elide(ui, s.hint(), egui::FontId::proportional(11.0), r.width() - 50.0);
+                            let (hint, cut) = elide(ui, full_hint, egui::FontId::proportional(11.0), r.width() - 50.0);
                             ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.0), t.text_dim);
-                            let resp = if cut { resp.on_hover_text(s.hint()) } else { resp };
+                            let resp = if cut { resp.on_hover_text(full_hint) } else { resp };
                             if resp.clicked() {
                                 self.setui.section = s;
                                 self.setui.mat_recheck = true;
@@ -800,15 +792,9 @@ impl App {
             ui.checkbox(&mut sm.on_import, "Smooth every drawing when it is imported");
             ui.add_enabled_ui(sm.on_import, |ui| {
                 egui::Grid::new("smooth_import").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Tolerance");
-                    ui.add(crate::smoothui::tol_drag(&mut sm.import.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc, its middle included (0.05 mm by default: only finely drawn radii are smoothed)");
-                    ui.end_row();
-                    ui.label("Largest radius");
-                    ui.add(crate::units::len_drag(&mut sm.import.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines");
-                    ui.end_row();
-                    ui.label("Fewest lines per arc");
-                    ui.add(egui::DragValue::new(&mut sm.import.min_lines).range(0..=crate::engine::smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)");
-                    ui.end_row();
+                    grid_row(ui, "Tolerance", |ui| ui.add(crate::smoothui::tol_drag(&mut sm.import.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc, its middle included (0.05 mm by default: only finely drawn radii are smoothed)"));
+                    grid_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut sm.import.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines"));
+                    grid_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut sm.import.min_lines).range(0..=crate::engine::smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)"));
                 });
             });
         });
@@ -817,9 +803,7 @@ impl App {
         card(ui, "Marking text", "An agent that adds a marking text makes it smaller when the spot is tight, so it stays clear of holes and bend lines. It never goes below this height: smaller letters burn shut. Text you place yourself is not limited.", |ui| {
             let unit = self.cfg.nesting.units;
             egui::Grid::new("mark_text").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("Smallest height an agent makes");
-                ui.add(crate::units::len_drag(&mut self.cfg.mark_text_min, unit, 0.5, 50.0)).on_hover_text("Capital height. 2 mm (0.08 in) until you set what reads on your machine");
-                ui.end_row();
+                grid_row(ui, "Smallest height an agent makes", |ui| ui.add(crate::units::len_drag(&mut self.cfg.mark_text_min, unit, 0.5, 50.0)).on_hover_text("Capital height. 2 mm (0.08 in) until you set what reads on your machine"));
             });
         });
         ui.add_space(10.0);
@@ -839,9 +823,7 @@ impl App {
         ui.add_space(10.0);
         card(ui, "Commands", "Some commands aren't available yet.", |ui| {
             ui.checkbox(&mut self.dv.show_unbuilt, "Show them greyed out in the ribbons");
-            if ui.button("Drawing commands coming soon…").clicked() {
-                self.dv.show_missing = true;
-            }
+            self.dv.show_missing |= ui.button("Drawing commands coming soon…").clicked();
         });
     }
 
@@ -1014,9 +996,7 @@ impl App {
         });
         ui.add_space(10.0);
         card(ui, "Compared with the original", "", |ui| {
-            if ui.button("Drawing commands coming soon…").clicked() {
-                self.dv.show_missing = true;
-            }
+            self.dv.show_missing |= ui.button("Drawing commands coming soon…").clicked();
         });
     }
 
@@ -1110,19 +1090,11 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let active = self.cfg.active_conn == k;
-                if ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this connection" })).clicked() {
-                    use_it = true;
-                }
-                if ui.add_enabled(self.setui.pending.is_none(), egui::Button::new("Test server")).on_hover_text("Checks the server answers (no sign-in)").clicked() {
-                    test = true;
-                }
-                if ui.button("Open database…").on_hover_text("Sign in and browse jobs and tables").clicked() {
-                    browse = true;
-                }
+                use_it |= ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this connection" })).clicked();
+                test |= ui.add_enabled(self.setui.pending.is_none(), egui::Button::new("Test server")).on_hover_text("Checks the server answers (no sign-in)").clicked();
+                browse |= ui.button("Open database…").on_hover_text("Sign in and browse jobs and tables").clicked();
                 ui.add_space(24.0);
-                if ui.button(RichText::new("Delete").color(th().warn_fg)).clicked() {
-                    delete = true;
-                }
+                delete |= ui.button(RichText::new("Delete").color(th().warn_fg)).clicked();
             });
             if !self.setui.test.is_empty() {
                 let col = if self.setui.test.starts_with('✔') { th().ok_fg } else { th().warn_fg };
@@ -1132,11 +1104,7 @@ impl App {
         if test {
             let c = self.cfg.connections[k].clone();
             let db = crate::dbconn::LantekDb { server: c.server, database: c.database, ..Default::default() };
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::dbconn::test_reach(&db));
-            });
-            self.setui.pending = Some(rx);
+            self.setui.pending = Some(crate::shared::in_background(move || crate::dbconn::test_reach(&db)));
             self.setui.test = "Testing…".into();
         }
         if use_it || browse {
@@ -1220,9 +1188,7 @@ impl App {
                             m.unknown_post.clear();
                         }
                     }
-                    if some_off && ui.link(RichText::new("More posts").size(12.0)).on_hover_text("Settings → Posts").clicked() {
-                        to_posts = true;
-                    }
+                    to_posts |= some_off && ui.link(RichText::new("More posts").size(12.0)).on_hover_text("Settings → Posts").clicked();
                 });
             });
             // PO5: saved by a newer version with a post this one doesn't have.
@@ -1237,14 +1203,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut m.programs_dir).desired_width(300.0).hint_text(&export_dir)).on_hover_text(
                     "Where Export CNC writes this machine's programs (a sub-folder per job), e.g. the folder its control reads. Empty = the export folder (Settings → Folders). With a folder of its own, the Export review can write the same sheets for it too when another machine is busy.",
                 );
-                if ui.button("Browse…").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                        m.programs_dir = d.display().to_string();
-                    }
-                }
-                if !m.programs_dir.is_empty() && ui.small_button("✖").clicked() {
-                    m.programs_dir.clear();
-                }
+                browse_clear(ui, &mut m.programs_dir, None, "", "", "");
             });
             // GS17: the machine's gas, a pick from the list: the gas a new
             // job starts with (GS12). A saved number and name that aren't the
@@ -1278,12 +1237,8 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.add_space(154.0);
-                if ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this machine" })).on_hover_text("Cut the open job on this machine (the same as picking it on the Sheet tab)").clicked() {
-                    use_now = true;
-                }
-                if can_delete && ui.button(RichText::new("Delete").color(th().warn_fg)).clicked() {
-                    delete = true;
-                }
+                use_now |= ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this machine" })).on_hover_text("Cut the open job on this machine (the same as picking it on the Sheet tab)").clicked();
+                delete |= can_delete && ui.button(RichText::new("Delete").color(th().warn_fg)).clicked();
             });
         });
         if to_posts {
@@ -1485,10 +1440,7 @@ impl App {
             self.setui.quality_file = Some((key, file.qualities.as_ref().clone()));
         }
         let Some((_, file)) = self.setui.quality_file.clone() else { return };
-        if self.setui.show_qualities {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-            self.setui.show_qualities = self.shot_mode_now();
-        }
+        self.scroll_once(ui, |s| &mut s.show_qualities);
         let lc5 = m.output == Output::BlmSiemens;
         let sub = if lc5 {
             "Give each quality your shop uses a name and a short note. The program only sends the number, so this is how people and agents know what each one is for."
@@ -1506,10 +1458,7 @@ impl App {
                 ui.end_row();
                 for q in crate::nest::CutQuality::all() {
                     let i = q.number() - 1;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(crate::techui::quality_colour(&file, q)));
-                        ui.label(format!("{}", q.number()));
-                    });
+                    hrow(ui, RichText::new("●").color(crate::techui::quality_colour(&file, q)), |ui| ui.label(format!("{}", q.number())));
                     let hint = match file.file_name(q) {
                         Some(n) => format!("{n} (machine file)"),
                         None if lc5 && q.number() == crate::blm::QUALITY_MARK => "e.g. Etching".to_string(),
@@ -1541,10 +1490,7 @@ impl App {
         let materials: Vec<String> = crate::engine::material::current().materials.iter().map(|m| m.name.clone()).collect();
         let sub = "On Auto, contours are cut at the quality of the first row that fits their sheet and size. Size is the radius of a circle with the same area as the contour. A sheet no row fits uses the machine file's sizes, or Auto's default quality.";
         let fb = names.label(crate::nest::CutQuality::FALLBACK);
-        if self.setui.show_sizes {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-            self.setui.show_sizes = self.shot_mode_now();
-        }
+        self.scroll_once(ui, |s| &mut s.show_sizes);
         card(ui, "Pick quality by size", sub, |ui| {
             let rules = &mut self.cfg.machines[k].sizes;
             let mut remove = None;
@@ -1553,10 +1499,7 @@ impl App {
                 ui.label(RichText::new(format!("No rows: Auto cuts at {fb} unless the machine file picks by size.")).size(12.0).color(th().text_dim));
             } else {
                 egui::Grid::new(("quality_sizes", k)).num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
-                    for h in ["", "Material", "Thickness from", "to", "Size from", "up to", "Quality", ""] {
-                        ui.label(RichText::new(h).size(12.0).strong());
-                    }
-                    ui.end_row();
+                    grid_head(ui, ["", "Material", "Thickness from", "to", "Size from", "up to", "Quality", ""], |h| RichText::new(h).size(12.0).strong());
                     for (i, r) in rules.iter_mut().enumerate() {
                         ui.label(RichText::new(format!("{}", i + 1)).color(th().text_dim));
                         let shown = if r.material.trim().is_empty() { "Any material".to_string() } else { r.material.clone() };
@@ -1646,11 +1589,7 @@ impl App {
             Some(n) => format!("Each value starts as the machine file's ({n}); a change is kept for this machine and wins over the file."),
             None => "No machine file was found, so each value starts as the default; a change is kept for this machine.".to_string(),
         };
-        if self.setui.show_order {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-            // A screenshot keeps it in view; a person can scroll on.
-            self.setui.show_order = self.shot_mode_now();
-        }
+        self.scroll_once(ui, |s| &mut s.show_order);
         card(ui, "Cut order", &format!("How this machine orders the parts on a sheet, and a part's holes nobody has ordered by hand. {from}"), |ui| {
             // The sheet's order (CZ1–CZ6, CO27 (c)).
             ui.label(RichText::new("Sheet order").size(13.0).strong().color(th().text_strong));
@@ -1737,13 +1676,7 @@ impl App {
             let corner = |c: u8| corners.get(c as usize).copied().unwrap_or(corners[0]);
             ui.add_enabled_ui(h.mode == HoleMode::Direction, |ui| {
                 row(ui, "Start corner", |ui| {
-                    egui::ComboBox::from_id_salt("hole_start_corner").width(150.0).selected_text(corner(h.corner)).show_ui(ui, |ui| {
-                        for c in 0..=4u8 {
-                            edited |= ui.selectable_value(&mut h.corner, c, corner(c)).changed();
-                        }
-                    })
-                    .response
-                    .on_hover_text("The corner of each part's box By direction starts from");
+                    edited |= pick_list(ui, "hole_start_corner", Some(150.0), corner(h.corner), &mut h.corner, 0..=4u8, |&c| corner(c)).on_hover_text("The corner of each part's box By direction starts from").changed();
                     changed_tag(ui, h.corner != f.corner, corner(f.corner));
                 });
                 row(ui, "Direction", |ui| {
@@ -1777,9 +1710,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(154.0);
-                if ui.add_enabled(!m.order.is_empty(), egui::Button::new("Use the machine file")).on_hover_text("Put back every sheet and hole order value of this machine from its machine file").clicked() {
-                    reset = true;
-                }
+                reset |= ui.add_enabled(!m.order.is_empty(), egui::Button::new("Use the machine file")).on_hover_text("Put back every sheet and hole order value of this machine from its machine file").clicked();
                 let note = if m.order.is_empty() { "Every value is the machine file's." } else { "Values marked changed are this machine's own." };
                 ui.label(RichText::new(note).size(11.5).color(th().text_dim));
             });
@@ -1904,10 +1835,7 @@ impl App {
             });
             ui.add_space(6.0);
             egui::Grid::new("mat_list").num_columns(5).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-                for h in ["Material", "Kind", "Standard", "Also called", ""] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
+                grid_head(ui, ["Material", "Kind", "Standard", "Also called", ""], |h| RichText::new(h).strong());
                 for (k, r) in d.rows.iter().enumerate() {
                     let mut name = RichText::new(if r.m.name.trim().is_empty() { "(no name yet)".to_string() } else { r.m.name.clone() });
                     if r.delete {
@@ -2097,14 +2025,7 @@ impl App {
         card(ui, "Export folder", "Where Export CNC writes programs (a sub-folder per job). Empty = Documents\\Sheet Nesting.", |ui| {
             row(ui, "Folder", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cfg.export_dir).desired_width(380.0).hint_text("Documents\\Sheet Nesting"));
-                if ui.button("Browse…").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                        self.cfg.export_dir = d.display().to_string();
-                    }
-                }
-                if !self.cfg.export_dir.is_empty() && ui.small_button("✖").clicked() {
-                    self.cfg.export_dir.clear();
-                }
+                browse_clear(ui, &mut self.cfg.export_dir, None, "", "", "");
             });
         });
         ui.add_space(10.0);
@@ -2210,13 +2131,12 @@ mod settings_ui_tests {
         let st = crate::engine::shop::status(&d);
         assert!(matches!(st, Ok(Some(_))), "no shop");
         assert!(join_offered(&st).contains("asked first whether to leave Other"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Wait for the made-up download to answer.
     fn wait_fetch(u: &mut UpdateState) {
         for _ in 0..500 {
-            if !u.poll_fetch() {
+            if !u.fetch.poll("download") {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2244,8 +2164,7 @@ mod settings_ui_tests {
     }
 
     fn tmp(name: &str) -> crate::testdir::TestDir {
-        let d = crate::testdir::TestDir::made(&format!("upd_state_{name}"));
-        d
+        crate::testdir::TestDir::made(&format!("upd_state_{name}"))
     }
 
     /// S2: pointing the Library elsewhere withdraws the release chosen for
@@ -2259,7 +2178,6 @@ mod settings_ui_tests {
         u.follow_library(&d.join("Other"), h);
         assert!(matches!(u.fetch, Fetch::No) && u.offer.is_none() && u.chosen.is_none() && u.checked_at.is_none());
         assert_eq!(h.take_ready(std::time::Duration::ZERO), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S2: a check that finds the Library is a shop's now withdraws it too.
@@ -2270,7 +2188,6 @@ mod settings_ui_tests {
         u.receive(crate::updates::Found::InShop("Acme".into()), h);
         assert!(matches!(u.fetch, Fetch::No) && u.offer.is_none());
         assert_eq!(h.take_ready(std::time::Duration::ZERO), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// S6: a newer release found while one is ready: "Newest release" is
@@ -2303,7 +2220,6 @@ mod settings_ui_tests {
             text = crate::ui_parts::shown_text(&out);
         }
         assert!(text.contains("What's new in 9.2.0"), "{text}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2350,7 +2266,15 @@ mod settings_ui_tests {
         assert_eq!(crate::engine::material::name(1).as_deref(), Some("DEMO Inox"));
         let stored = crate::materials::read(&crate::materials::Home::Library(dir.to_path_buf()).file()).unwrap().unwrap();
         assert_eq!(stored.get(1).unwrap().name, "DEMO Inox");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wait for the backup settings being saved to be stored.
+    fn wait_saved(a: &crate::App) {
+        let t = std::time::Instant::now();
+        while a.setui.backup_run.lock().unwrap().saved.is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "never saved");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// BK7, review S9: Save backup settings waits for the Library's write
@@ -2372,15 +2296,10 @@ mod settings_ui_tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "the window waited for the lock");
         assert!(a.setui.backup_run.lock().unwrap().saving, "the card doesn't say it's saving");
         drop(lock);
-        let t = std::time::Instant::now();
-        while a.setui.backup_run.lock().unwrap().saved.is_none() {
-            assert!(t.elapsed() < std::time::Duration::from_secs(20), "never saved");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_saved(&a);
         a.backup_settings_saved();
         assert_eq!(crate::shop::read(&lib).unwrap().unwrap().backups.keep_days, 14);
         assert!(matches!(&a.setui.shop_note, Some((true, _))), "{:?}", a.setui.shop_note);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// BK7, review round 2 (N2): on a PC of its own, backup settings saved
@@ -2395,18 +2314,13 @@ mod settings_ui_tests {
         crate::library::create(&lib).unwrap();
         let mut a = window(&lib, "sam", "PC-A", &Clock::pc());
         a.save_backup_settings(&lib, &crate::backup::Settings { keep_days: 9, second_place: String::new() });
-        let t = std::time::Instant::now();
-        while a.setui.backup_run.lock().unwrap().saved.is_none() {
-            assert!(t.elapsed() < std::time::Duration::from_secs(20), "never saved");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_saved(&a);
         a.setui.open = false;
         let ctx = egui::Context::default();
         let mut out = ctx.run_pass(egui::RawInput::default(), |c| a.settings_window(c));
         out.textures_delta.clear();
         assert_eq!(a.cfg.backups.keep_days, 9, "the save was lost with Settings closed");
         assert_eq!(a.cfg_saved.backups.keep_days, 9, "not stored in this PC's settings");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -2426,7 +2340,7 @@ impl App {
             self.setui.shop = None;
         }
         if self.setui.shop.is_none() {
-            self.setui.backups = Some(crate::engine::shop::backups(&dir, &self.cfg.backups));
+            self.setui.backups = Some(crate::backup::overview(&dir, &self.cfg.backups));
             // A Library that is no shop must be one to start a shop in
             // (LB12): read once with the shop, not at every frame.
             self.setui.shop = Some(crate::engine::shop::status(&dir).and_then(|s| match s {
@@ -2574,10 +2488,7 @@ impl App {
         ui.add_space(10.0);
         card(ui, "PCs in this shop", "Each PC adds itself when the program opens.", |ui| {
             egui::Grid::new("shop_pcs").num_columns(4).spacing([28.0, 6.0]).show(ui, |ui| {
-                for h in ["PC", "Who", "Version", "Last seen"] {
-                    ui.label(RichText::new(h).size(11.5).strong().color(t.text_dim));
-                }
-                ui.end_row();
+                grid_head(ui, ["PC", "Who", "Version", "Last seen"], |h| RichText::new(h).size(11.5).strong().color(t.text_dim));
                 for p in &st.pcs {
                     let mut tags = vec![];
                     if p.pc == self.who.pc {
@@ -2642,30 +2553,14 @@ impl App {
             return;
         };
         let me = self.who.pc.clone();
-        let (mut yes, mut no) = (false, false);
-        let mut open = true;
-        egui::Window::new(RichText::new("Make this PC the admin PC?").size(16.0).strong())
-            .id(egui::Id::unique("shop_admin_question"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(480.0);
-                ui.label(RichText::new(format!("{me} becomes the admin PC of {} in place of {replacing}.", st.shop.name)).color(th().text_strong));
-                ui.add_space(6.0);
-                ui.label(RichText::new("The admin PC rolls out updates and restores backups. Do this only when the admin PC is gone or replaced.").color(th().text));
-                ui.add_space(4.0);
-                ui.label(RichText::new(format!("The shop records that {} did it, and when.", self.who.label())).size(11.5).color(th().text_dim));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    yes = ui.add(egui::Button::new(RichText::new("Make this PC the admin PC").color(egui::Color32::WHITE)).fill(th().accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                    no = ui.add(egui::Button::new(format!("Cancel — keep {replacing}")).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                });
-            });
-        if yes {
+        let said = crate::widgets::ask(ctx, "shop_admin_question", "Make this PC the admin PC?", 480.0, "Make this PC the admin PC", &format!("Cancel — keep {replacing}"), |ui| {
+            ui.label(RichText::new(format!("{me} becomes the admin PC of {} in place of {replacing}.", st.shop.name)).color(th().text_strong));
+            ui.add_space(6.0);
+            ui.label(RichText::new("The admin PC rolls out updates and restores backups. Do this only when the admin PC is gone or replaced.").color(th().text));
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("The shop records that {} did it, and when.", self.who.label())).size(11.5).color(th().text_dim));
+        });
+        if said == Some(true) {
             self.setui.shop_admin_ask = None;
             // SH7: about the shop folder and admin PC the question named,
             // checked again under the lock; if either changed, nothing is
@@ -2680,16 +2575,9 @@ impl App {
                 Err(e) => (false, e),
             });
             self.setui.shop = None;
-        } else if no || !open {
+        } else if said == Some(false) {
             self.setui.shop_admin_ask = None;
         }
-    }
-
-    /// SH4: this PC records itself in the shop when the program opens, in
-    /// the background (a share can be slow to answer); a failure is kept and
-    /// shown on Settings → Shop.
-    pub fn record_in_shop(&mut self) {
-        self.add_this_pc(false);
     }
 
     /// SH4: add this PC to its shop's PCs list in the background: the write
@@ -2699,12 +2587,8 @@ impl App {
         if self.setui.shop_adding.is_some() {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
         let (dir, who, clock) = (self.library_dir(), self.who.clone(), self.clock.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::engine::shop::record_pc(&dir, &who, &clock, crate::updates::VERSION));
-        });
-        self.setui.shop_adding = Some((rx, asked));
+        self.setui.shop_adding = Some((crate::shared::in_background(move || crate::engine::shop::record_pc(&dir, &who, &clock, crate::updates::VERSION)), asked));
     }
 
     /// Takes in the answer of adding this PC once it has come. True while
@@ -2765,7 +2649,7 @@ impl App {
         // taken on this PC, and a second place that can't be reached.
         let own = crate::backup::Settings::default();
         for (who, ago) in [("PC-A", 3 * 86400), ("PC-C", 2 * 86400 + 3 * 3600), ("PC-A", 86400 + 1800)] {
-            let _ = crate::engine::shop::daily_backup(&dir, &own, &Who::new("sam", who), &at(ago));
+            let _ = crate::backup::take(&dir, &own, &Who::new("sam", who), &at(ago), crate::backup::Why::Daily);
         }
         if let Ok(Some(mut s)) = crate::shop::read(&dir)
             && let Ok(lock) = crate::shared::WriteLock::take(&dir)
@@ -2983,7 +2867,7 @@ impl App {
             let _working = working;
             use crate::backup::Daily;
             let got = match why {
-                crate::backup::Why::Daily => crate::engine::shop::daily_backup(&dir, &own, &who, &clock),
+                crate::backup::Why::Daily => crate::backup::take(&dir, &own, &who, &clock, crate::backup::Why::Daily),
                 crate::backup::Why::Now => crate::engine::shop::backup_now(&dir, &own, &who, &clock).map(Daily::Taken),
             };
             let note = match got {
@@ -3025,14 +2909,7 @@ impl App {
         let t = th();
         let mut open = true;
         let (mut go, mut cancel) = (false, false);
-        egui::Window::new(RichText::new("Restore a backup").size(16.0).strong())
-            .id(egui::Id::unique("restore_window"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
+        crate::widgets::question_window(ctx, "restore_window", "Restore a backup", &mut open)
             .show(ctx, |ui| {
                 ui.set_max_width(520.0);
                 let picked = all.iter().find(|e| Some(&e.name) == ask.pick.as_ref()).cloned();
@@ -3074,9 +2951,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     let label = picked.as_ref().map_or_else(|| "Restore…".to_string(), |e| format!("Restore {}…", e.shown()));
-                    if ui.add_enabled(picked.is_some(), egui::Button::new(label).min_size(egui::Vec2::new(0.0, 28.0))).clicked() {
-                        ask.sure = true;
-                    }
+                    ask.sure |= ui.add_enabled(picked.is_some(), egui::Button::new(label).min_size(egui::Vec2::new(0.0, 28.0))).clicked();
                     cancel = ui.add(egui::Button::new("Cancel").min_size(egui::Vec2::new(0.0, 28.0))).clicked();
                 });
             });
@@ -3183,9 +3058,9 @@ impl App {
         let u = &mut self.setui.upd;
         let Some(src) = u.source.clone() else { return };
         u.follow_library(&dir, h);
-        if let Some(rx) = &u.checking {
-            match rx.try_recv() {
-                Ok(found) => {
+        if u.checking.is_some() {
+            match crate::shared::take_done(&mut u.checking) {
+                Some(Ok(found)) => {
                     u.receive(found, h);
                     let (chosen, whats) = std::mem::take(&mut u.demo);
                     if whats && u.offer.is_some() {
@@ -3196,11 +3071,8 @@ impl App {
                     }
                     return;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    u.found = Some(crate::updates::Found::NotChecked(crate::updates::COULDNT_CHECK.into()));
-                    u.checking = None;
-                }
+                Some(Err(())) => u.found = Some(crate::updates::Found::NotChecked(crate::updates::COULDNT_CHECK.into())),
+                None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
             }
         } else if u.checked_at.is_none_or(|t| t.elapsed() >= crate::updates::CHECK_EVERY) {
             u.checked_at = Some(std::time::Instant::now());
@@ -3210,7 +3082,7 @@ impl App {
             // Wake for the next day's check even if nobody touches the window.
             ctx.request_repaint_after(crate::updates::CHECK_EVERY.saturating_sub(t.elapsed()));
         }
-        if u.poll_fetch() {
+        if u.fetch.poll("download") {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -3287,14 +3159,7 @@ impl App {
         let t = th();
         let mut open = true;
         let mut update = false;
-        egui::Window::new(RichText::new(format!("What's new in {}", o.version)).size(16.0).strong())
-            .id(egui::Id::unique("whats_new"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
+        crate::widgets::question_window(ctx, "whats_new", format!("What's new in {}", o.version), &mut open)
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
                 ui.label(RichText::new(format!("This PC runs {}.", crate::updates::VERSION)).size(12.0).color(t.text_dim));
@@ -3535,18 +3400,12 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        if self.setui.show_switches {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-            self.setui.show_switches = self.shot_mode_now();
-        }
+        self.scroll_once(ui, |s| &mut s.show_switches);
         // BV61: the switches grouped by what they change on the cut, in shop
         // words; everything off writes what the original's post writes.
         let tag = th().accent_fg;
         ui.label(RichText::new("Everything off writes the programs the original's post wrote. Switches marked ").size(12.5).color(th().text_dim));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("machine's CAM").size(11.0).color(tag).strong());
-            ui.label(RichText::new("write what the machine maker's own CAM writes, the form your machine already runs.").size(12.5).color(th().text_dim));
-        });
+        hrow(ui, RichText::new("machine's CAM").size(11.0).color(tag).strong(), |ui| ui.label(RichText::new("write what the machine maker's own CAM writes, the form your machine already runs.").size(12.5).color(th().text_dim)));
         ui.add_space(6.0);
         for (gi, (group, sub, rows)) in crate::bystar::GROUPS.iter().enumerate() {
             if gi == 0 && self.setui.show_own_switches {
@@ -3596,10 +3455,7 @@ impl App {
             let m = &mut self.cfg.machines[k];
             let p = Post::load(&m.bystar);
             egui::Grid::new("bystar_switches").striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
-                for h in ["Code", "What it does", "Value", "Default", ""] {
-                    ui.label(RichText::new(h).strong().size(12.0));
-                }
-                ui.end_row();
+                grid_head(ui, ["Code", "What it does", "Value", "Default", ""], |h| RichText::new(h).strong().size(12.0));
                 for d in SWITCHES {
                     let changed = p.changed(d.key);
                     let key = if p.from.get(d.key) == Some(&"set") { format!("{} •", d.key) } else { d.key.to_string() };
@@ -3624,10 +3480,7 @@ impl App {
             let m = &mut self.cfg.machines[k];
             let p = Post::load(&m.bystar);
             egui::Grid::new("bystar_table").striped(true).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                for h in ["Quality", "Operation mode", "Pierce"] {
-                    ui.label(RichText::new(h).strong().size(12.0));
-                }
-                ui.end_row();
+                grid_head(ui, ["Quality", "Operation mode", "Pierce"], |h| RichText::new(h).strong().size(12.0));
                 for q in 0..=12usize {
                     ui.label(RichText::new(if q == 0 { "Marking".to_string() } else { format!("Quality {q}") }).size(12.0));
                     if q == 0 {

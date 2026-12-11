@@ -34,7 +34,7 @@ const HOLE_WORK: usize = 200_000_000;
 pub const CLOSE_TOL: f64 = 0.5;
 
 /// A part shape read from a drawing, moved so its bounding box starts at 0,0.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CustomGeo {
     pub outline: Vec<P>,
     pub holes: Vec<Vec<P>>,
@@ -540,13 +540,7 @@ pub(crate) fn arc_segments(r: f64, sweep: f64) -> usize {
 }
 
 pub(crate) fn arc_points(c: P, r: f64, a0: f64, sweep: f64) -> Vec<P> {
-    let n = arc_segments(r, sweep);
-    (0..=n)
-        .map(|i| {
-            let a = a0 + sweep * i as f64 / n as f64;
-            [c[0] + r * a.cos(), c[1] + r * a.sin()]
-        })
-        .collect()
+    crate::formats::dwg::geom::arc_pts([c[0], c[1], 0.0], r, a0, sweep, 1.0).into_iter().map(|p| [p[0], p[1]]).collect()
 }
 
 /// Piece ends filed by grid cell (`cell` wide), for finding the pieces whose
@@ -556,8 +550,8 @@ pub(crate) fn arc_points(c: P, r: f64, a0: f64, sweep: f64) -> Vec<P> {
 pub(crate) struct EndGrid {
     cell: f64,
     map: std::collections::HashMap<(i64, i64), (usize, Vec<usize>)>,
-    /// Entries looked at so far (callers hold a drawing to `JOIN_WORK`).
-    pub(crate) work: usize,
+    /// Entries looked at so far (a drawing is held to `JOIN_WORK`).
+    work: usize,
 }
 
 /// Most piece ends one drawing's joining may look at; past that the drawing is
@@ -583,61 +577,110 @@ impl EndGrid {
             self.map.entry(key).or_default().1.push(k);
         }
     }
-    /// The lowest-numbered entry near `p` that is still `alive` and `near`.
-    pub(crate) fn first(&mut self, p: P, alive: impl Fn(usize) -> bool, near: impl Fn(usize) -> bool) -> Option<usize> {
+    /// Each of the 3 × 3 cells round `p` (none when `p` isn't a number), its
+    /// entries from its first `alive` one on: the used-up ones at a cell's
+    /// front are skipped for good.
+    fn each_cell(&mut self, p: P, alive: &impl Fn(usize) -> bool, mut f: impl FnMut(&[usize])) {
         if !(p[0].is_finite() && p[1].is_finite()) {
-            return None;
+            return;
         }
         let (cx, cy) = self.key(p);
-        let mut best: Option<usize> = None;
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some((start, v)) = self.map.get_mut(&(cx + dx, cy + dy)) {
                     while *start < v.len() && !alive(v[*start]) {
                         *start += 1;
                     }
-                    for &k in &v[*start..] {
-                        if best.is_some_and(|b| k >= b) {
-                            break;
-                        }
-                        self.work += 1;
-                        if alive(k) && near(k) {
-                            best = Some(k);
-                            break;
-                        }
-                    }
+                    f(&v[*start..]);
                 }
             }
         }
-        best
+    }
+    /// The lowest-numbered entry near `p` that is still `alive` and `near`;
+    /// refused once the grid has looked at more than `JOIN_WORK` entries.
+    pub(crate) fn first(&mut self, p: P, alive: impl Fn(usize) -> bool, near: impl Fn(usize) -> bool) -> Result<Option<usize>, String> {
+        let (mut best, mut work): (Option<usize>, usize) = (None, 0);
+        self.each_cell(p, &alive, |v| {
+            for &k in v {
+                if best.is_some_and(|b| k >= b) {
+                    break;
+                }
+                work += 1;
+                if alive(k) && near(k) {
+                    best = Some(k);
+                    break;
+                }
+            }
+        });
+        self.work += work;
+        if self.work > JOIN_WORK { Err(join_too_complex()) } else { Ok(best) }
     }
     /// The `alive` entry near `p` with the smallest distance `d`; ties go to the
-    /// lowest number.
-    pub(crate) fn nearest(&mut self, p: P, alive: impl Fn(usize) -> bool, d: impl Fn(usize) -> f64) -> Option<(usize, f64)> {
-        if !(p[0].is_finite() && p[1].is_finite()) {
-            return None;
-        }
-        let (cx, cy) = self.key(p);
-        let mut best: Option<(usize, f64)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some((start, v)) = self.map.get_mut(&(cx + dx, cy + dy)) {
-                    while *start < v.len() && !alive(v[*start]) {
-                        *start += 1;
-                    }
-                    for &k in &v[*start..] {
-                        self.work += 1;
-                        if alive(k) {
-                            let dk = d(k);
-                            if best.is_none_or(|(bk, bd)| dk < bd || (dk == bd && k < bk)) {
-                                best = Some((k, dk));
-                            }
-                        }
+    /// lowest number. Refused as `first` is.
+    pub(crate) fn nearest(&mut self, p: P, alive: impl Fn(usize) -> bool, d: impl Fn(usize) -> f64) -> Result<Option<(usize, f64)>, String> {
+        let (mut best, mut work): (Option<(usize, f64)>, usize) = (None, 0);
+        self.each_cell(p, &alive, |v| {
+            for &k in v {
+                work += 1;
+                if alive(k) {
+                    let dk = d(k);
+                    if best.is_none_or(|(bk, bd)| dk < bd || (dk == bd && k < bk)) {
+                        best = Some((k, dk));
                     }
                 }
             }
+        });
+        self.work += work;
+        if self.work > JOIN_WORK { Err(join_too_complex()) } else { Ok(best) }
+    }
+}
+
+/// Items filed by horizontal band, for quick searches by height: about 8
+/// items a band; fewer bands when long items would be filed many times. The
+/// filing is counted first and stored only once it fits in 16 entries an
+/// item, so a jagged outline can't claim memory on its own.
+struct Bands<T> {
+    lo: f64,
+    band: f64,
+    rows: Vec<Vec<T>>,
+}
+
+impl<T: Clone> Bands<T> {
+    /// File `n` items, item i spanning heights `span(i)` (low, high) and
+    /// stored as `item(i)`.
+    fn new(n: usize, span: impl Fn(usize) -> (f64, f64), item: impl Fn(usize) -> T) -> Self {
+        let (lo, hi) = (0..n).fold((f64::MAX, f64::MIN), |(lo, hi), i| {
+            let (y0, y1) = span(i);
+            (lo.min(y0), hi.max(y1))
+        });
+        let h = (hi - lo).max(1e-9);
+        let row = |nrows: usize, y: f64| (((y - lo) / (h / nrows as f64)).floor().max(0.0) as usize).min(nrows - 1);
+        // Would `nrows` bands file more than the budget? Counting stops once over.
+        let over = |nrows: usize| {
+            let mut filed = 0usize;
+            (0..n).any(|i| {
+                let (y0, y1) = span(i);
+                filed += row(nrows, y1) - row(nrows, y0) + 1;
+                filed > 16 * n
+            })
+        };
+        let mut nrows = (n / 8).clamp(1, 4096);
+        while nrows > 1 && over(nrows) {
+            nrows = (nrows / 4).max(1);
         }
-        best
+        let mut rows: Vec<Vec<T>> = vec![vec![]; nrows];
+        for i in 0..n {
+            let (y0, y1) = span(i);
+            for r in rows.iter_mut().take(row(nrows, y1) + 1).skip(row(nrows, y0)) {
+                r.push(item(i));
+            }
+        }
+        Bands { lo, band: h / nrows as f64, rows }
+    }
+
+    /// The band height `y` is in.
+    fn row(&self, y: f64) -> usize {
+        (((y - self.lo) / self.band).floor().max(0.0) as usize).min(self.rows.len() - 1)
     }
 }
 
@@ -651,47 +694,17 @@ pub(crate) struct PolyIndex {
 
 impl PolyIndex {
     pub(crate) fn new(poly: &[P]) -> Self {
-        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for p in poly {
-            bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
-        }
         let n = poly.len();
-        let h = (bbox[3] - bbox[1]).max(1e-9);
-        // About 8 edges a band; fewer bands when long edges would be filed many
-        // times. The filing is counted first and stored only once it fits in
-        // 16 entries an edge, so a jagged outline can't claim memory on its own.
-        let rows_of = |nrows: usize, a: P, b: P| {
-            let band = h / nrows as f64;
-            let r0 = (((a[1].min(b[1]) - bbox[1]) / band).floor().max(0.0) as usize).min(nrows - 1);
-            let r1 = (((a[1].max(b[1]) - bbox[1]) / band).floor().max(0.0) as usize).min(nrows - 1);
-            (r0, r1)
-        };
-        let mut nrows = (n / 8).clamp(1, 4096);
-        while nrows > 1 {
-            let budget = 16 * n.max(1);
-            let mut filed = 0usize;
-            for i in 0..n {
-                let (r0, r1) = rows_of(nrows, poly[i], poly[(i + n - 1) % n]);
-                filed += r1 - r0 + 1;
-                if filed > budget {
-                    break;
-                }
-            }
-            if filed <= budget {
-                break;
-            }
-            nrows = (nrows / 4).max(1);
-        }
-        let band = h / nrows as f64;
-        let mut rows: Vec<Vec<(P, P)>> = vec![vec![]; nrows];
-        for i in 0..n {
-            let (a, b) = (poly[i], poly[(i + n - 1) % n]);
-            let (r0, r1) = rows_of(nrows, a, b);
-            for r in rows.iter_mut().take(r1 + 1).skip(r0) {
-                r.push((a, b));
-            }
-        }
-        PolyIndex { lo: bbox[1], band, rows, bbox }
+        let edge = |i: usize| (poly[i], poly[(i + n - 1) % n]);
+        let Bands { lo, band, rows } = Bands::new(
+            n,
+            |i| {
+                let (a, b) = edge(i);
+                (a[1].min(b[1]), a[1].max(b[1]))
+            },
+            edge,
+        );
+        PolyIndex { lo, band, rows, bbox: crate::nest::bbox_of(poly) }
     }
 
     /// Whether `p` is inside the polygon (even-odd rule), adding the number of
@@ -897,10 +910,7 @@ fn take_branch_boundaries(open: Vec<Vec<P>>, loops: &mut Vec<Vec<P>>, report: &m
         }
         let mut pair = [0; 2];
         for (j, p) in [c[0], c[c.len() - 1]].into_iter().enumerate() {
-            let found = grid.first(p, |_| true, |n| close(nodes[n], p, eps));
-            if grid.work > JOIN_WORK {
-                return Err(join_too_complex());
-            }
+            let found = grid.first(p, |_| true, |n| close(nodes[n], p, eps))?;
             pair[j] = match found {
                 Some(n) => n,
                 None => {
@@ -938,10 +948,7 @@ fn take_branch_boundaries(open: Vec<Vec<P>>, loops: &mut Vec<Vec<P>>, report: &m
         for f in (0..nodes.len()).filter(|&n| at[n].len() == 1) {
             let (k, from_start) = at[f][0];
             let own = ends[k].map(|e| if from_start { e[1] } else { e[0] });
-            let found = near.nearest(nodes[f], |n| n != f && Some(n) != own, |n| dist(nodes[n], nodes[f]));
-            if near.work > JOIN_WORK {
-                return Err(join_too_complex());
-            }
+            let found = near.nearest(nodes[f], |n| n != f && Some(n) != own, |n| dist(nodes[n], nodes[f]))?;
             if let Some((n, _)) = found.filter(|(_, d)| *d <= CLOSE_TOL) {
                 gaps.insert((f.min(n), f.max(n)));
             }
@@ -1054,112 +1061,90 @@ fn take_branch_boundaries(open: Vec<Vec<P>>, loops: &mut Vec<Vec<P>>, report: &m
 /// choose. Where three or more ends meet, the outside boundary closes first
 /// (`take_branch_boundaries`). Returns the chains that stay open.
 fn join_pieces(pieces: Vec<Vec<P>>, loops: &mut Vec<Vec<P>>, report: &mut ImportReport) -> Result<Vec<Vec<P>>, String> {
-    let mut open = take_branch_boundaries(pieces, loops, report)?;
+    let open = take_branch_boundaries(pieces, loops, report)?;
     let eps = JOIN_TOL;
     let mut left: Vec<Vec<P>> = vec![];
-    {
-        let mut ends = EndGrid::new(eps);
-        for (k, c) in open.iter().enumerate() {
-            ends.add(c[0], k);
-            ends.add(*c.last().unwrap(), k);
+    each_chain(open, eps, |mut chain, open, alive, ends| loop {
+        let end = *chain.last().unwrap();
+        if chain.len() > 2 && close(end, chain[0], eps) {
+            loops.push(chain);
+            return Ok(());
         }
-        let mut alive = vec![true; open.len()];
-        let mut top = open.len();
-        loop {
-            // The last piece still unused starts the next chain.
-            while top > 0 && !alive[top - 1] {
-                top -= 1;
+        let next = ends.first(end, |k| alive[k], |k| close(open[k][0], end, eps) || close(*open[k].last().unwrap(), end, eps))?;
+        match next {
+            Some(n) => {
+                alive[n] = false;
+                let mut c = std::mem::take(&mut open[n]);
+                if !close(c[0], end, eps) {
+                    c.reverse();
+                }
+                chain.extend(c.into_iter().skip(1));
             }
-            if top == 0 {
-                break;
-            }
-            top -= 1;
-            alive[top] = false;
-            let mut chain = std::mem::take(&mut open[top]);
-            loop {
-                let end = *chain.last().unwrap();
-                if chain.len() > 2 && close(end, chain[0], eps) {
-                    loops.push(chain);
-                    break;
-                }
-                let next = ends.first(end, |k| alive[k], |k| close(open[k][0], end, eps) || close(*open[k].last().unwrap(), end, eps));
-                if ends.work > JOIN_WORK {
-                    return Err(join_too_complex());
-                }
-                match next {
-                    Some(n) => {
-                        alive[n] = false;
-                        let mut c = std::mem::take(&mut open[n]);
-                        if !close(c[0], end, eps) {
-                            c.reverse();
-                        }
-                        chain.extend(c.into_iter().skip(1));
-                    }
-                    None => {
-                        left.push(chain);
-                        break;
-                    }
-                }
+            None => {
+                left.push(chain);
+                return Ok(());
             }
         }
-    }
+    })?;
     let dist = |a: P, b: P| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
     let mut still_open: Vec<Vec<P>> = vec![];
-    {
-        let mut ends = EndGrid::new(CLOSE_TOL);
-        for (k, c) in left.iter().enumerate() {
-            ends.add(c[0], k);
-            ends.add(*c.last().unwrap(), k);
-        }
-        let mut alive = vec![true; left.len()];
-        let mut top = left.len();
-        loop {
-            while top > 0 && !alive[top - 1] {
-                top -= 1;
-            }
-            if top == 0 {
-                break;
-            }
-            top -= 1;
-            alive[top] = false;
-            let mut chain = std::mem::take(&mut left[top]);
-            loop {
-                // Close to the nearest end of another open chain, or back to the chain's
-                // own start when that is nearer (a lone chain closes on itself).
-                let end = *chain.last().unwrap();
-                let own = if chain.len() > 2 { dist(end, chain[0]) } else { f64::MAX };
-                let other = ends.nearest(end, |k| alive[k], |k| dist(left[k][0], end).min(dist(*left[k].last().unwrap(), end)));
-                if ends.work > JOIN_WORK {
-                    return Err(join_too_complex());
+    each_chain(left, CLOSE_TOL, |mut chain, left, alive, ends| loop {
+        // Close to the nearest end of another open chain, or back to the chain's
+        // own start when that is nearer (a lone chain closes on itself).
+        let end = *chain.last().unwrap();
+        let own = if chain.len() > 2 { dist(end, chain[0]) } else { f64::MAX };
+        let other = ends.nearest(end, |k| alive[k], |k| dist(left[k][0], end).min(dist(*left[k].last().unwrap(), end)))?;
+        match other {
+            Some((n, d)) if d <= CLOSE_TOL && d < own => {
+                alive[n] = false;
+                let mut c = std::mem::take(&mut left[n]);
+                if dist(c[0], end) > dist(*c.last().unwrap(), end) {
+                    c.reverse();
                 }
-                match other {
-                    Some((n, d)) if d <= CLOSE_TOL && d < own => {
-                        alive[n] = false;
-                        let mut c = std::mem::take(&mut left[n]);
-                        if dist(c[0], end) > dist(*c.last().unwrap(), end) {
-                            c.reverse();
-                        }
-                        if d > eps {
-                            report.gaps_closed += 1;
-                        }
-                        chain.extend(c);
-                    }
-                    _ if own <= CLOSE_TOL => {
-                        if own > eps {
-                            report.gaps_closed += 1;
-                        }
-                        loops.push(chain);
-                        break;
-                    }
-                    _ => {
-                        still_open.push(chain);
-                        break;
-                    }
+                if d > eps {
+                    report.gaps_closed += 1;
                 }
+                chain.extend(c);
+            }
+            _ if own <= CLOSE_TOL => {
+                if own > eps {
+                    report.gaps_closed += 1;
+                }
+                loops.push(chain);
+                return Ok(());
+            }
+            _ => {
+                still_open.push(chain);
+                return Ok(());
             }
         }
-    }
+    })?;
     Ok(still_open)
+}
+
+/// Take the chains of `list` one at a time, the last one still unused first,
+/// and `grow` each: it gets the list, which chains are still unused, and their
+/// ends filed in an `EndGrid` of `cell`.
+fn each_chain(mut list: Vec<Vec<P>>, cell: f64, mut grow: impl FnMut(Vec<P>, &mut [Vec<P>], &mut [bool], &mut EndGrid) -> Result<(), String>) -> Result<(), String> {
+    let mut ends = EndGrid::new(cell);
+    for (k, c) in list.iter().enumerate() {
+        ends.add(c[0], k);
+        ends.add(*c.last().unwrap(), k);
+    }
+    let mut alive = vec![true; list.len()];
+    let mut top = list.len();
+    loop {
+        // The last piece still unused starts the next chain.
+        while top > 0 && !alive[top - 1] {
+            top -= 1;
+        }
+        if top == 0 {
+            return Ok(());
+        }
+        top -= 1;
+        alive[top] = false;
+        grow(std::mem::take(&mut list[top]), &mut list, &mut alive, &mut ends)?;
+    }
 }
 
 /// The most segments the open lines may have for BE13's crossing search
@@ -1174,10 +1159,7 @@ fn split_at_crossings(chains: &[Vec<P>]) -> Option<(Vec<Vec<P>>, usize)> {
     if chains.is_empty() || total > SPLIT_SEGS {
         return None;
     }
-    let boxes: Vec<[f64; 4]> = chains
-        .iter()
-        .map(|c| c.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
-        .collect();
+    let boxes: Vec<[f64; 4]> = chains.iter().map(|c| crate::nest::bbox_of(c)).collect();
     let eps = JOIN_TOL;
     // Per chain: (segment, share along it) where it is to be split.
     let mut cuts: Vec<Vec<(usize, f64)>> = vec![vec![]; chains.len()];
@@ -1275,7 +1257,7 @@ fn split_at_crossings(chains: &[Vec<P>]) -> Option<(Vec<Vec<P>>, usize)> {
 /// twice. Loops that only touch or share an edge stay two.
 fn drop_doubled_loops(loops: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Vec<P>> {
     let tol = JOIN_TOL + ARC_CHORD_ERR;
-    let bb: Vec<[f64; 4]> = loops.iter().map(|l| l.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])).collect();
+    let bb: Vec<[f64; 4]> = loops.iter().map(|l| crate::nest::bbox_of(l)).collect();
     let mut order: Vec<usize> = (0..loops.len()).collect();
     order.sort_by(|&a, &b| bb[a][0].total_cmp(&bb[b][0]));
     let mut gone = vec![false; loops.len()];
@@ -1373,36 +1355,7 @@ fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Ve
         return open;
     }
     // Filed by horizontal band, as `PolyIndex` files a polygon's edges.
-    let (lo, hi) = segs.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.a[1]).min(s.b[1]), hi.max(s.a[1]).max(s.b[1])));
-    let height = (hi - lo).max(1e-9);
-    let rows_of = |nrows: usize, y0: f64, y1: f64| {
-        let band = height / nrows as f64;
-        let row = |y: f64| (((y - lo) / band).floor().max(0.0) as usize).min(nrows - 1);
-        (row(y0.min(y1)), row(y0.max(y1)))
-    };
-    let mut nrows = (segs.len() / 8).clamp(1, 4096);
-    while nrows > 1 {
-        let budget = 16 * segs.len();
-        let mut filed = 0usize;
-        for s in &segs {
-            let (r0, r1) = rows_of(nrows, s.a[1], s.b[1]);
-            filed += r1 - r0 + 1;
-            if filed > budget {
-                break;
-            }
-        }
-        if filed <= budget {
-            break;
-        }
-        nrows = (nrows / 4).max(1);
-    }
-    let mut rows: Vec<Vec<usize>> = vec![vec![]; nrows];
-    for (i, s) in segs.iter().enumerate() {
-        let (r0, r1) = rows_of(nrows, s.a[1], s.b[1]);
-        for r in rows.iter_mut().take(r1 + 1).skip(r0) {
-            r.push(i);
-        }
-    }
+    let bands = Bands::new(segs.len(), |i| (segs[i].a[1].min(segs[i].b[1]), segs[i].a[1].max(segs[i].b[1])), |i| i);
     let reach = JOIN_TOL + ARC_CHORD_ERR;
     // How far apart two pieces may be and still be the same stretch.
     let tol = |s: &CoverSeg, o: &CoverSeg| match (s.arc, o.arc) {
@@ -1420,12 +1373,11 @@ fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Ve
         let near = own[k].clone().all(|i| {
             let s = &segs[i];
             let m = [(s.a[0] + s.b[0]) / 2.0, (s.a[1] + s.b[1]) / 2.0];
-            let (r0, r1) = rows_of(nrows, m[1] - reach, m[1] + reach);
             work <= COVER_WORK
-                && (r0..=r1).any(|r| {
-                    work += rows[r].len();
+                && (bands.row(m[1] - reach)..=bands.row(m[1] + reach)).any(|r| {
+                    work += bands.rows[r].len();
                     work <= COVER_WORK
-                        && rows[r].iter().any(|&j| {
+                        && bands.rows[r].iter().any(|&j| {
                             let o = &segs[j];
                             o.piece != k && !gone[o.piece] && crate::nest::seg_point_dist(m, o.a, o.b) <= tol(s, o)
                         })
@@ -1438,13 +1390,12 @@ fn drop_pieces_on_others(open: Vec<Vec<P>>, report: &mut ImportReport) -> Vec<Ve
         for i in own[k].clone().take_while(|_| near) {
             let s = &segs[i];
             let mut spans: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
-            let (r0, r1) = rows_of(nrows, s.a[1].min(s.b[1]) - reach, s.a[1].max(s.b[1]) + reach);
-            for r in r0..=r1 {
-                work += rows[r].len();
+            for r in bands.row(s.a[1].min(s.b[1]) - reach)..=bands.row(s.a[1].max(s.b[1]) + reach) {
+                work += bands.rows[r].len();
                 if work > COVER_WORK {
                     break;
                 }
-                for &j in &rows[r] {
+                for &j in &bands.rows[r] {
                     let o = &segs[j];
                     let (e, ol) = ([o.b[0] - o.a[0], o.b[1] - o.a[1]], (o.b[0] - o.a[0]).hypot(o.b[1] - o.a[1]));
                     if o.piece == k || gone[o.piece] || ol < 1e-12 || on.as_ref().is_some_and(|v| !v.contains(&o.piece)) {
@@ -1623,13 +1574,7 @@ pub fn build_shifted(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result
         report.open_kept += 1;
         lines.push(Contour::new(pts, false, state));
     }
-    let (mut ox, mut oy, mut mx, mut my) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for p in &outline {
-        ox = ox.min(p[0]);
-        oy = oy.min(p[1]);
-        mx = mx.max(p[0]);
-        my = my.max(p[1]);
-    }
+    let [ox, oy, mx, my] = crate::nest::bbox_of(&outline);
     // Contour numbers (CS1): holes and other closed contours first, the
     // outline, then the open lines. Closed contours start as Cut, marking
     // layers' as Mark.
@@ -1710,6 +1655,16 @@ pub fn sample_roles() -> BTreeMap<String, LayerRole> {
 mod tests {
     use super::*;
 
+    /// A LINE on layer 0 from (a[0], a[1]) to (a[2], a[3]).
+    fn line(a: [f64; 4]) -> String {
+        format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3])
+    }
+
+    /// A DXF holding `body`'s objects.
+    fn file(body: &str) -> String {
+        format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")
+    }
+
     /// IMP-5: when the outline doesn't close because the reader left a
     /// damaged object out, the refusal names it.
     #[test]
@@ -1743,7 +1698,6 @@ mod tests {
         let poly = |flag: u8, n: usize, extra: &str| format!("0\nLWPOLYLINE\n8\n0\n90\n{n}\n70\n{flag}\n10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n50\n10\n0\n20\n50\n{extra}");
         let hole = "0\nCIRCLE\n8\n0\n10\n30\n20\n25\n40\n10\n";
         let arcs = "0\nARC\n8\n0\n10\n30\n20\n25\n40\n10\n50\n45\n51\n225\n0\nARC\n8\n0\n10\n30\n20\n25\n40\n10\n50\n225\n51\n45\n";
-        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
         for body in [
             format!("{}{rect_lines}{hole}", poly(1, 4, "")),
             format!("{}{}{hole}", poly(1, 4, ""), poly(0, 5, "10\n0\n20\n0\n")),
@@ -1768,9 +1722,7 @@ mod tests {
     /// closes round the whole plate and the marks stay open lines.
     #[test]
     fn a_piece_drawn_on_part_of_another_is_cut_once() {
-        let line = |a: [f64; 4]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
         let arc = |from: f64, to: f64| format!("0\nARC\n8\n0\n10\n50\n20\n0\n40\n10\n50\n{from}\n51\n{to}\n");
-        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
         // A 100 × 50 plate with a notch at the bottom right, rounded where it starts.
         let plate: String = [[0.0, 0.0, 40.0, 0.0], [50.0, 10.0, 100.0, 10.0], [100.0, 10.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat() + &arc(90.0, 180.0);
         let whole = 5000.0 - 500.0 - 25.0 * std::f64::consts::PI;
@@ -1811,8 +1763,6 @@ mod tests {
     /// their length are not the same stretch drawn twice.
     #[test]
     fn pieces_that_only_touch_or_run_close_by_stay() {
-        let line = |a: [f64; 4]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
-        let file = |body: &str| format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
         let rect = [[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat();
         // A slit 0.1 mm wide, drawn as four lines: still a hole.
         let slit = [[20.0, 20.0, 60.0, 20.0], [60.0, 20.0, 60.0, 20.1], [60.0, 20.1, 20.0, 20.1], [20.0, 20.1, 20.0, 20.0]].map(line).concat();
@@ -1862,12 +1812,7 @@ mod tests {
     fn a_corner_whose_two_lines_both_run_past_still_closes() {
         // BE13: three corners meet end to end, the fourth's two lines run
         // past each other, so the joined chain crosses itself.
-        let line = |a: [f64; 4]| format!("0\nLINE\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
-        let mut d = String::from("0\nSECTION\n2\nENTITIES\n");
-        for l in [[0.0, 55.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, -5.0, 50.0]] {
-            d.push_str(&line(l));
-        }
-        d.push_str("0\nENDSEC\n0\nEOF\n");
+        let d = file(&[[0.0, 55.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, -5.0, 50.0]].map(line).concat());
         let (g, rep) = parse(&d).unwrap();
         assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "the plate closes");
         assert!(rep.crossings_split > 0);
@@ -1876,22 +1821,12 @@ mod tests {
     #[test]
     fn a_corner_where_one_line_runs_past_still_closes() {
         // BE13: the top ends on the left side, which runs 5 mm past it.
-        let line = |a: [f64; 4]| format!("0\nLINE\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
-        let mut d = String::from("0\nSECTION\n2\nENTITIES\n");
-        for l in [[0.0, 55.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0]] {
-            d.push_str(&line(l));
-        }
-        d.push_str("0\nENDSEC\n0\nEOF\n");
+        let d = file(&[[0.0, 55.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0]].map(line).concat());
         let (g, _) = parse(&d).unwrap();
         assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "the plate closes");
         // The same with the left side a polyline that has a point where the top ends.
         let poly = "0\nLWPOLYLINE\n90\n3\n70\n0\n10\n0\n20\n55\n10\n0\n20\n50\n10\n0\n20\n0\n";
-        let mut d2 = String::from("0\nSECTION\n2\nENTITIES\n");
-        d2.push_str(poly);
-        for l in [[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0]] {
-            d2.push_str(&line(l));
-        }
-        d2.push_str("0\nENDSEC\n0\nEOF\n");
+        let d2 = file(&(poly.to_string() + &[[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0]].map(line).concat()));
         let (g, _) = parse(&d2).unwrap();
         assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "the plate closes at the polyline's point");
     }
@@ -1902,12 +1837,7 @@ mod tests {
         // both sides, the left side 5 mm below the bottom, and a 10 mm line
         // stands on the top edge inside the plate. Nothing joins end to
         // end, so before BE13 there was no outline at all.
-        let line = |a: [f64; 4]| format!("0\nLINE\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], a[2], a[3]);
-        let mut d = String::from("0\nSECTION\n2\nENTITIES\n");
-        for l in [[-5.0, 50.0, 105.0, 50.0], [0.0, -5.0, 0.0, 50.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [50.0, 50.0, 50.0, 40.0]] {
-            d.push_str(&line(l));
-        }
-        d.push_str("0\nENDSEC\n0\nEOF\n");
+        let d = file(&[[-5.0, 50.0, 105.0, 50.0], [0.0, -5.0, 0.0, 50.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [50.0, 50.0, 50.0, 40.0]].map(line).concat());
         let (g, rep) = parse(&d).unwrap();
         assert!((area(&g.outline) - 5000.0).abs() < 1e-6, "the plate closes");
         assert!((g.w - 100.0).abs() < 1e-9 && (g.h - 50.0).abs() < 1e-9, "the ends sticking out aren't part of it");

@@ -8,6 +8,7 @@
 //! what to give) or clean.
 
 use super::answers::{self, Place};
+use super::measure::dist;
 use crate::dxf::{Colour, Contour, ContourState, Drawing};
 use crate::nest::{Part, P};
 use serde_json::{json, Value};
@@ -180,10 +181,6 @@ impl Run {
     fn len(&self) -> f64 {
         self.path().windows(2).map(|w| dist(w[0], w[1])).sum()
     }
-}
-
-fn dist(a: P, b: P) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// Pieces joined end to end (ends within `eps`) into runs. At a point where
@@ -500,42 +497,19 @@ impl Check {
 /// Lines of one side that make lettering: three or more small ones (up to
 /// `LETTER` mm) closer together than the taller one's height (AG16).
 fn lettering(runs: &[&Run]) -> Vec<bool> {
-    let bb = |r: &Run| {
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for p in &r.pts {
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        (lo, hi)
-    };
-    let b: Vec<(P, P)> = runs.iter().map(|r| bb(r)).collect();
+    let b: Vec<(P, P)> = runs.iter().map(|r| answers::bbox(&r.pts)).collect();
     let small: Vec<bool> = b.iter().map(|(lo, hi)| hi[0] - lo[0] <= answers::LETTER && hi[1] - lo[1] <= answers::LETTER).collect();
-    let n = runs.len();
-    let mut g: Vec<usize> = (0..n).collect();
-    fn root(g: &mut [usize], mut i: usize) -> usize {
-        while g[i] != i {
-            g[i] = g[g[i]];
-            i = g[i];
-        }
-        i
-    }
-    for i in (0..n).filter(|&i| small[i]) {
-        for j in (i + 1..n).filter(|&j| small[j]) {
-            let gap = (b[i].1[1] - b[i].0[1]).max(b[j].1[1] - b[j].0[1]).max(1.0);
-            let apart = (0..2).map(|k| (b[i].0[k] - b[j].1[k]).max(b[j].0[k] - b[i].1[k])).fold(f64::NEG_INFINITY, f64::max);
-            if apart <= gap {
-                let (ri, rj) = (root(&mut g, i), root(&mut g, j));
-                g[ri] = rj;
-            }
-        }
-    }
+    let close = |i: usize, j: usize| {
+        let gap = (b[i].1[1] - b[i].0[1]).max(b[j].1[1] - b[j].0[1]).max(1.0);
+        let apart = (0..2).map(|k| (b[i].0[k] - b[j].1[k]).max(b[j].0[k] - b[i].1[k])).fold(f64::NEG_INFINITY, f64::max);
+        apart <= gap
+    };
+    let g = answers::groups(runs.len(), |i| small[i], close);
     let mut size: HashMap<usize, usize> = HashMap::new();
-    for i in 0..n {
-        *size.entry(root(&mut g, i)).or_default() += 1;
+    for r in &g {
+        *size.entry(*r).or_default() += 1;
     }
-    (0..n).map(|i| small[i] && size[&root(&mut g, i)] >= answers::LETTERS).collect()
+    (0..g.len()).map(|i| small[i] && size[&g[i]] >= answers::LETTERS).collect()
 }
 
 /// The longest straight edges of a closed outline (collinear pieces in a
@@ -557,9 +531,31 @@ fn long_edges(pts: &[P], n: usize) -> Vec<(f64, f64)> {
             _ => edges.push((l, a)),
         }
     }
-    edges.sort_by(|a, b| b.0.total_cmp(&a.0));
-    edges.truncate(n);
-    edges
+    longest(edges, n)
+}
+
+/// The `n` longest of (length, angle) edges, longest first.
+fn longest(mut v: Vec<(f64, f64)>, n: usize) -> Vec<(f64, f64)> {
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.truncate(n);
+    v
+}
+
+/// Every way that lays one of the drawing's edges `re` on one of the
+/// part's edges `pe` of about its length (2 %, at least 1 mm), turned over
+/// or not and either way round, each otherwise as `tries`' first way.
+fn by_edges(tries: &mut Vec<Place>, re: Vec<(f64, f64)>, pe: Vec<(f64, f64)>) {
+    let Some(first) = tries.first().copied() else { return };
+    for mirror in [false, true] {
+        for &(lr, ar) in &re {
+            let ar = if mirror { 180.0 - ar } else { ar };
+            for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
+                for turn in [0.0, 180.0] {
+                    tries.push(Place { mirror, deg: ap - ar + turn, ..first });
+                }
+            }
+        }
+    }
 }
 
 /// Lay the drawing's lines on the part by `t`: the paths on the part.
@@ -613,9 +609,9 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
     // Where (on the part) the drawing's side found a part contour doing the
     // other role's work along a drawing line: (drawing line, contour).
     let mut said: HashMap<(usize, usize), Vec<P>> = HashMap::new();
-    let push = |out: &mut Vec<Finding>, kind, mm: f64, len: f64, at: &[P], ids: Vec<String>, contour: Option<usize>, of: Of| {
+    let push = |out: &mut Vec<Finding>, kind, mm: f64, len: f64, at: &[P], ids: Vec<String>, contour: Option<usize>, of: Of, low: Option<&'static str>| {
         if mm > MM || (len > 0.0 && mm / len > SHARE) {
-            out.push(Finding { kind, mm, from: at[0], to: at[at.len() - 1], ids, contour, low: None, of });
+            out.push(Finding { kind, mm, from: at[0], to: at[at.len() - 1], ids, contour, low, of });
         }
     };
     // The drawing's cut and etch lines: what the part does along each.
@@ -686,31 +682,24 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
                 }
             }
         }
-        let (mut cut, mut mark, mut none, mut edge, mut len) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let (mut at_cut, mut at_mark, mut at_none, mut at_edge): (Vec<P>, Vec<P>, Vec<P>, Vec<P>) = (vec![], vec![], vec![], vec![]);
+        // Along the line, by what the part does there (cuts, etches, nothing,
+        // or the cut edge): how much (mm) and where, in the drawing's terms.
+        let mut acc: [(f64, Vec<P>); 4] = Default::default();
+        let (cut, mark, none, edge) = (0, 1, 2, 3);
+        let mut len = 0.0;
         let mut by: HashMap<usize, f64> = HashMap::new();
         // The part's unmachined contours along the line (no cut, bend line).
         let mut idle: HashMap<usize, f64> = HashMap::new();
         for ((j, c), ((at, _, w), (o, _, _))) in got.iter().zip(placed.iter().zip(&orig)) {
             len += w;
-            match c {
-                Class::Cut => {
-                    cut += w;
-                    at_cut.push(*o);
-                }
-                Class::Etch => {
-                    mark += w;
-                    at_mark.push(*o);
-                }
-                Class::Ignore => {
-                    edge += w;
-                    at_edge.push(*o);
-                }
-                _ => {
-                    none += w;
-                    at_none.push(*o);
-                }
-            }
+            let s = &mut acc[match c {
+                Class::Cut => cut,
+                Class::Etch => mark,
+                Class::Ignore => edge,
+                _ => none,
+            }];
+            s.0 += w;
+            s.1.push(*o);
             if let (Some(j), Class::Cut | Class::Etch) = (j, c) {
                 *by.entry(*j).or_default() += w;
                 if *c != r.class {
@@ -723,26 +712,14 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
         }
         let most = |want: Class| by.iter().filter(|(j, _)| parts[**j].class == want).max_by(|a, b| a.1.total_cmp(b.1)).and_then(|(j, _)| parts[*j].contour);
         let unmachined = idle.iter().max_by(|a, b| a.1.total_cmp(b.1)).and_then(|(j, _)| parts[*j].contour);
-        if r.class == Class::Etch {
-            if !at_cut.is_empty() {
-                push(&mut out, "etch-is-cut", cut, len, &at_cut, r.ids.clone(), most(Class::Cut), Of::Drawing(k));
-            }
-            if !at_none.is_empty() {
-                push(&mut out, "etch-missing", none, len, &at_none, r.ids.clone(), unmachined, Of::Drawing(k));
-            }
-            if !at_edge.is_empty() {
-                let before = out.len();
-                push(&mut out, "etch-missing", edge, len, &at_edge, r.ids.clone(), None, Of::Drawing(k));
-                if let Some(f) = out.get_mut(before) {
-                    f.low = Some("cut-edge");
-                }
-            }
+        let rows = if r.class == Class::Etch {
+            vec![("etch-is-cut", cut, most(Class::Cut), None), ("etch-missing", none, unmachined, None), ("etch-missing", edge, None, Some("cut-edge"))]
         } else {
-            if !at_mark.is_empty() {
-                push(&mut out, "cut-is-etched", mark, len, &at_mark, r.ids.clone(), most(Class::Etch), Of::Drawing(k));
-            }
-            if !at_none.is_empty() {
-                push(&mut out, "cut-missing", none, len, &at_none, r.ids.clone(), unmachined, Of::Drawing(k));
+            vec![("cut-is-etched", mark, most(Class::Etch), None), ("cut-missing", none, unmachined, None)]
+        };
+        for (kind, s, contour, low) in rows {
+            if !acc[s].1.is_empty() {
+                push(&mut out, kind, acc[s].0, len, &acc[s].1, r.ids.clone(), contour, Of::Drawing(k), low);
             }
         }
     }
@@ -761,24 +738,17 @@ fn findings(refs: &[Run], parts: &[Run], t: &Place, tol: f64) -> Vec<Finding> {
                 continue;
             }
             match ri.nearest(p, Some(d), tol, |_| true).map(|(k, _)| (k, refs[k].class)) {
-                Some((k, Class::Cut | Class::Etch)) if said.get(&(k, j)).is_some_and(|v| v.iter().any(|q| dist(*q, p) <= tol + STEP)) => {}
-                Some((k, _)) => {
-                    // Along a line the roles say to ignore: not to be machined.
-                    extra += w;
-                    at.push(t.back(p));
-                    if !on.contains(&k) {
-                        on.push(k);
-                    }
-                }
-                None => {
-                    extra += w;
-                    at.push(t.back(p));
-                }
+                Some((k, Class::Cut | Class::Etch)) if said.get(&(k, j)).is_some_and(|v| v.iter().any(|q| dist(*q, p) <= tol + STEP)) => continue,
+                // Along a line the roles say to ignore: not to be machined.
+                Some((k, _)) if !on.contains(&k) => on.push(k),
+                _ => {}
             }
+            extra += w;
+            at.push(t.back(p));
         }
         if !at.is_empty() {
             let ids = on.iter().flat_map(|k| refs[*k].ids.clone()).collect();
-            push(&mut out, if r.class == Class::Cut { "extra-cut" } else { "extra-etch" }, extra, len, &at, ids, r.contour, Of::Part(j));
+            push(&mut out, if r.class == Class::Cut { "extra-cut" } else { "extra-etch" }, extra, len, &at, ids, r.contour, Of::Part(j), None);
         }
     }
     lower(&mut out, refs, parts, &rp, &pp, tol);
@@ -965,67 +935,26 @@ pub fn check(d: &Drawing, part: &Part, roles: &Roles, tol: f64) -> Check {
     }
     let biggest = |c: &[Contour]| (0..c.len()).filter(|&k| c[k].closed).max_by(|&a, &b| answers::area_mid(&c[a].pts).0.total_cmp(&answers::area_mid(&c[b].pts).0));
     let outlines = (biggest(&rc), biggest(&pc));
-    if let (Some(first), Some(ro), Some(po)) = (tries.first().copied(), outlines.0, outlines.1) {
-        let pe = long_edges(&pc[po].pts, 4);
-        for mirror in [false, true] {
-            for (lr, ar) in long_edges(&rc[ro].pts, 3) {
-                let ar = if mirror { 180.0 - ar } else { ar };
-                for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
-                    for turn in [0.0, 180.0] {
-                        tries.push(Place { mirror, deg: ap - ar + turn, ..first });
-                    }
-                }
-            }
-        }
+    if let (Some(ro), Some(po)) = outlines {
+        by_edges(&mut tries, long_edges(&rc[ro].pts, 3), long_edges(&pc[po].pts, 4));
     }
     // And those that lay the longest edges of the drawing's closed lines on
     // the part's (a round part with an etched box in its middle).
-    let closed_edges = |runs: &[Run], n: usize| -> Vec<(f64, f64)> {
-        let mut v: Vec<(f64, f64)> = runs.iter().filter(|r| r.closed && r.class != Class::Ignore).flat_map(|r| long_edges(&r.pts, n)).collect();
-        v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        v.truncate(n);
-        v
-    };
-    if let Some(first) = tries.first().copied() {
-        let pe = closed_edges(&parts, 8);
-        for mirror in [false, true] {
-            for (lr, ar) in closed_edges(&refs, 3) {
-                let ar = if mirror { 180.0 - ar } else { ar };
-                for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
-                    for turn in [0.0, 180.0] {
-                        tries.push(Place { mirror, deg: ap - ar + turn, ..first });
-                    }
-                }
-            }
-        }
-    }
+    let closed_edges = |runs: &[Run], n: usize| -> Vec<(f64, f64)> { longest(runs.iter().filter(|r| r.closed && r.class != Class::Ignore).flat_map(|r| long_edges(&r.pts, n)).collect(), n) };
+    by_edges(&mut tries, closed_edges(&refs, 3), closed_edges(&parts, 8));
     // And the angles that lay the drawing's longest open lines (end to end)
     // on the part's of the same length: a round part's outline gives none.
     let chords = |runs: &[Run], n: usize| -> Vec<(f64, f64)> {
-        let mut v: Vec<(f64, f64)> = runs
+        let v: Vec<(f64, f64)> = runs
             .iter()
             .filter(|r| !r.closed && r.class != Class::Ignore && r.pts.len() >= 2)
             .map(|r| (r.pts[0], r.pts[r.pts.len() - 1]))
             .filter(|(a, b)| dist(*a, *b) >= CHORD_MM)
             .map(|(a, b)| (dist(a, b), (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()))
             .collect();
-        v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        v.truncate(n);
-        v
+        longest(v, n)
     };
-    if let Some(first) = tries.first().copied() {
-        let pe = chords(&parts, 8);
-        for mirror in [false, true] {
-            for (lr, ar) in chords(&refs, 3) {
-                let ar = if mirror { 180.0 - ar } else { ar };
-                for (_, ap) in pe.iter().filter(|(lp, _)| (lp - lr).abs() <= (0.02 * lr).max(1.0)) {
-                    for turn in [0.0, 180.0] {
-                        tries.push(Place { mirror, deg: ap - ar + turn, ..first });
-                    }
-                }
-            }
-        }
-    }
+    by_edges(&mut tries, chords(&refs, 3), chords(&parts, 8));
     let mut uniq: Vec<Place> = vec![];
     for t in tries {
         if !uniq.iter().any(|u| u.mirror == t.mirror && ((u.deg - t.deg + 180.0).rem_euclid(360.0) - 180.0).abs() < 0.01) {

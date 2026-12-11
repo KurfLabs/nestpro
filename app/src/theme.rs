@@ -175,3 +175,38 @@ pub fn set_dark(ctx: &egui::Context, dark: bool) {
         s.spacing.interact_size.y = 24.0;
     });
 }
+
+/// A column of small ribbon buttons, close together.
+pub fn small_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(1.0);
+        add(ui);
+    });
+}
+
+/// A small icon button, `h` high (the turn bar's, the play bar's).
+pub fn icon_button(ui: &mut egui::Ui, icon: crate::ui_parts::Icon, enabled: bool, h: f32) -> egui::Response {
+    use crate::ui_parts::{draw_icon_with, with_alpha};
+    let t = th();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, h), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
+    }
+    let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
+    draw_icon_with(&ui.painter().with_clip_rect(rect.expand(1.0)), egui::Rect::from_center_size(rect.center(), Vec2::splat(22.0)), icon, ink, acc, false);
+    resp
+}
+
+/// `rect` shaded between the colours of its corners: left top, right top,
+/// right bottom, left bottom.
+pub fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, [lt, rt, rb, lb]: [Color32; 4]) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), lt);
+    mesh.colored_vertex(rect.right_top(), rt);
+    mesh.colored_vertex(rect.right_bottom(), rb);
+    mesh.colored_vertex(rect.left_bottom(), lb);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}

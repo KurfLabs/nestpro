@@ -4,6 +4,7 @@
 //! free SQL, nothing that writes. Table meanings come from the queries
 //! Expert runs (see MECHANICS.md "Database tables", DT1–DT9).
 
+use crate::mcp::base64;
 use std::process::{Command, Stdio};
 
 /// Rows shown per table.
@@ -304,30 +305,9 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Standard base64.
-pub fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for c in b.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            if k <= c.len() {
-                s.push(T[(n >> (18 - 6 * k) & 63) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
-}
-
 /// Cut a cell's text for the grid.
 pub fn cell(s: &str) -> String {
-    if s.chars().count() > CELL_CHARS {
-        format!("{}…", s.chars().take(CELL_CHARS).collect::<String>())
-    } else {
-        s.to_string()
-    }
+    crate::widgets::clip(s, CELL_CHARS)
 }
 
 #[cfg(test)]

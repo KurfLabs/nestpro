@@ -112,18 +112,10 @@ impl App {
         if self.feedback.open {
             return;
         }
-        let (mut write, mut close) = (false, false);
+        let mut write = false;
         let top = 70.0 + crate::ui_parts::RIBBON_H;
-        egui::Area::new(egui::Id::unique("crash_card")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
-            egui::Frame::new().fill(th().warn_bg).stroke(egui::Stroke::new(1.0, th().border)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("The program closed unexpectedly {}.", self.clock.when(c.when))).strong().color(th().text_strong));
-                    ui.label(RichText::new("A short note on what you were doing helps fix it.").color(th().text));
-                    ui.add_space(6.0);
-                    write = ui.button("Write a note…").on_hover_text("Opens Feedback with the error's details added to the note").clicked();
-                    close = ui.small_button("✖").on_hover_text("Not now: don't ask about this crash again").clicked();
-                });
-            });
+        let close = crate::widgets::top_note(ctx, "crash_card", top, th().warn_bg, th().border, RichText::new(format!("The program closed unexpectedly {}.", self.clock.when(c.when))).strong().color(th().text_strong), RichText::new("A short note on what you were doing helps fix it.").color(th().text), "Not now: don't ask about this crash again", |ui| {
+            write = ui.button("Write a note…").on_hover_text("Opens Feedback with the error's details added to the note").clicked();
         });
         if write {
             self.feedback.crash = self.feedback.crash_card.take();

@@ -80,7 +80,7 @@ pub struct PartAnswers {
     pub unaligned: bool,
 }
 
-fn bbox(pts: &[P]) -> (P, P) {
+pub(crate) fn bbox(pts: &[P]) -> (P, P) {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for p in pts {
@@ -273,13 +273,11 @@ pub fn places(ans: &[crate::dxf::Contour], mine: &[crate::dxf::Contour]) -> Vec<
 pub(crate) const LETTER: f64 = 15.0;
 pub(crate) const LETTERS: usize = 3;
 
-/// Small marks standing close together (closer than the taller one's
-/// height) are the letters of one lettering: they become one shape, the box
-/// round them, as the practice shop's answers have their letterings.
-pub fn letterings(shapes: Vec<Shape>) -> Vec<Shape> {
-    let small = |s: &Shape| s.want == Want::Mark && !s.area && s.size[0] <= LETTER && s.size[1] <= LETTER;
-    let n = shapes.len();
-    let mut group: Vec<usize> = (0..n).collect();
+/// Which of `n` things go together (AG16): the `small` ones that are
+/// `close`, two at a time, and so on along a chain. Each thing's group, as
+/// one of its members' numbers.
+pub(crate) fn groups(n: usize, small: impl Fn(usize) -> bool, close: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut g: Vec<usize> = (0..n).collect();
     fn root(g: &mut [usize], mut i: usize) -> usize {
         while g[i] != i {
             g[i] = g[g[i]];
@@ -287,20 +285,30 @@ pub fn letterings(shapes: Vec<Shape>) -> Vec<Shape> {
         }
         i
     }
-    for i in (0..n).filter(|&i| small(&shapes[i])) {
-        for j in (i + 1..n).filter(|&j| small(&shapes[j])) {
-            let (a, b) = (&shapes[i], &shapes[j]);
-            let gap = a.size[1].max(b.size[1]).max(1.0);
-            let apart = (0..2).map(|k| (a.mid[k] - b.mid[k]).abs() - (a.size[k] + b.size[k]) / 2.0).fold(f64::NEG_INFINITY, f64::max);
-            if apart <= gap {
-                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
-                group[ri] = rj;
+    for i in (0..n).filter(|&i| small(i)) {
+        for j in (i + 1..n).filter(|&j| small(j)) {
+            if close(i, j) {
+                let (ri, rj) = (root(&mut g, i), root(&mut g, j));
+                g[ri] = rj;
             }
         }
     }
+    (0..n).map(|i| root(&mut g, i)).collect()
+}
+
+/// Small marks standing close together (closer than the taller one's
+/// height) are the letters of one lettering: they become one shape, the box
+/// round them, as the practice shop's answers have their letterings.
+pub fn letterings(shapes: Vec<Shape>) -> Vec<Shape> {
+    let small = |s: &Shape| s.want == Want::Mark && !s.area && s.size[0] <= LETTER && s.size[1] <= LETTER;
+    let close = |i: usize, j: usize| {
+        let (a, b) = (&shapes[i], &shapes[j]);
+        let gap = a.size[1].max(b.size[1]).max(1.0);
+        let apart = (0..2).map(|k| (a.mid[k] - b.mid[k]).abs() - (a.size[k] + b.size[k]) / 2.0).fold(f64::NEG_INFINITY, f64::max);
+        apart <= gap
+    };
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..n {
-        let r = root(&mut group, i);
+    for (i, r) in groups(shapes.len(), |i| small(&shapes[i]), close).into_iter().enumerate() {
         members.entry(r).or_default().push(i);
     }
     let mut out = vec![];

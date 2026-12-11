@@ -3,11 +3,13 @@
 //! window (the original's Sheet selection dialog and Sheets manager, manual
 //! pp. 535–539, with the Do All and Sheet Remnants options, pp. 209–213, 556).
 
+use crate::engine::material::nearest_name;
 use crate::engine::stockflow::{self, StockUse};
-use crate::nest::{self, FormatSlot, SheetFormat};
+use crate::nest::{self, SheetFormat};
 use crate::stock::{self, Criteria, EffMode, Item, Order, Stock};
 use crate::stockpics;
 use crate::theme::th;
+use crate::widgets::{grid_head, grid_row, hrow, pick_list};
 use std::collections::BTreeMap;
 use crate::App;
 use eframe::egui;
@@ -66,18 +68,6 @@ impl App {
     /// The remnants this job cut itself are never nested on again.
     pub fn stock_use(&self) -> StockUse<'_> {
         StockUse { dir: self.library_dir(), st: &self.cfg.stock, held: &self.held, exclude: self.result.formats.iter().flat_map(|f| f.made.iter().cloned()).collect() }
-    }
-
-    /// The sheets nesting may use, in the order it takes them (SS4–SS6, SS12);
-    /// None when stock isn't used or has nothing for this job.
-    pub fn stock_plan(&self, exclude: &[String]) -> Option<Vec<FormatSlot>> {
-        stockflow::stock_plan(&self.spec, &self.stock_use(), exclude)
-    }
-
-    /// Nest from stock, dropping stock sheets below the minimum efficiency and
-    /// nesting again without them (SS7). None when stock isn't used.
-    pub fn nest_from_stock(&self) -> Option<nest::NestResult> {
-        stockflow::nest_from_stock(&self.parts, &self.spec, &self.stock_use())
     }
 
     /// The marks on sheet `i` that belong to no part: its own (BL87), then
@@ -155,24 +145,6 @@ impl App {
         if note.is_empty() { String::new() } else { format!(" — {note}.") }
     }
 
-    /// Take the sheets the job now uses from stock and give back the ones it no
-    /// longer uses (SS10, SS11). Done at save time: the original takes them
-    /// when a sheet is given to a nesting, but here nestings live in memory
-    /// until saved.
-    pub fn reconcile_stock(&mut self) -> Result<String, String> {
-        let lib = self.library_at();
-        stockflow::reconcile(&lib, &self.result.formats, self.result.sheets.len(), &mut self.held, self.cfg.stock.allow_no_stock).map_err(|e| e.to_string())
-    }
-
-    /// Store the remnants of every sheet that has a remnant line (or, with
-    /// "completed sheets", every nested sheet) and none stored yet (RE1). When a
-    /// sheet's remnant lines changed since its remnants were stored, they're
-    /// made again — unless one of them has been used since; then they stay and
-    /// the status line says so (UI12).
-    pub fn make_remnants(&mut self) -> Result<usize, String> {
-        self.make_remnants_named(None)
-    }
-
     /// The new remnants as rows for the naming window, with suggested references.
     pub fn remnant_rows(&mut self) -> Vec<NameRow> {
         self.result.normalise(&self.spec);
@@ -186,53 +158,19 @@ impl App {
         stockflow::remnant_rows(&self.library_dir(), &self.job_sheets(), &self.result.formats, &self.cfg.stock, false)
     }
 
-    /// Store the remnants, under the references given for (sheet, piece) where
-    /// there are some (Prompt for references, UI14), else numbered. Remnants
-    /// of sheets whose remnant lines changed are made again unless already
-    /// used (ST12; the status line says so).
-    pub fn make_remnants_named(&mut self, names: Option<&BTreeMap<(usize, usize), String>>) -> Result<usize, String> {
-        self.result.normalise(&self.spec);
-        let lib = self.library_at();
-        let mut formats = std::mem::take(&mut self.result.formats);
-        let r = stockflow::make_remnants(&lib, &self.job_sheets(), &mut formats, &self.cfg.stock, false, names);
-        self.result.formats = formats;
-        let m = r?;
-        let k = m.kept_note();
-        if !k.is_empty() {
-            self.status = format!("{}{}.", k[..1].to_uppercase(), &k[1..]);
-        }
-        Ok(m.count)
-    }
-    /// Pick a sheet size for the job (ST18: the size list ▾ or a size typed):
-    /// every Nest all after it nests only on that size, the stock's sheets of
-    /// it first.
-    pub fn pick_sheet_size(&mut self, w: f64, h: f64) {
-        self.spec.pick_size(w, h);
-        self.after_sheet_pick();
-    }
-
-    /// *Any size in stock* (ST18): Nest all takes the stock in its order
-    /// again, then the job's size.
-    pub fn pick_any_stock_size(&mut self) {
-        self.spec.pick = crate::nest::SheetPick::Stock;
-        self.after_sheet_pick();
-    }
-
-    fn after_sheet_pick(&mut self) {
-        if !self.result.sheets.is_empty() {
-            self.stale = true;
-        }
-        self.refresh();
+    /// The stock item `reference`; when it isn't in stock the status line says so.
+    fn stock_item(&mut self, reference: &str) -> Option<Item> {
+        Stock::load(&self.library_dir()).ok().and_then(|s| s.get(reference).cloned()).or_else(|| {
+            self.status = format!("Sheet {reference} isn't in stock.");
+            None
+        })
     }
 
     /// Put a stock item on the current sheet (Nesting → Sheets → New). The
     /// parts on it stay if they fit. A whole sheet (not a remnant) becomes
     /// the job's sheet too: Nest all nests on its size from then on (ST18).
     pub fn use_stock_item_on_sheet(&mut self, reference: &str) {
-        let Some(it) = Stock::load(&self.library_dir()).ok().and_then(|s| s.get(reference).cloned()) else {
-            self.status = format!("Sheet {reference} isn't in stock.");
-            return;
-        };
+        let Some(it) = self.stock_item(reference) else { return };
         if it.material != self.spec.material || (it.thickness - self.spec.thickness).abs() > stock::TOL {
             self.status = format!("Sheet {reference} is {}; this job is {}.", self.mat_thk(it.material, it.thickness), self.mat_thk(self.spec.material, self.spec.thickness));
             return;
@@ -286,10 +224,7 @@ impl App {
     /// would (ST16). With parts nested the usual question comes first and the
     /// item isn't used yet; the window says so.
     pub fn use_stock_switching(&mut self, reference: &str) {
-        let Some(it) = Stock::load(&self.library_dir()).ok().and_then(|s| s.get(reference).cloned()) else {
-            self.status = format!("Sheet {reference} isn't in stock.");
-            return;
-        };
+        let Some(it) = self.stock_item(reference) else { return };
         let before = self.spec.clone();
         // MA17: the sheet's material name goes with its id, also when the
         // switch waits for the question about the nested sheets.
@@ -313,10 +248,7 @@ impl App {
     /// Double-click on a stock row: the main button's action — use it, or
     /// when parts would no longer fit, use it and re-nest (all or nothing).
     pub fn use_stock_default(&mut self, reference: &str) {
-        let Some(it) = Stock::load(&self.library_dir()).ok().and_then(|s| s.get(reference).cloned()) else {
-            self.status = format!("Sheet {reference} isn't in stock.");
-            return;
-        };
+        let Some(it) = self.stock_item(reference) else { return };
         let why = if it.material != self.spec.material || (it.thickness - self.spec.thickness).abs() > stock::TOL {
             Some(format!("{reference} is {}; this job is {}.", self.mat_thk(it.material, it.thickness), self.mat_thk(self.spec.material, self.spec.thickness)))
         } else if !self.cfg.stock.allow_no_stock && {
@@ -380,7 +312,6 @@ impl App {
             }
             Err(e) => self.stockui.msg = e,
         }
-        self.stockui.loaded = true;
     }
 
     /// Change the stock file and refresh the window; errors go to its message line.
@@ -469,8 +400,8 @@ impl App {
                         }
                         let title = match shelf {
                             Shelf::All => "All materials".to_string(),
-                            Shelf::Material(m) => format!("{} · every thickness", mat_name(m)),
-                            Shelf::Thickness(m, t) => format!("{} {}{}", mat_name(m), u.thickness(t), if m == mat && (t - thk).abs() <= stock::TOL { "  (this job)" } else { "" }),
+                            Shelf::Material(m) => format!("{} · every thickness", nearest_name(m)),
+                            Shelf::Thickness(m, t) => format!("{} {}{}", nearest_name(m), u.thickness(t), if m == mat && (t - thk).abs() <= stock::TOL { "  (this job)" } else { "" }),
                         };
                         let plates: i32 = rows.iter().map(|i| i.qty.max(0)).sum();
                         let kg: f64 = rows.iter().map(|i| i.weight_kg() * i.qty.max(0) as f64).sum();
@@ -554,10 +485,7 @@ impl App {
                                     heads.push(thk_h.as_str());
                                 }
                                 heads.extend([len_h.as_str(), wid_h.as_str(), area_h.as_str(), "Qty", "This job", "Priority", "Locked", "From", "User data", "Added"]);
-                                for h in heads {
-                                    ui.label(RichText::new(h).strong().size(12.0));
-                                }
-                                ui.end_row();
+                                grid_head(ui, heads, |h| RichText::new(h).strong().size(12.0));
                                 let cell = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).sense(egui::Sense::click()).selectable(false));
                                 for it in &rows {
                                     let mut r = stockpics::item_scaled(ui, it, THUMB, scale);
@@ -565,7 +493,7 @@ impl App {
                                     let kind_col = if it.kind.is_remnant() { stockpics::remnant_edge() } else { th().text };
                                     r |= cell(ui, RichText::new(it.kind.label()).color(kind_col));
                                     if show_mat {
-                                        r |= cell(ui, RichText::new(mat_name(it.material)));
+                                        r |= cell(ui, RichText::new(nearest_name(it.material)));
                                     }
                                     if show_thk {
                                         r |= cell(ui, RichText::new(u.num(it.thickness)));
@@ -630,11 +558,7 @@ impl App {
                                 if total > 0 && ui.button("Show everything").on_hover_text("Clear the filters: every material, sheets and remnants, empty and locked ones too").clicked() {
                                     su.shelf = Some(Shelf::All);
                                     su.find.clear();
-                                    su.crit.sheets = true;
-                                    su.crit.nest_remnants = true;
-                                    su.crit.user_remnants = true;
-                                    su.crit.show_zero_qty = true;
-                                    su.crit.include_locked = true;
+                                    su.crit = Criteria::everything();
                                 }
                             });
                         }
@@ -658,14 +582,14 @@ impl App {
                                 ui.label(RichText::new(format!("{}  ·  {}  ·  {} on hand", it.reference, u.size(it.length, it.width, 0), it.qty)).strong().color(th().text_strong));
                                 let jt = job_txt(&it.reference);
                                 let on_job = if jt.is_empty() { String::new() } else { format!(" · on {jt} of this job's sheets") };
-                                ui.label(RichText::new(format!("{} {} · {} · ≈ {:.1} kg each{on_job}", mat_name(it.material), u.thickness(it.thickness), u.area(it.area_m2() * 1e6), it.weight_kg())).size(11.5).color(th().text_dim));
+                                ui.label(RichText::new(format!("{} {} · {} · ≈ {:.1} kg each{on_job}", nearest_name(it.material), u.thickness(it.thickness), u.area(it.area_m2() * 1e6), it.weight_kg())).size(11.5).color(th().text_dim));
                             });
                         });
                     }
                     // 1. Put the picked item on the sheet you're looking at.
                     // A sheet of another material or thickness can't go on this job's
                     // sheets; it offers to switch the job to it instead (ST16).
-                    let other = selected.as_ref().filter(|i| i.material != mat || (i.thickness - thk).abs() > stock::TOL).map(|i| format!("{} {}", mat_name(i.material), u.thickness(i.thickness)));
+                    let other = selected.as_ref().filter(|i| i.material != mat || (i.thickness - thk).abs() > stock::TOL).map(|i| format!("{} {}", nearest_name(i.material), u.thickness(i.thickness)));
                     let why = match &selected {
                         None => Some("Pick a sheet or remnant in the list (double-click puts it on straight away).".to_string()),
                         Some(i) if other.is_some() => Some(format!("{} is {}; this job is {job_mat}.", i.reference, other.as_deref().unwrap_or(""))),
@@ -851,10 +775,7 @@ impl App {
             ui.add_space(4.0);
             let mut errors = vec![];
             egui::Grid::new("naming_grid").striped(true).show(ui, |ui| {
-                for h in ["Sheet", "Size", "Area", "Reference"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
+                grid_head(ui, ["Sheet", "Size", "Area", "Reference"], |h| RichText::new(h).strong());
                 let refs: Vec<String> = nm.rows.iter().map(|r| r.reference.trim().to_string()).collect();
                 for (k, r) in nm.rows.iter_mut().enumerate() {
                     ui.label(format!("{}", r.sheet + 1));
@@ -922,11 +843,7 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
         ui.add_enabled_ui(st.use_stock, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Order of sheets");
-                egui::ComboBox::from_id_salt("stock_order").selected_text(st.order.label()).show_ui(ui, |ui| {
-                    for o in Order::ALL {
-                        ui.selectable_value(&mut st.order, o, o.label());
-                    }
-                });
+                pick_list(ui, "stock_order", None, st.order.label(), &mut st.order, Order::ALL, |o| o.label());
                 ui.checkbox(&mut st.remnants_first, "Remnants before sheets");
             });
             ui.horizontal(|ui| {
@@ -947,21 +864,14 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
                     }
                 });
             });
-            ui.horizontal(|ui| {
-                ui.label("Maximum time to look for the best sheets");
-                ui.add(egui::DragValue::new(&mut st.max_seconds).range(1.0..=3600.0).suffix(" s"));
-            });
+            hrow(ui, "Maximum time to look for the best sheets", |ui| ui.add(egui::DragValue::new(&mut st.max_seconds).range(1.0..=3600.0).suffix(" s")));
             ui.horizontal(|ui| {
                 ui.label("Minimum efficiency to keep a sheet");
                 let mut pct = st.min_efficiency * 100.0;
                 if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).on_hover_text("0 = off. A stock sheet used less than this is dropped and the parts nested on another").changed() {
                     st.min_efficiency = pct / 100.0;
                 }
-                egui::ComboBox::from_id_salt("eff_mode").selected_text(st.eff_mode.label()).show_ui(ui, |ui| {
-                    for m in EffMode::ALL {
-                        ui.selectable_value(&mut st.eff_mode, m, m.label());
-                    }
-                });
+                pick_list(ui, "eff_mode", None, st.eff_mode.label(), &mut st.eff_mode, EffMode::ALL, |m| m.label());
             });
         });
         ui.checkbox(&mut st.with_references, "Work with sheet references").on_hover_text("Off: a new sheet of the same material, thickness and size just adds to the existing one");
@@ -988,26 +898,15 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
             ui.add_enabled_ui(m.on, |ui| {
                 ui.label("H");
                 crate::units::drag_len_in(ui, &mut m.height, u, 1.0, 200.0);
-                egui::ComboBox::from_id_salt("mark_pos").width(110.0).selected_text(if m.position == 0 { "Find room".to_string() } else { format!("Position {}", m.position) }).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut m.position, 0, "Find room");
-                    for k in 1..=9u8 {
-                        ui.selectable_value(&mut m.position, k, format!("Position {k} (keypad)"));
-                    }
-                });
+                let shown = if m.position == 0 { "Find room".to_string() } else { format!("Position {}", m.position) };
+                pick_list(ui, "mark_pos", Some(110.0), shown, &mut m.position, 0..=9u8, |&k| if k == 0 { "Find room".to_string() } else { format!("Position {k} (keypad)") });
             });
         });
-        ui.horizontal(|ui| {
-            ui.label("Minimum area of remnants");
-            ui.add(egui::DragValue::new(&mut st.min_remnant_m2).range(0.0..=100.0).speed(0.01).max_decimals(3).suffix(" m²"));
-        });
+        hrow(ui, "Minimum area of remnants", |ui| ui.add(egui::DragValue::new(&mut st.min_remnant_m2).range(0.0..=100.0).speed(0.01).max_decimals(3).suffix(" m²")));
         ui.checkbox(&mut st.lines_after_nesting, "Create the remnant line automatically after nesting");
         ui.horizontal(|ui| {
             ui.label("Remnants can be rotated");
-            egui::ComboBox::from_id_salt("rem_rot").selected_text(st.remnant_rotation.label()).show_ui(ui, |ui| {
-                for r in stock::RemnantRotation::ALL {
-                    ui.selectable_value(&mut st.remnant_rotation, r, r.label());
-                }
-            });
+            pick_list(ui, "rem_rot", None, st.remnant_rotation.label(), &mut st.remnant_rotation, stock::RemnantRotation::ALL, |r| r.label());
             if st.remnant_rotation != stock::RemnantRotation::NotAllowed {
                 ui.checkbox(&mut st.turn_over, "Allow turning over the remnant");
             }
@@ -1015,11 +914,7 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
         let l = &mut st.line;
         egui::Grid::new("remline_opts").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
             ui.label("Cutting line shape");
-            egui::ComboBox::from_id_salt("remline_shape_opts").width(170.0).selected_text(l.shape.label()).show_ui(ui, |ui| {
-                for s in crate::remline::LineShape::ALL {
-                    ui.selectable_value(&mut l.shape, s, s.label());
-                }
-            });
+            pick_list(ui, "remline_shape_opts", Some(170.0), l.shape.label(), &mut l.shape, crate::remline::LineShape::ALL, |s| s.label());
             // The exact line follows the cut: no rounding (UI2).
             if l.shape == crate::remline::LineShape::Exact {
                 l.round = false;
@@ -1047,10 +942,7 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
             .on_hover_text("The parts side is at least this long from where nesting starts (first six shapes)");
             ui.checkbox(&mut l.round, "Round the remnant line");
             ui.add_enabled_ui(l.round, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("R");
-                    crate::units::drag_len_in(ui, &mut l.radius, u, 0.5, 500.0);
-                });
+                hrow(ui, "R", |ui| crate::units::drag_len_in(ui, &mut l.radius, u, 0.5, 500.0));
             });
             ui.end_row();
         });
@@ -1117,10 +1009,6 @@ const CARD_H: f32 = 132.0;
 const CARD_DRAW_H: f32 = 60.0;
 /// The drawing at the start of each table row.
 const THUMB: egui::Vec2 = egui::vec2(48.0, 20.0);
-
-fn mat_name(m: usize) -> String {
-    crate::engine::material::nearest_name(m)
-}
 
 /// The stock items the shelf picks, that the filters let through and whose
 /// reference holds `find` (any case): one thickness in reference order, or a
@@ -1251,7 +1139,7 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
                 let open = matches!(shelf, Shelf::Material(x) | Shelf::Thickness(x, _) if x == m);
                 let sw: &dyn Fn(&egui::Painter, egui::Rect) = &move |p, r| stockpics::paint_swatch(p, r, m);
                 let note = if m == job_m { "● job" } else { "" };
-                let name = c.matched.as_ref().map_or_else(|| mat_name(m), |o| format!("{} · {o}", mat_name(m)));
+                let name = c.matched.as_ref().map_or_else(|| nearest_name(m), |o| format!("{} · {o}", nearest_name(m)));
                 if shelf_row(ui, shelf == Shelf::Material(m), Some(sw), &name, note, shown(&|i| i.material == m)).on_hover_text("Every thickness of this material; pick one below it").clicked() {
                     pick = Some(Shelf::Material(m));
                 }
@@ -1313,7 +1201,7 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, shelf: Shelf, 
     let what = match shelf {
         Shelf::Thickness(..) => u.size(it.length, it.width, 0),
         Shelf::Material(_) => format!("{} · {}", u.size(it.length, it.width, 0), u.num(it.thickness)),
-        Shelf::All => format!("{} · {} {}", u.dims(it.length, it.width, 0), mat_name(it.material), u.num(it.thickness)),
+        Shelf::All => format!("{} · {} {}", u.dims(it.length, it.width, 0), nearest_name(it.material), u.num(it.thickness)),
     };
     p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, what, egui::FontId::proportional(11.5), th().text);
     y += 16.0;
@@ -1428,9 +1316,7 @@ fn new_sheet_form(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
             });
             egui::CollapsingHeader::new(RichText::new("Reference and user data").size(12.0)).id_salt("stock_new_more").show(ui, |ui| {
                 egui::Grid::new("stock_new").num_columns(4).show(ui, |ui| {
-                    ui.label("Reference");
-                    ui.add(egui::TextEdit::singleline(&mut n.reference).hint_text("automatic").desired_width(120.0));
-                    ui.end_row();
+                    grid_row(ui, "Reference", |ui| ui.add(egui::TextEdit::singleline(&mut n.reference).hint_text("automatic").desired_width(120.0)));
                     for k in 0..3 {
                         ui.label(format!("User data {}", k + 1));
                         ui.add(egui::TextEdit::singleline(&mut n.user_data[k]).desired_width(120.0));
@@ -1447,7 +1333,7 @@ fn new_sheet_form(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
             stockpics::item_dimensioned(ui, n, egui::vec2(270.0, 140.0), u);
             ui.horizontal(|ui| {
                 stockpics::swatch(ui, n.material, egui::vec2(18.0, 18.0));
-                ui.label(RichText::new(format!("{} {}", mat_name(n.material), u.thickness(n.thickness))).strong());
+                ui.label(RichText::new(format!("{} {}", nearest_name(n.material), u.thickness(n.thickness))).strong());
             });
             let each = n.weight_kg();
             ui.label(RichText::new(format!("{} · ≈ {each:.1} kg each · {} = ≈ {:.0} kg", u.area(n.area_m2() * 1e6), n.qty, each * n.qty as f64)).size(11.5).color(th().text_dim));
@@ -1489,7 +1375,7 @@ mod tests {
 
     #[test]
     fn the_shelf_opens_on_the_jobs_material_and_lists_what_it_picks() {
-        let (mut a, dir) = app_with_stock("shelf");
+        let (mut a, _dir) = app_with_stock("shelf");
         crate::stock::Stock::update(&a.library_at(), |s| {
             s.add_sheet(Item::sheet("T5", 0, 5.0, 2000.0, 1000.0, 3), true)?;
             s.add_sheet(Item::sheet("SS", 1, 10.0, 2000.0, 1000.0, 1), true)
@@ -1518,7 +1404,6 @@ mod tests {
         a.stockui.open = true;
         ctx.run_pass(egui::RawInput::default(), |c| a.stock_window(c)).textures_delta.clear();
         assert_eq!(a.stockui.shelf, Some(Shelf::Thickness(0, 10.0)));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// SR4: a stock sheet put on a nesting needs one free for every time the
@@ -1526,7 +1411,7 @@ mod tests {
     /// left are allowed.
     #[test]
     fn a_stock_sheet_needs_one_free_for_every_cycle() {
-        let (mut a, dir) = app_with_stock("cycles_free");
+        let (mut a, _dir) = app_with_stock("cycles_free");
         Stock::update(&a.library_at(), |s| s.add_sheet(Item::sheet("Z", 0, 10.0, 3000.0, 1500.0, 0), true)).unwrap();
         a.result = Default::default();
         a.use_stock_item_on_sheet("Z");
@@ -1547,7 +1432,6 @@ mod tests {
         a.held.insert("Z".into(), 1);
         a.use_stock_default("Z");
         assert_eq!(a.result.sheets.len(), 1, "held: {}", a.status);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1605,13 +1489,25 @@ mod tests {
 
     #[test]
     fn a_size_picked_from_the_list_or_typed_is_what_nest_all_nests_on() {
+        // A size from the ▾ list or typed, or None for *Any size in stock*
+        // (ST18); the sheets nested before it go out of date.
+        fn pick(a: &mut App, size: Option<(f64, f64)>) {
+            match size {
+                Some((w, h)) => a.spec.pick_size(w, h),
+                None => a.spec.pick = crate::nest::SheetPick::Stock,
+            }
+            if !a.result.sheets.is_empty() {
+                a.stale = true;
+            }
+            a.refresh();
+        }
         let (mut a, _dir) = app_with_stock("pick-size");
         Stock::update(&a.library_at(), |s| s.add_sheet(Item::sheet("SMALL", 0, 10.0, 2000.0, 1000.0, 1), true)).unwrap();
         a.parts[0].qty = 50; // more than one 2000 × 1000 sheet holds
         a.run_nesting();
         // From the ▾ list's stocked sizes: its one sheet in stock first, then
         // more of that size (the job's size when the stock runs out).
-        a.pick_sheet_size(2000.0, 1000.0);
+        pick(&mut a, Some((2000.0, 1000.0)));
         a.spec.level = 1;
         a.run_nesting();
         assert_eq!(a.result.formats[0].stock_ref, "SMALL");
@@ -1620,26 +1516,26 @@ mod tests {
         assert!(a.result.formats.iter().all(|f| (f.w, f.h) == (2000.0, 1000.0) && !f.remnant), "{:?}", a.result.formats);
         assert_eq!(a.total_placed(), 50);
         // A size not in stock: every sheet that size, none from stock.
-        a.pick_sheet_size(2500.0, 1250.0);
+        pick(&mut a, Some((2500.0, 1250.0)));
         a.run_nesting();
         assert!(a.result.formats.iter().all(|f| (f.w, f.h) == (2500.0, 1250.0) && f.stock_ref.is_empty()), "{:?}", a.result.formats);
         // Any size in stock again: the stock in its order (remnant first).
-        a.pick_any_stock_size();
+        pick(&mut a, None);
         a.run_nesting();
         assert_eq!(a.result.formats[0].stock_ref, "1-1");
         // A remnant put on a sheet is a one-off: it doesn't set the job's sheet.
-        a.pick_sheet_size(2000.0, 1000.0);
+        pick(&mut a, Some((2000.0, 1000.0)));
         a.use_stock_default("1-1");
         assert_eq!(a.spec.pick, crate::nest::SheetPick::Size);
         assert_eq!((a.spec.w, a.spec.h), (2000.0, 1000.0));
         // Undo takes the pick back with the sheet.
-        a.pick_any_stock_size();
+        pick(&mut a, None);
         a.use_stock_default("SMALL");
         assert_eq!(a.spec.pick, crate::nest::SheetPick::Size);
         a.undo();
         assert_eq!(a.spec.pick, crate::nest::SheetPick::Stock);
         // A new job keeps the size but starts with any size in stock.
-        a.pick_sheet_size(2000.0, 1000.0);
+        pick(&mut a, Some((2000.0, 1000.0)));
         a.new_job();
         assert_eq!((a.spec.w, a.spec.h, a.spec.pick), (2000.0, 1000.0, crate::nest::SheetPick::Stock));
     }
@@ -1738,7 +1634,6 @@ mod tests {
         a.stock_on_save();
         let s = Stock::load(&dir).unwrap();
         assert_eq!((s.get("1-1").unwrap().qty, s.get("1").unwrap().qty), (1, 2));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1773,12 +1668,11 @@ mod tests {
         let (stored3, tracked3) = ours(&a);
         assert_eq!(stored3, tracked3, "every stored remnant is the job's — none left behind");
         assert_eq!(stored3.len(), stored.len());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_remnant_sheet_turns_only_while_empty() {
-        let (mut a, dir) = app_with_stock("turn");
+        let (mut a, _dir) = app_with_stock("turn");
         a.run_nesting();
         assert!(a.result.formats[0].remnant);
         a.cur_sheet = 0;
@@ -1794,24 +1688,22 @@ mod tests {
         assert!(o.outer.iter().all(|p| p[0] >= -1e-9 && p[0] <= f.w + 1e-9 && p[1] >= -1e-9 && p[1] <= f.h + 1e-9), "{o:?}");
         a.transform_remnant(crate::cutoff::RemnantTurn::MirrorX);
         assert!((a.result.formats[0].area_mm2() - area).abs() < 1e-6, "mirroring keeps the area (ring direction fixed)");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn semi_automatic_click_adds_a_remnant() {
-        let (mut a, dir) = app_with_stock("semi");
+        let (mut a, _dir) = app_with_stock("semi");
         a.cfg.stock.use_stock = false;
         a.parts[0].qty = 4;
         a.run_nesting();
         a.cur_sheet = 0;
         a.semi_auto_at(crate::remline::SemiMode::ExteriorOrthogonal, [2800.0, 1400.0]);
         assert_eq!(a.remnant_pieces().len(), 1, "{}", a.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn remnant_marks_go_into_the_program_before_the_remnant_line() {
-        let (mut a, dir) = app_with_stock("marks");
+        let (mut a, _dir) = app_with_stock("marks");
         a.cfg.stock.use_stock = false;
         a.cfg.stock.mark = crate::remmark::MarkSettings { on: true, text: "#300".into(), ..Default::default() };
         a.cfg.stock.auto_remnant_ref = true;
@@ -1828,7 +1720,6 @@ mod tests {
         a.cfg.stock.remnants_on_save = true;
         a.stock_on_save();
         assert_eq!(a.result.formats[0].made, vec!["R10-1".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The marks the window gives (`remnant_marks`, and `remnant_marks_shown`
@@ -1836,7 +1727,7 @@ mod tests {
     /// remnant line, marking on and off, and on a punch.
     #[test]
     fn remnant_marks_shown_and_given_are_the_engines() {
-        let (mut a, dir) = app_with_stock("marks_same");
+        let (mut a, _dir) = app_with_stock("marks_same");
         a.cfg.stock.use_stock = false;
         a.cfg.stock.auto_remnant_ref = true;
         a.cfg.stock.remnant_ref_format = "R[THK]-[AUT]".into();
@@ -1890,7 +1781,6 @@ mod tests {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stock change the job's booked sheets don't show (the Sheet stock
@@ -1898,7 +1788,7 @@ mod tests {
     /// frame then itself, with no mouse or key moving.
     #[test]
     fn remnant_marks_shown_follow_a_stock_change_within_a_second() {
-        let (mut a, dir) = app_with_stock("marks_follow");
+        let (mut a, _dir) = app_with_stock("marks_follow");
         a.cfg.stock.use_stock = false;
         a.cfg.stock.auto_remnant_ref = true;
         a.cfg.stock.remnant_ref_format = "R[THK]-[AUT]".into();
@@ -1932,7 +1822,6 @@ mod tests {
         // The frame it asked for draws the stock as it is now.
         frame(&a, 10.4 + wait.as_secs_f64() + 0.001, &mut shown);
         assert_eq!(shown, now);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1961,7 +1850,6 @@ mod tests {
         // Nothing new to name: saving goes straight through.
         a.save_job_to(&file);
         assert!(a.naming.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn two_sizes(tag: &str) -> (App, crate::testdir::TestDir) {
@@ -1977,7 +1865,7 @@ mod tests {
 
     #[test]
     fn best_sheet_combination_and_best_format_pick_the_small_sheet() {
-        let (mut a, dir) = two_sizes("combo");
+        let (mut a, _dir) = two_sizes("combo");
         a.run_nesting();
         assert_eq!(a.result.formats[0].stock_ref, "BIG", "largest first, no search");
         a.cfg.stock.best_combination = true;
@@ -1989,27 +1877,24 @@ mod tests {
         a.run_nesting();
         assert_eq!(a.result.formats.iter().map(|f| f.stock_ref.as_str()).collect::<Vec<_>>(), ["SMALL"]);
         assert_eq!(a.total_placed(), 4);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn without_stock_for_the_job_nesting_uses_the_job_size() {
-        let (mut a, dir) = app_with_stock("none");
+        let (mut a, _dir) = app_with_stock("none");
         a.spec.thickness = 3.0; // nothing in stock at 3 mm
         a.run_nesting();
         assert!(a.result.formats.iter().all(|f| f.stock_ref.is_empty() && f.w == 3000.0));
         assert_eq!(a.stock_on_save(), "");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn low_efficiency_stock_sheets_are_dropped() {
-        let (mut a, dir) = app_with_stock("eff");
+        let (mut a, _dir) = app_with_stock("eff");
         a.parts[0].qty = 1; // one small part: the remnant would be ~10 % used
         a.cfg.stock.min_efficiency = 0.5;
         a.run_nesting();
         assert!(a.result.formats.iter().all(|f| f.stock_ref != "1-1"), "{:?}", a.result.formats);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2094,7 +1979,6 @@ mod two_pcs {
         assert_eq!(s1.qty, 0);
         // PROG-2's stock list says who changed the sheet and took it (SV9).
         assert_eq!(s1.changed_note(&prog2.clock), "Changed by sam on PROG-1, 9 Nov 09:20\nLast taken: 1 by sam on PROG-1, 9 Nov 09:20");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// SV11: both PCs plan on the last 3000 × 1500 sheet; PROG-1 saves and
@@ -2119,7 +2003,6 @@ mod two_pcs {
         assert!(!prog2.status.contains("PROG-1") && !prog2.status.contains("stock not updated"), "{}", prog2.status);
         let s = Stock::load(&dir).unwrap();
         assert_eq!((s.get("S-1").map(|i| i.qty), s.get("S-2").map(|i| i.qty)), (Some(0), Some(2)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

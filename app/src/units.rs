@@ -37,14 +37,7 @@ impl LenUnit {
     }
     /// The number alone: mm to 2 decimals, inches to 4, trailing zeros dropped.
     pub fn num(self, mm: f64) -> String {
-        let v = mm / self.factor();
-        let d = match self {
-            LenUnit::Mm => 2,
-            LenUnit::Inch => 4,
-        };
-        let s = format!("{v:.d$}");
-        let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
-        if s == "-0" { "0".into() } else { s }
+        self.num_dp(mm, 2)
     }
     /// "6.35 mm" / "0.25 in".
     pub fn show(self, mm: f64) -> String {

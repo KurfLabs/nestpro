@@ -76,80 +76,43 @@ impl Ring {
 }
 
 impl Act {
-    pub fn label(self) -> &'static str {
+    /// The tool's hover text, its short name on the ring ("here" = on the
+    /// selected element) and its icon.
+    fn info(self) -> (&'static str, &'static str, Icon) {
         match self {
-            Act::LeadAuto => "Automatic lead-ins",
-            Act::LeadOnElement => "Put a lead-in exactly where you right-clicked (every piece of this part type gets it)",
-            Act::JointsAuto => "Automatic micro-joints",
-            Act::JointOnElement => "Place a micro-joint on this element (every piece of this part type gets it)",
-            Act::PlaceText => "Place text",
-            Act::TextOnElement => "Text on element",
-            Act::Loops => "Automatic loops",
-            Act::Turn => "Turn to the next allowed angle",
-            Act::TurnBack => "Turn back to the previous angle",
-            Act::CopyHere => "Copy — click to drop it",
-            Act::MirrorLr => "Mirror left ↔ right",
-            Act::MirrorTb => "Mirror top ↕ bottom",
-            Act::Delete => "Take off the sheet",
-            Act::RenestSheet => "Re-nest this sheet (its parts only)",
-            Act::NextSheet => "Next sheet",
-            Act::PrevSheet => "Previous sheet",
-            Act::CutOff => "Cut off the leftover as a remnant",
-            Act::Stock => "Sheet stock — put a sheet or remnant on this sheet",
-            Act::Undo => "Undo",
-            Act::Redo => "Redo",
-            Act::FitView => "Fit view",
+            Act::LeadAuto => ("Automatic lead-ins", "Auto leads", Icon::LeadIn),
+            Act::LeadOnElement => ("Put a lead-in exactly where you right-clicked (every piece of this part type gets it)", "Lead here", Icon::OnElement),
+            Act::JointsAuto => ("Automatic micro-joints", "Auto joints", Icon::Joint),
+            Act::JointOnElement => ("Place a micro-joint on this element (every piece of this part type gets it)", "Joint here", Icon::Joint),
+            Act::PlaceText => ("Place text", "Add text", Icon::Text),
+            Act::TextOnElement => ("Text on element", "Text here", Icon::Text),
+            Act::Loops => ("Automatic loops", "Auto loops", Icon::Loop),
+            // The next allowed turn is counter-clockwise, the way back clockwise.
+            Act::Turn => ("Turn to the next allowed angle", "Turn", Icon::RotateLeft),
+            Act::TurnBack => ("Turn back to the previous angle", "Turn back", Icon::Rotate),
+            Act::CopyHere => ("Copy — click to drop it", "Copy", Icon::Copy),
+            Act::MirrorLr => ("Mirror left ↔ right", "Mirror ↔", Icon::Mirror),
+            Act::MirrorTb => ("Mirror top ↕ bottom", "Mirror ↕", Icon::MirrorTb),
+            Act::Delete => ("Take off the sheet", "Delete", Icon::Remove),
+            Act::RenestSheet => ("Re-nest this sheet (its parts only)", "Re-nest sheet", Icon::NestSheet),
+            Act::NextSheet => ("Next sheet", "Next sheet", Icon::Next),
+            Act::PrevSheet => ("Previous sheet", "Prev sheet", Icon::Prev),
+            Act::CutOff => ("Cut off the leftover as a remnant", "Cut off leftover", Icon::CutLine),
+            Act::Stock => ("Sheet stock — put a sheet or remnant on this sheet", "Sheet stock", Icon::Stock),
+            Act::Undo => ("Undo", "Undo", Icon::Undo),
+            Act::Redo => ("Redo", "Redo", Icon::Redo),
+            Act::FitView => ("Fit view", "Fit", Icon::Fit),
         }
+    }
+    pub fn label(self) -> &'static str {
+        self.info().0
     }
     /// Short name on the ring ("here" = on the selected element).
     fn short(self) -> &'static str {
-        match self {
-            Act::LeadAuto => "Auto leads",
-            Act::LeadOnElement => "Lead here",
-            Act::JointsAuto => "Auto joints",
-            Act::JointOnElement => "Joint here",
-            Act::PlaceText => "Add text",
-            Act::TextOnElement => "Text here",
-            Act::Loops => "Auto loops",
-            Act::Turn => "Turn",
-            Act::TurnBack => "Turn back",
-            Act::CopyHere => "Copy",
-            Act::MirrorLr => "Mirror ↔",
-            Act::MirrorTb => "Mirror ↕",
-            Act::Delete => "Delete",
-            Act::RenestSheet => "Re-nest sheet",
-            Act::NextSheet => "Next sheet",
-            Act::PrevSheet => "Prev sheet",
-            Act::CutOff => "Cut off leftover",
-            Act::Stock => "Sheet stock",
-            Act::Undo => "Undo",
-            Act::Redo => "Redo",
-            Act::FitView => "Fit",
-        }
+        self.info().1
     }
     fn icon(self) -> Icon {
-        match self {
-            Act::LeadAuto => Icon::LeadIn,
-            Act::LeadOnElement => Icon::OnElement,
-            Act::JointsAuto | Act::JointOnElement => Icon::Joint,
-            Act::PlaceText | Act::TextOnElement => Icon::Text,
-            Act::Loops => Icon::Loop,
-            // The next allowed turn is counter-clockwise, the way back clockwise.
-            Act::Turn => Icon::RotateLeft,
-            Act::TurnBack => Icon::Rotate,
-            Act::CopyHere => Icon::Copy,
-            Act::MirrorLr => Icon::Mirror,
-            Act::MirrorTb => Icon::MirrorTb,
-            Act::Delete => Icon::Remove,
-            Act::RenestSheet => Icon::NestSheet,
-            Act::NextSheet => Icon::Next,
-            Act::PrevSheet => Icon::Prev,
-            Act::CutOff => Icon::CutLine,
-            Act::Stock => Icon::Stock,
-            Act::Undo => Icon::Undo,
-            Act::Redo => Icon::Redo,
-            Act::FitView => Icon::Fit,
-        }
+        self.info().2
     }
     /// Element tools work on the selected line/arc in the Part view.
     fn on_element(self) -> bool {

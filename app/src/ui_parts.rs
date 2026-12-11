@@ -2,7 +2,8 @@
 //! the status bar. All colours come from the light/dark theme in `theme.rs`.
 
 use crate::nest::{Part, Shape, P};
-use crate::theme::{is_dark, th};
+use crate::theme::{is_dark, paint_gradient, small_column, th};
+use crate::widgets::{grid_head, grid_row, hrow, pick_list};
 use crate::{cnc, engine, App, BottomTab, Tab};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape as EShape, Stroke, Vec2};
@@ -226,7 +227,16 @@ pub fn paint_select_window(painter: &egui::Painter, r: Rect, take: crate::engine
 
 /// Draw a part's geometry with a mapping from part coordinates to the screen.
 pub fn paint_part(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
-    paint_part_ex(painter, part, map, fill, edge, hole, true);
+    paint_part_geo(painter, part, &part.geometry(), map, fill, edge, hole, true);
+}
+
+/// Draw a small picture of a part inside `r`, its edge `edge_dark` darker than
+/// its colour, its holes in `hole`.
+pub(crate) fn part_thumb(p: &egui::Painter, part: &Part, r: Rect, edge_dark: f32, hole: Color32) {
+    let (w, h) = part.bbox();
+    let s = (r.width() / w.max(1e-6) as f32).min(r.height() / h.max(1e-6) as f32);
+    let o = r.center() + Vec2::new(-(w as f32) * s / 2.0, h as f32 * s / 2.0);
+    paint_part(p, part, |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s), part_color(part.color), Stroke::new(1.0, darker(part_color(part.color), edge_dark)), hole);
 }
 
 /// A placed part on the sheet: its texts stay readable (see `PartText::sheet_strokes`).
@@ -269,11 +279,8 @@ pub fn selection_halo_geo(g: &crate::nest::Geo, pl: &crate::nest::Placed, to_s: 
     HALO_RINGS.iter().map(|&(w, a)| EShape::closed_line(ring.clone(), Stroke::new(w, Color32::from_rgba_unmultiplied(255, 255, 255, a)))).collect()
 }
 
-fn paint_part_ex(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
-    paint_part_geo(painter, part, &part.geometry(), map, fill, edge, hole, with_texts);
-}
-
-/// `paint_part_ex` with the part's geometry `g` (`Part::geometry`) given.
+/// `paint_part` with the part's geometry `g` (`Part::geometry`) given, its
+/// texts drawn when `with_texts`.
 #[allow(clippy::too_many_arguments)]
 fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
     // Imported drawings are filled from triangles; paint them as one seamless mesh
@@ -447,6 +454,17 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
     let poly = |pts: Vec<Pos2>, st: Stroke| {
         p.add(EShape::line(pts, st));
     };
+    // A turning arrow round `ctr`: an arc of radius `rad` through `sweep`
+    // radians, and its head.
+    let turn = |ctr: Pos2, rad: f32, sweep: f32, st: Stroke| {
+        let pts: Vec<Pos2> = (0..=12).map(|i| {
+            let t = -0.3 + i as f32 / 12.0 * sweep;
+            ctr + Vec2::new(t.cos(), t.sin()) * rad
+        }).collect();
+        let end = *pts.last().unwrap();
+        poly(pts, st);
+        poly(vec![end + Vec2::new(-2.5, -1.0), end, end + Vec2::new(0.5, -3.0)], st);
+    };
     match icon {
         Icon::New => {
             rr(Rect::from_center_size(c, Vec2::new(18.0, 22.0)), s);
@@ -600,7 +618,7 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
                 .collect();
             let end = *pts.last().unwrap();
             poly(pts, s);
-            poly(vec![end + Vec2::new(-3.5, 3.5), end + Vec2::new(0.0, 0.5), end + Vec2::new(3.5, 3.5)].into_iter().map(|q| q + Vec2::new(0.0, 0.0)).collect(), a);
+            poly(vec![end + Vec2::new(-3.5, 3.5), end + Vec2::new(0.0, 0.5), end + Vec2::new(3.5, 3.5)], a);
         }
         Icon::Compact => {
             // Parts pushed against the left edge, leaving room on the right.
@@ -676,12 +694,15 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             rr(Rect::from_min_max(v(-5.0, -9.0), v(3.0, -4.0)), s);
             rr(Rect::from_min_max(v(-6.0, 1.0), v(6.0, 9.0)), a);
         }
-        Icon::Library | Icon::LibrarySave => {
+        Icon::Library | Icon::LibrarySave | Icon::LibraryAdd => {
             rr(Rect::from_min_size(v(-11.0, -8.0), Vec2::new(5.0, 17.0)), s);
             rr(Rect::from_min_size(v(-5.0, -8.0), Vec2::new(5.0, 17.0)), s);
             if icon == Icon::Library {
                 // A third book leaning on the others.
                 poly(vec![v(2.0, -6.5), v(6.5, -8.0), v(11.0, 7.5), v(6.5, 9.0), v(2.0, -6.5)], a);
+            } else if icon == Icon::LibraryAdd {
+                p.line_segment([v(7.0, -5.0), v(7.0, 5.0)], Stroke::new(2.0, accent));
+                p.line_segment([v(2.0, 0.0), v(12.0, 0.0)], Stroke::new(2.0, accent));
             } else {
                 p.line_segment([v(7.0, -9.0), v(7.0, 4.0)], a);
                 poly(vec![v(3.5, 0.5), v(7.0, 4.0), v(10.5, 0.5)], a);
@@ -1043,12 +1064,6 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             p.circle_stroke(v(1.0, 0.0), 6.0, a);
             p.line_segment([v(5.5, 4.5), v(10.0, 9.5)], Stroke::new(2.4, accent));
         }
-        Icon::LibraryAdd => {
-            rr(Rect::from_min_size(v(-11.0, -8.0), Vec2::new(5.0, 17.0)), s);
-            rr(Rect::from_min_size(v(-5.0, -8.0), Vec2::new(5.0, 17.0)), s);
-            p.line_segment([v(7.0, -5.0), v(7.0, 5.0)], Stroke::new(2.0, accent));
-            p.line_segment([v(2.0, 0.0), v(12.0, 0.0)], Stroke::new(2.0, accent));
-        }
         Icon::Cycles => {
             // Two sheets, one behind the other, and a loop: the same sheet again.
             let back = Rect::from_center_size(c + Vec2::new(2.5, -2.5), Vec2::new(16.0, 12.0));
@@ -1056,14 +1071,7 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             let front = Rect::from_center_size(c + Vec2::new(-2.5, 2.5), Vec2::new(16.0, 12.0));
             p.rect_filled(front, CornerRadius::same(2), th().panel);
             p.rect_stroke(front, CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            let ctr = front.center();
-            let pts: Vec<Pos2> = (0..=12).map(|i| {
-                let t = -0.3 + i as f32 / 12.0 * 4.6;
-                ctr + Vec2::new(t.cos(), t.sin()) * 3.5
-            }).collect();
-            let end = *pts.last().unwrap();
-            poly(pts, Stroke::new(1.5, if mono { ink } else { accent }));
-            poly(vec![end + Vec2::new(-2.5, -1.0), end, end + Vec2::new(0.5, -3.0)], Stroke::new(1.5, if mono { ink } else { accent }));
+            turn(front.center(), 3.5, 4.6, Stroke::new(1.5, if mono { ink } else { accent }));
         }
         Icon::NestSheet => {
             // One sheet with its parts and a turning arrow: nest this sheet again.
@@ -1073,14 +1081,7 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             for (x, y, w, h) in [(2.5, 2.5, 6.0, 10.0), (10.0, 2.5, 6.5, 4.5)] {
                 p.rect_filled(Rect::from_min_size(sh.min + Vec2::new(x, y), Vec2::new(w, h)), CornerRadius::same(1), fill);
             }
-            let ctr = v(7.5, 6.5);
-            let pts: Vec<Pos2> = (0..=12).map(|i| {
-                let t = -0.3 + i as f32 / 12.0 * 4.4;
-                ctr + Vec2::new(t.cos(), t.sin()) * 4.0
-            }).collect();
-            let end = *pts.last().unwrap();
-            poly(pts, Stroke::new(1.5, ink));
-            poly(vec![end + Vec2::new(-2.5, -1.0), end, end + Vec2::new(0.5, -3.0)], Stroke::new(1.5, ink));
+            turn(v(7.5, 6.5), 4.0, 4.4, Stroke::new(1.5, ink));
         }
     }
 }
@@ -1543,15 +1544,8 @@ pub(crate) fn fade_if_more<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollArea
     if hidden > 2.0 {
         let h = 26.0_f32.min(hidden + 6.0);
         let bg = ui.visuals().panel_fill;
-        let mut mesh = egui::Mesh::default();
-        let (top, bot) = (r.bottom() - h, r.bottom());
-        mesh.colored_vertex(Pos2::new(r.left(), top), with_alpha(bg, 0));
-        mesh.colored_vertex(Pos2::new(r.right() - 10.0, top), with_alpha(bg, 0));
-        mesh.colored_vertex(Pos2::new(r.right() - 10.0, bot), bg);
-        mesh.colored_vertex(Pos2::new(r.left(), bot), bg);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(EShape::mesh(mesh));
+        let strip = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - h), Pos2::new(r.right() - 10.0, r.bottom()));
+        paint_gradient(ui.painter(), strip, [with_alpha(bg, 0), with_alpha(bg, 0), bg, bg]);
     }
 }
 
@@ -1583,10 +1577,7 @@ pub const MENU_LIBRARY_PARTS: usize = 8;
 pub(crate) fn library_parts_section(app: &mut App, ui: &mut egui::Ui) {
     // Preprogrammed parts from this app's library (as Lantek's "Parts
     // From Database": products with their own technology).
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("From the library").strong().color(th().text_strong));
-        ui.add(egui::TextEdit::singleline(&mut app.libui.part_search).hint_text("🔍 name or folder").desired_width(150.0));
-    });
+    hrow(ui, RichText::new("From the library").strong().color(th().text_strong), |ui| ui.add(egui::TextEdit::singleline(&mut app.libui.part_search).hint_text("🔍 name or folder").desired_width(150.0)));
     // Lantek lists products of the job's material and thickness
     // (PK3); "all" drops both filters.
     let job_mat = app.mat_thk(app.spec.material, app.spec.thickness);
@@ -1641,10 +1632,7 @@ pub(crate) fn library_parts_section(app: &mut App, ui: &mut egui::Ui) {
                 p.text(Pos2::new(r.left() + 6.0, r.top() + 9.0), Align2::LEFT_CENTER, shown, FontId::proportional(9.5), th().text_dim);
             }
             let area = Rect::from_min_max(r.min + Vec2::new(14.0, top), Pos2::new(r.right() - 14.0, r.bottom() - 38.0));
-            let (bw, bh) = part.bbox();
-            let s = (area.width() / bw.max(1e-6) as f32).min(area.height() / bh.max(1e-6) as f32);
-            let o = area.center() + Vec2::new(-(bw as f32) * s / 2.0, bh as f32 * s / 2.0);
-            paint_part(p, part, |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s), part_color(part.color), Stroke::new(1.0, darker(part_color(part.color), 0.5)), lerp_color(th().hover, th().accent_soft, hov));
+            part_thumb(p, part, area, 0.5, lerp_color(th().hover, th().accent_soft, hov));
             let name: String = if part.name.chars().count() > 14 { format!("{}…", part.name.chars().take(13).collect::<String>()) } else { part.name.clone() };
             p.text(Pos2::new(r.center().x, r.bottom() - 25.0), Align2::CENTER_CENTER, name, FontId::proportional(11.5), th().text_strong);
             p.text(Pos2::new(r.center().x, r.bottom() - 11.0), Align2::CENTER_CENTER, info, FontId::proportional(10.0), th().text_dim);
@@ -1665,9 +1653,7 @@ pub(crate) fn library_parts_section(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let mut all = false;
-    if !app.libui.products.is_empty() && ui.button(format!("All {} library parts…", app.libui.products.len())).clicked() {
-        all = true;
-    }
+    all |= !app.libui.products.is_empty() && ui.button(format!("All {} library parts…", app.libui.products.len())).clicked();
     if let Some(id) = pick {
         app.add_library_product(id);
         ui.close();
@@ -1704,17 +1690,7 @@ pub(crate) fn add_part_menu(app: &mut App, resp: &egui::Response) {
                     p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, with_alpha(th().accent_border, (hov * 255.0) as u8)), egui::StrokeKind::Inside);
                 }
                 let area = Rect::from_min_max(r.min + Vec2::new(14.0, 10.0), Pos2::new(r.right() - 14.0, r.bottom() - 26.0));
-                let (bw, bh) = sample.bbox();
-                let s = (area.width() / bw as f32).min(area.height() / bh as f32);
-                let o = area.center() + Vec2::new(-(bw as f32) * s / 2.0, bh as f32 * s / 2.0);
-                paint_part(
-                    p,
-                    &sample,
-                    |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s),
-                    part_color(sample.color),
-                    Stroke::new(1.0, darker(part_color(sample.color), 0.5)),
-                    lerp_color(th().hover, th().accent_soft, hov),
-                );
+                part_thumb(p, &sample, area, 0.5, lerp_color(th().hover, th().accent_soft, hov));
                 p.text(Pos2::new(r.center().x, r.bottom() - 13.0), Align2::CENTER_CENTER, sh.label(), FontId::proportional(11.5), th().text);
                 if cell.clicked() {
                     app.add_part(sh);
@@ -1934,9 +1910,7 @@ impl App {
                 self.theme_switch(ui);
                 ui.add_space(8.0);
                 let resp = ui.add(egui::Button::new("Options").selected(self.options_open));
-                if resp.clicked() {
-                    self.options_open = !self.options_open;
-                }
+                self.options_open ^= resp.clicked();
                 let mut go: Option<crate::settings_ui::Section> = None;
                 let mut browse = false;
                 egui::Popup::from_response(&resp)
@@ -1949,27 +1923,16 @@ impl App {
                         if menu_row(ui, "⚙", "All settings…", "Ctrl + ,") {
                             go = Some(crate::settings_ui::Section::General);
                         }
-                        if menu_row(ui, "🗄", "Browse database", "") {
-                            browse = true;
-                        }
+                        browse |= menu_row(ui, "🗄", "Browse database", "");
                         // Light / dark is the switch beside this menu (and
                         // Settings → Appearance, which also follows Windows).
                         ui.separator();
                         ui.label(RichText::new("Go to settings").size(12.0).color(th().text_dim));
-                        if menu_row(ui, "🔧", "General", "warnings, commands") {
-                            go = Some(crate::settings_ui::Section::General);
-                        }
-                        if menu_row(ui, "◐", "Appearance", "light, dark or Windows") {
-                            go = Some(crate::settings_ui::Section::Appearance);
-                        }
-                        if menu_row(ui, "⚙", "Machines & output", "") {
-                            go = Some(crate::settings_ui::Section::Machines);
-                        }
-                        if menu_row(ui, "⌨", "Shortcuts", "keys and mouse") {
-                            go = Some(crate::settings_ui::Section::Shortcuts);
-                        }
-                        if menu_row(ui, "ℹ", "About", "") {
-                            go = Some(crate::settings_ui::Section::About);
+                        use crate::settings_ui::Section::*;
+                        for (icon, label, hint, section) in [("🔧", "General", "warnings, commands", General), ("◐", "Appearance", "light, dark or Windows", Appearance), ("⚙", "Machines & output", "", Machines), ("⌨", "Shortcuts", "keys and mouse", Shortcuts), ("ℹ", "About", "", About)] {
+                            if menu_row(ui, icon, label, hint) {
+                                go = Some(section);
+                            }
                         }
                     });
                 if let Some(s) = go {
@@ -2078,26 +2041,32 @@ impl App {
         });
     }
 
-    fn ribbon_home(&mut self, ui: &mut egui::Ui) {
-        let has_sheets = !self.result.sheets.is_empty();
-        // The groups follow the job: the job itself, its parts, nesting, editing,
-        // remnants, output; nudging (least used) comes last, so it is the first
-        // to fold when the window is narrow.
-        // Small buttons: the job commands are also in the quick-access bar.
+    /// The Job group: small buttons, as the job commands are also in the
+    /// quick-access bar. `save_tip`: Save job's hover text, made as it is
+    /// drawn.
+    pub(crate) fn ribbon_job_group(&mut self, ui: &mut egui::Ui, save_tip: impl FnOnce(&App) -> String) {
         ribbon_group(ui, "Job", |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::New, "New job", false, true).on_hover_text("Start an empty job").clicked() {
                     self.new_job();
                 }
                 let r = ribbon_small(ui, Icon::Folder, "Open job ▾", false, true).on_hover_text("Recent jobs, the Library, or any job file (Ctrl + O)");
                 egui::Popup::menu(&r).show(|ui| self.open_job_menu(ui));
-                let saved = self.job_path.as_ref().map_or("not saved yet".to_string(), |p| p.display().to_string());
-                if ribbon_small(ui, Icon::Save, "Save job", false, true).on_hover_text(format!("Save the job — products, sheets and cut lines (Ctrl + S; Ctrl + Shift + S to choose where)\n{saved}")).clicked() {
+                if ribbon_small(ui, Icon::Save, "Save job", false, true).on_hover_text(save_tip(self)).clicked() {
                     self.save_job(false);
                 }
             });
+        });
+    }
+
+    fn ribbon_home(&mut self, ui: &mut egui::Ui) {
+        let has_sheets = !self.result.sheets.is_empty();
+        // The groups follow the job: the job itself, its parts, nesting, editing,
+        // remnants, output; nudging (least used) comes last, so it is the first
+        // to fold when the window is narrow.
+        self.ribbon_job_group(ui, |a| {
+            let saved = a.job_path.as_ref().map_or("not saved yet".to_string(), |p| p.display().to_string());
+            format!("Save the job — products, sheets and cut lines (Ctrl + S; Ctrl + Shift + S to choose where)\n{saved}")
         });
         ribbon_group(ui, "Insert", |ui| {
             if ribbon_button(ui, Icon::Import, "Import\ndrawings", false, true)
@@ -2176,9 +2145,7 @@ impl App {
             });
         });
         ribbon_group(ui, "Edit", |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Undo, "Undo", false, !self.undo.is_empty()).on_hover_text("Ctrl+Z").clicked() {
                     self.undo();
                 }
@@ -2206,9 +2173,7 @@ impl App {
             }
             // The part commands as small buttons, three to a column, so the
             // whole group fits beside the others on a 1440 px screen.
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Copy, "Copy part", false, has).on_hover_text(need("Ctrl+D — copy the selected parts to the first free spot (or Ctrl+drag them to where you want the copy)")).clicked() {
                     self.duplicate_selected();
                 }
@@ -2219,9 +2184,7 @@ impl App {
                     self.mirror_selected(true);
                 }
             });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+            small_column(ui, |ui| {
                 if ribbon_small(ui, Icon::Remove, "Remove part", false, has).on_hover_text(need("Del — take the selected parts off the sheet")).clicked() {
                     self.remove_selected();
                 }
@@ -2263,9 +2226,7 @@ impl App {
                 self.export_checked();
             }
             // Cutting path and Machine program are on the View tab.
-            if ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).on_hover_text("How long the job takes on the machine, sheet by sheet, and what it costs (a panel beside the sheet)").clicked() {
-                self.show_times = !self.show_times;
-            }
+            self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).on_hover_text("How long the job takes on the machine, sheet by sheet, and what it costs (a panel beside the sheet)").clicked();
         });
         // Going between sheets is on the View tab, the drawing's ‹ › and the
         // right-click ring, so Home keeps room for its commands.
@@ -2422,20 +2383,15 @@ impl App {
                 let on = self.nest_on(ui.ctx());
                 form_row(ui, |ui| {
                     // A size typed is picked for the job (ST18).
-                    form_field(ui, "Length X", |ui| {
-                        ui.spacing_mut().interact_size.x = 82.0;
-                        if crate::units::drag_len_in(ui, &mut self.spec.w, u, 200.0, 12000.0).changed() {
-                            self.spec.pick = crate::nest::SheetPick::Size;
-                            changed = true;
-                        }
-                    });
-                    form_field(ui, "Width Y", |ui| {
-                        ui.spacing_mut().interact_size.x = 82.0;
-                        if crate::units::drag_len_in(ui, &mut self.spec.h, u, 200.0, 3000.0).changed() {
-                            self.spec.pick = crate::nest::SheetPick::Size;
-                            changed = true;
-                        }
-                    });
+                    for (name, len, max) in [("Length X", &mut self.spec.w, 12000.0), ("Width Y", &mut self.spec.h, 3000.0)] {
+                        form_field(ui, name, |ui| {
+                            ui.spacing_mut().interact_size.x = 82.0;
+                            if crate::units::drag_len_in(ui, len, u, 200.0, max).changed() {
+                                self.spec.pick = crate::nest::SheetPick::Size;
+                                changed = true;
+                            }
+                        });
+                    }
                     form_field(ui, " ", |ui| {
                         changed |= self.sheet_size_list(ui, &on);
                     });
@@ -2500,18 +2456,14 @@ impl App {
         ribbon_group(ui, "Spacing", |ui| {
             form(ui, |ui| {
                 form_row(ui, |ui| {
-                    form_field(ui, "Edge margin", |ui| {
-                        ui.spacing_mut().interact_size.x = 74.0;
-                        changed |= crate::units::drag_len(ui, &mut self.spec.margin, u, 100.0).changed();
-                    })
-                    .response
-                    .on_hover_text("Distance every part keeps from the sheet edge (type 1/4 or 6.35mm…)");
-                    form_field(ui, "Part gap", |ui| {
-                        ui.spacing_mut().interact_size.x = 74.0;
-                        changed |= crate::units::drag_len(ui, &mut self.spec.gap, u, 50.0).changed();
-                    })
-                    .response
-                    .on_hover_text("Smallest distance between two parts (type 1/4 or 6.35mm…)");
+                    for (name, len, max, tip) in [("Edge margin", &mut self.spec.margin, 100.0, "Distance every part keeps from the sheet edge (type 1/4 or 6.35mm…)"), ("Part gap", &mut self.spec.gap, 50.0, "Smallest distance between two parts (type 1/4 or 6.35mm…)")] {
+                        form_field(ui, name, |ui| {
+                            ui.spacing_mut().interact_size.x = 74.0;
+                            changed |= crate::units::drag_len(ui, len, u, max).changed();
+                        })
+                        .response
+                        .on_hover_text(tip);
+                    }
                 });
                 form_row(ui, |ui| {
                     // The machine's gap and margin for this material and
@@ -2591,16 +2543,9 @@ impl App {
         // (PT4: keep nestings / remove them / cancel).
         let mat_changed = self.spec.material != spec_before.material || self.spec.thickness != spec_before.thickness;
         if mat_changed && !self.result.sheets.is_empty() {
-            let new_spec = self.spec.clone();
-            self.spec = spec_before;
-            if self.pending.is_none() {
-                self.pending = Some(crate::Pending::NestedSpecChange { new_spec });
-            }
-            return;
+            return self.after_material_edit(spec_before);
         }
-        if changed {
-            self.stale = true;
-        }
+        self.stale |= changed;
         if changed || cost_changed {
             self.refresh();
         }
@@ -2638,56 +2583,26 @@ impl App {
     /// thickness, grouping or picked size change, or every few seconds
     /// (another PC may take sheets).
     pub(crate) fn nest_on(&self, ctx: &egui::Context) -> crate::engine::stockflow::NestOn {
-        type Key = (usize, u64, bool, bool, bool, usize, u64, u64, crate::nest::SheetPick, usize);
-        #[derive(Clone)]
-        struct Memo(Key, f64, crate::engine::stockflow::NestOn);
         let grouped = self.group_nest && crate::nest::part_groups(&self.parts).len() > 1;
-        let key: Key = (self.spec.material, self.spec.thickness.to_bits(), grouped, self.cfg.stock.use_stock, self.cfg.stock.fallback_job_size, self.held.len(), self.spec.w.to_bits(), self.spec.h.to_bits(), self.spec.pick, self.spec.sheet_list.len());
-        let now = ctx.input(|i| i.time);
-        let id = egui::Id::unique("nest_on_memo");
-        if let Some(m) = ctx.data(|d| d.get_temp::<Memo>(id)).filter(|m| m.0 == key && now - m.1 < 3.0) {
-            return m.2;
-        }
-        let on = crate::engine::stockflow::nest_on(&self.spec, &self.stock_use(), grouped);
-        ctx.data_mut(|d| d.insert_temp(id, Memo(key, now, on.clone())));
-        on
+        let key = (self.spec.material, self.spec.thickness.to_bits(), grouped, self.cfg.stock.use_stock, self.cfg.stock.fallback_job_size, self.held.len(), self.spec.w.to_bits(), self.spec.h.to_bits(), self.spec.pick, self.spec.sheet_list.len());
+        memo3(ctx, "nest_on_memo", key, || crate::engine::stockflow::nest_on(&self.spec, &self.stock_use(), grouped))
     }
 
     /// The thicknesses of this material in stock, with counts (STK-21), for
     /// the ▾ thickness list. Read again when the material or the Do All
     /// options change, or every few seconds, like `nest_on`.
     fn stock_thicknesses(&self, ctx: &egui::Context) -> Vec<crate::engine::stockflow::StockThickness> {
-        type Key = (usize, bool, usize);
-        #[derive(Clone)]
-        struct Memo(Key, f64, Vec<crate::engine::stockflow::StockThickness>);
-        let key: Key = (self.spec.material, self.cfg.stock.use_stock, self.held.len());
-        let now = ctx.input(|i| i.time);
-        let id = egui::Id::unique("stock_thicknesses_memo");
-        if let Some(m) = ctx.data(|d| d.get_temp::<Memo>(id)).filter(|m| m.0 == key && now - m.1 < 3.0) {
-            return m.2;
-        }
-        let v = crate::engine::stockflow::stock_thicknesses(&self.spec, &self.stock_use());
-        ctx.data_mut(|d| d.insert_temp(id, Memo(key, now, v.clone())));
-        v
+        let key = (self.spec.material, self.cfg.stock.use_stock, self.held.len());
+        memo3(ctx, "stock_thicknesses_memo", key, || crate::engine::stockflow::stock_thicknesses(&self.spec, &self.stock_use()))
     }
 
     /// MA23: how many sheets and remnants of each material Nest all could
     /// take at the job's thickness, for the Material ▾ (read again at most
     /// every 3 s, as `nest_on`).
     pub(crate) fn materials_in_stock(&self, ctx: &egui::Context) -> Vec<(usize, i32)> {
-        type Key = (u64, bool, bool, usize, usize, String);
-        #[derive(Clone)]
-        struct Memo(Key, f64, Vec<(usize, i32)>);
         let grouped = self.group_nest && crate::nest::part_groups(&self.parts).len() > 1;
-        let key: Key = (self.spec.thickness.to_bits(), grouped, self.cfg.stock.use_stock, self.held.len(), crate::engine::material::count(), self.library_dir().display().to_string());
-        let now = ctx.input(|i| i.time);
-        let id = egui::Id::unique("materials_in_stock_memo");
-        if let Some(m) = ctx.data(|d| d.get_temp::<Memo>(id)).filter(|m| m.0 == key && now - m.1 < 3.0) {
-            return m.2;
-        }
-        let n = crate::engine::stockflow::in_stock_by_material(&self.spec, &self.stock_use(), grouped);
-        ctx.data_mut(|d| d.insert_temp(id, Memo(key, now, n.clone())));
-        n
+        let key = (self.spec.thickness.to_bits(), grouped, self.cfg.stock.use_stock, self.held.len(), crate::engine::material::count(), self.library_dir().display().to_string());
+        memo3(ctx, "materials_in_stock_memo", key, || crate::engine::stockflow::in_stock_by_material(&self.spec, &self.stock_use(), grouped))
     }
 
     /// The ▾ list beside the sheet size: *Any size in stock* when the stock
@@ -2740,24 +2655,14 @@ impl App {
 
     fn ribbon_view(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Show", |ui| {
-            if ribbon_button(ui, Icon::CutPath, "Cutting\npath", self.show_path, true).clicked() {
-                self.show_path = !self.show_path;
-            }
-            if ribbon_button(ui, Icon::Numbers, "Part\nnumbers", self.show_numbers, true).clicked() {
-                self.show_numbers = !self.show_numbers;
-            }
+            self.show_path ^= ribbon_button(ui, Icon::CutPath, "Cutting\npath", self.show_path, true).clicked();
+            self.show_numbers ^= ribbon_button(ui, Icon::Numbers, "Part\nnumbers", self.show_numbers, true).clicked();
             let step = self.unit().len(self.unit().grid_step(), 0);
-            if ribbon_button(ui, Icon::Grid, "Sheet\ngrid", self.show_grid, true).on_hover_text(format!("Lines across the sheet every {step}")).clicked() {
-                self.show_grid = !self.show_grid;
-            }
+            self.show_grid ^= ribbon_button(ui, Icon::Grid, "Sheet\ngrid", self.show_grid, true).on_hover_text(format!("Lines across the sheet every {step}")).clicked();
         });
         ribbon_group(ui, "Panes", |ui| {
-            if ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, true).clicked() {
-                self.show_program = !self.show_program;
-            }
-            if ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).clicked() {
-                self.show_times = !self.show_times;
-            }
+            self.show_program ^= ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, true).clicked();
+            self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).clicked();
             let resp = ribbon_button(ui, Icon::Panels, "Side\npanels", false, true)
                 .on_hover_text("Show or hide side panels. Drag a panel's title to move it: drop it in another place in its column, on the left or right edge to dock it there, or anywhere else to float it.");
             egui::Popup::menu(&resp).show(|ui| {
@@ -2847,24 +2752,12 @@ impl App {
                             resp.header_response
                         };
                         header.context_menu(|ui| {
-                            if ui.button("Nest this sheet again").on_hover_text("Only the parts already on this sheet; the other sheets stay as they are").clicked() {
-                                renest = Some(i);
-                                ui.close();
-                            }
-                            if ui.button("Cycles…").on_hover_text("How many times this sheet is cut: the same layout run as several identical sheets").clicked() {
-                                cycles = Some(i);
-                                ui.close();
-                            }
+                            menu_pick(ui.button("Nest this sheet again").on_hover_text("Only the parts already on this sheet; the other sheets stay as they are").clicked(), ui, &mut renest, || i);
+                            menu_pick(ui.button("Cycles…").on_hover_text("How many times this sheet is cut: the same layout run as several identical sheets").clicked(), ui, &mut cycles, || i);
                             ui.separator();
                             let tip = if own { "Its parts are no longer nested; the sheet stays, empty, and Nest all fills it first" } else { "Its parts are no longer nested and the sheet goes; Nest all nests them again" };
-                            if ui.add_enabled_ui(!s.is_empty(), |ui| ui.button("Take the parts off").on_hover_text(tip).clicked()).inner {
-                                take_off = Some(i);
-                                ui.close();
-                            }
-                            if ui.button("Remove this sheet").on_hover_text("The sheet goes; its parts are no longer nested").clicked() {
-                                remove = Some(i);
-                                ui.close();
-                            }
+                            menu_pick(ui.add_enabled_ui(!s.is_empty(), |ui| ui.button("Take the parts off").on_hover_text(tip).clicked()).inner, ui, &mut take_off, || i);
+                            menu_pick(ui.button("Remove this sheet").on_hover_text("The sheet goes; its parts are no longer nested").clicked(), ui, &mut remove, || i);
                         });
                     }
                 });
@@ -2901,10 +2794,6 @@ impl App {
         }
     }
 
-    pub fn props_body(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| self.part_editor(ui));
-    }
-
     pub(crate) fn part_editor(&mut self, ui: &mut egui::Ui) {
         let Some(i) = self.sel_part.filter(|&i| i < self.parts.len()) else {
             ui.label(RichText::new("Select a part in the tree or in Parts View.").weak());
@@ -2928,64 +2817,39 @@ impl App {
         let u = self.unit();
         egui::Grid::new("part_edit").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             let p = &mut draft;
-            ui.label("Reference");
-            changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(110.0)).changed();
-            ui.end_row();
+            changed |= grid_row(ui, "Reference", |ui| ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(110.0))).changed();
             ui.label("Group").on_hover_text("Customer, order, delivery date… — with Group by attribute on, each group is nested in its own zone");
             changed |= ui.add(egui::TextEdit::singleline(&mut p.group).desired_width(110.0).hint_text("none")).changed();
             ui.end_row();
-            ui.label("Shape");
-            egui::ComboBox::from_id_salt("shape_combo").width(110.0).selected_text(p.shape.label()).show_ui(ui, |ui| {
-                for sh in Shape::ALL {
-                    changed |= ui.selectable_value(&mut p.shape, sh, sh.label()).changed();
-                }
-            });
-            ui.end_row();
+            changed |= grid_row(ui, "Shape", |ui| pick_list(ui, "shape_combo", Some(110.0), p.shape.label(), &mut p.shape, Shape::ALL, |sh| sh.label())).changed();
             if p.shape == Shape::Custom {
                 // Size comes from the drawing; it can't be stretched here.
-                ui.label("Size");
-                ui.label(RichText::new(u.size(p.w, p.h, 1)).strong());
-                ui.end_row();
-                ui.label("");
-                ui.label(RichText::new("from the drawing").size(11.0).color(th().text_dim));
-                ui.end_row();
+                grid_row(ui, "Size", |ui| ui.label(RichText::new(u.size(p.w, p.h, 1)).strong()));
+                grid_row(ui, "", |ui| ui.label(RichText::new("from the drawing").size(11.0).color(th().text_dim)));
             } else if p.shape == Shape::Disc {
-                ui.label("Diameter");
-                if crate::units::drag_len_in(ui, &mut p.w, u, 0.5, 3000.0).changed() {
+                if grid_row(ui, "Diameter", |ui| crate::units::drag_len_in(ui, &mut p.w, u, 0.5, 3000.0)).changed() {
                     p.h = p.w;
                     changed = true;
                 }
-                ui.end_row();
             } else {
-                ui.label("Width");
-                changed |= crate::units::drag_len_in(ui, &mut p.w, u, 0.5, 6000.0).changed();
-                ui.end_row();
-                ui.label("Height");
-                changed |= crate::units::drag_len_in(ui, &mut p.h, u, 0.5, 3000.0).changed();
-                ui.end_row();
+                changed |= grid_row(ui, "Width", |ui| crate::units::drag_len_in(ui, &mut p.w, u, 0.5, 6000.0)).changed();
+                changed |= grid_row(ui, "Height", |ui| crate::units::drag_len_in(ui, &mut p.h, u, 0.5, 3000.0)).changed();
             }
-            ui.label("Quantity");
-            changed |= ui.add(egui::DragValue::new(&mut p.qty).range(0..=99999).clamp_existing_to_range(false)).changed();
-            ui.end_row();
+            changed |= grid_row(ui, "Quantity", |ui| ui.add(egui::DragValue::new(&mut p.qty).range(0..=99999).clamp_existing_to_range(false))).changed();
             // GR2: a part kept to the grain is never turned 90°, whatever
             // its own rotations say; they come back with Free.
-            ui.label("Grain");
             let lock = engine::grain::lock_of(p);
-            egui::ComboBox::from_id_salt("part_grain").selected_text(lock.label()).show_ui(ui, |ui| {
+            grid_row(ui, "Grain", |ui| egui::ComboBox::from_id_salt("part_grain").selected_text(lock.label()).show_ui(ui, |ui| {
                 for l in engine::grain::Lock::ALL {
                     if ui.selectable_label(lock == l, l.label()).on_hover_text(l.help()).clicked() && l != lock {
                         engine::grain::set_lock(p, l);
                         changed = true;
                     }
                 }
-            }).response.on_hover_text("The sheet's grain runs along its length (X). Turn the part's drawing on the Part screen (Home → Grain) so its X is the way the grain must run.");
-            ui.end_row();
-            ui.label("Rotation");
-            changed |= ui.add_enabled(!p.rots.grain, egui::Checkbox::new(&mut p.rotate, "may turn 90°")).on_disabled_hover_text("Kept to the grain: never turned 90°").changed();
-            ui.end_row();
+            }).response.on_hover_text("The sheet's grain runs along its length (X). Turn the part's drawing on the Part screen (Home → Grain) so its X is the way the grain must run."));
+            changed |= grid_row(ui, "Rotation", |ui| ui.add_enabled(!p.rots.grain, egui::Checkbox::new(&mut p.rotate, "may turn 90°")).on_disabled_hover_text("Kept to the grain: never turned 90°")).changed();
             // The original's eight rotation permissions: 0/90/180/270°, plain and mirrored.
-            ui.label("Angles");
-            ui.horizontal(|ui| {
+            grid_row(ui, "Angles", |ui| ui.horizontal(|ui| {
                 // Narrow buttons, so all four fit a default-width pane.
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
@@ -2995,23 +2859,18 @@ impl App {
                     if r.on_hover_text("Allowed rotation when nesting").clicked() {
                         p.rots.plain[k] = !p.rots.plain[k];
                         // At least one way to place it, counting the grain (GR1).
-                        if !(0..4u8).any(|t| crate::nest::turn_allowed(p, t, false)) {
-                            p.rots.plain[0] = true;
-                        }
+                        p.rots.plain[0] |= !(0..4u8).any(|t| crate::nest::turn_allowed(p, t, false));
                         changed = true;
                     }
                 }
-            });
-            ui.end_row();
-            ui.label("Mirror");
-            ui.horizontal(|ui| {
+            }));
+            grid_row(ui, "Mirror", |ui| ui.horizontal(|ui| {
                 let mut m = p.rots.mirrored.iter().any(|&b| b);
                 if ui.checkbox(&mut m, "may be flipped").on_hover_text("Lets the nester flip the part (mirrored pairs fit some shapes tighter)").changed() {
                     p.rots.mirrored = if m { p.rots.plain } else { [false; 4] };
                     changed = true;
                 }
-            });
-            ui.end_row();
+            }));
         });
 
         // ---- Part technology ----
@@ -3031,25 +2890,18 @@ impl App {
             let guide = crate::engine::qualityguide::guide(&self.spec, &mt, &self.cfg.machine());
             let ex = crate::cutpanel::Explain { guide: &guide, unit: u };
             egui::Grid::new("tech_edit").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
-                ui.label("Lead-in");
-                changed |= crate::units::drag_len_in(ui, &mut t.lead_in, u, 0.0, 30.0).changed();
-                ui.end_row();
-                ui.label("Lead-out");
-                changed |= crate::units::drag_len_in(ui, &mut t.lead_out, u, 0.0, 20.0).changed();
-                ui.end_row();
+                for (name, len, max) in [("Lead-in", &mut t.lead_in, 30.0), ("Lead-out", &mut t.lead_out, 20.0)] {
+                    changed |= grid_row(ui, name, |ui| crate::units::drag_len_in(ui, len, u, 0.0, max)).changed();
+                }
                 ui.label("Overlap").on_hover_text("Cut on past the start before the lead-out, so the contour closes cleanly");
                 changed |= crate::units::drag_len_in(ui, &mut t.overlap, u, 0.0, 10.0).changed();
                 ui.end_row();
-                ui.label("Micro-joints");
-                changed |= ui.add(egui::DragValue::new(&mut t.micro_joints).range(0..=12).clamp_existing_to_range(false)).changed();
-                ui.end_row();
-                ui.label("Joint width");
-                if crate::units::drag_len_in(ui, &mut t.joint_width, u, 0.1, 5.0).changed() {
+                changed |= grid_row(ui, "Micro-joints", |ui| ui.add(egui::DragValue::new(&mut t.micro_joints).range(0..=12).clamp_existing_to_range(false))).changed();
+                if grid_row(ui, "Joint width", |ui| crate::units::drag_len_in(ui, &mut t.joint_width, u, 0.1, 5.0)).changed() {
                     // The programmer's own gap: a gas change leaves it (GS14).
                     t.joint_width_machine = None;
                     changed = true;
                 }
-                ui.end_row();
                 ui.label("Cut quality").on_hover_text("The quality for this part's contours. Auto lets the machine pick. Hover a quality in the list to see what it does.");
                 let shown: egui::WidgetText = match t.quality {
                     Some(q) => crate::techui::quality_text(ui, &names, q).into(),
@@ -3105,7 +2957,7 @@ impl App {
             ))
             .size(11.5),
         );
-        let remove = ui
+        let (remove, export, open) = ui
             .horizontal(|ui| {
                 let r = ui.button("🗑 Delete part").clicked();
                 let e = ui.button("Export DXF").on_hover_text("Save this part as a DXF drawing (with a .txt note beside it)").clicked();
@@ -3114,8 +2966,6 @@ impl App {
                 (r, e, o)
             })
             .inner;
-        let (remove, export, open) = (remove.0, remove.1, remove.2);
-        let _ = export;
         if export {
             self.export_part_dxf(i);
         }
@@ -3169,39 +3019,37 @@ impl App {
 
     /// Search box and summary chips, shown in the bottom tab strip.
     pub fn parts_search_bar(&mut self, ui: &mut egui::Ui) {
-        {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("🔍 Search parts…")
-                    .desired_width(200.0)
-                    .margin(egui::Margin::symmetric(8, 3)),
-            );
-            if !self.search.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
-                self.search.clear();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("🔍 Search parts…")
+                .desired_width(200.0)
+                .margin(egui::Margin::symmetric(8, 3)),
+        );
+        if !self.search.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
+            self.search.clear();
+        }
+        let need: u32 = self.parts.iter().map(|p| p.qty).sum();
+        let placed = self.total_placed() as u32;
+        ui.add_space(8.0);
+        chip(ui, &format!("{} types", self.parts.len()), th().hover, th().text);
+        chip(ui, &format!("{} pieces", need), th().hover, th().text);
+        // A sheet with overlapping parts or parts off the sheet is never
+        // "all nested", even when every part has a place.
+        let (pairs, off, _) = self.sheet_problems();
+        if pairs > 0 || off > 0 {
+            let mut t = vec![];
+            if pairs > 0 {
+                t.push(format!("{pairs} overlap{}", if pairs == 1 { "" } else { "s" }));
             }
-            let need: u32 = self.parts.iter().map(|p| p.qty).sum();
-            let placed = self.total_placed() as u32;
-            ui.add_space(8.0);
-            chip(ui, &format!("{} types", self.parts.len()), th().hover, th().text);
-            chip(ui, &format!("{} pieces", need), th().hover, th().text);
-            // A sheet with overlapping parts or parts off the sheet is never
-            // "all nested", even when every part has a place.
-            let (pairs, off, _) = self.sheet_problems();
-            if pairs > 0 || off > 0 {
-                let mut t = vec![];
-                if pairs > 0 {
-                    t.push(format!("{pairs} overlap{}", if pairs == 1 { "" } else { "s" }));
-                }
-                if off > 0 {
-                    t.push(format!("{off} off the sheet"));
-                }
-                chip(ui, &format!("⚠ {}", t.join(" · ")), Color32::from_rgb(254, 226, 226), Color32::from_rgb(185, 28, 28))
-                    .on_hover_text("This sheet can't be cut like this: move the red parts apart (or turn Collision on and nest again).");
-            } else if placed >= need && need > 0 {
-                chip(ui, "✔ all nested", th().ok_bg, th().ok_fg);
-            } else {
-                chip(ui, &format!("{} pending", need.saturating_sub(placed)), th().warn_bg, th().warn_fg);
+            if off > 0 {
+                t.push(format!("{off} off the sheet"));
             }
+            chip(ui, &format!("⚠ {}", t.join(" · ")), Color32::from_rgb(254, 226, 226), Color32::from_rgb(185, 28, 28))
+                .on_hover_text("This sheet can't be cut like this: move the red parts apart (or turn Collision on and nest again).");
+        } else if placed >= need && need > 0 {
+            chip(ui, "✔ all nested", th().ok_bg, th().ok_fg);
+        } else {
+            chip(ui, &format!("{} pending", need.saturating_sub(placed)), th().warn_bg, th().warn_fg);
         }
     }
 
@@ -3276,16 +3124,7 @@ impl App {
                     p.text(Pos2::new(r.center().x, r.bottom() - 8.0), Align2::CENTER_CENTER, label, font, th().text_dim);
                     let body = Rect::from_min_max(head.left_bottom() + Vec2::new(8.0, 5.0), r.max - Vec2::new(8.0, 18.0));
                     let (w, h) = part.bbox();
-                    let s = (body.width() / w as f32).min(body.height() / h as f32);
-                    let o = body.center() + Vec2::new(-(w as f32) * s / 2.0, h as f32 * s / 2.0);
-                    paint_part(
-                        p,
-                        part,
-                        |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s),
-                        part_color(part.color),
-                        Stroke::new(1.0, darker(part_color(part.color), 0.4)),
-                        th().card,
-                    );
+                    part_thumb(p, part, body, 0.4, th().card);
                     let sel = self.sel_part == Some(i);
                     let dropping = self.ghost.is_some_and(|g| g.part == i);
                     p.rect_stroke(
@@ -3377,10 +3216,7 @@ impl App {
             egui::Grid::new("parts_grid").striped(true).num_columns(8).spacing([18.0, 3.0]).show(ui, |ui| {
                 let u = self.cfg.nesting.units;
                 let size_head = format!("Size {}", u.suffix());
-                for h in ["", "Reference", "Shape", size_head.as_str(), "Quantity", "Nested", "Pending", "Rotation"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
+                grid_head(ui, ["", "Reference", "Shape", size_head.as_str(), "Quantity", "Nested", "Pending", "Rotation"], |h| RichText::new(h).strong());
                 let needle = self.search.to_lowercase();
                 for (i, p) in self.parts.iter().enumerate() {
                     if !needle.is_empty() && !p.name.to_lowercase().contains(&needle) && !p.shape.label().to_lowercase().contains(&needle) {
@@ -3429,10 +3265,7 @@ impl App {
         let placed = self.total_placed();
         let (m, t) = (self.spec.material, self.spec.thickness);
         // The answer first: how long the machine runs for the whole job.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(fmt_time(secs)).size(22.0).strong().color(th().text_strong));
-            ui.label(RichText::new(format!("estimated machine time · {sheets} sheet(s)")).color(th().text_dim)).on_hover_text("Worked out from the cut length, rapids and pierces with the speeds noted at the bottom; the machine itself may differ.");
-        });
+        hrow(ui, RichText::new(fmt_time(secs)).size(22.0).strong().color(th().text_strong), |ui| ui.label(RichText::new(format!("estimated machine time · {sheets} sheet(s)")).color(th().text_dim)).on_hover_text("Worked out from the cut length, rapids and pierces with the speeds noted at the bottom; the machine itself may differ."));
         ui.add_space(6.0);
         section_heading(ui, "Whole job");
         egui::Grid::new("res_grid").num_columns(2).spacing([0.0, 3.0]).min_col_width(130.0).striped(true).show(ui, |ui| {
@@ -3540,6 +3373,19 @@ impl App {
     }
 }
 
+/// What `make` gives, kept in egui's memory under `name` and made again only
+/// when `key` changes or it is 3 s old (another PC may take sheets).
+fn memo3<K: Clone + PartialEq + Send + Sync + 'static, V: Clone + Send + Sync + 'static>(ctx: &egui::Context, name: &str, key: K, make: impl FnOnce() -> V) -> V {
+    let now = ctx.input(|i| i.time);
+    let id = egui::Id::unique(name);
+    if let Some(m) = ctx.data(|d| d.get_temp::<(K, f64, V)>(id)).filter(|m| m.0 == key && now - m.1 < 3.0) {
+        return m.2;
+    }
+    let v = make();
+    ctx.data_mut(|d| d.insert_temp(id, (key, now, v.clone())));
+    v
+}
+
 /// What an automatic nesting level does, in words.
 pub fn level_summary(lv: &crate::nest::NestLevel) -> String {
     use crate::nest::NestDir;
@@ -3584,6 +3430,14 @@ pub fn menu_row(ui: &mut egui::Ui, icon: &str, label: &str, hint: &str) -> bool 
         ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, hint, FontId::proportional(11.0), t.text_dim);
     }
     resp.clicked()
+}
+
+/// A menu entry: when it was `clicked`, ask for what `then` makes and close the menu.
+pub(crate) fn menu_pick<T>(clicked: bool, ui: &mut egui::Ui, act: &mut Option<T>, then: impl FnOnce() -> T) {
+    if clicked {
+        *act = Some(then());
+        ui.close();
+    }
 }
 
 /// The text a frame drew (tests: what a window or list says).
@@ -3672,11 +3526,8 @@ mod tile_label_tests {
 mod selection_halo_tests {
     use super::selection_halo_geo;
     use crate::nest::{Part, Placed, Shape};
+    use crate::partview::curved_text_tests::part;
     use eframe::egui::{Pos2, Shape as EShape};
-
-    fn part(shape: Shape, w: f64, h: f64) -> Part {
-        Part { name: "DEMO-001".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
-    }
 
     /// Every ring of the glow, as screen points (1 px per mm).
     fn rings(part: &Part, pl: &Placed) -> Vec<Vec<Pos2>> {

@@ -2331,7 +2331,7 @@ Estimated or not built: `[Thickness]` (not in the original's example), how the o
 | FN6 | "Is the part name the file name?" = the file path's name part (no folder, no extension) compared exactly with the part name. |
 | FN7 | The importer also knows reference tags `[MAT] [THK] [LNG] [LNG1] [LNG10] [LNG2] [LNG20] [WDT] [WDT1] [WDT10] [WDT2] [WDT20]`, used for references of generated rectangles (material, thickness, length, width). Not used here. |
 
-→ `filename::part_reference` (REF_MAX_CHARS = 40) applies FN5 on every DXF import, with Settings → General → Part data from the file name → Reference prefix / suffix (`ref_prefix`, `ref_suffix`). `filename::name_is_file_name` is FN6. Automatic references (FN4) come from the app's library numbering (`library::auto_ref`, SHP + 6 digits) only when saving to the library, not at import.
+→ `filename::part_reference` (REF_MAX_CHARS = 40) applies FN5 on every DXF import, with Settings → General → Part data from the file name → Reference prefix / suffix (`ref_prefix`, `ref_suffix`). FN6 is written as a function and tested (`filename` reference tests), but not used yet. Automatic references (FN4) come from the app's library numbering (`library::auto_ref`, SHP + 6 digits) only when saving to the library, not at import.
 
 
 ## Parts in the holes of other parts
@@ -2343,7 +2343,7 @@ Estimated or not built: `[Thickness]` (not in the original's example), how the o
 | HF3 | After the pass, every switched-off item is switched on again. |
 | HF4 | The BLM machine file turns it on: **B134 ON** "Testear piezas dentro de agujeros" (test parts inside holes), and **B076 0.0** "Area minima de agujeros aprovechables para meter piezas" (smallest usable hole area). |
 
-→ `ct1::MachineTech::parts_in_holes` (B134) and `min_hole_area` (B076). With the strip engine the holes of every placed part stay free space for later parts at every level (corrected: they are simply left open in the part's strips, see "True-shape strip nesting"; B134 isn't needed for that), and holes up to B076 (shoelace `nest::polygon_area`) are skipped. The level's description says so. Not copied: the separate pass itself (HF1–HF3); the items in HF2 are the sheet's free stretches, and the pass only switches off the stretches at the sheet's lowest/highest free Y.
+→ `ct1::MachineTech::parts_in_holes` (B134) and `min_hole_area` (B076). With the strip engine the holes of every placed part stay free space for later parts at every level (corrected: they are simply left open in the part's strips, see "True-shape strip nesting"; B134 isn't needed for that), and holes up to B076 (shoelace `nest::area`) are skipped. The level's description says so. Not copied: the separate pass itself (HF1–HF3); the items in HF2 are the sheet's free stretches, and the pass only switches off the stretches at the sheet's lowest/highest free Y.
 
 
 ## Nesting parts grouped by attributes (v44 3.1.1)
@@ -2556,7 +2556,7 @@ What the original offers other programs:
 
 → In the rebuild:
 - The three materials of the app keep their name in programs and code (Settings → Materials), plus **Also called**, a comma-separated alias list per material (`AppSettings::material_aliases`, saved as `material_alias<k>`).
-- `AppSettings::material_for(name)` applies MA6. The material's own name, its program name, its code or any alias (without case) gives that material; an unknown name gives none.
+- `engine::material::find(name)` applies MA6. The material's own name, its program name, its code or any alias (without case) gives that material; an unknown name gives none.
 - Names from outside (XML and drawing files, opened machine programs, file-name patterns, ERP jobs) now search the whole material list: MA32.
 - The settings page has a "Try a name" box that shows which material a name means.
 - The default aliases are common grades and shop names (estimated, editable).
@@ -3188,7 +3188,7 @@ it. A new job starts with its machine's gas, and a job opened from LC5 programs 
 they name. Jobs saved before jobs carried a gas write what they wrote before. The programmer picks it
 on the Sheet tab and sees it in the job list, the job report and the message after programs
 are written; the machine's gas in Settings → Machines is a pick from the list. `gas.rs`,
-`engine::job_gas`, `engine::new_job_gas` and `engine::with_prefs` (a new job's sheet, on every
+`engine::job_gas`, `settings::Machine::gas` and `engine::with_prefs` (a new job's sheet, on every
 path a job is made), `engine::imports::program_gas` (a job opened from LC5 programs),
 `engine::gas_change_note`, `engine::pick_job_gas` (the Sheet tab's pick and `set-sheet gas=`),
 `engine::programs_written`, `settings::Machine::pick_gas`; agents: `new` and `set-sheet` with

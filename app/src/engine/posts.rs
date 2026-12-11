@@ -3,6 +3,7 @@
 //! picks one that is on (Settings → Machines). A new post comes with a new
 //! version of the program, never as a file of its own.
 
+use super::ops::refuse_if;
 use crate::settings::{AppSettings, Output};
 use serde_json::{json, Value};
 
@@ -71,9 +72,7 @@ pub fn set_on(cfg: &mut AppSettings, id: &str, on: bool) -> Result<(), String> {
             return Err(format!("{} can't be turned off: {} {verb} it. Pick another post for {them} in Settings → Machines first.", p.name, used.join(", ")));
         }
         // PO3: a new machine needs a post that is on.
-        if !POSTS.iter().any(|q| q.id != p.id && is_on(cfg, q)) {
-            return Err(format!("{} can't be turned off: it is the only post that is on. Turn another post on first.", p.name));
-        }
+        refuse_if!(!POSTS.iter().any(|q| q.id != p.id && is_on(cfg, q)), format!("{} can't be turned off: it is the only post that is on. Turn another post on first.", p.name));
     }
     cfg.posts.insert(p.id.to_string(), on);
     Ok(())

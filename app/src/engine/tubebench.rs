@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use super::bpf;
+use crate::formats::mec::latin1;
 use super::tubecam;
 
 /// The block with the machine's settings file the post read.
@@ -81,12 +82,6 @@ pub const HUNK_LINES: usize = 6;
 /// Edits at most for which the places that differ are listed (beyond, only
 /// the first difference and the count of shared lines are given).
 const MAX_LISTED_EDITS: usize = 1500;
-
-/// Text of a program or settings block: one byte a character (the post
-/// writes ISO-8859-1).
-pub fn latin1(data: &[u8]) -> String {
-    data.iter().map(|&b| b as char).collect()
-}
 
 /// The lines of a program, without line ends (CR LF or LF).
 pub fn program_lines(text: &str) -> Vec<String> {
@@ -214,41 +209,24 @@ pub fn common_lines(a: &[String], b: &[String]) -> (usize, bool) {
     if n == 0 || m == 0 {
         return (pre + suf, false);
     }
-    let max = ((n + m) as usize).min(MAX_EDITS) as isize;
+    match forward(a3, b3, MAX_EDITS, None) {
+        Some(d) => (pre + suf + ((n + m - d) / 2) as usize, false),
+        None => (pre + suf + a3.iter().zip(b3).filter(|(x, y)| x == y).count(), true),
+    }
+}
+
+/// The shortest edit script's forward pass: how many lines it adds and
+/// removes, or `None` past `max`; into `trace`, if given, the furthest
+/// reach on each diagonal before each step.
+fn forward(a: &[String], b: &[String], max: usize, mut trace: Option<&mut Vec<Vec<isize>>>) -> Option<isize> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = ((n + m) as usize).min(max) as isize;
     let off = max + 1;
     let mut v = vec![0isize; (2 * max + 3) as usize];
     for d in 0..=max {
-        let mut k = -d;
-        while k <= d {
-            let i = (k + off) as usize;
-            let mut x = if k == -d || (k != d && v[i - 1] < v[i + 1]) { v[i + 1] } else { v[i - 1] + 1 };
-            let mut y = x - k;
-            while x < n && y < m && a3[x as usize] == b3[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[i] = x;
-            if x >= n && y >= m {
-                return (pre + suf + ((n + m - d) / 2) as usize, false);
-            }
-            k += 2;
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(v.clone());
         }
-    }
-    (pre + suf + a3.iter().zip(b3).filter(|(x, y)| x == y).count(), true)
-}
-
-/// The places two programs differ, by the shortest edit script; `None`
-/// when they differ in more than `MAX_LISTED_EDITS` lines.
-pub fn hunks(a: &[String], b: &[String]) -> Option<Vec<Hunk>> {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    let max = ((n + m) as usize).min(MAX_LISTED_EDITS) as isize;
-    let off = max + 1;
-    let mut v = vec![0isize; (2 * max + 3) as usize];
-    // `trace[d]` is the furthest reach on each diagonal before step d.
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut found = None;
-    'outer: for d in 0..=max {
-        trace.push(v.clone());
         let mut k = -d;
         while k <= d {
             let i = (k + off) as usize;
@@ -260,13 +238,22 @@ pub fn hunks(a: &[String], b: &[String]) -> Option<Vec<Hunk>> {
             }
             v[i] = x;
             if x >= n && y >= m {
-                found = Some(d);
-                break 'outer;
+                return Some(d);
             }
             k += 2;
         }
     }
-    let dmax = found?;
+    None
+}
+
+/// The places two programs differ, by the shortest edit script; `None`
+/// when they differ in more than `MAX_LISTED_EDITS` lines.
+pub fn hunks(a: &[String], b: &[String]) -> Option<Vec<Hunk>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    // `trace[d]` is the furthest reach on each diagonal before step d.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let dmax = forward(a, b, MAX_LISTED_EDITS, Some(&mut trace))?;
+    let off = ((n + m) as usize).min(MAX_LISTED_EDITS) as isize + 1;
     // Walk back from the end: (Some(i), None) a line only in theirs,
     // (None, Some(j)) only in ours, (Some, Some) a shared line.
     let mut steps: Vec<(Option<usize>, Option<usize>)> = Vec::new();

@@ -66,7 +66,7 @@ struct MadeFolder {
 }
 
 /// What a run saved, written after every round (`library-check\<run>.json`).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Log {
     format: String,
     run: String,
@@ -306,11 +306,7 @@ pub fn refuse_real_library(folder: &Path, this_library: &Path) -> Result<(), Str
                     Some((stem, _)) if lib.path(kind, stem.parse().unwrap_or(0)) == p => stem.parse::<u64>().unwrap_or(0),
                     _ => return Err(real(format!("'{sub}/{d}/{n}'"))),
                 };
-                let name = match kind {
-                    Kind::Job => jobfile::load(&p).map(|j| j.name),
-                    Kind::Product => lib.load_product(id).map(|pf| pf.part.name),
-                };
-                match name {
+                match read_record(&lib, kind, id, &p).map(|r| r.0) {
                     Ok(name) if name.starts_with(TAG) => {}
                     Ok(name) => return Err(real(format!("'{name}' (record {id})"))),
                     Err(_) if logged.contains(&(kind == Kind::Job, id)) || std::fs::metadata(&p).is_ok_and(|m| m.len() == 0) => {}
@@ -361,8 +357,13 @@ fn demo_part(name: &str, rev: u32) -> crate::nest::Part {
     p
 }
 
-fn job_rev(j: &JobFile) -> Option<u32> {
-    j.method.strip_prefix("rev ").and_then(|r| r.parse().ok())
+/// A record's name and how often it was saved over, as `demo_job` and
+/// `demo_part` keep it (0 when it says nothing).
+fn read_record(lib: &Library, kind: Kind, id: u64, p: &Path) -> Result<(String, u32), String> {
+    match kind {
+        Kind::Job => jobfile::load(p).map(|j| (j.name, j.method.strip_prefix("rev ").and_then(|r| r.parse().ok()).unwrap_or(0))),
+        Kind::Product => lib.load_product(id).map(|pf| (pf.part.name, pf.part.qty.saturating_sub(1))),
+    }
 }
 
 /// One round of job folder changes (JX10–JX15): the run's own top-level
@@ -480,31 +481,11 @@ pub fn run(folder: &Path, this_library: &Path, opt: &Options) -> Result<Report, 
         run: format!("{}-{stamp}", shared::file_safe(&pc)),
         pc: pc.clone(),
         user: who.user.clone(),
-        finished: false,
-        rounds: 0,
-        jobs: vec![],
-        parts: vec![],
         sheet: format!("{TAG}-{stamp}"),
-        sheet_qty: 0,
-        sheet_changes: 0,
-        folders: vec![],
-        deleted: vec![],
-        folder_changes: 0,
         parts_filed: true,
-        holds_taken: 0,
-        holds_renewed: 0,
-        holds_released: 0,
-        shared_taken: 0,
-        shared_busy: 0,
-        errors: vec![],
+        ..Default::default()
     };
-    let shared = match shared_job(&lib) {
-        Ok(id) => Some(id),
-        Err(e) => {
-            log.errors.push(e);
-            None
-        }
-    };
+    let shared = shared_job(&lib).map_err(|e| log.errors.push(e)).ok();
     let mut held: Vec<(u64, String)> = vec![];
     let mut shared_held = false;
     let until = started + Duration::from_secs_f64(opt.minutes.max(0.0) * 60.0);
@@ -660,89 +641,52 @@ fn verify(folder: &Path, lib: &Library, own: &Log) -> Checked {
     }
     logs.push(own.clone());
     logs.sort_by(|a, b| a.run.cmp(&b.run));
-    let list = match lib.read_index() {
-        Ok(l) => l,
-        Err(e) => {
-            add("index".into(), format!("The Library's list ({}) can't be read ({e}).", crate::library::INDEX));
-            vec![]
-        }
-    };
-    let stock = match Stock::load(folder) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            add("stock".into(), format!("The sheet stock (Sheets/stock.json) is half-written or damaged ({e})."));
-            None
-        }
-    };
-    let tree = match folders::load(lib, Kind::Job) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            add("folders".into(), format!("The Library's job folders ({}) are half-written or damaged ({e}).", folders::file_name(Kind::Job)));
-            None
-        }
-    };
+    let list = lib.read_index().unwrap_or_else(|e| {
+        add("index".into(), format!("The Library's list ({}) can't be read ({e}).", crate::library::INDEX));
+        vec![]
+    });
+    let stock = Stock::load(folder).map_err(|e| add("stock".into(), format!("The sheet stock (Sheets/stock.json) is half-written or damaged ({e})."))).ok();
+    let tree = folders::load(lib, Kind::Job).map_err(|e| add("folders".into(), format!("The Library's job folders ({}) are half-written or damaged ({e}).", folders::file_name(Kind::Job)))).ok();
     let filed = tree.as_ref().and_then(|t| t.find(TAG));
-    let part_tree = match folders::load(lib, Kind::Product) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            add("part folders".into(), format!("The Library's part folders ({}) are half-written or damaged ({e}).", folders::file_name(Kind::Product)));
-            None
-        }
-    };
+    let part_tree = folders::load(lib, Kind::Product).map_err(|e| add("part folders".into(), format!("The Library's part folders ({}) are half-written or damaged ({e}).", folders::file_name(Kind::Product)))).ok();
     let rel = |p: &Path| p.strip_prefix(folder).unwrap_or(p).to_string_lossy().replace('\\', "/");
     // Records that can't be read are looked at again under the write lock: a
     // save in progress on another PC has its number taken but nothing in it yet.
     let mut suspects: Vec<(Kind, u64, PathBuf)> = vec![];
-    let (mut jobs, mut parts, mut folder_count) = (0, 0, 0);
+    let mut folder_count = 0;
     for l in &logs {
         // A run still going may save over its records again after its log
         // was read: its saves can only be newer.
         let exact = l.finished || l.run == own.run;
-        for s in &l.jobs {
-            jobs += 1;
-            let p = lib.path(Kind::Job, s.id);
-            match jobfile::load(&p) {
-                Err(_) => suspects.push((Kind::Job, s.id, p)),
-                Ok(j) if j.name != s.name => add(rel(&p), format!("Job record {} ({}) holds '{}' instead of '{}', which {} saved there.", s.id, rel(&p), j.name, s.name, l.pc)),
-                Ok(j) => {
-                    let rev = job_rev(&j).unwrap_or(0);
-                    if rev < s.rev || (exact && rev != s.rev) {
-                        add(rel(&p), format!("Job '{}' (record {}) has save {rev} where {} saved {}: a save was lost.", s.name, s.id, l.pc, s.rev));
+        for (kind, saved, what, short) in [(Kind::Job, &l.jobs, "Job", "job"), (Kind::Product, &l.parts, "Library part", "part")] {
+            for s in saved {
+                let p = lib.path(kind, s.id);
+                match read_record(lib, kind, s.id, &p) {
+                    Err(_) => suspects.push((kind, s.id, p)),
+                    Ok((name, _)) if name != s.name => add(rel(&p), format!("{what} record {} ({}) holds '{}' instead of '{}', which {} saved there.", s.id, rel(&p), name, s.name, l.pc)),
+                    Ok((_, rev)) => {
+                        if rev < s.rev || (exact && rev != s.rev) {
+                            add(rel(&p), format!("{what} '{}' (record {}) has save {rev} where {} saved {}: a save was lost.", s.name, s.id, l.pc, s.rev));
+                        }
                     }
                 }
-            }
-            if !list.iter().any(|e| e.kind == Kind::Job && e.id == s.id && e.name == s.name) {
-                add(format!("list job {}", s.id), format!("Job '{}' (record {}), saved by {}, is missing from the Library's list.", s.name, s.id, l.pc));
-            }
-            // Where its run put it, or where its save filed it.
-            if let Some(t) = &tree {
-                let (at, want) = (t.folder_of(s.id), s.folder.or(filed).unwrap_or(TOP));
-                if at != want {
-                    add(format!("place job {}", s.id), format!("Job '{}' (record {}) is in {} where {} left it in {}: its place in the job folders was lost.", s.name, s.id, t.place(at), l.pc, t.place(want)));
+                if !list.iter().any(|e| e.kind == kind && e.id == s.id && e.name == s.name) {
+                    add(format!("list {short} {}", s.id), format!("{what} '{}' (record {}), saved by {}, is missing from the Library's list.", s.name, s.id, l.pc));
                 }
-            }
-        }
-        for s in &l.parts {
-            parts += 1;
-            let p = lib.path(Kind::Product, s.id);
-            match lib.load_product(s.id) {
-                Err(_) => suspects.push((Kind::Product, s.id, p)),
-                Ok(pf) if pf.part.name != s.name => add(rel(&p), format!("Library part record {} ({}) holds '{}' instead of '{}', which {} saved there.", s.id, rel(&p), pf.part.name, s.name, l.pc)),
-                Ok(pf) => {
-                    let rev = pf.part.qty.saturating_sub(1);
-                    if rev < s.rev || (exact && rev != s.rev) {
-                        add(rel(&p), format!("Library part '{}' (record {}) has save {rev} where {} saved {}: a save was lost.", s.name, s.id, l.pc, s.rev));
+                // A job: where its run put it, or where its save filed it.
+                if let (Kind::Job, Some(t)) = (kind, &tree) {
+                    let (at, want) = (t.folder_of(s.id), s.folder.or(filed).unwrap_or(TOP));
+                    if at != want {
+                        add(format!("place job {}", s.id), format!("Job '{}' (record {}) is in {} where {} left it in {}: its place in the job folders was lost.", s.name, s.id, t.place(at), l.pc, t.place(want)));
                     }
                 }
-            }
-            if !list.iter().any(|e| e.kind == Kind::Product && e.id == s.id && e.name == s.name) {
-                add(format!("list part {}", s.id), format!("Library part '{}' (record {}), saved by {}, is missing from the Library's list.", s.name, s.id, l.pc));
-            }
-            // Where its save filed it: the part folder DEMO-CHECK (JX19).
-            if let Some(t) = part_tree.as_ref().filter(|_| l.parts_filed) {
-                let (at, want) = (t.folder_of(s.id), t.find(TAG));
-                if Some(at) != want {
-                    add(format!("place part {}", s.id), format!("Library part '{}' (record {}) is in {} where {}'s save filed it in '{TAG}': its place in the part folders was lost.", s.name, s.id, t.place(at), l.pc));
+                // A library part: where its save filed it, the part folder
+                // DEMO-CHECK (JX19).
+                if let (Kind::Product, Some(t)) = (kind, part_tree.as_ref().filter(|_| l.parts_filed)) {
+                    let (at, want) = (t.folder_of(s.id), t.find(TAG));
+                    if Some(at) != want {
+                        add(format!("place part {}", s.id), format!("Library part '{}' (record {}) is in {} where {}'s save filed it in '{TAG}': its place in the part folders was lost.", s.name, s.id, t.place(at), l.pc));
+                    }
                 }
             }
         }
@@ -778,11 +722,7 @@ fn verify(folder: &Path, lib: &Library, own: &Log) -> Checked {
             for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
                 let Some(id) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()) else { continue };
-                let whole = match kind {
-                    Kind::Job => jobfile::load(&p).is_ok(),
-                    Kind::Product => lib.load_product(id).is_ok(),
-                };
-                if !whole && !suspects.iter().any(|s| s.2 == p) {
+                if read_record(lib, kind, id, &p).is_err() && !suspects.iter().any(|s| s.2 == p) {
                     suspects.push((kind, id, p));
                 }
             }
@@ -791,11 +731,7 @@ fn verify(folder: &Path, lib: &Library, own: &Log) -> Checked {
     if !suspects.is_empty() {
         let _lock = WriteLock::take(folder);
         for (kind, id, p) in &suspects {
-            let r = match kind {
-                Kind::Job => jobfile::load(p).map(|_| ()),
-                Kind::Product => lib.load_product(*id).map(|_| ()),
-            };
-            if let Err(e) = r {
+            if let Err(e) = read_record(lib, *kind, *id, p) {
                 add(rel(p), damaged(*kind, *id, p, &rel(p), &e));
             }
         }
@@ -822,5 +758,6 @@ fn verify(folder: &Path, lib: &Library, own: &Log) -> Checked {
         }
     }
     let sheets = logs.iter().filter(|l| l.sheet_changes > 0).count();
+    let (jobs, parts) = (logs.iter().map(|l| l.jobs.len()).sum(), logs.iter().map(|l| l.parts.len()).sum());
     Checked { jobs, parts, sheets, folders: folder_count, runs: logs.iter().map(|l| l.pc.clone()).collect(), problems: problems.into_values().collect() }
 }

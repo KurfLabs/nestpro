@@ -31,22 +31,7 @@ pub fn job_dir(cfg: &AppSettings, k: usize, job_name: &str) -> PathBuf {
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     fn norm(p: &Path) -> String {
         // A folder given from the working folder is the same as written out in full.
-        let p = &std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut rest: Vec<std::ffi::OsString> = vec![];
-        let mut at = p.to_path_buf();
-        let real = loop {
-            if let Ok(r) = std::fs::canonicalize(&at) {
-                break rest.iter().rev().fold(r, |acc, n| acc.join(n));
-            }
-            match (at.file_name().map(|n| n.to_os_string()), at.parent().map(Path::to_path_buf)) {
-                (Some(n), Some(up)) if !up.as_os_str().is_empty() => {
-                    rest.push(n);
-                    at = up;
-                }
-                _ => break p.to_path_buf(),
-            }
-        };
-        real.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+        crate::shared::real_path(p).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
     }
     norm(a) == norm(b)
 }
@@ -149,17 +134,7 @@ pub fn check(cfg: &AppSettings, k: usize, job: JobRef, marks: &dyn Fn() -> Vec<V
     // BL39: what an LC5's writer would refuse shows here, not only at export.
     if on.blm.on {
         let blm = blm_for(job.spec, &on.blm, job.name);
-        for (s, (sheet, plan)) in job.sheets.iter().zip(&plans).enumerate() {
-            let spec = job.spec.for_format(&format_at(job.formats, job.spec, s));
-            let cuts = job.cuts.get(s).map_or(&[][..], |v| v.as_slice());
-            let marks = job.formats.get(s).map_or(&[][..], |f| f.marks.as_slice());
-            let layout = job.formats.get(s).map(|f| f.layout_in(sheet)).unwrap_or_default();
-            let set = crate::blm::sheet_set(s + 1, &parts, sheet, &spec, plan, cuts, marks, &layout, &blm, crate::nest::runs_at(job.formats, s));
-            let issues = readback::check_set(&set, &parts, sheet, plan, cuts, marks);
-            if !issues.is_empty() {
-                return Err(readback::refusal(s + 1, &issues));
-            }
-        }
+        blm_sets(&parts, job.sheets, job.formats, &plans, job.spec, job.cuts, |s| job.formats.get(s).map_or(&[][..], |f| f.marks.as_slice()), &blm, false)?;
     }
     // BV60: what a ByStar Fiber laser's writer would refuse, likewise, with
     // the marks the write takes (the remnant marks too, BV73).

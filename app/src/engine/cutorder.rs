@@ -12,10 +12,10 @@
 use super::contours::Look;
 use crate::ct1::{HoleMode, HoleOrder, MachineTech};
 use crate::dxf::{self, Contour, ContourState};
-use crate::nest::{CutQuality, Part, Shape, P};
+use crate::nest::{bbox_of, CutQuality, Part, Shape, P};
 
 /// Whether a contour has a place in the cut order: it is cut or marked.
-fn in_order(c: &Contour) -> bool {
+pub(crate) fn in_order(c: &Contour) -> bool {
     matches!(c.state, ContourState::Cut | ContourState::Mark)
 }
 
@@ -98,7 +98,7 @@ pub fn order_with(part: &Part, holes: &HoleOrder) -> Vec<(usize, bool)> {
     let at = |k: usize| HoleAt::new(&list[k].pts, cut.iter().position(|&c| c == k).and_then(|ci| hand_start(part, ci)));
     let from = hand.iter().rev().find(|&&k| Some(k) != o && list[k].state == ContourState::Cut).map_or([0.0, 0.0], |&k| at(k).at);
     let (w, h) = part.bbox();
-    let outline = o.map_or([0.0, 0.0, w, h], |k| bbox(&list[k].pts));
+    let outline = o.map_or([0.0, 0.0, w, h], |k| bbox_of(&list[k].pts));
     let found: Vec<HoleAt> = cuts.iter().map(|&k| at(k)).collect();
     let cuts = hole_order(&found, outline, from, holes).into_iter().map(|j| cuts[j]);
     let auto = marks.into_iter().chain(open).chain(cuts).map(|k| (k, false));
@@ -115,11 +115,6 @@ pub fn hand_start(part: &Part, ci: usize) -> Option<P> {
     super::hand_lead(part, ci).map(|(e, _)| e.at).or_else(|| tech.starts.iter().flatten().find(|s| s.0 as usize == ci).map(|s| s.1))
 }
 
-/// The box of a contour: [x0, y0, x1, y1].
-fn bbox(pts: &[P]) -> [f64; 4] {
-    pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
-}
-
 /// A hole to order, in the frame it is ordered in (the part's drawing, or
 /// the sheet where a copy sits): its box, and its point, which the head is
 /// measured to and stands at once the hole is cut (CO21): where its cut
@@ -133,7 +128,7 @@ pub struct HoleAt {
 
 impl HoleAt {
     pub fn new(pts: &[P], start: Option<P>) -> HoleAt {
-        let b = bbox(pts);
+        let b = bbox_of(pts);
         HoleAt { lo: [b[0], b[1]], hi: [b[2], b[3]], at: start.unwrap_or([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]) }
     }
 
@@ -396,11 +391,7 @@ fn outline_refusal(list: &[Contour], picks: &[usize]) -> Option<String> {
 
 /// Contour numbers from 0 as the shop reads them: "1, 3 and 5".
 fn numbers(v: &[usize]) -> String {
-    let n: Vec<String> = v.iter().map(|k| (k + 1).to_string()).collect();
-    match n.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => n.join(""),
-    }
+    super::and_list(&v.iter().map(|k| (k + 1).to_string()).collect::<Vec<_>>())
 }
 
 /// "contour" or "contours", for `n` of them.

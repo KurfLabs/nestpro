@@ -45,7 +45,7 @@ pub struct Feature {
     pub pts: Vec<P>,
 }
 
-fn dist(a: P, b: P) -> f64 {
+pub(crate) fn dist(a: P, b: P) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
@@ -318,40 +318,26 @@ pub enum Snap {
 
 impl Snap {
     pub const ALL: [Snap; 7] = [Snap::Picked, Snap::End, Snap::Mid, Snap::Center, Snap::Quadrant, Snap::Near, Snap::Mixed];
+    /// Each mode's label, tag and key, in `ALL`'s order.
+    const NAMES: [(&'static str, &'static str, &'static str); 7] = [
+        ("Picked point", "", "picked"),
+        ("End point", "End", "end"),
+        ("Mid-point", "Mid", "mid"),
+        ("Center point", "Center", "center"),
+        ("Quadrant point", "Quadrant", "quadrant"),
+        ("Near point", "Near", "near"),
+        ("Mixed point", "", "mixed"),
+    ];
     pub fn label(self) -> &'static str {
-        match self {
-            Snap::Picked => "Picked point",
-            Snap::End => "End point",
-            Snap::Mid => "Mid-point",
-            Snap::Center => "Center point",
-            Snap::Quadrant => "Quadrant point",
-            Snap::Near => "Near point",
-            Snap::Mixed => "Mixed point",
-        }
+        Snap::NAMES[self as usize].0
     }
     /// Short name shown beside the snap marker.
     pub fn tag(self) -> &'static str {
-        match self {
-            Snap::Picked => "",
-            Snap::End => "End",
-            Snap::Mid => "Mid",
-            Snap::Center => "Center",
-            Snap::Quadrant => "Quadrant",
-            Snap::Near => "Near",
-            Snap::Mixed => "",
-        }
+        Snap::NAMES[self as usize].1
     }
     /// The name agents use.
     pub fn key(self) -> &'static str {
-        match self {
-            Snap::Picked => "picked",
-            Snap::End => "end",
-            Snap::Mid => "mid",
-            Snap::Center => "center",
-            Snap::Quadrant => "quadrant",
-            Snap::Near => "near",
-            Snap::Mixed => "mixed",
-        }
+        Snap::NAMES[self as usize].2
     }
     pub fn from_key(s: &str) -> Option<Snap> {
         let s = s.trim().to_lowercase();

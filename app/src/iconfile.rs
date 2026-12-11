@@ -5,6 +5,7 @@
 // Here the file is nestpro.ico (or nestpro.png), looked for next to the
 // program first and then in the working folder; without it the built-in black icon (assets/icon.png) is used.
 
+use crate::engine::bpf::u32_at;
 use std::path::{Path, PathBuf};
 
 /// File names looked for, in order.
@@ -50,9 +51,6 @@ fn decode_png(bytes: &[u8]) -> Option<Rgba> {
 
 fn u16_at(b: &[u8], i: usize) -> Option<u32> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32)
-}
-fn u32_at(b: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
 }
 
 /// The biggest image in an .ico that can be read (PNG, or a 32- or 24-bit

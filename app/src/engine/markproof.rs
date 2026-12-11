@@ -37,9 +37,44 @@ fn dist(a: P, b: P) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-/// The word's number when `w` is the letter `k` and a number ("X12.5").
-fn word(w: &str, k: char) -> Option<f64> {
-    w.strip_prefix(k)?.parse().ok()
+/// The numbers of a line's X, Y, I and J words ("X12.5"), in that order:
+/// of each letter, the last word that is the letter and a number.
+fn xyij<'a>(words: impl Iterator<Item = &'a str>) -> [Option<f64>; 4] {
+    let mut v = [None; 4];
+    for w in words {
+        for (k, c) in ['X', 'Y', 'I', 'J'].into_iter().enumerate() {
+            if let Some(n) = w.strip_prefix(c).and_then(|s| s.parse().ok()) {
+                v[k] = Some(n);
+            }
+        }
+    }
+    v
+}
+
+/// The control's kerf side after a line (G41 left, G42 right, swapped by
+/// `flip`; G40 on the path). A change while the beam is on at `at` goes to
+/// the stretch not yet begun, or starts a new one there.
+fn kerf(runs: &mut Vec<Run>, has: impl Fn(&str) -> bool, flip: i8, comp: &mut i8, at: Option<P>) {
+    let now = if has("G41") {
+        flip
+    } else if has("G42") {
+        -flip
+    } else if has("G40") {
+        0
+    } else {
+        *comp
+    };
+    if now != *comp {
+        *comp = now;
+        if let (Some(p), Some(run)) = (at, runs.last_mut()) {
+            if run.pts.len() < 2 {
+                run.side = now;
+            } else {
+                let mark = run.mark;
+                runs.push(Run { mark, pts: vec![p], side: now });
+            }
+        }
+    }
 }
 
 /// A line of G-code without its comments.
@@ -89,19 +124,10 @@ pub fn gcode_runs(text: &str, units: f64, sign: P) -> Result<Vec<Run>, String> {
         let l = bare(raw);
         let words: Vec<&str> = l.split_whitespace().collect();
         let has = |w: &str| words.iter().any(|x| x.eq_ignore_ascii_case(w));
-        let (mut to, mut moved) = (pos, false);
-        let (mut i, mut j) = (0.0, 0.0);
-        for w in &words {
-            if let Some(v) = word(w, 'X') {
-                (to[0], moved) = (v * scale * sign[0], true);
-            } else if let Some(v) = word(w, 'Y') {
-                (to[1], moved) = (v * scale * sign[1], true);
-            } else if let Some(v) = word(w, 'I') {
-                i = v * scale * sign[0];
-            } else if let Some(v) = word(w, 'J') {
-                j = v * scale * sign[1];
-            }
-        }
+        let [x, y, i, j] = xyij(words.iter().copied());
+        let to = [x.map_or(pos[0], |v| v * scale * sign[0]), y.map_or(pos[1], |v| v * scale * sign[1])];
+        let moved = x.is_some() || y.is_some();
+        let (i, j) = (i.map_or(0.0, |v| v * scale * sign[0]), j.map_or(0.0, |v| v * scale * sign[1]));
         let turn = if has("G2") || has("G02") {
             Some(false)
         } else if has("G3") || has("G03") {
@@ -122,25 +148,7 @@ pub fn gcode_runs(text: &str, units: f64, sign: P) -> Result<Vec<Run>, String> {
         };
         // The control's kerf: a mirrored axis swaps its sides.
         let flip = if sign[0] * sign[1] < 0.0 { -1 } else { 1 };
-        let now = if has("G41") {
-            flip
-        } else if has("G42") {
-            -flip
-        } else if has("G40") {
-            0
-        } else {
-            comp
-        };
-        if now != comp {
-            comp = now;
-            if let (Some(mark), Some(run)) = (on, runs.last_mut()) {
-                if run.pts.len() < 2 {
-                    run.side = comp;
-                } else {
-                    runs.push(Run { mark, pts: vec![pos], side: comp });
-                }
-            }
-        }
+        kerf(&mut runs, &has, flip, &mut comp, on.map(|_| pos));
         if let Some(mark) = starts {
             on = Some(mark);
             runs.push(Run { mark, pts: vec![pos], side: comp });
@@ -183,26 +191,7 @@ fn lc5_sub(text: &str) -> Result<Vec<Run>, String> {
     for raw in text.lines() {
         let l = raw.trim();
         let has = |w: &str| l.split_whitespace().any(|x| x.eq_ignore_ascii_case(w));
-        let now = if has("G41") {
-            1
-        } else if has("G42") {
-            -1
-        } else if has("G40") {
-            0
-        } else {
-            comp
-        };
-        if now != comp {
-            comp = now;
-            if let (Some(p), Some(run)) = (pos, out.last_mut()) {
-                if run.pts.len() < 2 {
-                    run.side = comp;
-                } else {
-                    let mark = run.mark;
-                    out.push(Run { mark, pts: vec![p], side: comp });
-                }
-            }
-        }
+        kerf(&mut out, has, 1, &mut comp, pos);
         if l.starts_with("NEXT_L(") {
             let v = args(l, "NEXT_L(").filter(|v| v.len() >= 5).ok_or_else(|| format!("can't read \"{l}\""))?;
             pos = Some([v[0], v[1]]);
@@ -219,23 +208,12 @@ fn lc5_sub(text: &str) -> Result<Vec<Run>, String> {
             pos = Some(to);
         } else if l.starts_with("G01") || l.starts_with("G02") || l.starts_with("G03") {
             let (Some(from), Some(run)) = (pos, out.last_mut()) else { return Err(format!("\"{l}\" before any pierce")) };
-            let mut to = from;
-            let (mut i, mut j) = (0.0, 0.0);
-            for w in l.split_whitespace().skip(1) {
-                if let Some(v) = word(w, 'X') {
-                    to[0] = v;
-                } else if let Some(v) = word(w, 'Y') {
-                    to[1] = v;
-                } else if let Some(v) = word(w, 'I') {
-                    i = v;
-                } else if let Some(v) = word(w, 'J') {
-                    j = v;
-                }
-            }
+            let [x, y, i, j] = xyij(l.split_whitespace().skip(1));
+            let to = [x.unwrap_or(from[0]), y.unwrap_or(from[1])];
             if l.starts_with("G01") {
                 run.pts.push(to);
             } else {
-                run.pts.extend(arc(from, to, [from[0] + i, from[1] + j], l.starts_with("G03")));
+                run.pts.extend(arc(from, to, [from[0] + i.unwrap_or(0.0), from[1] + j.unwrap_or(0.0)], l.starts_with("G03")));
             }
             pos = Some(to);
         }

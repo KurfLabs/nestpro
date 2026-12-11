@@ -150,24 +150,6 @@ impl SizeRule {
         (m.is_empty() || m.eq_ignore_ascii_case(name.trim())) && thickness >= self.t_from - T_TOL && (self.t_to <= 0.0 || thickness <= self.t_to + T_TOL)
     }
 
-    /// The row's upper size, mm, with "no limit" as infinity.
-    pub fn r_upto(&self) -> f64 {
-        if self.r_to <= 0.0 {
-            f64::INFINITY
-        } else {
-            self.r_to
-        }
-    }
-
-    /// The row's upper thickness, mm, with "no limit" as infinity.
-    fn t_upto(&self) -> f64 {
-        if self.t_to <= 0.0 {
-            f64::INFINITY
-        } else {
-            self.t_to
-        }
-    }
-
     /// Why the row can never be used, in shop words: its material isn't in
     /// the list `materials` (renamed or removed; an empty list can't tell),
     /// or a range ends where it starts. None when it can.
@@ -188,8 +170,13 @@ impl SizeRule {
     /// Some sheet and contour fit both this row and `o`.
     fn overlaps(&self, o: &SizeRule) -> bool {
         let (a, b) = (self.material.trim(), o.material.trim());
-        (a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b)) && self.t_from <= o.t_upto() && o.t_from <= self.t_upto() && self.r_from < o.r_upto() && o.r_from < self.r_upto()
+        (a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b)) && self.t_from <= upto(o.t_to) && o.t_from <= upto(self.t_to) && self.r_from < upto(o.r_to) && o.r_from < upto(self.r_to)
     }
+}
+
+/// A row's upper size or thickness, mm, with "no limit" as infinity.
+fn upto(v: f64) -> f64 {
+    if v <= 0.0 { f64::INFINITY } else { v }
 }
 
 /// The first two rows some contour fits both of (CQ9): (earlier, later),
@@ -204,7 +191,7 @@ pub fn sizes_overlap(rules: &[SizeRule], materials: &[String]) -> Option<(usize,
 /// every row that fits its material and thickness, in table order; None
 /// when none fits (the machine file's own size bands then apply, MTL10).
 pub fn sheet_sizes(rules: &[SizeRule], material: &str, thickness: f64) -> Option<Vec<(f64, f64, CutQuality)>> {
-    let v: Vec<(f64, f64, CutQuality)> = rules.iter().filter(|r| r.fits_sheet(material, thickness)).map(|r| (r.r_from, r.r_upto(), r.quality)).collect();
+    let v: Vec<(f64, f64, CutQuality)> = rules.iter().filter(|r| r.fits_sheet(material, thickness)).map(|r| (r.r_from, upto(r.r_to), r.quality)).collect();
     (!v.is_empty()).then_some(v)
 }
 

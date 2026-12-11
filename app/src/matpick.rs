@@ -152,8 +152,7 @@ fn shot_id(salt: &str) -> egui::Id {
 /// A screenshot asked for this picker's list open (kept open while the
 /// screenshot is taken).
 pub fn shot_wanted(ui: &egui::Ui, salt: &str) -> bool {
-    let w = ui.data(|d| d.get_temp::<bool>(shot_id(salt))).is_some();
-    w
+    ui.data(|d| d.get_temp::<bool>(shot_id(salt))).is_some()
 }
 
 /// Screenshots (`--material-open=<salt>[:<text>]`): keep this picker's list

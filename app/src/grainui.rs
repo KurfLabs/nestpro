@@ -21,9 +21,7 @@ impl App {
                 self.checkpoint();
                 self.parts = parts;
                 self.result.sheets = sheets;
-                if done.nested {
-                    self.stale = true;
-                }
+                self.stale |= done.nested;
                 self.refresh();
                 self.status = done.message;
             }

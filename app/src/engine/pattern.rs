@@ -36,7 +36,7 @@ pub fn uses(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat], s: 
         match v.iter_mut().find(|u| u.part == p.part) {
             Some(u) => u.per += runs,
             None => {
-                let left = parts.get(p.part).map_or(0, |q| q.qty.saturating_sub(super::placed_count(sheets, formats, p.part) as u32));
+                let left = parts.get(p.part).map_or(0, |q| q.qty.saturating_sub(crate::nest::placed_on(sheets, formats, p.part) as u32));
                 v.push(Use { part: p.part, per: runs, left, runs });
             }
         }
@@ -103,7 +103,7 @@ pub fn put(parts: &mut [Part], sheets: &mut [Vec<Placed>], formats: &[SheetForma
     let runs = crate::nest::runs_at(formats, s) as u32;
     let mut extras = 0;
     for p in pieces {
-        let after = super::placed_count(sheets, formats, p.part) as u32 + runs;
+        let after = crate::nest::placed_on(sheets, formats, p.part) as u32 + runs;
         if after > parts[p.part].qty {
             extras += after - parts[p.part].qty.max(after - runs);
             parts[p.part].qty = after;

@@ -3,9 +3,10 @@
 //! Automatic and Delete. The rules it follows are in MECHANICS.md.
 
 use crate::engine::TechEdit;
-use crate::nest::PartTech;
+use crate::nest::{Part, PartTech};
 use crate::theme::th;
 use crate::ui_parts::*;
+use crate::widgets::{grid_head, grid_row, hrow, pick_list};
 use crate::App;
 use eframe::egui;
 use egui::{Color32, CornerRadius, Rect, RichText, Sense, Stroke, Vec2};
@@ -111,18 +112,29 @@ impl App {
         self.edit_tech(if on { "Loops removed" } else { "Loops added at sharp corners" }, |t, h| e.apply(t, h));
     }
 
-    pub(crate) fn edit_tech(&mut self, what: &str, f: impl Fn(&mut Option<PartTech>, usize)) {
+    /// Run `f` on every part the commands work on, as one undo step: their
+    /// numbers, or none (the status line says to pick a part) when there are none.
+    fn on_targets(&mut self, mut f: impl FnMut(&mut Part)) -> Option<Vec<usize>> {
         let targets = self.tech_targets();
         if targets.is_empty() {
             self.status = "Pick a part first, or choose All part types.".into();
-            return;
+            return None;
         }
         self.checkpoint();
         for &i in &targets {
-            let holes = crate::engine::cut_holes(&self.parts[i]);
-            f(&mut self.parts[i].tech, holes);
+            f(&mut self.parts[i]);
         }
         self.refresh();
+        Some(targets)
+    }
+
+    pub(crate) fn edit_tech(&mut self, what: &str, f: impl Fn(&mut Option<PartTech>, usize)) {
+        let Some(targets) = self.on_targets(|p| {
+            let holes = crate::engine::cut_holes(p);
+            f(&mut p.tech, holes);
+        }) else {
+            return;
+        };
         let who = if targets.len() == 1 { format!("'{}'", self.parts[targets[0]].name) } else { format!("{} parts", targets.len()) };
         self.status = format!("{what} for {who}.");
     }
@@ -135,9 +147,7 @@ impl App {
         if self.screen == crate::Screen::Nesting {
             self.tech_all = self.tech_nest_all.unwrap_or(true);
         }
-        if !self.tech_all && self.sel_part.is_none_or(|i| i >= self.parts.len()) && !self.parts.is_empty() {
-            self.tech_all = true;
-        }
+        self.tech_all |= !self.tech_all && self.sel_part.is_none_or(|i| i >= self.parts.len()) && !self.parts.is_empty();
         let has = !self.tech_targets().is_empty();
         let in_part = self.screen == crate::Screen::Part;
         // Every command's tooltip ends with which parts it changes; with All
@@ -330,11 +340,7 @@ impl App {
                 ui.spacing_mut().button_padding.y = 1.0;
                 ui.add(egui::TextEdit::singleline(&mut self.text_draft).desired_width(118.0).hint_text("Text or #REF"))
                     .on_hover_text(format!("The text to put on the part. These fill themselves in: {}", crate::nest::TEXT_PARAMS.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ")));
-                egui::ComboBox::from_id_salt("text_kind").width(118.0).selected_text(short_kind(self.text_kind)).show_ui(ui, |ui| {
-                    for k in crate::nest::TextKind::ALL {
-                        ui.selectable_value(&mut self.text_kind, k, k.label());
-                    }
-                });
+                pick_list(ui, "text_kind", Some(118.0), short_kind(self.text_kind), &mut self.text_kind, crate::nest::TextKind::ALL, |k| k.label());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Height").size(11.0).color(th().text_dim));
                     crate::units::drag_len_in(ui, &mut self.text_height, self.cfg.nesting.units, 2.0, 100.0);
@@ -367,13 +373,7 @@ impl App {
                     self.add_text_to_targets(&txt, h, kind);
                 }
             }
-            if ribbon_button(ui, Icon::Remove, "Delete\ntexts", false, has).on_hover_text(format!("Remove every text from the part.\n\n{scope}")).clicked() {
-                let targets = self.tech_targets();
-                self.checkpoint();
-                for i in targets {
-                    self.parts[i].texts.clear();
-                }
-                self.refresh();
+            if ribbon_button(ui, Icon::Remove, "Delete\ntexts", false, has).on_hover_text(format!("Remove every text from the part.\n\n{scope}")).clicked() && self.on_targets(|p| p.texts.clear()).is_some() {
                 self.status = "Texts removed.".into();
             }
         });
@@ -624,10 +624,7 @@ fn joint_count_ui(ui: &mut egui::Ui, edit: &mut PartTech, aj: &mut crate::nest::
     let (r, _) = ui.allocate_exact_size(Vec2::new(JW, 80.0 * JW / 336.0), Sense::hover());
     jp::spacing(ui.painter(), r);
     ui.add_enabled_ui(has_part, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("One joint every");
-            ui.add_sized([84.0, 18.0], crate::units::len_drag_word(&mut edit.joint_every, unit, 0.0, 5000.0, "Off", |v| v <= 0.0, 0.0));
-        });
+        hrow(ui, "One joint every", |ui| ui.add_sized([84.0, 18.0], crate::units::len_drag_word(&mut edit.joint_every, unit, 0.0, 5000.0, "Off", |v| v <= 0.0, 0.0)));
     });
     ui.separator();
     joint_section(
@@ -713,12 +710,8 @@ fn count_cell(ui: &mut egui::Ui, pair: &mut [i32; 2], general: &crate::nest::Aut
         ui.label(RichText::new(format!("{what}, {size}")).strong());
         let same = |v: f64, _: std::ops::RangeInclusive<usize>| if v < 0.0 { "as Every contour".into() } else if v >= jp::NO_LIMIT_COUNT as f64 { "No limit".into() } else { format!("{v:.0}") };
         egui::Grid::new("cell").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            ui.label("Fewest");
-            ui.add(egui::DragValue::new(&mut pair[0]).range(-1..=999).custom_formatter(same));
-            ui.end_row();
-            ui.label("Most");
-            ui.add(egui::DragValue::new(&mut pair[1]).range(-1..=99999).custom_formatter(same).custom_parser(no_limit_count));
-            ui.end_row();
+            grid_row(ui, "Fewest", |ui| ui.add(egui::DragValue::new(&mut pair[0]).range(-1..=999).custom_formatter(same)));
+            grid_row(ui, "Most", |ui| ui.add(egui::DragValue::new(&mut pair[1]).range(-1..=99999).custom_formatter(same).custom_parser(no_limit_count)));
         });
         ui.horizontal(|ui| {
             if ui.small_button("None").on_hover_text("No joints on these contours").clicked() {
@@ -761,10 +754,7 @@ impl App {
             ui.add_enabled_ui(!targets.is_empty(), |ui| {
                 egui::Grid::new("cut_ranges").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("");
-                    ui.label(RichText::new("From r").strong());
-                    ui.label(RichText::new("Up to r").strong());
-                    ui.label(RichText::new("Quality").strong());
-                    ui.end_row();
+                    grid_head(ui, ["From r", "Up to r", "Quality"], |h| RichText::new(h).strong());
                     for (k, row) in edit.cut_ranges.iter_mut().enumerate() {
                         ui.checkbox(&mut row.on, format!("Row {}", k + 1));
                         crate::units::drag_len_in(ui, &mut row.min_r, self.cfg.nesting.units, 0.0, 99999.0);
@@ -936,16 +926,7 @@ fn short_kind(k: crate::nest::TextKind) -> &'static str {
 impl App {
     /// Add a text along the bottom of each target part, centred (shrunk to fit).
     pub fn add_text_to_targets(&mut self, txt: &str, height: f64, kind: crate::nest::TextKind) {
-        let targets = self.tech_targets();
-        if targets.is_empty() {
-            self.status = "Pick a part first, or choose All part types.".into();
-            return;
-        }
-        self.checkpoint();
-        for &i in &targets {
-            crate::engine::add_text(&mut self.parts[i], txt, height, kind);
-        }
-        self.refresh();
+        let Some(targets) = self.on_targets(|p| crate::engine::add_text(p, txt, height, kind)) else { return };
         self.status = format!("Text '{txt}' added to {} part(s) as {}.", targets.len(), kind.label().to_lowercase());
     }
 }

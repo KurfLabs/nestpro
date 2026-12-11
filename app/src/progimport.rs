@@ -514,11 +514,6 @@ fn near_path(q: P, path: &[P]) -> bool {
     path.windows(2).any(|w| crate::nest::seg_dist(q, w[0], w[1]) <= 0.0075)
 }
 
-fn signed_area(p: &[P]) -> f64 {
-    let n = p.len();
-    (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>() * 0.5
-}
-
 fn rotate(p: P, deg: f64) -> P {
     let (s, c) = deg.to_radians().sin_cos();
     [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
@@ -535,7 +530,7 @@ fn rotate(p: P, deg: f64) -> P {
 /// lines, marks and their order, in the order the program cut the parts.
 #[allow(clippy::type_complexity)]
 fn split_parts(loops: &[Vec<P>], open: &[Vec<P>], marks: &[Vec<P>], seq: &[Piece]) -> Vec<(Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<Piece>)> {
-    let area: Vec<f64> = loops.iter().map(|l| signed_area(l).abs()).collect();
+    let area: Vec<f64> = loops.iter().map(|l| crate::kerf::signed_area2(l).abs()).collect();
     let inside = |q: P, k: usize| crate::nest::point_in_poly(&loops[k], q);
     let top: Vec<usize> = (0..loops.len()).filter(|&i| !loops[i].is_empty() && !(0..loops.len()).any(|j| j != i && area[j] > area[i] && inside(loops[i][0], j))).collect();
     if top.len() < 2 {
@@ -595,20 +590,17 @@ fn same_part(a: &CustomGeo, b: &CustomGeo) -> bool {
 }
 
 fn part_geo(loops: &[Vec<P>], open: &[Vec<P>], marks: &[Vec<P>], seq: &[Piece]) -> Option<(CustomGeo, P)> {
-    let oi = (0..loops.len()).max_by(|&a, &b| signed_area(&loops[a]).abs().total_cmp(&signed_area(&loops[b]).abs()))?;
+    let oi = (0..loops.len()).max_by(|&a, &b| crate::kerf::signed_area2(&loops[a]).abs().total_cmp(&crate::kerf::signed_area2(&loops[b]).abs()))?;
     let o = &loops[oi];
-    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    for q in o {
-        lo = [lo[0].min(q[0]), lo[1].min(q[1])];
-        hi = [hi[0].max(q[0]), hi[1].max(q[1])];
-    }
+    let [x0, y0, x1, y1] = crate::nest::bbox_of(o);
+    let lo = [x0, y0];
     let sh = |l: &Vec<P>| l.iter().map(|q| [q[0] - lo[0], q[1] - lo[1]]).collect::<Vec<P>>();
     let outline = sh(o);
     let holes: Vec<Vec<P>> = loops.iter().enumerate().filter(|(k, _)| *k != oi).map(|(_, l)| sh(l)).collect();
     let fills = crate::dxf::triangulate(&outline);
     let hole_fills = holes.iter().flat_map(|h| crate::dxf::triangulate(h)).collect();
     let marks = marks.iter().map(sh).collect();
-    let mut g = CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: hi[0] - lo[0], h: hi[1] - lo[1], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+    let mut g = CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: x1 - x0, h: y1 - y0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
     // Contour numbers as the part lists them: holes first, then marks and the
     // outline (CS1); open lines cut through after all of those.
     let mark_no = g.mark_numbers();
@@ -884,9 +876,10 @@ pub fn open(path: &std::path::Path) -> Result<Imported, String> {
     let stem = path.with_extension("");
     let latin = |b: &[u8]| b.iter().map(|&c| c as char).collect::<String>();
     let sibling = |e: &[&str]| e.iter().map(|x| stem.with_extension(x)).find(|p| p.exists());
+    // The Lantek version on the file's first line, from its first 200 bytes.
+    let lantek_ver = || lantek_file_version(std::fs::read(path).ok().map(|b| latin(&b[..b.len().min(200)])).unwrap_or_default().lines().next().unwrap_or(""));
     if ext == "mec" || ext == "chp" || ext == "ret" {
-        let first = std::fs::read(path).ok().map(|b| b.iter().take(200).map(|&c| c as char).collect::<String>()).unwrap_or_default();
-        return Err(lantek_file_message(path, lantek_file_version(first.lines().next().unwrap_or(""))));
+        return Err(lantek_file_message(path, lantek_ver()));
     }
     if ext == "nxp" {
         // Open the first nesting of the export whose LC5 programs are beside it.
@@ -937,8 +930,7 @@ pub fn open(path: &std::path::Path) -> Result<Imported, String> {
         }
         _ => {
             // A Lantek file under another name still says what it is.
-            let first = std::fs::read(path).ok().map(|b| b.iter().take(200).map(|&c| c as char).collect::<String>()).unwrap_or_default();
-            if let Some(v) = lantek_file_version(first.lines().next().unwrap_or("")) {
+            if let Some(v) = lantek_ver() {
                 return Err(lantek_file_message(path, Some(v)));
             }
             return Err("pick a .zip, .XML or .SPF machine program, or a Lantek .nxp export".into());

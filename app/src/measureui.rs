@@ -313,7 +313,7 @@ impl Measurer {
     }
 
     /// The snap modes as a menu (Access to points).
-    fn snap_menu(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn snap_menu(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Access to points").strong().color(th().text_strong));
         for m in Snap::ALL {
             if ui.selectable_label(self.snap == m, m.label()).clicked() {
@@ -343,9 +343,7 @@ impl Measurer {
             }
             let r = ui.button(format!("Points: {} ⏷", self.snap.label())).on_hover_text("Access to points: what each measuring click snaps to");
             egui::Popup::menu(&r).show(|ui| self.snap_menu(ui));
-            if ui.selectable_label(self.ortho, "Orthogonal").on_hover_text("A point that doesn't snap goes straight across or straight up from the last").clicked() {
-                self.ortho = !self.ortho;
-            }
+            self.ortho ^= ui.selectable_label(self.ortho, "Orthogonal").on_hover_text("A point that doesn't snap goes straight across or straight up from the last").clicked();
         });
         out
     }
@@ -407,15 +405,8 @@ impl App {
                 let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.meas.snap.label()));
                 egui::Popup::menu(&r).show(|ui| self.dv.meas.snap_menu(ui));
             }
-            if ribbon_button(ui, Icon::Ortho, "Orthogonal", self.dv.meas.ortho, true).on_hover_text("Orthogonal: a measured point that doesn't snap goes straight across or straight up").clicked() {
-                self.dv.meas.ortho = !self.dv.meas.ortho;
-            }
+            self.dv.meas.ortho ^= ribbon_button(ui, Icon::Ortho, "Orthogonal", self.dv.meas.ortho, true).on_hover_text("Orthogonal: a measured point that doesn't snap goes straight across or straight up").clicked();
         });
-    }
-
-    /// The Access to points menu of the Home tab's Draw group.
-    pub fn snap_menu(&mut self, ui: &mut egui::Ui) {
-        self.dv.meas.snap_menu(ui);
     }
 }
 

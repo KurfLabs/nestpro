@@ -25,6 +25,54 @@ fn err(s: &mut Session, op: &str, args: Value) -> String {
     }
 }
 
+/// The test's folder `name` and a session on `ctx` (given that folder) that
+/// made the job `file` there with `new` and `args`.
+fn made_job_on(name: &str, file: &str, ctx: impl FnOnce(&Path) -> Ctx, args: Value) -> (crate::testdir::TestDir, PathBuf, Session) {
+    let d = dir(name);
+    let job = d.join(file);
+    let mut s = Session::new(ctx(&d));
+    call(&mut s, "new", Some(job.to_str().unwrap()), args);
+    (d, job, s)
+}
+
+/// The same on the built-in machine.
+fn made_job(name: &str, file: &str, args: Value) -> (crate::testdir::TestDir, PathBuf, Session) {
+    made_job_on(name, file, |_| Ctx::builtin(), args)
+}
+
+/// An agent's session on the Library in `d`, run by `user` on `pc` with a
+/// clock set to `at`: the session, its Library folder and its clock.
+fn agent_session(d: &Path, user: &str, pc: &str, at: u64) -> (Session, PathBuf, Clock) {
+    let clock = Clock::at(at);
+    let mut ctx = stock_ctx(d);
+    ctx.who = Who::new(user, pc).as_agent();
+    ctx.clock = clock.clone();
+    let lib = ctx.library_dir.clone();
+    (Session::new(ctx), lib, clock)
+}
+
+/// The made-up drawing `name` in `d`: a DXF file holding the entities `body`.
+fn write_dxf(d: &Path, name: &str, body: &str) -> PathBuf {
+    let p = d.join(name);
+    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
+    p
+}
+
+/// Read the JSON file `p`, change it with `f` and write it back, `pretty` or
+/// compact (as a file saved by an older version is made).
+fn rewrite_json(p: &Path, pretty: bool, f: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    f(&mut v);
+    std::fs::write(p, if pretty { serde_json::to_string_pretty(&v) } else { serde_json::to_string(&v) }.unwrap()).unwrap();
+}
+
+/// The built-in machine, writing BLM LC5 sets when `blm`.
+fn blm_ctx(blm: bool) -> Ctx {
+    let mut c = Ctx::builtin();
+    c.blm.on = blm;
+    c
+}
+
 #[test]
 fn an_lc5_export_writes_straight_edges_and_refuses_what_it_cant_carry() {
     let d = dir("lc5_gate");
@@ -40,11 +88,8 @@ fn an_lc5_export_writes_straight_edges_and_refuses_what_it_cant_carry() {
         line([w - r, h], [r, h]), arc([r, h - r], 90.0, 180.0),
         line([0.0, h - r], [0.0, r]), arc([r, r], 180.0, 270.0),
     ].concat();
-    let dxf = d.join("PLATE.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
+    let dxf = write_dxf(&d, "PLATE.dxf", &body);
+    let mut s = Session::new(blm_ctx(true));
     call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 2}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
@@ -166,15 +211,11 @@ fn an_agent_programs_a_job_from_parts_to_cnc() {
     let mut fresh = Session::new(Ctx::builtin());
     call(&mut fresh, "undo", Some(jp), json!({}));
     assert!(jobfile::load(&job).unwrap().parts[0].texts.is_empty(), "text undone from the file copy");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn refusals_say_what_to_do() {
-    let d = dir("refuse");
-    let job = d.join("j.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({}));
+    let (_d, job, mut s) = made_job("refuse", "j.snjob", json!({}));
     assert!(s.call("new", Some(job.to_str().unwrap()), &json!({})).is_err(), "no silent overwrite");
     assert!(err(&mut s, "nest", json!({"levl": 3})).contains("doesn't take 'levl'"));
     assert!(err(&mut s, "nest", json!({})).contains("no parts"));
@@ -188,15 +229,11 @@ fn refusals_say_what_to_do() {
     assert!(err(&mut s, "place", json!({"part": 1, "x": 0, "y": 0})).contains("no room"));
     assert!(err(&mut s, "move", json!({"item": 9})).contains("no #9"));
     assert!(err(&mut s, "add-shape", json!({"shape": "hexagon"})).contains("not one of"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn placing_by_hand_follows_the_sheet_rules() {
-    let d = dir("place");
-    let job = d.join("p.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500}));
+    let (_d, job, mut s) = made_job("place", "p.snjob", json!({"w": 1000, "h": 500}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1}));
     call(&mut s, "place", None, json!({"part": 1}));
     let r = call(&mut s, "place", None, json!({"part": 1, "angle": 90}));
@@ -209,16 +246,12 @@ fn placing_by_hand_follows_the_sheet_rules() {
     call(&mut s, "copy", None, json!({"item": 1}));
     call(&mut s, "unplace", None, json!({"item": 3}));
     assert_eq!(jobfile::load(&job).unwrap().sheets[0].len(), 2);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn renesting_a_sheet_keeps_its_parts_and_leaves_the_others_alone() {
     // RN1, RN2
-    let d = dir("renest");
-    let job = d.join("r.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500}));
+    let (_d, job, mut s) = made_job("renest", "r.snjob", json!({"w": 1000, "h": 500}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 3}));
     // Two parts spread out on sheet 1, one on a second sheet: all three would
     // fit on one sheet, so a whole-job nest would empty sheet 2.
@@ -233,16 +266,12 @@ fn renesting_a_sheet_keeps_its_parts_and_leaves_the_others_alone() {
     assert!(j.sheets[0].iter().all(|p| p.x < 300.0), "packed to the left: {:?}", j.sheets[0]);
     assert_eq!((j.sheets[1].len(), j.sheets[1][0].x, j.sheets[1][0].y), (1, 400.0, 200.0), "sheet 2 untouched");
     assert!(err(&mut s, "renest-sheet", json!({"sheet": 3})).contains("no sheet 3"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn renesting_a_sheet_keeps_each_group_in_its_zone() {
     // RN3
-    let d = dir("renest-groups");
-    let job = d.join("g.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500}));
+    let (_d, job, mut s) = made_job("renest-groups", "g.snjob", json!({"w": 1000, "h": 500}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 150, "h": 100, "qty": 2, "group": "Acme"}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 150, "h": 100, "qty": 2, "group": "Demo"}));
     // Mixed up by hand: Demo parts left of Acme parts.
@@ -256,7 +285,6 @@ fn renesting_a_sheet_keeps_each_group_in_its_zone() {
     let acme_end = j.sheets[0].iter().filter(|p| p.part == 0).map(|p| p.x + p.w).fold(0.0, f64::max);
     let demo_start = j.sheets[0].iter().filter(|p| p.part == 1).map(|p| p.x).fold(f64::MAX, f64::min);
     assert!(demo_start > acme_end, "Demo's zone after Acme's: {:?}", j.sheets[0]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -307,9 +335,7 @@ fn an_order_comes_in_as_xml_and_a_machine_program_comes_back_as_a_job() {
     call(&mut s, "nest", Some(files[0].as_str().unwrap()), json!({"stock": "off"}));
 
     // A BLM LC5 set written by the engine reads back as a job.
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut b = Session::new(ctx);
+    let mut b = Session::new(blm_ctx(true));
     let e = call(&mut b, "export", Some(files[0].as_str().unwrap()), json!({"dir": d.join("cnc").to_str().unwrap()}));
     let zip = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.ends_with(".zip")).unwrap().to_string();
     let back = d.join("back.snjob");
@@ -329,7 +355,6 @@ fn an_order_comes_in_as_xml_and_a_machine_program_comes_back_as_a_job() {
     assert!(err(&mut s, "export", json!({"dir": d.join("cnc").to_str().unwrap()})).contains("Nothing to export"));
     let prog = e2["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| !f.ends_with(".csv")).unwrap().to_string();
     assert!(!Path::new(&prog).exists(), "{prog}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -361,13 +386,9 @@ fn check_sheets(j: &JobFile) {
 
 #[test]
 fn do_all_takes_sheets_from_stock_and_booking_stores_the_remnants() {
-    let d = dir("stock_flow");
-    let jp = d.join("brackets.snjob");
+    let (_d, jp, mut s) = made_job_on("stock_flow", "brackets.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let ctx = stock_ctx(&d);
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let lib = s.ctx.library_dir.clone();
     // Stock: 2 small sheets, 1 large one, a locked one, and one for another thickness.
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 1500, "h": 750, "thickness": 3, "qty": 2}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3}));
@@ -425,7 +446,6 @@ fn do_all_takes_sheets_from_stock_and_booking_stores_the_remnants() {
     assert_eq!(st4.get("BIG").unwrap().qty, 1);
     assert_eq!(st4.get("S1").unwrap().qty, 2);
     assert!(!st4.items.iter().any(|x| x.kind.is_remnant()), "the unused remnant is taken out again");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -447,20 +467,15 @@ fn the_sheet_tabs_stock_choice_is_the_two_do_all_options() {
     s.ctx.cfg.stock.set_mode(StockMode::Only);
     let r = call(&mut s, "stock", None, json!({"mode": "rules"}));
     assert_eq!(r["data"]["nest_on"], "only", "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn info_says_what_nest_will_nest_on_before_nesting() {
     // The window's "Nest on" line, for agents: the stock first (what it holds
     // for the job's material and thickness), else the job's sheet size and why.
-    let d = dir("nest_on");
-    let jp = d.join("demo.snjob");
+    let (d, jp, mut s) = made_job_on("nest_on", "demo.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let ctx = stock_ctx(&d);
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let lib = s.ctx.library_dir.clone();
     let on = |s: &mut Session| call(s, "info", None, json!({}))["data"]["nest_on"].clone();
     let n = on(&mut s);
     assert_eq!((n["mode"].as_str(), n["from_stock"].as_bool()), (Some("size-none-in-stock"), Some(false)), "{n}");
@@ -540,7 +555,6 @@ fn info_says_what_nest_will_nest_on_before_nesting() {
     let grouped = stockflow::nest_on(&j.spec, &s.ctx.stock_use(&j), true);
     assert_eq!(grouped.mode, stockflow::NestOnMode::Grouped);
     assert_eq!(grouped.short("2000 × 1000 mm"), "2000 × 1000 mm sheet");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -548,11 +562,8 @@ fn a_size_picked_for_the_job_is_what_nest_nests_on() {
     // ST18: set-sheet w/h picks the size; nest then takes only the stock's
     // sheets of it, then more of it; pick=stock goes back to the stock's
     // order. A whole stock sheet put on a sheet picks its size, as in the window.
-    let d = dir("pick_size");
-    let jp = d.join("demo.snjob");
+    let (_d, jp, mut s) = made_job_on("pick_size", "demo.snjob", stock_ctx, json!({"w": 3000, "h": 1500, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(stock_ctx(&d));
-    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 5}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 1500, "h": 750, "thickness": 3, "qty": 1}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 30}));
@@ -595,18 +606,14 @@ fn a_size_picked_for_the_job_is_what_nest_nests_on() {
     let j = job();
     assert_eq!((j.spec.pick, j.spec.w, j.spec.h), (nest::SheetPick::Size, 1500.0, 750.0));
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["sheet"]["pick"], "size");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_jobs_own_sheet_list_is_nested_on_first() {
     // JS1–JS4: the job's sheet list (sizes and stock sheets, each with how
     // many) is filled first, in its order, then the stock and the job's size.
-    let d = dir("sheet_list");
-    let jp = d.join("demo.snjob");
+    let (_d, jp, mut s) = made_job_on("sheet_list", "demo.snjob", stock_ctx, json!({"w": 3000, "h": 1500, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(stock_ctx(&d));
-    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 5}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "D1", "w": 1000, "h": 500, "thickness": 3, "qty": 2}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "THICK", "w": 1000, "h": 500, "thickness": 6, "qty": 2}));
@@ -695,7 +702,6 @@ fn a_jobs_own_sheet_list_is_nested_on_first() {
     call(&mut s, "sheet-list", None, json!({"mode": "clear"}));
     assert!(job().spec.sheet_list.is_empty());
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["nest_on"]["listed"], 0);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -711,11 +717,8 @@ fn sheets_added_by_hand_are_filled_first_and_kept() {
     // JS7–JS9: sheet-add puts empty sheets in the job; they stay while
     // empty, nest fills them first and keeps them as they are once they have
     // parts, and nests the sheets it made itself again.
-    let d = dir("own_sheets");
-    let jp = d.join("demo.snjob");
+    let (_d, jp, mut s) = made_job_on("own_sheets", "demo.snjob", stock_ctx, json!({"w": 3000, "h": 1500, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(stock_ctx(&d));
-    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "BIG", "w": 3000, "h": 1500, "thickness": 3, "qty": 5}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "D1", "w": 1000, "h": 500, "thickness": 3, "qty": 2}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 30}));
@@ -785,7 +788,6 @@ fn sheets_added_by_hand_are_filled_first_and_kept() {
     assert_eq!(job().sheets.len(), n - 1);
     call(&mut s, "undo", None, json!({}));
     assert_eq!(job().sheets.len(), n);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -793,11 +795,8 @@ fn added_stock_sheets_share_the_rack_and_empty_sheets_get_no_program() {
     // JS3, JS7: an added stock sheet and its as-many-as-needed line share
     // what is on the rack; a locked item can't be added; JS9: an added sheet
     // left empty gets no CNC program.
-    let d = dir("own_sheets_rack");
-    let jp = d.join("rack.snjob");
+    let (d, jp, mut s) = made_job_on("own_sheets_rack", "rack.snjob", stock_ctx, json!({"w": 3000, "h": 1500, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(stock_ctx(&d));
-    call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "ONE", "w": 1000, "h": 500, "thickness": 3, "qty": 1}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "LCK", "w": 1000, "h": 500, "thickness": 3, "qty": 3, "blocked": true}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 20}));
@@ -829,7 +828,6 @@ fn added_stock_sheets_share_the_rack_and_empty_sheets_get_no_program() {
     let files: Vec<&str> = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert!(files.iter().any(|f| f.ends_with(&format!("X{n}.CNC"))), "{e}");
     assert!(e["message"].as_str().unwrap().starts_with(&format!("{} programs written", progs + 1)), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -858,7 +856,6 @@ fn a_poorly_used_last_stock_sheet_is_dropped_not_the_whole_stock() {
     assert_eq!(big, 2, "{refs:?}");
     assert!(refs.contains(&""), "the rest on the job's sheet size: {refs:?}");
     check_sheets(&j);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -880,7 +877,6 @@ fn stock_only_keeps_every_part_nested_rather_than_drop_a_low_sheet() {
     assert!(refs.iter().all(|f| *f == "BIG"), "{refs:?} {r}");
     assert_eq!(nest::sheets_cut(&j.formats, j.sheets.len()), 3, "{r}");
     check_sheets(&j);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -908,19 +904,14 @@ fn taking_parts_off_keeps_the_jobs_other_empty_sheets() {
     let j = jobfile::load(Path::new(jp)).unwrap();
     assert_eq!((j.sheets.len(), j.format(0).stock_ref.as_str()), (1, "E1"), "{r}");
     assert!(r["message"].as_str().unwrap().contains("Sheet 1 "), "says which sheet went: {r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn undoing_a_booked_sheet_renest_brings_its_remnant_back() {
     // RN4, RN6: book → re-nest (its remnant is replaced) → undo.
-    let d = dir("renest_book");
-    let jp = d.join("demo.snjob");
+    let (_d, jp, mut s) = made_job_on("renest_book", "demo.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let ctx = stock_ctx(&d);
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let lib = s.ctx.library_dir.clone();
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 2}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 6}));
     call(&mut s, "nest", None, json!({}));
@@ -937,7 +928,6 @@ fn undoing_a_booked_sheet_renest_brings_its_remnant_back() {
     let j = jobfile::load(Path::new(jp)).unwrap();
     assert!(!j.formats[0].made.is_empty(), "the restored sheet has its remnant again");
     assert_eq!(remnants(), j.formats[0].made, "in stock, and nothing left behind");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -973,16 +963,12 @@ fn a_remnant_is_nested_inside_its_outline_and_used_first() {
     let png = d.join("r.png");
     call(&mut s, "render", None, json!({"sheet": 1, "out": png.to_str().unwrap()}));
     assert!(png.exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn stock_runs_out_and_sheets_are_picked_by_hand() {
-    let d = dir("stock_out");
-    let jp = d.join("o.snjob");
+    let (_d, jp, mut s) = made_job_on("stock_out", "o.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(stock_ctx(&d));
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "ONE", "w": 1000, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 450, "h": 450, "qty": 10}));
     // Only stock: 4 fit on the one sheet, the rest wait.
@@ -1017,18 +1003,14 @@ fn stock_runs_out_and_sheets_are_picked_by_hand() {
     assert!(s.ctx.stock().unwrap().get("ONE").is_none());
     let rules = call(&mut s, "stock", None, json!({"mode": "rules"}));
     assert_eq!(rules["data"]["use_stock"], true, "{rules}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The automatic leads, micro-joints and true-shape nesting the window uses are
 /// what the agent operations give too (one cut plan, `cnc::plan`).
 #[test]
 fn agent_leads_and_joints_follow_the_machine_rules() {
-    let d = dir("leads_joints");
-    let jp = d.join("lj.snjob");
+    let (_d, jp, mut s) = made_job("leads_joints", "lj.snjob", json!({"w": 1500, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 120, "qty": 2}));
     call(&mut s, "add-shape", None, json!({"shape": "l-bracket", "w": 200, "h": 160, "qty": 4}));
     call(&mut s, "nest", None, json!({}));
@@ -1060,18 +1042,14 @@ fn agent_leads_and_joints_follow_the_machine_rules() {
     call(&mut s, "leads", None, json!({"mode": "delete"}));
     let j = jobfile::load(Path::new(jp)).unwrap();
     assert!(j.parts.iter().all(|p| p.tech.is_some_and(|t| t.lead_type == nest::LeadType::Line && t.lead_in == 0.0)));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Nesting by outline through the agent: small L brackets turn into each
 /// other's notches, so they need less sheet than their boxes would.
 #[test]
 fn agent_nest_interlocks_parts_by_their_outline() {
-    let d = dir("true_shape");
-    let jp = d.join("ts.snjob");
+    let (_d, jp, mut s) = made_job("true_shape", "ts.snjob", json!({"w": 1000, "h": 500, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "l-bracket", "w": 200, "h": 200, "qty": 12}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let j = jobfile::load(Path::new(jp)).unwrap();
@@ -1080,7 +1058,6 @@ fn agent_nest_interlocks_parts_by_their_outline() {
     // fit); by their outline they all go on one.
     assert_eq!(j.sheets.len(), 1, "{:?}", j.sheets.iter().map(|s| s.len()).collect::<Vec<_>>());
     assert_eq!(j.sheets[0].len(), 12);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The window's Do All searches reach agents' `nest`: best sheet combination
@@ -1112,20 +1089,15 @@ fn agent_nest_follows_best_combination_and_best_format() {
     let rules = call(&mut s, "stock", None, json!({"mode": "rules"}));
     assert_eq!(rules["data"]["best_sheet_format"], true, "{rules}");
     let _ = lib;
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Booking names the new remnants as told, and a moved remnant line remakes
 /// them — until one is used, then they stay.
 #[test]
 fn agent_booking_names_and_remakes_remnants() {
-    let d = dir("remake");
-    let jp = d.join("r.snjob");
+    let (_d, jp, mut s) = made_job_on("remake", "r.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let ctx = stock_ctx(&d);
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let lib = s.ctx.library_dir.clone();
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 400, "qty": 4}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let j = jobfile::load(Path::new(jp)).unwrap();
@@ -1151,7 +1123,6 @@ fn agent_booking_names_and_remakes_remnants() {
     let r = call(&mut s, "remnant", None, json!({"mode": "line", "x": mx + 220.0}));
     assert!(r["message"].as_str().unwrap().contains("already in use"), "{r}");
     assert_eq!(jobfile::load(Path::new(jp)).unwrap().formats[0].made, again);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A refused operation changes nothing, not even in the session; an edited
@@ -1159,11 +1130,8 @@ fn agent_booking_names_and_remakes_remnants() {
 /// MCP call with a job that isn't a path is refused, not run on the open job.
 #[test]
 fn refusals_change_nothing_and_edits_change_only_what_was_asked() {
-    let d = dir("refusals");
-    let jp = d.join("r.snjob");
+    let (_d, jp, mut s) = made_job("refusals", "r.snjob", json!({"w": 2000, "h": 1000, "thickness": 3}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 100, "qty": 1}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let kerf = s.job.as_ref().unwrap().spec.kerf;
@@ -1179,7 +1147,6 @@ fn refusals_change_nothing_and_edits_change_only_what_was_asked() {
     let r = crate::mcp::handle(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clear-sheets", "arguments": {"job": 123}}})).unwrap();
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(!jobfile::load(Path::new(jp)).unwrap().sheets.is_empty(), "the open job wasn't touched");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Stock only, nothing in stock: no sheet is made up. Two jobs nested on the
@@ -1213,7 +1180,6 @@ fn stock_only_never_invents_a_sheet_and_a_failed_booking_stores_no_remnants() {
     let r = call(&mut s, "stock-book", Some(jb), json!({"mode": "book"}));
     assert!(r["message"].as_str().unwrap().contains("remnants not stored"), "{r}");
     assert_eq!(remnants(&lib), 1, "no remnant of a sheet that wasn't taken");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SV10 for agents: two agents on two PCs nest on the last 2000 × 1000
@@ -1259,7 +1225,6 @@ fn an_agents_stock_book_names_who_took_the_last_sheet() {
     let r = call(&mut prog2, "nest", None, json!({"stock": "only"}));
     assert!(jobfile::load(Path::new(jb)).unwrap().formats.iter().all(|f| f.stock_ref == "SMALL"), "{r}");
     assert_eq!(crate::stock::Stock::load(&lib).unwrap().get("SMALL").unwrap().qty, 1, "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,10 +1239,7 @@ fn demo_machine() {
 #[test]
 fn an_agent_sees_which_machine_table_the_job_uses() {
     demo_machine();
-    let d = dir("mtl_table");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "mild steel", "thickness": 3, "gap": 5, "margin": 5}));
+    let (_d, job, mut s) = made_job("mtl_table", "plate.snjob", json!({"material": "mild steel", "thickness": 3, "gap": 5, "margin": 5}));
     let r = call(&mut s, "machine-tech", None, json!({}));
     assert_eq!(r["data"]["section"]["thickness_from"], 2.2, "{r}");
     assert_eq!(r["data"]["table"], "Machine table: 0010 mild steel 2.2–3.2 mm");
@@ -1297,10 +1259,7 @@ fn an_agent_sees_which_machine_table_the_job_uses() {
 #[test]
 fn use_machine_values_takes_the_plates_gap_and_margin() {
     demo_machine();
-    let d = dir("mtl_spacing");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "mild steel", "thickness": 3, "gap": 5, "margin": 5}));
+    let (_d, job, mut s) = made_job("mtl_spacing", "plate.snjob", json!({"material": "mild steel", "thickness": 3, "gap": 5, "margin": 5}));
     // Changing the thickness alone never changes the sheet's spacing.
     call(&mut s, "set-sheet", None, json!({"thickness": 15}));
     let j = jobfile::load(&job).unwrap();
@@ -1323,10 +1282,7 @@ fn use_machine_values_takes_the_plates_gap_and_margin() {
 #[test]
 fn leads_on_thick_plate_are_longer_than_on_thin_sheet() {
     demo_machine();
-    let d = dir("mtl_leads");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 1000, "material": "mild steel", "thickness": 1}));
+    let (_d, job, mut s) = made_job("mtl_leads", "plate.snjob", json!({"w": 1000, "h": 1000, "material": "mild steel", "thickness": 1}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 300, "h": 200, "qty": 1}));
     call(&mut s, "nest", None, json!({}));
     let j = jobfile::load(&job).unwrap();
@@ -1344,10 +1300,7 @@ fn leads_on_thick_plate_are_longer_than_on_thin_sheet() {
 #[test]
 fn automatic_joints_take_the_gap_of_the_plates_table() {
     demo_machine();
-    let d = dir("mtl_joints");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "mild steel", "thickness": 15}));
+    let (_d, job, mut s) = made_job("mtl_joints", "plate.snjob", json!({"material": "mild steel", "thickness": 15}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 200, "qty": 1}));
     call(&mut s, "joints", None, json!({"mode": "auto"}));
     call(&mut s, "leads", None, json!({"mode": "machine"}));
@@ -1369,11 +1322,7 @@ fn automatic_joints_take_the_gap_of_the_plates_table() {
 
 #[test]
 fn an_agent_reads_and_sets_the_kerf_compensation() {
-    crate::ct1::set_thread_active(None);
-    let d = dir("kerf_comp");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (_d, job, mut s) = made_job("kerf_comp", "plate.snjob", json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 100, "h": 60, "qty": 1}));
     call(&mut s, "nest", None, json!({}));
     // The machine's defaults: control compensation, hole D1, outside D2.
@@ -1402,10 +1351,7 @@ fn an_agent_reads_and_sets_the_kerf_compensation() {
 fn verify_lists_a_hole_too_small_for_the_kerf() {
     // A plasma-like kerf of 25 mm: the 24 mm hole can't be cut with an offset path.
     crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B116 ON\nB117 OFF\nB002 12.5\n")));
-    let d = dir("kerf_small_hole");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (_d, _, mut s) = made_job("kerf_small_hole", "plate.snjob", json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 100, "h": 60, "qty": 1}));
     call(&mut s, "nest", None, json!({}));
     let r = call(&mut s, "compensation", None, json!({}));
@@ -1414,7 +1360,6 @@ fn verify_lists_a_hole_too_small_for_the_kerf() {
     assert_eq!(r["data"]["contours"].as_array().unwrap().len(), 1, "only the outside is cut: {r}");
     let v = call(&mut s, "verify", None, json!({}));
     assert!(format!("{v}").contains("no bigger than the 25.00 mm kerf"), "{v}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -1422,10 +1367,7 @@ fn a_cut_line_stays_on_the_sheet_and_clear_of_the_parts_by_half_the_kerf() {
     // VP4: a 1.5 mm kerf (cutter radius 0.75): a cut line is cut on its
     // middle, so it must stay 0.75 mm from every part, and on the sheet.
     crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B002 0.75\n")));
-    let d = dir("cut_line_rule");
-    let jp = d.join("cl.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    let (d, jp, mut s) = made_job("cut_line_rule", "cl.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "qty": 2}));
     call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
     call(&mut s, "place", None, json!({"part": 1, "x": 300, "y": 10}));
@@ -1459,18 +1401,13 @@ fn a_cut_line_stays_on_the_sheet_and_clear_of_the_parts_by_half_the_kerf() {
     let v = call(&mut s, "verify", None, json!({}));
     assert!(format!("{v}").contains("cut line 2") && format!("{v}").contains("off the sheet"), "{v}");
     assert!(err(&mut s, "export", json!({"dir": out.to_str().unwrap()})).contains("cut line 2"));
-    crate::ct1::set_thread_active(None);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_sheet_cut_three_times_says_so_in_its_program_and_the_export() {
     // SR22: one program per nesting; cut 3 times, its header and the export
     // message say so (a sheet cut once is written as before).
-    let d = dir("runs_said");
-    let jp = d.join("j2.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300, "thickness": 3}));
+    let (d, jp, mut s) = made_job("runs_said", "j2.snjob", json!({"w": 500, "h": 300, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 200, "qty": 6}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     assert_eq!(jobfile::load(&jp).unwrap().runs(0), 3);
@@ -1481,16 +1418,12 @@ fn a_sheet_cut_three_times_says_so_in_its_program_and_the_export() {
     assert!(e["message"].as_str().unwrap().contains("1 program (sheet 1 ×3) written"), "{e}");
     let files: Vec<PathBuf> = e["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect();
     assert!(std::fs::read_to_string(&files[0]).unwrap().contains("( RUN 3 TIMES - 3 SHEETS )"), "{files:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_part_name_with_brackets_and_accents_keeps_the_program_comment_whole() {
     // EXP9: a control ends a comment at its first ')' and reads plain ASCII.
-    let d = dir("comment_names");
-    let jp = d.join("j8.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300}));
+    let (_d, _, mut s) = made_job("comment_names", "j8.snjob", json!({"w": 500, "h": 300}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 1}));
     call(&mut s, "edit-part", None, json!({"part": 1, "name": "BRACKET (LEFT) Ø20 Müller"}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
@@ -1500,17 +1433,13 @@ fn a_part_name_with_brackets_and_accents_keeps_the_program_comment_whole() {
     for l in text.lines().filter(|l| l.contains('(')) {
         assert!(l.matches('(').count() == 1 && l.matches(')').count() == 1 && l.ends_with(')'), "{l}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_post_with_another_extension_leaves_no_old_program_behind() {
     // EXP7: exported as .CNC, then the post writes .NC: the old .CNC goes,
     // a drawing the shop put in the folder stays.
-    let d = dir("ext_change");
-    let jp = d.join("j1.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 500, "h": 300}));
+    let (d, _, mut s) = made_job("ext_change", "j1.snjob", json!({"w": 500, "h": 300}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 1}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let out = d.join("out");
@@ -1522,7 +1451,6 @@ fn a_post_with_another_extension_leaves_no_old_program_behind() {
     call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     assert!(folder.join("J1X1.NC").is_file() && !folder.join("J1X1.CNC").exists());
     assert!(folder.join("J1X1.pdf").is_file(), "not a program: left alone");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1553,7 +1481,6 @@ fn two_jobs_named_alike_never_overwrite_each_others_programs() {
     std::fs::remove_file(folder.join(JOB_MARKER)).unwrap();
     call(&mut s, "export", Some(d.join("fb.snjob").to_str().unwrap()), json!({"dir": out.to_str().unwrap()}));
     assert!(!folder.join("FRAME1X2.CNC").exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1561,12 +1488,9 @@ fn a_job_marker_that_cant_be_read_stops_the_export_before_anything_changes() {
     // EXP8: only a folder with no JOB-NAME.txt is taken for one from before
     // the marker. One there that can't be read (here saved as UTF-16 by an
     // editor) stops the export: nothing is written or removed.
-    let d = dir("marker_unreadable");
-    let out = d.join("out");
-    let jp = d.join("fa.snjob");
+    let (d, jp, mut s) = made_job("marker_unreadable", "fa.snjob", json!({"w": 500, "h": 300}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 500, "h": 300}));
+    let out = d.join("out");
     call(&mut s, "rename", None, json!({"name": "Frame 1"}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 250, "qty": 1}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
@@ -1587,7 +1511,6 @@ fn a_job_marker_that_cant_be_read_stops_the_export_before_anything_changes() {
     std::fs::write(folder.join(JOB_MARKER), "").unwrap();
     call(&mut s, "export", Some(jp), json!({"dir": out.to_str().unwrap()}));
     assert!(folder.join("FRAME1X1.CNC").is_file() && !folder.join("FRAME1X9.CNC").exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1625,7 +1548,6 @@ fn another_machines_folder_whose_job_marker_cant_be_read_is_named_not_skipped() 
     std::fs::write(other.join(JOB_MARKER), "squares\r\n").unwrap();
     let e = call(&mut s, "export", None, json!({}));
     assert!(!old.exists(), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1648,7 +1570,6 @@ fn another_machine_on_a_post_this_version_lacks_keeps_its_programs() {
     let m = e["message"].as_str().unwrap();
     assert!(old.is_file(), "nothing removed: {m}");
     assert!(m.contains("Demo fiber") && m.contains("\"newjet\""), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[cfg(unix)]
@@ -1670,17 +1591,13 @@ fn a_programs_folder_that_cant_be_looked_through_is_never_said_to_be_clear() {
     if !listed {
         assert!(note.contains("couldn't be removed") && !note.contains("No program"), "{note}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_corner_loop_never_runs_into_the_next_part_or_off_the_sheet() {
     // VP5: two plates 5 mm apart, the first on the 10 mm margin, loops of
     // 15 mm: each loop is made smaller until it is clear, or left out.
-    let d = dir("loop_clear");
-    let jp = d.join("lp.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    let (_d, jp, mut s) = made_job("loop_clear", "lp.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2}));
     call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
     call(&mut s, "place", None, json!({"part": 1, "x": 115, "y": 10}));
@@ -1709,7 +1626,6 @@ fn a_corner_loop_never_runs_into_the_next_part_or_off_the_sheet() {
     c.loops[0].1[1] = [-20.0, 30.0];
     let issues = stop_issues(&j.parts, &j.sheets[0], &j.spec_at(0), &plans[0], &[]);
     assert!(issues.iter().any(|i| i.text.contains("loop")), "{:?}", issues.iter().map(|i| &i.text).collect::<Vec<_>>());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1718,10 +1634,7 @@ fn a_corner_loop_stays_clear_of_the_next_part_with_system_compensation() {
     // part's path towards it, so a loop made smaller to clear the drawn
     // part can end up too near. It is left out then (a plain corner): the
     // program is written and Verify finds no loop astray.
-    let d = dir("loop_comp");
-    let jp = d.join("lc.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    let (_d, jp, mut s) = made_job("loop_comp", "lc.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2}));
     call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
     call(&mut s, "place", None, json!({"part": 1, "x": 115, "y": 10}));
@@ -1758,18 +1671,14 @@ fn a_corner_loop_stays_clear_of_the_next_part_with_system_compensation() {
         assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-9), "corner {v:?}: {a:?} vs loops off {b:?}");
     }
     assert!(left_out > 0, "a loop clear of the drawn parts is left out once the paths are offset");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_arranges_parts_by_hand() {
     // HM1–HM10 through the operations: place, slide to the next part, nudge,
     // move and copy a group, turn and mirror it.
-    let d = dir("arrange");
-    let jp = d.join("a.snjob");
+    let (_d, jp, mut s) = made_job("arrange", "a.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 6.35}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "margin": 10, "gap": 6.35}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 3}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 100}));
     call(&mut s, "place", None, json!({"part": 1, "x": 600, "y": 110}));
@@ -1809,18 +1718,14 @@ fn an_agent_arranges_parts_by_hand() {
             assert!(!crate::nest::clash_exact(&j.parts, a, b, 6.35 - 1e-6), "{a:?} {b:?}");
         }
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_repeats_a_pattern_using_the_pieces_left() {
     // HM18–HM20 through `repeat`: copies of a pair take the pieces still to
     // place; a short copy is refused until extras says what to do.
-    let d = dir("repeat");
-    let jp = d.join("a.snjob");
+    let (_d, jp, mut s) = made_job("repeat", "a.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 7}));
     call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 10}));
     call(&mut s, "place", None, json!({"part": 1, "x": 10, "y": 55}));
@@ -1856,7 +1761,6 @@ fn an_agent_repeats_a_pattern_using_the_pieces_left() {
     let r = call(&mut s, "copy", None, json!({"item": 1}));
     assert!(r["message"].as_str().unwrap().contains("from the pieces still to place"), "{r}");
     assert_eq!((job().sheets[0].len(), job().parts[0].qty), (10, 11));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -1869,10 +1773,7 @@ fn an_agent_sees_the_table_speeds_and_the_time_split() {
     let time = crate::cuttime::TimeSettings::from_text("D014 3\nD017 2\nD018 2\nH006 0.7\nP001 0 999999 10000 10000 10000 10000 114000 140000\n");
     mt.speed_files = std::sync::Arc::new(crate::techtable::SpeedFiles { time, table: Some(crate::techtable::Table::from_text(crate::techtable::demo_table())), fields: Default::default(), gas: 1 });
     crate::ct1::set_thread_active(Some(mt));
-    let d = dir("speeds");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "stainless", "thickness": 3, "gap": 5, "margin": 5}));
+    let (_d, _, mut s) = made_job("speeds", "plate.snjob", json!({"material": "stainless", "thickness": 3, "gap": 5, "margin": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 2}));
     call(&mut s, "nest", None, json!({}));
     // The machine's table record for stainless 2.7–3.2 mm with gas 1.
@@ -1891,7 +1792,6 @@ fn an_agent_sees_the_table_speeds_and_the_time_split() {
     // Two 600 mm outsides at 9500 mm/min ≈ 7.6 s of cutting; two head-downs of 0.7 s (H006).
     assert!((t["cut"].as_f64().unwrap() - 7.6).abs() < 0.5, "{t}");
     assert!((t["head"].as_f64().unwrap() - 1.4).abs() < 0.05, "{t}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -1938,11 +1838,8 @@ fn overlapping_parts_are_reported_and_the_export_warns() {
 fn a_nested_part_made_bigger_is_seen_overlapping_its_neighbours() {
     // NST-2: the copies of a resized part take its new size where they stand
     // (same spot, turn and mirror), so the overlap check (QR6) sees them.
-    let d = dir("resize_nested");
-    let jp = d.join("r.snjob");
+    let (_d, jp, mut s) = made_job("resize_nested", "r.snjob", json!({"w": 2000, "h": 1000, "thickness": 6}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 2000, "h": 1000, "thickness": 6}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 300, "qty": 12}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let before = jobfile::load(Path::new(jp)).unwrap().sheets;
@@ -1957,18 +1854,14 @@ fn a_nested_part_made_bigger_is_seen_overlapping_its_neighbours() {
     // A copy still carrying its old box is checked by its real outline.
     let stale: Vec<Placed> = j.sheets[0].iter().map(|p| Placed { w: 300.0, h: 300.0, ..*p }).filter(|p| p.turns == 0).collect();
     assert!(!overlapping(&j.parts, &stale, &j.spec_at(0)).is_empty());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_turns_parts_to_any_angle() {
     // HM14 through the operations: turn by any angle or to an angle; the
     // listing, the saved job and the program follow the turned part.
-    let d = dir("anyangle");
-    let jp = d.join("a.snjob");
+    let (_d, jp, mut s) = made_job("anyangle", "a.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     let jp = jp.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 1}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 80, "h": 30, "qty": 1, "rotate": false}));
     call(&mut s, "place", None, json!({"part": 1, "x": 200, "y": 200}));
@@ -1994,16 +1887,12 @@ fn an_agent_turns_parts_to_any_angle() {
     assert!(err(&mut s, "turn", json!({"item": 2, "angle": 15})).contains("may turn 90°"));
     call(&mut s, "turn", None, json!({"item": 2, "angle": 180}));
     assert_eq!(at(1).turns, 2);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_turns_a_part_back_to_its_previous_turn() {
     // QR3 through the operations: rotate back=true is the quick ring's Turn back.
-    let d = dir("turnback");
-    let job = d.join("turn.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000}));
+    let (_d, _, mut s) = made_job("turnback", "turn.snjob", json!({"w": 1500, "h": 1000}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 1}));
     call(&mut s, "nest", None, json!({}));
     let angle = |s: &mut Session| call(s, "info", None, json!({"sheet": 1}))["data"]["sheets"][0]["placed"][0]["angle"].as_f64().unwrap();
@@ -2012,7 +1901,6 @@ fn an_agent_turns_a_part_back_to_its_previous_turn() {
     assert_eq!(angle(&mut s), (a0 + 270.0) % 360.0, "a quarter clockwise");
     call(&mut s, "rotate", None, json!({"sheet": 1, "item": 1}));
     assert_eq!(angle(&mut s), a0, "and the next turn brings it back");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -2078,8 +1966,8 @@ fn parts_of_one_file_keep_their_own_names() {
     let (p, _) = part_from_read(&cfg, &spec, &one[0].file, &one[0].name, &one[0].part.drawing, &one[0].part.meta, &Default::default(), 0).unwrap();
     assert_eq!((p.name.as_str(), p.qty), ("BRACKET", 40));
     // Steel grades count as the material of their alias.
-    assert_eq!(material_like("S355J2"), Some(0));
-    assert_eq!(material_like("Unobtainium"), None);
+    assert_eq!(material::like("S355J2"), Some(0));
+    assert_eq!(material::like("Unobtainium"), None);
 }
 
 #[test]
@@ -2106,12 +1994,8 @@ fn the_xml_import_names_what_a_drawing_lost_and_refuses_multi_part_files() {
 
 #[test]
 fn export_stops_on_a_part_drawn_wrong_or_a_pierce_off_the_sheet() {
-    let d = dir("stops");
-    let job = d.join("stops.snjob");
-    let jp = job.to_str().unwrap();
+    let (d, _, mut s) = made_job("stops", "stops.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 5}));
     let out = d.join("cnc");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 5}));
 
     // MAC-46, VP2: a plate flush in the sheet's corner with no margin; its
     // machine lead sits on that corner and can only shorten (not move), so it
@@ -2131,10 +2015,8 @@ fn export_stops_on_a_part_drawn_wrong_or_a_pierce_off_the_sheet() {
 
     // JOB-41, VP1: a plate whose two holes overlap is refused, and so are the
     // job's earlier programs (they'd be run by mistake).
-    let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n200\n20\n0\n10\n200\n20\n100\n10\n0\n20\n100\n";
     let c = |x: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n50\n30\n0\n40\n20\n");
-    let dxf = d.join("HOLES.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{sq}{}{}0\nENDSEC\n0\nEOF\n", c(80.0), c(110.0))).unwrap();
+    let dxf = write_dxf(&d, "HOLES.dxf", &format!("{DEMO_SQUARE}{}{}", c(80.0), c(110.0)));
     call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1}));
     call(&mut s, "place", None, json!({"part": 2, "x": 300, "y": 50}));
     call(&mut s, "leads", None, json!({"mode": "machine"}));
@@ -2179,18 +2061,7 @@ fn an_agents_stock_change_waits_for_another_pcs_change_and_both_count() {
 
 /// Every file under `dir` with its size, to see that nothing was touched.
 fn listing(dir: &Path) -> Vec<(String, u64)> {
-    let mut out = vec![];
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        for f in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let m = f.metadata().unwrap();
-            if m.is_dir() {
-                todo.push(f.path());
-            } else {
-                out.push((f.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned(), m.len()));
-            }
-        }
-    }
+    let mut out: Vec<_> = walk(dir).into_iter().map(|f| (f.strip_prefix(dir).unwrap().to_string_lossy().into_owned(), std::fs::metadata(&f).unwrap().len())).collect();
     out.sort();
     out
 }
@@ -2275,7 +2146,6 @@ fn an_agent_saving_into_the_library_under_a_name_another_job_holds_is_refused() 
     let list = call(&mut s, "library", None, json!({"mode": "list"}))["data"].clone();
     let marks: Vec<(u64, Value)> = list.as_array().unwrap().iter().map(|e| (e["id"].as_u64().unwrap(), e["same_name_as"].clone())).collect();
     assert_eq!(marks, [(1, json!([3])), (2, Value::Null), (3, json!([1]))]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -2433,9 +2303,7 @@ fn contour_plate(d: &Path) -> PathBuf {
     let circle = |x: f64, y: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{r}\n");
     let line = |a: [f64; 2], b: [f64; 2]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], b[0], b[1]);
     let body = [sq, circle(40.0, 50.0, 15.0), circle(150.0, 25.0, 5.0), circle(150.0, 75.0, 5.0), line([100.0, 0.0], [100.0, 100.0]), line([20.0, 85.0], [70.0, 85.0])].concat();
-    let p = d.join("DEMO-PLATE.dxf");
-    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
-    p
+    write_dxf(d, "DEMO-PLATE.dxf", &body)
 }
 
 /// A part's cut contours as part-info lists them: the closed contours set to
@@ -2458,10 +2326,7 @@ fn contour_rows(s: &mut Session, part: usize) -> Vec<(u64, String, String, f64)>
 
 #[test]
 fn open_lines_come_in_as_bend_lines_or_no_cut_and_are_never_cut() {
-    let d = dir("contour_states");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("contour_states", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
 
     // CS2: closed contours start as Cut; the straight line from edge to edge is
@@ -2484,15 +2349,11 @@ fn open_lines_come_in_as_bend_lines_or_no_cut_and_are_never_cut() {
     let code = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
     assert!(!code.contains("MARK ON"), "{code}");
     assert_eq!(code.matches("M07").count(), 4, "{code}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn contour_tech_marks_a_bend_line_leaves_out_a_hole_and_sets_every_equal_hole() {
-    let d = dir("contour_tech");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("contour_tech", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     let states = |s: &mut Session| contour_rows(s, 1).into_iter().map(|r| r.2).collect::<Vec<_>>();
@@ -2542,7 +2403,6 @@ fn contour_tech_marks_a_bend_line_leaves_out_a_hole_and_sets_every_equal_hole() 
     let e = err(&mut s, "contour-tech", json!({"part": 1, "contours": "7", "state": "mark"}));
     assert!(e.contains("6 contours") && e.contains("part-info"), "{e}");
     assert_eq!(states(&mut s), ["cut", "cut", "cut", "cut", "mark", "no-cut"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -2580,16 +2440,13 @@ fn the_quality_an_lc5_etches_at_is_set_with_mark_not_given_to_a_cut() {
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2", "state": "mark"}));
     assert_eq!(verify(&mut s, None), json!([]));
     assert_eq!(contour_rows(&mut s, 1)[1].2, "mark");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_open_line_inside_a_part_set_to_cut_is_cut_through_and_kept_when_the_program_is_opened() {
     let d = dir("open_cut");
     let job = d.join("plate.snjob");
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
+    let mut s = Session::new(blm_ctx(true));
     let iso = |s: &mut Session| {
         s.ctx.blm.on = false;
         let code = call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
@@ -2636,7 +2493,6 @@ fn an_open_line_inside_a_part_set_to_cut_is_cut_through_and_kept_when_the_progra
     let again = iso(&mut s);
     assert_eq!(again.matches("M07").count(), 5, "{again}");
     assert_eq!(again[..again.find("PIERCE OPEN LINE").unwrap()].matches("M07").count(), 1, "{again}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -2686,15 +2542,11 @@ fn contour_states_are_kept_in_jobs_and_products_and_old_jobs_open_as_before() {
     // ... and its contours can be set from there.
     call(&mut s, "contour-tech", None, json!({"part": 2, "contours": "1", "state": "mark"}));
     assert_eq!(states(&mut s, 2), ["mark", "cut", "mark"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn open_lines_start_by_layer_line_type_and_shape() {
-    let d = dir("contour_start");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("contour_start", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     let sq = DEMO_SQUARE.to_string();
     let line = |layer: &str, ltype: &str, a: [f64; 2], b: [f64; 2]| format!("0\nLINE\n8\n{layer}\n{ltype}10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], b[0], b[1]);
     // From the left edge and back to it, but not straight.
@@ -2713,8 +2565,7 @@ fn open_lines_start_by_layer_line_type_and_shape() {
         line("0", "", [300.0, 0.0], [400.0, 0.0]),
     ]
     .concat();
-    let dxf = d.join("DEMO-LINES.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
+    let dxf = write_dxf(&d, "DEMO-LINES.dxf", &body);
     let by_length = |s: &mut Session, part: usize| -> std::collections::BTreeMap<i64, String> { contour_rows(s, part).into_iter().map(|r| (r.3.round() as i64, r.2)).collect() };
 
     // CS2: layer roles first — the dashed line's row starts as left out (DX3),
@@ -2730,7 +2581,6 @@ fn open_lines_start_by_layer_line_type_and_shape() {
     call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "layers": "MARK=mark,0 [DASHED]=cut"}));
     let got = by_length(&mut s, 2);
     assert_eq!((got.get(&160).map(String::as_str), got.get(&30).map(String::as_str)), (Some("cut"), Some("bend-line")), "{got:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -2739,10 +2589,7 @@ fn a_line_across_corners_stays_a_bend_line_and_the_outline_stays_whole() {
     // same layer ending on its corners (or one corner and the far edge). The
     // outline is the whole rectangle and the line a Bend line, whatever order
     // the drawing lists them in.
-    let d = dir("contour_branch");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("contour_branch", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     let line = |a: [f64; 2], b: [f64; 2]| format!("0\nLINE\n8\n0\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a[0], a[1], b[0], b[1]);
     let edges = [line([0.0, 0.0], [200.0, 0.0]), line([200.0, 0.0], [200.0, 100.0]), line([200.0, 100.0], [0.0, 100.0]), line([0.0, 100.0], [0.0, 0.0])];
     let corner_to_corner = line([0.0, 0.0], [200.0, 100.0]);
@@ -2751,8 +2598,7 @@ fn a_line_across_corners_stays_a_bend_line_and_the_outline_stays_whole() {
     for (n, (across, at, len)) in cases.into_iter().enumerate() {
         let mut body = edges.to_vec();
         body.insert(at, across.clone());
-        let dxf = d.join(format!("DEMO-{n}.dxf"));
-        std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", body.concat())).unwrap();
+        let dxf = write_dxf(&d, &format!("DEMO-{n}.dxf"), &body.concat());
         call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1}));
         let rows = contour_rows(&mut s, n + 1);
         let got: Vec<(&str, &str, i64)> = rows.iter().map(|r| (r.1.as_str(), r.2.as_str(), r.3.round() as i64)).collect();
@@ -2765,8 +2611,7 @@ fn a_line_across_corners_stays_a_bend_line_and_the_outline_stays_whole() {
         line([0.0, 0.0], [100.0, 0.0]), line([100.0, 100.0], [100.0, 0.0]), line([100.0, 0.0], [200.0, 0.0]), line([200.0, 0.0], [200.0, 100.0]),
         line([200.0, 100.0], [100.0, 100.0]), line([100.0, 100.0], [0.0, 100.0]), line([0.0, 100.0], [0.0, 0.0]),
     ];
-    let dxf = d.join("DEMO-SPLIT.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", split.concat())).unwrap();
+    let dxf = write_dxf(&d, "DEMO-SPLIT.dxf", &split.concat());
     call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1}));
     let mut part = cases.len() + 1;
     let got: Vec<(String, String, i64)> = contour_rows(&mut s, part).into_iter().map(|r| (r.1, r.2, r.3.round() as i64)).collect();
@@ -2781,8 +2626,7 @@ fn a_line_across_corners_stays_a_bend_line_and_the_outline_stays_whole() {
         let mut body = edges.to_vec();
         body.insert(at, across.clone());
         part += 1;
-        let dxf = d.join(format!("DEMO-GAP-{part}.dxf"));
-        std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", body.concat())).unwrap();
+        let dxf = write_dxf(&d, &format!("DEMO-GAP-{part}.dxf"), &body.concat());
         let r = call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1}));
         assert!(r["data"]["notes"].to_string().contains("1 gap(s) up to 0.5 mm closed"), "part {part}: {r}");
         let got: Vec<(String, String, i64)> = contour_rows(&mut s, part).into_iter().map(|r| (r.1, r.2, r.3.round() as i64)).collect();
@@ -2791,7 +2635,6 @@ fn a_line_across_corners_stays_a_bend_line_and_the_outline_stays_whole() {
         assert!((pi["data"]["area_mm2"].as_f64().unwrap() - 10000.0).abs() < 1.0, "part {part}: {pi}");
         assert_eq!(pi["data"]["verify_part"], json!([]), "part {part}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -2813,9 +2656,7 @@ fn plate_with_two_holes(d: &Path) -> PathBuf {
     let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n300\n20\n0\n10\n300\n20\n200\n10\n0\n20\n200\n";
     let hole = |x: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n100\n30\n0\n40\n{r}\n");
     let mark = "0\nLWPOLYLINE\n8\nMARK\n90\n2\n70\n0\n10\n200\n20\n40\n10\n260\n20\n40\n";
-    let dxf = d.join("DEMO-001.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{sq}{}{}{mark}0\nENDSEC\n0\nEOF\n", hole(60.0, 3.0), hole(130.0, 8.0))).unwrap();
-    dxf
+    write_dxf(d, "DEMO-001.dxf", &format!("{sq}{}{}{mark}", hole(60.0, 3.0), hole(130.0, 8.0)))
 }
 
 /// (pierce, quality) of every NEXT_L in a program, sorted.
@@ -2833,12 +2674,7 @@ fn next_l_codes(text: &str) -> Vec<(u32, u32)> {
 #[test]
 fn an_lc5_program_cuts_each_contour_at_its_own_quality_and_pierce() {
     thick_plate_laser();
-    let d = dir("lc5_qualities");
-    let job = d.join("plate.snjob");
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
+    let (d, _, mut s) = made_job_on("lc5_qualities", "plate.snjob", |_| blm_ctx(true), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
 
     // part-info: each contour's quality from the machine's size bands.
@@ -2863,19 +2699,13 @@ fn an_lc5_program_cuts_each_contour_at_its_own_quality_and_pierce() {
         b.lines().filter(|l| l.contains(">1<")).map(|l| l.trim().trim_start_matches("<Id").split('>').next().unwrap().parse().unwrap()).collect()
     };
     assert_eq!((flagged("Foratura"), flagged("Taglio")), (vec![0, 1, 2, 4], vec![1, 2, 3, 9]), "{xml}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
 fn a_job_saved_with_rough_normal_fine_opens_and_exports_with_numbered_qualities() {
     thick_plate_laser();
-    let d = dir("old_qualities");
-    let job = d.join("old.snjob");
+    let (d, job, mut s) = made_job_on("old_qualities", "old.snjob", |_| blm_ctx(true), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
     let jp = job.to_str().unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
     let dxf = plate_with_two_holes(&d);
     for _ in 0..3 {
         call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
@@ -2896,11 +2726,7 @@ fn a_job_saved_with_rough_normal_fine_opens_and_exports_with_numbered_qualities(
     // Normal leaves the quality to the machine's size bands; Rough is quality
     // 3 where the part's rows (Fine 1, Normal 2) don't hold a contour; Fine is
     // quality 1 on every contour (CQ2).
-    let mut s = Session::new({
-        let mut c = Ctx::builtin();
-        c.blm.on = true;
-        c
-    });
+    let mut s = Session::new(blm_ctx(true));
     let quality = |s: &mut Session, part: usize| {
         let info = call(s, "part-info", Some(jp), json!({"part": part}));
         let mut q: Vec<(f64, u64, String)> = cut_contours(&info).iter().map(|c| (c["length_mm"].as_f64().unwrap(), c["quality"].as_u64().unwrap_or(0), c["quality_from"].as_str().unwrap_or("").to_string())).collect();
@@ -2927,7 +2753,6 @@ fn a_job_saved_with_rough_normal_fine_opens_and_exports_with_numbered_qualities(
     assert!(e.contains("1 to 12") && e.contains("fine are 3 / 2 / 1"), "{e}");
     call(&mut s, "tech-set", None, json!({"parts": "3", "quality": 2}));
     assert_eq!(quality(&mut s, 3), (json!(2), from(&[(2, "part"), (2, "part"), (2, "part")])));
-    crate::ct1::set_thread_active(None);
 }
 
 // ---------------------------------------------------------------------------
@@ -2941,9 +2766,7 @@ fn plate_with_equal_holes(d: &Path) -> PathBuf {
     let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n300\n20\n0\n10\n300\n20\n200\n10\n0\n20\n200\n";
     let hole = |x: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n100\n30\n0\n40\n20\n");
     let mark = "0\nLWPOLYLINE\n8\nMARK\n90\n2\n70\n0\n10\n200\n20\n40\n10\n260\n20\n40\n";
-    let dxf = d.join("DEMO-002.dxf");
-    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{sq}{}{}{mark}0\nENDSEC\n0\nEOF\n", hole(80.0), hole(200.0))).unwrap();
-    dxf
+    write_dxf(d, "DEMO-002.dxf", &format!("{sq}{}{}{mark}", hole(80.0), hole(200.0)))
 }
 
 /// Each contour's (number, quality, where it came from) as part-info lists
@@ -2956,12 +2779,7 @@ fn contour_qualities(s: &mut Session, part: usize) -> Vec<(u64, u64, String)> {
 #[test]
 fn a_hole_given_a_quality_by_hand_goes_to_the_lc5_at_it_and_same_sets_its_twin() {
     thick_plate_laser();
-    let d = dir("hand_quality");
-    let job = d.join("plate.snjob");
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
+    let (d, _, mut s) = made_job_on("hand_quality", "plate.snjob", |_| blm_ctx(true), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_equal_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "nest", None, json!({"stock": "off"}));
     let program = |s: &mut Session| next_l_codes(call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap());
@@ -2985,17 +2803,12 @@ fn a_hole_given_a_quality_by_hand_goes_to_the_lc5_at_it_and_same_sets_its_twin()
     let pi = call(&mut s, "part-info", None, json!({"part": 1}));
     let first = &pi["data"]["contours"][0];
     assert_eq!((first["quality_name"].as_str(), first["quality_from"].as_str()), (Some("Slow (1)"), Some("by hand")), "{pi}");
-    crate::ct1::set_thread_active(None);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_mark_or_a_quality_the_machine_doesnt_have_is_refused_with_what_to_do_instead() {
     thick_plate_laser();
-    let d = dir("hand_quality_refused");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
+    let (d, _, mut s) = made_job("hand_quality_refused", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 15}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_equal_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "state": "mark"}));
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2", "state": "no-cut"}));
@@ -3034,8 +2847,6 @@ fn a_mark_or_a_quality_the_machine_doesnt_have_is_refused_with_what_to_do_instea
     assert_eq!((r["data"]["contours"].clone(), r["data"]["skipped"].clone()), (json!([1]), json!([2])));
     assert_eq!(contour_rows(&mut s, 1)[1].2, "no-cut");
     assert_eq!(contour_qualities(&mut s, 1)[..2], [(1, 3, "by hand".to_string()), (2, 0, String::new())]);
-    crate::ct1::set_thread_active(None);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -3045,8 +2856,7 @@ fn hand_set_qualities_beat_the_parts_own_and_are_kept_in_jobs_and_products() {
     let job = d.join("plate.snjob");
     let jp = job.to_str().unwrap();
     let ctx = || {
-        let mut c = Ctx::builtin();
-        c.blm.on = true;
+        let mut c = blm_ctx(true);
         c.cfg.library_dir = d.join("library").to_string_lossy().into_owned();
         c.library_dir = d.join("library");
         crate::library::create(&c.library_dir).unwrap();
@@ -3085,8 +2895,6 @@ fn hand_set_qualities_beat_the_parts_own_and_are_kept_in_jobs_and_products() {
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "state": "mark"}));
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "state": "cut"}));
     assert_eq!(contour_qualities(&mut s, 1)[0], row(1, 2, "part size range"));
-    crate::ct1::set_thread_active(None);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -3126,7 +2934,6 @@ fn part_info_names_each_contours_quality_as_the_machine_file_does() {
     // A machine file that leaves the names empty (as the shop's BLM file does).
     crate::ct1::set_thread_active(Some(laser_install(&d.join("Plain"), "A922 \"\"                    ; Nombre para la calidad de corte  1.\n")));
     assert_eq!(contour_quality_names(&mut s), ["Quality 1", "Quality 2", "Quality 3"]);
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -3155,7 +2962,6 @@ fn the_shops_size_table_picks_each_contours_quality_on_auto() {
     // On 8 mm plate no row fits, so nothing picks by size: everything at 3.
     let r = call(&mut s, "qualities", None, json!({"thickness": 8}));
     assert_eq!(r["data"]["sizes_from"], json!("none"), "{r}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -3196,7 +3002,6 @@ fn an_agent_reads_what_each_quality_means_for_the_sheet() {
     // machine-tech and machines carry the shop's names and notes too.
     let r = call(&mut s, "machine-tech", None, json!({}));
     assert_eq!(r["data"]["qualities"][1]["note"], json!("Slots and medium holes"), "{r}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -3222,7 +3027,6 @@ fn machine_tech_lists_the_qualities_by_name_and_leaves_out_hidden_ones() {
     // MK1: each machine says what it does, in set-sheet's words.
     let does = m["data"]["machines"][0]["does"].as_str().unwrap_or_else(|| panic!("{m}"));
     assert!(crate::machine::MachineKind::from_key(does).is_some(), "{does}");
-    crate::ct1::set_thread_active(None);
 }
 
 #[test]
@@ -3244,7 +3048,6 @@ fn each_quality_takes_the_colour_of_the_originals_colour_settings_else_its_shipp
     // No colour settings: the colours the original ships with.
     crate::ct1::set_thread_active(Some(laser_install(&d.join("Bare"), "")));
     assert_eq!(colours(&mut s)[..3], ["#ff8040", "#0080c0", "#ff00ff"]);
-    crate::ct1::set_thread_active(None);
 }
 
 /// The made-up layered plate of `examples/drawings`, copied into `d`: a
@@ -3309,7 +3112,6 @@ fn import_drawing_sets_layers_and_contours_in_one_call() {
     assert!(e.contains("one drawing"), "{e}");
     let info = call(&mut s, "info", None, json!({}));
     assert!(info["message"].as_str().unwrap().contains("1 part type(s)"), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -3361,10 +3163,7 @@ fn cut_places(s: &mut Session, part: usize) -> Vec<(u64, u64, bool)> {
 
 #[test]
 fn contours_ordered_by_hand_are_cut_first_and_the_outline_last() {
-    let d = dir("part_order");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("part_order", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     // No order set by hand: the holes in number order, then the outline.
     assert_eq!(part_cut_order(&mut s, 1), (vec![1, 2, 3, 4], vec![]));
@@ -3386,16 +3185,12 @@ fn contours_ordered_by_hand_are_cut_first_and_the_outline_last() {
     // Contour numbers don't change: elements, the picked start and the
     // quality set by hand stay on the same contours.
     assert_eq!(unchanged(&mut s), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_outline_is_always_cut_last_and_later_picks_go_in_before_it() {
     let _drawn = holes_as_drawn();
-    let d = dir("part_order_outline");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("part_order_outline", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     // The line across the plate (contour 5) marked: an etching.
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "5", "state": "mark"}));
@@ -3416,7 +3211,6 @@ fn the_outline_is_always_cut_last_and_later_picks_go_in_before_it() {
     call(&mut s, "part-cut-order", None, json!({"part": 1, "mode": "add", "contours": "3"}));
     call(&mut s, "part-cut-order", None, json!({"part": 1, "mode": "add", "contours": "5"}));
     assert_eq!(part_cut_order(&mut s, 1), (vec![2, 3, 5, 1, 4], vec![2, 3, 5, 4]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A made-up 300 × 100 plate: contours 1–5 holes (Ø20, Ø10, Ø20, Ø10, Ø30
@@ -3426,18 +3220,13 @@ fn plate_with_five_holes(d: &Path) -> PathBuf {
     let circle = |layer: &str, x: f64, r: f64| format!("0\nCIRCLE\n8\n{layer}\n10\n{x}\n20\n50\n30\n0\n40\n{r}\n");
     let line = "0\nLINE\n8\nMARK\n10\n20\n20\n85\n11\n80\n21\n85\n";
     let body = [sq.to_string(), circle("0", 40.0, 10.0), circle("0", 90.0, 5.0), circle("0", 140.0, 10.0), circle("0", 190.0, 5.0), circle("0", 250.0, 15.0), line.to_string()].concat();
-    let p = d.join("DEMO-003.dxf");
-    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
-    p
+    write_dxf(d, "DEMO-003.dxf", &body)
 }
 
 #[test]
 fn bulk_commands_add_only_contours_not_yet_ordered_in_the_automatic_order() {
     let _drawn = holes_as_drawn();
-    let d = dir("part_order_bulk");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, job, mut s) = made_job("part_order_bulk", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     // Marks between the holes: the small holes 2 and 4 marked.
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2,4", "state": "mark"}));
@@ -3484,16 +3273,12 @@ fn bulk_commands_add_only_contours_not_yet_ordered_in_the_automatic_order() {
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     let e = err(&mut s, "part-cut-order", json!({"part": 2, "mode": "all-marks"}));
     assert!(e.contains("no marks") && e.contains("contour-tech"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn undo_takes_back_the_last_command_and_clear_empties_the_order() {
     let _drawn = holes_as_drawn();
-    let d = dir("part_order_undo");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, job, mut s) = made_job("part_order_undo", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     let program = |s: &mut Session| call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
@@ -3528,16 +3313,12 @@ fn undo_takes_back_the_last_command_and_clear_empties_the_order() {
     assert_eq!(std::fs::read_to_string(&job).unwrap(), saved);
     // With no order set by hand the program is the one from before.
     assert_eq!(program(&mut s), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn contours_set_to_another_state_leave_the_order_and_new_cuts_join_the_automatic_part() {
     let _drawn = holes_as_drawn();
-    let d = dir("part_order_tech");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("part_order_tech", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     let tech = |s: &mut Session, c: &str, st: &str| call(s, "contour-tech", None, json!({"part": 1, "contours": c, "state": st}));
     let add = |s: &mut Session, c: &str| call(s, "part-cut-order", None, json!({"part": 1, "mode": "add", "contours": c}));
@@ -3580,15 +3361,11 @@ fn contours_set_to_another_state_leave_the_order_and_new_cuts_join_the_automatic
     // contours that left with a technology change are gone from it already.
     call(&mut s, "part-cut-order", None, json!({"part": 1, "mode": "undo"}));
     assert_eq!(part_cut_order(&mut s, 1), (vec![1, 3, 5, 6], vec![]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_built_in_shape_follows_the_automatic_order_and_ordering_it_is_refused() {
-    let d = dir("part_order_shape");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (_d, _, mut s) = made_job("part_order_shape", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 100, "qty": 1}));
     // Its hole, then its outline, in the automatic order.
     assert_eq!(part_cut_order(&mut s, 1), (vec![1, 2], vec![]));
@@ -3599,7 +3376,6 @@ fn a_built_in_shape_follows_the_automatic_order_and_ordering_it_is_refused() {
         assert!(e.contains("built-in") && e.contains("automatic order") && e.contains("export-part-dxf") && e.contains("import"), "{args}: {e}");
     }
     assert_eq!(part_cut_order(&mut s, 1), (vec![1, 2], vec![]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -3642,9 +3418,7 @@ fn a_hand_set_order_is_kept_in_jobs_and_products_and_old_files_open_with_none() 
 
     // A job saved before cut orders (no order in its file) opens with none,
     // and writes the same program.
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    v["parts"][0]["custom"].as_object_mut().unwrap().remove("hand_order").expect("the order was saved with the part");
-    std::fs::write(&job, serde_json::to_string(&v).unwrap()).unwrap();
+    rewrite_json(&job, false, |v| { v["parts"][0]["custom"].as_object_mut().unwrap().remove("hand_order").expect("the order was saved with the part"); });
     let mut s = Session::new(ctx());
     call(&mut s, "info", Some(jp), json!({}));
     assert_eq!(part_cut_order(&mut s, 1), (vec![1, 2, 3, 4], vec![]));
@@ -3652,12 +3426,9 @@ fn a_hand_set_order_is_kept_in_jobs_and_products_and_old_files_open_with_none() 
     // So does a product saved before.
     let products = d.join("library").join("Products");
     let file = walk(&products).into_iter().find(|p| p.extension().is_some_and(|e| e == "json")).expect("the product's file");
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    v["part"]["custom"].as_object_mut().unwrap().remove("hand_order").expect("the order was saved with the product");
-    std::fs::write(&file, serde_json::to_string(&v).unwrap()).unwrap();
+    rewrite_json(&file, false, |v| { v["part"]["custom"].as_object_mut().unwrap().remove("hand_order").expect("the order was saved with the product"); });
     call(&mut s, "library", None, json!({"mode": "add", "name": "DEMO-001", "qty": 1}));
     assert_eq!(part_cut_order(&mut s, 2), (vec![1, 2, 3, 4], vec![]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every file under `dir`.
@@ -3670,12 +3441,20 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Every file under `dir`; a folder that can't be read fails the test, so
+/// two lists can't be compared with a folder missing from one.
+fn walk_all(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() { out.extend(walk_all(&p)) } else { out.push(p) }
+    }
+    out
+}
+
 #[test]
 fn odd_cut_order_commands_are_refused_or_change_nothing() {
-    let d = dir("part_order_odd");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("part_order_odd", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     let order = |args: Value| {
         let mut a = args;
@@ -3704,8 +3483,7 @@ fn odd_cut_order_commands_are_refused_or_change_nothing() {
     assert_eq!(part_cut_order(&mut s, 1), (vec![3, 2, 1, 4], vec![3, 2, 1]));
 
     // A part with only an outline: the outline is its whole order.
-    let sq = d.join("DEMO-SQUARE.dxf");
-    std::fs::write(&sq, format!("0\nSECTION\n2\nENTITIES\n{DEMO_SQUARE}0\nENDSEC\n0\nEOF\n")).unwrap();
+    let sq = write_dxf(&d, "DEMO-SQUARE.dxf", DEMO_SQUARE);
     call(&mut s, "import-drawing", None, json!({"path": sq.to_str().unwrap(), "qty": 1}));
     assert_eq!(part_cut_order(&mut s, 2), (vec![1], vec![]));
     assert!(err(&mut s, "part-cut-order", json!({"part": 2, "mode": "all-marks"})).contains("no marks"));
@@ -3713,23 +3491,17 @@ fn odd_cut_order_commands_are_refused_or_change_nothing() {
     assert_eq!(part_cut_order(&mut s, 2), (vec![1], vec![1]));
     call(&mut s, "part-cut-order", None, json!({"part": 2, "mode": "undo"}));
     assert_eq!(part_cut_order(&mut s, 2), (vec![1], vec![]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_part_saved_before_contour_states_takes_an_order_and_keeps_its_program() {
     let _drawn = holes_as_drawn();
-    let d = dir("part_order_old");
-    let job = d.join("plate.snjob");
+    let (d, job, mut s) = made_job("part_order_old", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     // Saved before contour states: no contour list, only its outline, holes and marks.
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    v["parts"][0]["custom"].as_object_mut().unwrap().remove("contours");
-    std::fs::write(&job, serde_json::to_string(&v).unwrap()).unwrap();
+    rewrite_json(&job, false, |v| { v["parts"][0]["custom"].as_object_mut().unwrap().remove("contours"); });
     let mut s = Session::new(Ctx::builtin());
     call(&mut s, "info", Some(jp), json!({}));
     let program = |s: &mut Session| call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
@@ -3744,7 +3516,6 @@ fn a_part_saved_before_contour_states_takes_an_order_and_keeps_its_program() {
     assert_eq!(program(&mut s), code);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert!(v["parts"][0]["custom"].get("contours").is_none(), "its contours weren't written");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB5, LB6: an agent's Library saves record its user marked as an agent,
@@ -3753,12 +3524,7 @@ fn a_part_saved_before_contour_states_takes_an_order_and_keeps_its_program() {
 #[test]
 fn an_agents_library_saves_say_agent_and_the_list_says_who_and_when() {
     let d = dir("saved_by_agent");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000); // 2026-11-09 09:20 UTC
     let jp = d.join("DEMO-001 frames.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "qty": 2, "name": "DEMO-P1"}));
@@ -3778,7 +3544,6 @@ fn an_agents_library_saves_say_agent_and_the_list_says_who_and_when() {
     // The record itself says so too.
     let rec = crate::library::Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap().load_job(job["id"].as_u64().unwrap()).unwrap();
     assert_eq!(rec.saved.map(|s| s.by.label()).as_deref(), Some("sam on PROG-2 (agent)"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB7, LB10: an agent opens library job DEMO-7 into its job file and saves
@@ -3789,12 +3554,8 @@ fn an_agents_library_saves_say_agent_and_the_list_says_who_and_when() {
 fn an_agent_saves_its_library_job_over_its_record_unless_someone_saved_it_since() {
     use crate::library::{Library, SaveTo};
     let d = dir("agent_changed_since");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let window = Library::open(&ctx.library_dir, &Who::new("kim", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000); // 2026-11-09 09:20 UTC
+    let window = Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap();
     let jp = d.join("DEMO-7.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     let spec = jobfile::load(&jp).unwrap().spec;
@@ -3849,7 +3610,6 @@ fn an_agent_saves_its_library_job_over_its_record_unless_someone_saved_it_since(
     let j = jobfile::load(&jp).unwrap();
     assert_eq!((j.name.as_str(), j.week.as_str(), j.parts.len()), ("DEMO-7", "W12", 2));
     assert_eq!(call(&mut s, "library", None, json!({"mode": "save-job"}))["data"]["id"].as_u64(), Some(id));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB10: an agent's job file that is a library job isn't booked with
@@ -3892,7 +3652,6 @@ fn an_agent_cant_book_stock_on_a_job_file_opened_from_the_library() {
     };
     assert!(e.contains("booked when it's saved into the Library"), "{e}");
     assert_eq!(std::fs::read(&stock).unwrap(), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB10: an agent books its job file (1 sheet), then saves it into the
@@ -3904,13 +3663,8 @@ fn an_agent_cant_book_stock_on_a_job_file_opened_from_the_library() {
 fn a_job_file_booked_before_its_save_into_the_library_leaves_the_stock_to_the_record() {
     use crate::library::{Library, SaveTo};
     let d = dir("agent_booked_then_saved");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let lib = ctx.library_dir.clone();
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000); // 2026-11-09 09:20 UTC
     let window = Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
     let jp = d.join("DEMO-7.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 5}));
@@ -3946,7 +3700,6 @@ fn a_job_file_booked_before_its_save_into_the_library_leaves_the_stock_to_the_re
     call(&mut s, "library", None, json!({"mode": "open", "id": id}));
     assert_eq!(jobfile::load(&jp).unwrap().week, "W12");
     assert_eq!(in_stock(), 4);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB8, LB10, AGT-9: an agent's save-job books the stock as the window's
@@ -3958,15 +3711,10 @@ fn a_job_file_booked_before_its_save_into_the_library_leaves_the_stock_to_the_re
 fn an_agents_save_job_books_the_stock_as_the_windows_save_does() {
     use crate::library::{Library, SaveTo};
     let d = dir("agent_save_job_books");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    ctx.cfg.stock.remnants_on_save = true;
-    let lib = ctx.library_dir.clone();
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000); // 2026-11-09 09:20 UTC
+    s.ctx.cfg.stock.remnants_on_save = true;
     let stock = crate::stock::Stock::file(&lib);
     let window = Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
     let jp = d.join("DEMO-8.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 10}));
@@ -4038,7 +3786,6 @@ fn an_agents_save_job_books_the_stock_as_the_windows_save_does() {
     assert_eq!(window.load_job(copy).unwrap().held.values().sum::<i32>(), 1, "{r}");
     assert_eq!(all(), before - 1, "{r}");
     assert_eq!(window.load_job(id).unwrap().held.get("S1"), Some(&3), "the original keeps its own");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB17, AGT-10: an agent deletes a library part and a library job, as the
@@ -4050,12 +3797,7 @@ fn an_agent_deletes_library_records_but_not_a_job_in_use() {
     use crate::engine::inuse;
     use crate::library::{Kind, Library};
     let d = dir("agent_library_delete");
-    let clock = Clock::at(1_794_215_640); // 2026-11-09 09:14 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-1").as_agent();
-    ctx.clock = clock.clone();
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-1", 1_794_215_640); // 2026-11-09 09:14 UTC
     let jp = d.join("DEMO-9.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "rename", None, json!({"name": "DEMO-9"}));
@@ -4108,7 +3850,6 @@ fn an_agent_deletes_library_records_but_not_a_job_in_use() {
     let r = call(&mut s, "library", None, json!({"mode": "save-job"}));
     assert_ne!(r["data"]["id"].as_u64().unwrap(), id);
     assert_eq!(in_stock(), 4, "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LIB-5: a library job whose file can't be removed isn't deleted: the
@@ -4144,7 +3885,6 @@ fn a_library_job_whose_file_cant_be_removed_is_not_said_deleted() {
     call(&mut s, "library", None, json!({"mode": "delete", "kind": "job", "id": id}));
     assert!(!window.path(Kind::Job, id).exists());
     assert!(window.rescan().iter().all(|e| e.kind != Kind::Job));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LIB-3: save-part over many parts keeps the write lock renewed between
@@ -4153,12 +3893,8 @@ fn a_library_job_whose_file_cant_be_removed_is_not_said_deleted() {
 /// which were saved and which weren't, and saving again isn't refused.
 #[test]
 fn save_part_over_many_parts_keeps_what_was_saved_when_a_later_one_fails() {
-    let d = dir("agent_save_part_partial");
-    let ctx = stock_ctx(&d);
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
-    let jp = d.join("DEMO-001.snjob");
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let (_d, jp, mut s) = made_job_on("agent_save_part_partial", "DEMO-001.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let lib = s.ctx.library_dir.clone();
     for n in ["DEMO-P1", "DEMO-P2", "DEMO-P3"] {
         call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": n}));
     }
@@ -4209,7 +3945,6 @@ fn save_part_over_many_parts_keeps_what_was_saved_when_a_later_one_fails() {
             assert!(r["message"].as_str().unwrap().starts_with("Saved 2 parts into the library"), "{r}");
         }
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB10, LB13: a save-job whose record can't be written fails, but the job
@@ -4221,13 +3956,8 @@ fn an_agents_save_job_that_cannot_write_its_record_fails_and_keeps_its_booking()
     use crate::library::{Kind, Library};
     use std::os::unix::fs::PermissionsExt;
     let d = dir("agent_save_job_write_fails");
-    let clock = Clock::at(1_794_216_000);
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let lib = ctx.library_dir.clone();
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000);
     let window = Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
     let jp = d.join("DEMO-10.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 10}));
@@ -4256,7 +3986,6 @@ fn an_agents_save_job_that_cannot_write_its_record_fails_and_keeps_its_booking()
     let r = call(&mut s, "library", None, json!({"mode": "save-job"}));
     assert_eq!(in_stock(), 7, "{r}");
     assert_eq!(window.load_job(id).unwrap().held.get("S1"), Some(&3), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB7, LB10: an agent's save-part goes through the same check: a library
@@ -4266,12 +3995,8 @@ fn an_agents_save_job_that_cannot_write_its_record_fails_and_keeps_its_booking()
 fn an_agents_save_part_is_refused_when_the_library_part_was_saved_since() {
     use crate::library::{Library, SaveTo};
     let d = dir("agent_part_changed_since");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let window = Library::open(&ctx.library_dir, &Who::new("kim", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-2", 1_794_216_000); // 2026-11-09 09:20 UTC
+    let window = Library::open(&lib, &Who::new("kim", "PROG-1"), &clock).unwrap();
     let jp = d.join("DEMO-8.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "qty": 2, "name": "DEMO-P1"}));
@@ -4301,7 +4026,6 @@ fn an_agents_save_part_is_refused_when_the_library_part_was_saved_since() {
     call(&mut s, "library", None, json!({"mode": "add", "id": first}));
     call(&mut s, "library", None, json!({"mode": "save-part", "folder": "Acme"}));
     assert_eq!(window.load_product(first).unwrap().part.w, 450.0);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -4319,7 +4043,6 @@ fn agents_folder_names_never_hold_a_slash() {
     call(&mut s, "job-folders", None, json!({"mode": "new", "name": "WO-7-8 Acme"}));
     let e = err(&mut s, "job-folders", json!({"mode": "rename", "folder": "WO-7-8 Acme", "name": "A\\B"}));
     assert!(e.contains("can't hold / or \\"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB11 for agents' folders: `job-folders` on a Library that can't be
@@ -4345,17 +4068,13 @@ fn agents_job_folders_are_refused_naming_the_folder_while_the_library_cant_be_re
         assert!(e.contains("try again once it can be reached"), "{args} doesn't say what to do: {e}");
         assert!(!lib.exists(), "{args} made the Library folder");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agents_copy_of_a_library_job_goes_into_its_folder() {
     // LB9, LB10, JX15: save-job copy=true files the copy next to the job it
     // was copied from, not by the job's folder name.
-    let d = dir("agent_copy_folder");
-    let mut s = Session::new(stock_ctx(&d));
-    let jp = d.join("frames.snjob");
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"name": "DEMO-001", "week": "W12"}));
+    let (_d, _, mut s) = made_job_on("agent_copy_folder", "frames.snjob", stock_ctx, json!({"name": "DEMO-001", "week": "W12"}));
     call(&mut s, "library", None, json!({"mode": "save-job"}));
     call(&mut s, "job-folders", None, json!({"mode": "new", "name": "Acme"}));
     call(&mut s, "job-folders", None, json!({"mode": "new", "folder": "Acme", "name": "2026-11"}));
@@ -4363,7 +4082,6 @@ fn an_agents_copy_of_a_library_job_goes_into_its_folder() {
     call(&mut s, "library", None, json!({"mode": "save-job", "copy": true}));
     let l = call(&mut s, "job-folders", None, json!({"mode": "list"}));
     assert_eq!(l["data"]["outline"], json!(["Acme/", "Acme/2026-11/", "Acme/2026-11/DEMO-001", "Acme/2026-11/DEMO-001 (1)", "W12/"]), "{l}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -4371,10 +4089,7 @@ fn an_agents_new_library_part_goes_where_its_library_job_is_now() {
     // JX19: a library job moved to another folder since its file was made:
     // its new parts go into the part folder named like where it is now, not
     // by the folder name the file was made with.
-    let d = dir("agent_part_follows_job");
-    let mut s = Session::new(stock_ctx(&d));
-    let jp = d.join("frames.snjob");
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"name": "DEMO-001", "week": "W12"}));
+    let (_d, _, mut s) = made_job_on("agent_part_follows_job", "frames.snjob", stock_ctx, json!({"name": "DEMO-001", "week": "W12"}));
     call(&mut s, "library", None, json!({"mode": "save-job"}));
     call(&mut s, "job-folders", None, json!({"mode": "new", "name": "Acme"}));
     call(&mut s, "job-folders", None, json!({"mode": "new", "folder": "Acme", "name": "2026-11"}));
@@ -4382,7 +4097,6 @@ fn an_agents_new_library_part_goes_where_its_library_job_is_now() {
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 120, "qty": 4, "name": "DEMO-P1"}));
     let saved = call(&mut s, "library", None, json!({"mode": "save-part", "parts": [1]}));
     assert_eq!(saved["data"]["folders"], json!(["Acme/2026-11"]), "{saved}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -4404,16 +4118,11 @@ fn an_agents_copy_of_a_library_job_someone_deleted_goes_by_its_folder_name() {
     let outline: Vec<String> = serde_json::from_value(l["data"]["outline"].clone()).unwrap();
     assert!(outline.iter().any(|r| r.starts_with("W12/DEMO-001")), "{l}");
     assert!(!outline.iter().any(|r| r.starts_with("Acme/DEMO")) && !outline.iter().any(|r| r.starts_with("DEMO")), "{l}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn agents_make_rename_move_and_delete_job_folders_and_are_told_what_to_do_instead() {
-    let d = dir("job_folders");
-    let ctx = stock_ctx(&d);
-    let mut s = Session::new(ctx);
-    let jp = d.join("frames.snjob");
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"name": "DEMO-001", "week": "W12"}));
+    let (_d, _, mut s) = made_job_on("job_folders", "frames.snjob", stock_ctx, json!({"name": "DEMO-001", "week": "W12"}));
     // Saved into the Library, a job goes into the folder named like its week.
     call(&mut s, "library", None, json!({"mode": "save-job"}));
     call(&mut s, "job-folders", None, json!({"mode": "new", "name": "Acme"}));
@@ -4462,10 +4171,7 @@ fn agents_make_rename_move_and_delete_job_folders_and_are_told_what_to_do_instea
 /// and moves a part, with refusals that say what to do instead.
 #[test]
 fn agents_list_the_part_folders_and_move_a_library_part() {
-    let d = dir("part_folders");
-    let mut s = Session::new(stock_ctx(&d));
-    let jp = d.join("frames.snjob");
-    call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"name": "DEMO-001", "week": "Acme"}));
+    let (_d, _, mut s) = made_job_on("part_folders", "frames.snjob", stock_ctx, json!({"name": "DEMO-001", "week": "Acme"}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 300, "h": 120, "qty": 4, "name": "DEMO-P1"}));
     call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 200, "qty": 2, "name": "DEMO-P2"}));
     // Saved into the Library: filed in the part folder named like the job's week.
@@ -4504,7 +4210,6 @@ fn agents_list_the_part_folders_and_move_a_library_part() {
     call(&mut s, "part-folders", None, json!({"mode": "move", "library_part": "SHP000001", "to": "Acme"}));
     let l = call(&mut s, "part-folders", None, json!({"mode": "list"}));
     assert_eq!(l["data"]["outline"], json!(["Acme/", "Acme/DEMO-P1", "Beta/", "Beta/2026-11/", "Beta/2026-11/DEMO-P2"]), "{l}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// JX19, LB7: a part saved into the Library stays saved when the part folder
@@ -4528,7 +4233,6 @@ fn an_agents_saved_part_stays_saved_when_the_part_folders_cant_be_read() {
     assert_eq!(saved["data"]["ids"], json!([first]), "{saved}");
     let again = call(&mut s, "library", None, json!({"mode": "save-part", "parts": [1]}));
     assert_eq!(again["data"]["ids"], json!([first]), "{again}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB11 for agents' part folders: `part-folders` on a Library that can't be
@@ -4554,16 +4258,11 @@ fn agents_part_folders_are_refused_naming_the_folder_while_the_library_cant_be_r
         assert!(e.contains("try again once it can be reached"), "{args} doesn't say what to do: {e}");
         assert!(!lib.exists(), "{args} made the Library folder");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_moves_one_contours_lead_by_hand_and_puts_it_back() {
-    let d = dir("lead_edit");
-    let job = d.join("plate.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
+    let (_d, job, mut s) = made_job("lead_edit", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 150, "qty": 3}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     // part-info shows each contour's lead as cut (LE1): 1 = the hole, 2 = the outline.
@@ -4617,11 +4316,7 @@ fn an_agent_moves_one_contours_lead_by_hand_and_puts_it_back() {
 #[test]
 fn an_agent_puts_leads_on_the_holes_or_the_outline_alone() {
     // LE12: Auto lead-ins and Delete lead-ins on one side of the part.
-    let d = dir("lead_scope");
-    let job = d.join("plate.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
+    let (_d, job, mut s) = made_job("lead_scope", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 150, "qty": 2}));
     call(&mut s, "leads", None, json!({"mode": "auto", "type": "line"}));
     // part-info: contour 1 = the hole, 2 = the outline.
@@ -4676,17 +4371,12 @@ fn an_agent_puts_leads_on_the_holes_or_the_outline_alone() {
     let plans = jobfile::load(&job).unwrap().plans();
     assert!(plans[0].contours.iter().all(|c| (c.lead_path.len() > 1) != c.inner), "holes bare, outlines with a lead");
     assert!(err(&mut s, "leads", json!({"mode": "delete", "on": "inside"})).contains("Use all, holes or outline"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_agent_slides_a_lead_along_its_edge_removes_it_and_adds_one_where_it_wants() {
     // LE10, LE11.
-    let d = dir("lead_place");
-    let job = d.join("plate.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
+    let (_d, _, mut s) = made_job("lead_place", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 150, "qty": 2}));
     call(&mut s, "leads", None, json!({"mode": "auto", "type": "line"}));
     let info = |s: &mut Session| call(s, "part-info", None, json!({"part": 1}))["data"]["contours"].clone();
@@ -4733,7 +4423,6 @@ fn an_agent_slides_a_lead_along_its_edge_removes_it_and_adds_one_where_it_wants(
     // Back to automatic puts it back where the technology puts it (none, here).
     call(&mut s, "lead-edit", None, json!({"part": 1, "contour": 2, "mode": "reset"}));
     assert!(info(&mut s)[1]["lead_in"].is_null());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -4799,11 +4488,7 @@ fn dragging_a_lead_end_in_the_part_view_moves_that_lead_only() {
 
 #[test]
 fn an_agent_gives_one_lead_its_own_shape_and_puts_it_back() {
-    let d = dir("lead_type");
-    let job = d.join("plate.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
+    let (_d, job, mut s) = made_job("lead_type", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 150, "qty": 2}));
     call(&mut s, "leads", None, json!({"mode": "auto", "type": "line"}));
     let info = |s: &mut Session| call(s, "part-info", None, json!({"part": 1}))["data"]["contours"].clone();
@@ -4832,7 +4517,6 @@ fn an_agent_gives_one_lead_its_own_shape_and_puts_it_back() {
     call(&mut s, "lead-edit", None, json!({"part": 1, "contour": 1, "mode": "reset"}));
     let c = info(&mut s);
     assert_eq!((&c[0]["lead_type"], &c[0]["lead_type_own"]), (&json!("line"), &json!(false)), "{c}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -4858,10 +4542,7 @@ fn leads_by_hand(s: &mut Session, part: usize) -> Vec<(u64, bool)> {
 
 #[test]
 fn a_moved_lead_stays_with_its_contour_when_the_cut_contours_change() {
-    let d = dir("lead_edit_states");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, job, mut s) = made_job("lead_edit_states", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d).to_str().unwrap(), "qty": 1}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     let holes: Vec<u64> = contour_rows(&mut s, 1).into_iter().filter(|r| r.1 == "hole" && r.2 == "cut").map(|r| r.0).collect();
@@ -4876,7 +4557,6 @@ fn a_moved_lead_stays_with_its_contour_when_the_cut_contours_change() {
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": b.to_string(), "state": "mark"}));
     assert!(leads_by_hand(&mut s, 1).iter().all(|r| !r.1));
     assert_eq!(jobfile::load(&job).unwrap().parts[0].tech.unwrap().lead_edits.iter().flatten().count(), 0);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Each contour's lead-in as part-info gives it: (number, length, angle,
@@ -4893,10 +4573,7 @@ fn lead_rows(s: &mut Session, part: usize) -> Vec<(u64, Option<f64>, Option<f64>
 
 #[test]
 fn an_agent_puts_one_holes_lead_on_every_hole_of_the_same_shape() {
-    let d = dir("lead_same");
-    let job = d.join("flange.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
+    let (_d, job, mut s) = made_job("lead_same", "flange.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));
     // A flange plate: four equal corner holes (contours 1–4), a big centre hole (5), the outline (6).
     call(&mut s, "add-shape", None, json!({"shape": "flange", "w": 300, "h": 200, "qty": 2}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
@@ -4973,7 +4650,6 @@ fn an_agent_puts_one_holes_lead_on_every_hole_of_the_same_shape() {
     let rows = lead_rows(&mut s, 1);
     assert!(corners.iter().all(|&k| !rows[k as usize - 1].3), "{rows:?}");
     assert_eq!((rows[4].3, rows[5].3), (true, true), "the centre hole and the outline keep theirs: {rows:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5030,10 +4706,7 @@ fn dragging_with_all_the_same_contours_moves_every_hole_of_that_shape() {
 
 #[test]
 fn a_shared_lead_stays_on_the_others_when_its_hole_is_no_longer_cut() {
-    let d = dir("lead_same_states");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("lead_same_states", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": layered_plate(&d).to_str().unwrap(), "qty": 1}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     // Contours 2 and 3 are the two equal 12 mm holes.
@@ -5043,15 +4716,11 @@ fn a_shared_lead_stays_on_the_others_when_its_hole_is_no_longer_cut() {
     // Hole 2 is etched now, not cut: hole 3 keeps the lead (LE8, LE1).
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "2", "state": "mark"}));
     assert_eq!(shared(&mut s), vec![(3, Some(4.0), Some(3))]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_moved_lead_reads_the_same_with_system_compensation() {
-    let d = dir("lead_edit_kerf");
-    let job = d.join("plate.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    let (_d, _, mut s) = made_job("lead_edit_kerf", "plate.snjob", json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     call(&mut s, "compensation", None, json!({"control": "off", "system": "on"}));
@@ -5065,7 +4734,6 @@ fn a_moved_lead_reads_the_same_with_system_compensation() {
     // Only the length given: the angle stays.
     call(&mut s, "lead-edit", None, json!({"part": 1, "contour": 1, "in_length": 12}));
     assert_eq!(lead(&mut s), (12.0, 90.0));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -5097,15 +4765,33 @@ fn frame_with_window(d: &Path) -> PathBuf {
     let hole = "0\nCIRCLE\n8\n0\n10\n270\n20\n100\n30\n0\n40\n8\n";
     let mark = "0\nLINE\n8\nMARK\n10\n20\n20\n185\n11\n120\n21\n185\n";
     let body = [rect(0.0, 0.0, 300.0, 200.0), rect(40.0, 40.0, 240.0, 160.0), hole.to_string(), mark.to_string()].concat();
-    let p = d.join("DEMO-FRAME.dxf");
-    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
-    p
+    write_dxf(d, "DEMO-FRAME.dxf", &body)
 }
 
 /// Every sheet's program of the job open in `s`, on the post `ctx` sets.
 fn programs(s: &mut Session) -> Vec<String> {
     let n = call(s, "info", None, json!({}))["data"]["sheets"].as_array().map_or(0, Vec::len);
     (1..=n).map(|k| call(s, "program", None, json!({"sheet": k}))["data"].as_str().unwrap().to_string()).collect()
+}
+
+/// The job `old.snjob` in `d`: the plate with five holes placed once, saved
+/// before contour states with a closed marking square after its marking
+/// line, opened afresh (on the LC5 with `blm`).
+fn old_five_holes_job(d: &Path, blm: bool) -> Session {
+    let job = d.join("old.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(blm_ctx(blm));
+    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3, "force": true}));
+    call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    rewrite_json(&job, false, |v| {
+        let geo = v["parts"][0]["custom"].as_object_mut().unwrap();
+        geo.remove("contours");
+        geo["marks"].as_array_mut().unwrap().push(json!([[200.0, 60.0], [220.0, 60.0], [220.0, 80.0], [200.0, 80.0], [200.0, 60.0]]));
+    });
+    let mut s = Session::new(blm_ctx(blm));
+    call(&mut s, "info", Some(jp), json!({}));
+    s
 }
 
 /// Made-up jobs with no hand-set cut order, each written on the G-code post
@@ -5119,14 +4805,9 @@ fn no_order_jobs(d: &Path, blm: bool) -> Vec<(String, Vec<String>)> {
     // their order on the sheet (CO31 off).
     let drawn = on_machine("B565 0\nB444 1\n");
     let mut out = vec![];
-    let ctx = || {
-        let mut c = Ctx::builtin();
-        c.blm.on = blm;
-        c
-    };
     // Five holes, turned and mirrored, with a mark, a text and a flange.
     let job = d.join("demo.snjob");
-    let mut s = Session::new(ctx());
+    let mut s = Session::new(blm_ctx(blm));
     call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3, "force": true}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(d).to_str().unwrap(), "qty": 4, "layers": "MARK=mark"}));
     call(&mut s, "add-shape", None, json!({"shape": "flange", "w": 200, "h": 200, "qty": 1, "name": "DEMO-FLANGE"}));
@@ -5140,7 +4821,7 @@ fn no_order_jobs(d: &Path, blm: bool) -> Vec<(String, Vec<String>)> {
 
     // A frame with a part in its window; on sheet 2 the window picked by hand.
     let job = d.join("rings.snjob");
-    let mut s = Session::new(ctx());
+    let mut s = Session::new(blm_ctx(blm));
     call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3, "force": true}));
     call(&mut s, "import-drawing", None, json!({"path": frame_with_window(d).to_str().unwrap(), "qty": 3, "layers": "MARK=mark"}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 150, "h": 80, "qty": 2, "name": "DEMO-INNER"}));
@@ -5154,27 +4835,14 @@ fn no_order_jobs(d: &Path, blm: bool) -> Vec<(String, Vec<String>)> {
     out.push(("rings".to_string(), programs(&mut s)));
 
     // A part saved before contour states: its marks listed open line first.
-    let job = d.join("old.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(ctx());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3, "force": true}));
-    call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
-    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    let geo = v["parts"][0]["custom"].as_object_mut().unwrap();
-    geo.remove("contours");
-    let square = json!([[200.0, 60.0], [220.0, 60.0], [220.0, 80.0], [200.0, 80.0], [200.0, 60.0]]);
-    geo["marks"].as_array_mut().unwrap().push(square);
-    std::fs::write(&job, serde_json::to_string(&v).unwrap()).unwrap();
-    let mut s = Session::new(ctx());
-    call(&mut s, "info", Some(jp), json!({}));
+    let mut s = old_five_holes_job(d, blm);
     out.push(("old".to_string(), programs(&mut s)));
 
     // A 25 mm kerf with system compensation: both holes of a marked plate
     // can't be cut, so the outline is its first cut (KC18).
     crate::ct1::set_thread_active(Some(crate::ct1::MachineTech::from_text("B565 0\nB444 1\nB116 ON\nB117 OFF\nB002 12.5\n")));
     let job = d.join("kerf.snjob");
-    let mut s = Session::new(ctx());
+    let mut s = Session::new(blm_ctx(blm));
     call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3, "force": true}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(d).to_str().unwrap(), "qty": 2, "layers": "MARK=mark"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
@@ -5193,7 +4861,6 @@ fn a_job_with_no_hand_set_order_writes_the_programs_it_wrote_before() {
                 same_as_recorded(&format!("no-order-{job}-{post}-sheet{}.txt", k + 1), text);
             }
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -5325,9 +4992,7 @@ fn five_holes_numbers(paths: &[ReadPath]) -> Vec<u64> {
 /// A job with DEMO-003 (`plate_with_five_holes`, its line on layer MARK)
 /// ordered by hand as `order`, `copies` placed at (x, y, angle, mirrored).
 fn ordered_plate_job(d: &Path, blm: bool, order: &str, copies: &[(i64, i64, i64, bool)]) -> Session {
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = blm;
-    let mut s = Session::new(ctx);
+    let mut s = Session::new(blm_ctx(blm));
     call(&mut s, "new", Some(d.join("ordered.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3, "force": true}));
     call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(d).to_str().unwrap(), "qty": copies.len(), "layers": "MARK=mark"}));
     call(&mut s, "edit-part", None, json!({"part": 1, "mirror": true}));
@@ -5370,7 +5035,6 @@ fn every_copy_of_a_part_is_cut_in_its_hand_set_order_turned_or_mirrored() {
         assert_eq!(order, want, "copy #{part}");
     }
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5387,7 +5051,6 @@ fn the_lc5_set_writes_each_copy_in_its_hand_set_order() {
     for paths in &subs {
         assert_eq!(five_holes_numbers(paths), vec![3, 1, 2, 7, 4, 5, 6], "{text}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A point on the edge of DEMO-003's hole `k` (1–5) where `pl` puts it.
@@ -5419,14 +5082,11 @@ fn a_sheet_pick_wins_on_its_sheet_and_the_rest_follows_the_parts_order() {
     assert_eq!(got, vec![(2, vec![4, 3, 1, 2, 7, 5, 6]), (1, vec![3, 1, 2, 7, 4, 5, 6])]);
     assert_eq!(iso_order(&mut s, 2), vec![(1, vec![2, 3, 1, 7, 4, 5, 6])], "the other sheet keeps its own pick");
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_part_in_a_hole_of_an_ordered_part_is_cut_before_that_hole() {
-    let d = dir("sheet_order_rings");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(d.join("rings.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("sheet_order_rings", "rings.snjob", json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": frame_with_window(&d).to_str().unwrap(), "qty": 3, "layers": "MARK=mark"}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 150, "h": 80, "qty": 3, "name": "DEMO-INNER"}));
     assert_eq!(part_cut_order(&mut s, 1), (vec![4, 1, 2, 3], vec![]), "the mark, the window, the Ø16 hole, the outline");
@@ -5441,30 +5101,8 @@ fn a_part_in_a_hole_of_an_ordered_part_is_cut_before_that_hole() {
     // Sheet 2: the frame's outline picked; sheet 3: its window.
     call(&mut s, "cut-order", None, json!({"mode": "pick", "sheet": 2, "x": 50, "y": 150, "tol": 1}));
     call(&mut s, "cut-order", None, json!({"mode": "pick", "sheet": 3, "x": 90, "y": 150, "tol": 1}));
-    // The frame's contours by size: outline 3, window 1, hole 2; its mark 4.
     // The inner part: its hole, then its outline.
-    let frame = |p: &[ReadPath]| -> Vec<u64> {
-        p.iter().map(|q| if q.mark { 4 } else if q.size() > 50_000.0 { 3 } else if q.size() > 10_000.0 { 1 } else { 2 }).collect()
-    };
     let inner = |p: &[ReadPath]| -> Vec<&str> { p.iter().map(|q| if q.size() > 10_000.0 { "outline" } else { "hole" }).collect() };
-    let runs = |sheet: usize, s: &mut Session| -> Vec<(usize, usize)> {
-        // (placed part, paths in a row) as the program cuts them.
-        let text = call(s, "program", None, json!({"sheet": sheet}))["data"].as_str().unwrap().to_string();
-        let mut out: Vec<(usize, usize)> = vec![];
-        let mut part = 0;
-        for l in text.lines() {
-            if let Some(r) = l.strip_prefix("( PART ") {
-                part = r.split(' ').next().unwrap().parse().unwrap();
-            }
-            if l.contains("M07 ( PIERCE") || l.contains("M10 ( MARK ON )") {
-                match out.last_mut() {
-                    Some(o) if o.0 == part => o.1 += 1,
-                    _ => out.push((part, 1)),
-                }
-            }
-        }
-        out
-    };
     let paths = |sheet: usize, s: &mut Session| iso_paths(call(s, "program", None, json!({"sheet": sheet}))["data"].as_str().unwrap());
     for sheet in 1..=3 {
         let p = paths(sheet, &mut s);
@@ -5481,11 +5119,10 @@ fn a_part_in_a_hole_of_an_ordered_part_is_cut_before_that_hole() {
             // of the frame in its order.
             _ => (vec![1, 2, 4, 3], vec![(2, 2), (1, 4)]),
         };
-        assert_eq!(frame(&f.1), want, "sheet {sheet}");
-        assert_eq!(runs(sheet, &mut s), order, "sheet {sheet}");
+        assert_eq!(frame_paths(&f.1), want, "sheet {sheet}");
+        assert_eq!(part_runs(&mut s, sheet), order, "sheet {sheet}");
     }
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5511,7 +5148,6 @@ fn a_mark_set_by_hand_between_two_holes_is_made_between_them() {
         let first = if blm { five_holes_numbers(&lc5_paths(&text)[0]) } else { five_holes_numbers(&iso_paths(&text)[0].1) };
         let strokes = first.iter().take_while(|&&k| k == 7).count();
         assert_eq!(first[strokes..], [1, 2, 3, 4, 5, 6], "lc5 {blm}: {first:?}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -5531,7 +5167,6 @@ fn a_technology_change_after_ordering_reaches_the_program() {
     assert_eq!(part_cut_order(&mut s, 1), (vec![3, 2, 7, 1, 4, 5, 6], vec![3]));
     assert_eq!(iso_order(&mut s, 1), vec![(1, vec![3, 7, 7, 1, 4, 5, 6])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5554,27 +5189,13 @@ fn cut_time_and_rapid_length_follow_the_order() {
     assert!(time2 > time, "time {time} → {time2}");
     assert_eq!(cut2, cut, "the same contours are cut");
     assert!(part(&mut s) > own, "the part's own rapid time follows it too");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_part_saved_before_contour_states_is_cut_and_marked_in_its_hand_set_order() {
     let d = dir("sheet_order_old_part");
-    let job = d.join("old.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
-    call(&mut s, "import-drawing", None, json!({"path": plate_with_five_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
-    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
-    // Saved before contour states, with a closed marking square after its
-    // marking line: numbered 1–5 holes, 6 the square, 7 the outline, 8 the line.
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    let geo = v["parts"][0]["custom"].as_object_mut().unwrap();
-    geo.remove("contours");
-    geo["marks"].as_array_mut().unwrap().push(json!([[200.0, 60.0], [220.0, 60.0], [220.0, 80.0], [200.0, 80.0], [200.0, 60.0]]));
-    std::fs::write(&job, serde_json::to_string(&v).unwrap()).unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "info", Some(jp), json!({}));
+    // Numbered 1–5 holes, 6 the square, 7 the outline, 8 the line.
+    let mut s = old_five_holes_job(&d, false);
     call(&mut s, "part-cut-order", None, json!({"part": 1, "mode": "add", "contours": "3, 6, 1"}));
     assert_eq!(part_cut_order(&mut s, 1).0, vec![3, 6, 1, 8, 2, 4, 5, 7]);
     // On the sheet: hole 3, the square, hole 1, the line, the rest.
@@ -5583,7 +5204,6 @@ fn a_part_saved_before_contour_states_is_cut_and_marked_in_its_hand_set_order() 
     assert_eq!(five_holes_numbers(paths), vec![3, 7, 1, 7, 2, 4, 5, 6], "{text}");
     let marks: Vec<bool> = paths.iter().filter(|p| p.mark).map(|p| p.size() > 100.0).collect();
     assert_eq!(marks, vec![true, false], "the square, then the line");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -5615,13 +5235,17 @@ fn parts_taken_whole_are_cut_first_in_that_order_each_in_its_own_order() {
     let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
     assert!(!text.contains("MANUAL CUT"), "{text}");
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Where `TURNED` puts each copy (#1–#4).
 fn turned_copy(k: usize) -> Placed {
     let (x, y, w, h, turns, mirror) = [(50.0, 50.0, 100.0, 300.0, 1, false), (400.0, 50.0, 300.0, 100.0, 2, false), (50.0, 500.0, 100.0, 300.0, 3, true), (400.0, 500.0, 300.0, 100.0, 0, true)][k - 1];
     Placed { part: 0, x, y, w, h, turns, mirror, spin: Default::default() }
+}
+
+/// The frame's paths by size: outline 3, window 1, hole 2; its mark 4.
+fn frame_paths(p: &[ReadPath]) -> Vec<u64> {
+    p.iter().map(|q| if q.mark { 4 } else if q.size() > 50_000.0 { 3 } else if q.size() > 10_000.0 { 1 } else { 2 }).collect()
 }
 
 /// (placed part, paths in a row) in the order a G-code program cuts and
@@ -5674,7 +5298,6 @@ fn a_sweep_and_a_box_take_parts_and_undo_takes_back_one_command() {
         assert_eq!(order, want, "copy #{part}");
     }
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5696,7 +5319,6 @@ fn a_box_with_touching_takes_every_part_it_touches() {
     call(&mut s, "cut-order", None, json!({"mode": "clear"}));
     let e = err(&mut s, "cut-order", json!({"mode": "parts", "box": "180,400; 350,450", "touching": true}));
     assert!(e.starts_with("No part there"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5722,14 +5344,11 @@ fn a_sweep_over_parts_already_picked_skips_them_and_takes_the_rest_of_a_part_wit
     let e = err(&mut s, "cut-order", json!({"mode": "parts", "points": "800,300; 1400,900"}));
     assert!(e.starts_with("No part there"), "{e}");
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_sweep_across_a_frame_and_the_part_in_its_window_cuts_that_part_before_the_window() {
-    let d = dir("sheet_parts_frame");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(d.join("frames.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("sheet_parts_frame", "frames.snjob", json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": frame_with_window(&d).to_str().unwrap(), "qty": 2, "layers": "MARK=mark"}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 150, "h": 80, "qty": 1, "name": "DEMO-INNER"}));
     // The frame: the Ø16 hole by hand, then the window (the mark, the outline after).
@@ -5751,7 +5370,6 @@ fn a_sweep_across_a_frame_and_the_part_in_its_window_cuts_that_part_before_the_w
     assert_eq!(r["data"]["added"], json!([3, 2]), "{r}");
     assert_eq!(part_runs(&mut s, 1), vec![(3, 2), (2, 4), (1, 4)]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The order an LC5 sheet program calls its parts: each call's ORIG.
@@ -5780,7 +5398,6 @@ fn the_lc5_set_calls_parts_taken_whole_in_that_order_each_in_its_own_order() {
     for paths in lc5_paths(&text) {
         assert_eq!(five_holes_numbers(&paths), vec![3, 1, 2, 7, 4, 5, 6], "{text}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5802,7 +5419,6 @@ fn each_sheet_keeps_its_own_parts_picks_and_taking_parts_off_clears_them() {
     assert_eq!(info["data"]["sheets"][0]["manual_cuts"], 0, "{info}");
     assert_eq!(info["data"]["sheets"][1]["manual_cuts"], 3, "{info}");
     assert_eq!(iso_parts(&mut s, 2), vec![3, 2, 1]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5825,7 +5441,6 @@ fn picks_save_with_the_job_and_a_click_is_saved_as_before() {
     let mut s = Session::new(Ctx::builtin());
     call(&mut s, "info", Some(job.to_str().unwrap()), json!({}));
     assert_eq!(programs(&mut s), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -5843,7 +5458,6 @@ fn a_technology_change_after_a_sweep_keeps_the_parts_taken() {
         assert_eq!(order.last(), Some(&6), "copy #{part}: the outline last");
     }
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -5858,9 +5472,7 @@ const SCATTERED: [[f64; 2]; 6] = [[250.0, 150.0], [50.0, 50.0], [150.0, 150.5], 
 fn scattered_holes(d: &Path) -> PathBuf {
     let sq = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n300\n20\n0\n10\n300\n20\n200\n10\n0\n20\n200\n";
     let holes: String = SCATTERED.iter().map(|c| format!("0\nCIRCLE\n8\n0\n10\n{}\n20\n{}\n30\n0\n40\n5\n", c[0], c[1])).collect();
-    let p = d.join("DEMO-HOLES.dxf");
-    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{sq}{holes}0\nENDSEC\n0\nEOF\n")).unwrap();
-    p
+    write_dxf(d, "DEMO-HOLES.dxf", &format!("{sq}{holes}"))
 }
 
 /// Where `place` puts a copy of a 300 × 200 part at (x, y), turned `angle`
@@ -5875,9 +5487,7 @@ fn copy_at(x: f64, y: f64, angle: i64, mirror: bool) -> Placed {
 /// G-code post or the LC5, with a copy placed for each of `copies` (x, y,
 /// angle, mirrored, and "new" to start a new sheet or "" for the last one).
 fn scattered_job(d: &Path, blm: bool, copies: &[(f64, f64, i64, bool, &str)]) -> Session {
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = blm;
-    let mut s = Session::new(ctx);
+    let mut s = Session::new(blm_ctx(blm));
     call(&mut s, "new", Some(d.join("holes.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3, "force": true}));
     call(&mut s, "import-drawing", None, json!({"path": scattered_holes(d).to_str().unwrap(), "qty": copies.len()}));
     call(&mut s, "edit-part", None, json!({"part": 1, "mirror": true}));
@@ -5963,7 +5573,6 @@ fn with_order_mode_none_a_parts_holes_keep_its_own_order_turned_or_not() {
             assert_eq!(order, &vec![1, 2, 3, 4, 5, 6, 7], "lc5 {blm}, {turn:?}");
         }
         verify_clean(&mut s);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -5988,7 +5597,6 @@ fn by_proximity_cuts_the_nearest_hole_next_where_each_copy_sits() {
         // Both posts write it, and the LC5 reads back as planned (BL39): the
         // program call above would be refused otherwise.
         verify_clean(&mut s);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -6002,7 +5610,6 @@ fn the_next_copy_on_a_sheet_starts_from_where_the_head_is_and_ties_keep_the_hole
     let copies = [copy_at(20.0, 20.0, 0, false), copy_at(400.0, 20.0, 0, false)];
     assert_eq!(scattered_program(&mut s, 1, &copies), vec![(1, vec![2, 5, 3, 1, 4, 6, 7]), (2, vec![2, 5, 3, 1, 4, 6, 7])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6034,7 +5641,6 @@ fn by_direction_cuts_rows_or_columns_from_the_start_corner_every_other_one_back(
         }
         verify_clean(&mut s);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6061,7 +5667,6 @@ fn the_start_corner_nearest_the_head_is_chosen_per_copy_and_a_tie_takes_the_lowe
     let copies = [copy_at(20.0, 20.0, 0, false), copy_at(20.0, 300.0, 0, false)];
     assert_eq!(scattered_program(&mut s, 1, &copies), vec![(1, vec![2, 6, 4, 1, 3, 5, 7]), (2, vec![2, 6, 4, 1, 3, 5, 7])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6075,7 +5680,6 @@ fn a_hole_on_the_orthogonality_tolerances_edge_is_in_the_row() {
         assert_eq!(part_cut_order(&mut s, 1).0, want, "tolerance {tol}");
         assert_eq!(scattered_program(&mut s, 1, &[copy_at(20.0, 20.0, 0, false)]), vec![(1, want)], "tolerance {tol}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6094,7 +5698,6 @@ fn a_hand_set_order_wins_for_the_holes_it_names_and_the_rest_follow_the_setting(
     // Now set by hand, every copy keeps it, turned or not.
     assert_eq!(scattered_program(&mut s, 2, &[copy_at(20.0, 20.0, 90, false)]), vec![(1, vec![4, 1, 3, 5, 2, 6, 7])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6109,7 +5712,6 @@ fn a_hole_picked_in_manual_cutting_goes_first_and_the_rest_go_nearest_from_it() 
     let _m = on_machine("B565 0\n");
     assert_eq!(scattered_program(&mut s, 1, &copies), vec![(1, vec![3, 1, 2, 4, 5, 6, 7])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// DEMO-HOLES as drawn at (20, 20) with hole 2 (its lower left) set by
@@ -6139,7 +5741,6 @@ fn after_picks_the_rest_of_a_part_follows_from_the_last_pick_not_from_a_hand_set
     // None: the rest in the part's own order, as before.
     let _m = on_machine("B565 0\n");
     assert_eq!(scattered_program(&mut s, 1, &copies), vec![(1, vec![2, 4, 1, 3, 5, 6, 7])]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6156,14 +5757,11 @@ fn the_rest_of_a_part_taken_whole_after_picks_follows_from_the_last_pick() {
         assert_eq!(scattered_program(&mut s, 1, &copies), vec![(1, AFTER_THE_PICKS.to_vec())], "{parts}");
         verify_clean(&mut s);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_frames_holes_follow_the_setting_and_the_part_in_its_window_still_goes_before_the_window() {
-    let d = dir("holes_frame");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(d.join("frame.snjob").to_str().unwrap()), json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
+    let (d, _, mut s) = made_job("holes_frame", "frame.snjob", json!({"w": 1500, "h": 1000, "material": "mild steel", "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": frame_with_window(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 150, "h": 80, "qty": 1, "name": "DEMO-INNER"}));
     call(&mut s, "edit-part", None, json!({"part": 1, "mirror": true}));
@@ -6173,26 +5771,9 @@ fn a_frames_holes_follow_the_setting_and_the_part_in_its_window_still_goes_befor
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50, "mirror": true}));
     call(&mut s, "place", None, json!({"part": 2, "x": 130, "y": 110}));
     call(&mut s, "cut-order", None, json!({"mode": "pick", "sheet": 1, "x": 50, "y": 150, "tol": 1}));
-    // The frame's paths by size: outline 3, window 1, hole 2; its mark 4.
-    let frame = |p: &[ReadPath]| -> Vec<u64> { p.iter().map(|q| if q.mark { 4 } else if q.size() > 50_000.0 { 3 } else if q.size() > 10_000.0 { 1 } else { 2 }).collect() };
     let runs = |s: &mut Session| -> (Vec<u64>, Vec<(usize, usize)>) {
         let text = call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
-        let paths = iso_paths(&text);
-        let order = frame(&paths.iter().find(|x| x.0 == 1).unwrap().1);
-        let mut out: Vec<(usize, usize)> = vec![];
-        let mut part = 0;
-        for l in text.lines() {
-            if let Some(r) = l.strip_prefix("( PART ") {
-                part = r.split(' ').next().unwrap().parse().unwrap();
-            }
-            if l.contains("M07 ( PIERCE") || l.contains("M10 ( MARK ON )") {
-                match out.last_mut() {
-                    Some(o) if o.0 == part => o.1 += 1,
-                    _ => out.push((part, 1)),
-                }
-            }
-        }
-        (order, out)
+        (frame_paths(&iso_paths(&text).iter().find(|x| x.0 == 1).unwrap().1), part_runs(s, 1))
     };
     // By proximity: the mark, the Ø16 hole, then the inner part whole
     // (hole, outline) before the window, then the outline (CO2).
@@ -6202,7 +5783,6 @@ fn a_frames_holes_follow_the_setting_and_the_part_in_its_window_still_goes_befor
     let _m = on_machine("B565 0\n");
     assert_eq!(runs(&mut s), (vec![4, 1, 2, 3], vec![(2, 2), (1, 4)]));
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A made-up 500 × 200 plate: a 60 × 60 hole (contour 1) with Ø6 holes
@@ -6213,9 +5793,7 @@ fn plate_with_big_and_small_holes(d: &Path) -> PathBuf {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| format!("0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n{x0}\n20\n{y0}\n10\n{x1}\n20\n{y0}\n10\n{x1}\n20\n{y1}\n10\n{x0}\n20\n{y1}\n");
     let small = |x: f64, y: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n3\n");
     let body = [rect(0.0, 0.0, 500.0, 200.0), rect(40.0, 70.0, 100.0, 130.0), small(70.0, 150.0), rect(300.0, 80.0, 360.0, 120.0), small(380.0, 100.0), small(200.0, 100.0), rect(280.0, 130.0, 339.9, 145.0), small(70.0, 45.0)].concat();
-    let p = d.join("DEMO-SMALL.dxf");
-    std::fs::write(&p, format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")).unwrap();
-    p
+    write_dxf(d, "DEMO-SMALL.dxf", &body)
 }
 
 #[test]
@@ -6261,7 +5839,6 @@ fn with_cut_small_holes_first_the_small_holes_next_to_a_big_hole_go_before_it() 
     assert_eq!(order(&format!("B565 1\n{limits}")), ((want.clone(), vec![]), want));
     // Limits at 0 (the original's defaults) make every hole big: no change.
     assert_eq!(order("B565 0\nB587 1\n"), ((none.clone(), vec![]), none));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6297,7 +5874,6 @@ fn a_part_taken_whole_by_a_sweep_or_a_box_cuts_its_holes_in_the_machines_order_w
     call(&mut s, "cut-order", None, json!({"mode": "parts", "sheet": 1, "box": "390,10; 610,330"}));
     assert_eq!(scattered_program(&mut s, 1, &[copy_at(400.0, 20.0, 90, false)]), vec![(1, vec![5, 3, 1, 4, 6, 2, 7])]);
     verify_clean(&mut s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6452,7 +6028,6 @@ fn a_sheet_order_changed_in_settings_changes_the_order_the_program_cuts_the_part
         // A change equal to the file's value cuts as the file does.
         assert_eq!(cut(&mut s, OrderChanges { zones_x: Some(20), start_left: Some(true), ..Default::default() }), vec![1, 2, 3, 4], "lc5 {blm}");
         verify_clean(&mut s);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -6495,7 +6070,6 @@ fn the_parts_are_cut_in_their_order_on_the_sheet_unless_set_zone_by_zone() {
         let sheet = &r["technology"]["sheet_order"];
         assert_eq!((sheet["parts"].clone(), sheet["from"]["parts"].clone(), sheet["machine_file"]["parts"].clone()), (json!("as placed"), json!("Settings → Machines"), json!("zone by zone")), "{sheet}");
         verify_clean(&mut s);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -6527,7 +6101,6 @@ fn a_hole_order_changed_in_settings_changes_the_order_the_program_cuts_a_parts_h
         assert_eq!(cut(&mut s, OrderChanges { orthogonality_tolerance: Some(0.49), ..direction }), vec![6, 4, 2, 5, 1, 3, 7], "lc5 {blm}: tolerance");
         // "Use the machine file": by proximity again.
         assert_eq!(cut(&mut s, OrderChanges::default()), vec![2, 5, 3, 1, 4, 6, 7], "lc5 {blm}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -6578,7 +6151,6 @@ fn the_machines_report_shows_each_order_setting_in_use_and_where_it_comes_from()
     assert_eq!((sheet["start_corner"].clone(), sheet["direction"].clone(), sheet["zones"].clone()), (json!("lower left"), json!("rows"), json!([20, 10])), "{sheet}");
     assert_eq!((sheet["from"]["direction"].clone(), sheet["from"]["zones"].clone()), (json!("Settings → Machines"), json!("default")), "{sheet}");
     assert!(sheet["note"].is_null(), "{sheet}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6613,7 +6185,6 @@ fn a_saved_order_value_the_machine_cant_take_is_reported_from_the_file_and_cut_a
     );
     assert_eq!((sheet["zones"].clone(), sheet["from"]["zones"].clone()), (json!([20, 10]), json!("default")), "{sheet}");
     assert_eq!(r["machines"][0]["order_changes"], json!({"hole_columns": true}), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -6631,12 +6202,7 @@ fn agents_are_refused_a_job_in_use_and_never_hold_one() {
     use crate::engine::inuse;
     use crate::library::{Kind, Library};
     let d = dir("agents_in_use");
-    let clock = Clock::at(1_794_215_640); // 2026-11-09 09:14 UTC
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("sam", "PROG-1").as_agent();
-    ctx.clock = clock.clone();
-    let lib = ctx.library_dir.clone();
-    let mut s = Session::new(ctx);
+    let (mut s, lib, clock) = agent_session(&d, "sam", "PROG-1", 1_794_215_640); // 2026-11-09 09:14 UTC
     let jp = d.join("DEMO-7.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "rename", None, json!({"name": "DEMO-7"}));
@@ -6691,7 +6257,6 @@ fn agents_are_refused_a_job_in_use_and_never_hold_one() {
     call(&mut s, "job-folders", None, json!({"mode": "move", "saved_job": "DEMO-7", "to": "/"}));
     call(&mut s, "job-folders", None, json!({"mode": "rename", "folder": "Acme", "name": "Acme Ltd"}));
     assert!(std::fs::read_dir(lib.join(inuse::FOLDER)).map_or(0, |d| d.count()) == 0, "a hold is left");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// LB16: agents never wait for a refresh. Every `library` read reads the
@@ -6700,12 +6265,8 @@ fn agents_are_refused_a_job_in_use_and_never_hold_one() {
 #[test]
 fn an_agent_sees_another_pcs_save_at_once() {
     let d = dir("refresh_agent");
-    let clock = Clock::at(1_794_216_000);
-    let mut ctx = stock_ctx(&d);
-    ctx.who = Who::new("kim", "PROG-2").as_agent();
-    ctx.clock = clock.clone();
-    let lib = crate::library::Library::open(&ctx.library_dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
-    let mut s = Session::new(ctx);
+    let (mut s, folder, clock) = agent_session(&d, "kim", "PROG-2", 1_794_216_000);
+    let lib = crate::library::Library::open(&folder, &Who::new("sam", "PROG-1"), &clock).unwrap();
     let jp = d.join("DEMO-7.snjob");
     let jp = jp.to_str().unwrap();
     call(&mut s, "new", Some(jp), json!({"w": 3000, "h": 1500, "thickness": 10}));
@@ -6718,7 +6279,6 @@ fn an_agent_sees_another_pcs_save_at_once() {
     lib.save_job(&j, crate::library::SaveTo::Read(rec)).unwrap();
     call(&mut s, "library", None, json!({"mode": "open", "name": "DEMO-7"}));
     assert_eq!(jobfile::load(Path::new(jp)).unwrap().parts.iter().map(|p| p.qty).collect::<Vec<_>>(), [4], "opened as saved now");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6744,18 +6304,7 @@ fn files_with_only_a_material_number_open_with_the_same_material() {
     // As saved before names were stored: the number alone.
     strip_material_names(&d);
     // Every file in the folder (jobs, library, stock) and what it holds.
-    let files = |d: &Path| -> Vec<(PathBuf, Vec<u8>)> {
-        let mut out = vec![];
-        let mut todo = vec![d.to_path_buf()];
-        while let Some(p) = todo.pop() {
-            for e in std::fs::read_dir(&p).unwrap().flatten() {
-                if e.path().is_dir() { todo.push(e.path()) } else { out.push((e.path(), std::fs::read(e.path()).unwrap())) }
-            }
-        }
-        out.sort();
-        out
-    };
-    let before = files(&d);
+    let before: Vec<(PathBuf, Vec<u8>)> = walk_all(&d).into_iter().map(|f| (f.clone(), std::fs::read(&f).unwrap())).collect();
 
     let mut s = Session::new(ctx);
     let names = ["Mild steel", "Stainless steel", "Aluminium"];
@@ -6798,7 +6347,6 @@ fn files_with_only_a_material_number_open_with_the_same_material() {
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["sheet"]["material"], "Aluminium");
     let refused = err(&mut s, "set-sheet", json!({"material": 3}));
     assert!(refused.contains("There's no material 3 in the list: 0 Mild steel, 1 Stainless steel, 2 Aluminium."), "{refused}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -6818,16 +6366,10 @@ fn strip_material_names(d: &Path) {
             _ => {}
         }
     }
-    let mut todo = vec![d.to_path_buf()];
-    while let Some(p) = todo.pop() {
-        for e in std::fs::read_dir(&p).unwrap().flatten() {
-            let f = e.path();
-            if f.is_dir() {
-                todo.push(f);
-            } else if let Some(mut v) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-                strip(&mut v);
-                std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-            }
+    for f in walk_all(d) {
+        if let Some(mut v) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            strip(&mut v);
+            std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
         }
     }
 }
@@ -6881,7 +6423,6 @@ fn a_fourth_material_nests_only_on_its_own_sheets() {
     call(&mut s, "nest", None, json!({}));
     let j = jobfile::load(Path::new(jp)).unwrap();
     assert!(!j.sheets.is_empty() && (0..j.sheets.len()).all(|k| j.format(k).stock_ref.is_empty()), "never a stainless stock sheet: {:?}", (0..j.sheets.len()).map(|k| j.format(k).stock_ref).collect::<Vec<_>>());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -6933,7 +6474,6 @@ fn stock_remnants_and_library_parts_of_a_new_material_keep_it() {
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("?"), Some(41)), "{info}");
     call(&mut s, "set-sheet", None, json!({"gap": 7}));
     assert_eq!(jobfile::load(&unknown).unwrap().material_name, "DEMO 904L", "the name it came with stays");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Another session's context on the same Library folder.
@@ -6978,16 +6518,13 @@ fn two_sessions_adding_materials_at_once_both_count() {
     for pc in ["DEMO-A", "DEMO-B"] {
         assert_eq!(ms.iter().filter(|m| m["name"].as_str().unwrap().starts_with(pc)).count(), 5, "{l}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_name_or_other_name_already_used_is_refused_naming_its_material() {
     // Invariant 6: names and other names are unique, whatever the capitals
     // or spaces; the refusal names the material that has it.
-    let d = dir("material_names");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (_d, lib, mut s) = page_session("material_names");
     add_demo_316(&mut s);
     let before = std::fs::read(crate::materials::Home::Library(lib.clone()).file()).unwrap();
     let add = |s: &mut Session, name: &str, other: &str| err(s, "material", json!({"mode": "add", "name": name, "standard": "stainless", "other_names": other}));
@@ -7011,7 +6548,6 @@ fn a_name_or_other_name_already_used_is_refused_naming_its_material() {
     // Its own name again among its other names is no clash; the list stays clean.
     let ok = call(&mut s, "material", None, json!({"mode": "edit", "material": "demo-316", "other_names": "DEMO-316, demo 316 stainless, DEMO-316 ", "density": 7.98}));
     assert_eq!((ok["data"]["other_names"].clone(), ok["data"]["density"].as_f64()), (json!(["DEMO-316"]), Some(7.98)), "{ok}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7019,9 +6555,7 @@ fn material_changes_are_refused_while_the_library_cant_be_reached() {
     // Invariant 5: the Library's folder disappears mid-session (the share
     // went down): a change is refused, saying what to do; reading goes on
     // with the list read last; once it is back, changes work again.
-    let d = dir("material_unreachable");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_unreachable");
     add_demo_316(&mut s);
     let away = d.join("library-away");
     std::fs::rename(&lib, &away).unwrap();
@@ -7035,7 +6569,6 @@ fn material_changes_are_refused_while_the_library_cant_be_reached() {
     std::fs::rename(&away, &lib).unwrap();
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     assert_eq!(call(&mut s, "material", None, json!({"mode": "list"}))["data"]["materials"].as_array().unwrap().len(), 5);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -7080,7 +6613,6 @@ fn an_xml_import_finds_any_material_by_any_of_its_names() {
     let r = call(&mut s, "import-xml", None, json!({"path": xml.to_str().unwrap(), "dir": d.join("jobs").to_str().unwrap(), "force": true}));
     assert_eq!(by_thk(&r)[0], (1, "Mild steel".to_string()), "{r}");
     assert!(r["data"]["notes"].to_string().contains("material 'aisi 316' isn't one of the app's"), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7100,7 +6632,6 @@ fn an_opened_program_finds_any_material_its_header_names() {
     }
     let j = jobfile::load(&d.join("DEMO-MAT-0.snjob")).unwrap();
     assert_eq!((j.spec.material, j.material_name.as_str()), (3, "DEMO 316"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7127,7 +6658,6 @@ fn a_file_name_naming_the_jobs_material_by_any_name_gives_no_warning() {
         let notes = import(&mut s, stem);
         assert!(notes.contains("the name says") && notes.contains(said), "{stem}: {notes}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7161,7 +6691,6 @@ fn this_pcs_settings_seed_the_list_once() {
     let l = call(&mut s, "material", None, json!({"mode": "list"}));
     assert_eq!(l["data"]["materials"][0]["program_name"], "DEMO-MS", "{l}");
     assert_eq!(l["data"]["materials"][3]["name"], "DEMO 316 Stainless");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7180,7 +6709,6 @@ fn a_pc_without_a_library_keeps_its_own_list() {
     let l = call(&mut s, "material", None, json!({"mode": "list"}));
     assert!(l["message"].as_str().unwrap().contains("this PC's own"), "{l}");
     assert_eq!(l["data"]["materials"][3]["name"], "DEMO 316 Stainless");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -7226,6 +6754,13 @@ fn gas_session_on(d: &Path, blm: bool, gas: (u32, &str), file: &str) -> (Session
     (s, on)
 }
 
+/// The machine's gas saved in Settings as `id` named `name`, put in use.
+fn machine_gas(s: &mut Session, id: u32, name: &str) -> OnMachine {
+    s.ctx.cfg.machines[0].gas_id = id;
+    s.ctx.cfg.machines[0].gas_name = name.into();
+    apply_machine(s)
+}
+
 /// A made-up job on that laser, as saved before jobs carried a gas: two
 /// plates with two holes and a mark, one turned, a hole's lead moved by hand.
 fn job_saved_before_gas(d: &Path, s: &mut Session) -> PathBuf {
@@ -7235,9 +6770,7 @@ fn job_saved_before_gas(d: &Path, s: &mut Session) -> PathBuf {
     call(s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     call(s, "place", None, json!({"part": 1, "x": 450, "y": 50, "angle": 90}));
     call(s, "lead-edit", None, json!({"part": 1, "contour": 1, "in_length": 4, "in_angle": 90}));
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    v["spec"].as_object_mut().unwrap().remove("gas");
-    std::fs::write(&job, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    rewrite_json(&job, true, |v| { v["spec"].as_object_mut().unwrap().remove("gas"); });
     job
 }
 
@@ -7261,7 +6794,6 @@ fn programs_of_job_saved_before_gas(post: &str, blm: bool, gas: (u32, &str)) -> 
     });
     // Opening it and writing its programs leaves its file as it was.
     assert_eq!(std::fs::read(&job).unwrap(), saved, "{post}: the job file was rewritten");
-    let _ = std::fs::remove_dir_all(&d);
     (text, xml)
 }
 
@@ -7288,11 +6820,7 @@ fn info_gas(s: &mut Session) -> (String, u64, String) {
 
 #[test]
 fn an_agent_sets_the_jobs_gas_by_name_or_number() {
-    let d = dir("gas_set");
-    let job = d.join("DEMO-1.snjob");
-    let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"material": "mild steel", "thickness": 12}));
+    let (d, job, mut s) = made_job("gas_set", "DEMO-1.snjob", json!({"material": "mild steel", "thickness": 12}));
     // A new job starts with the machine's gas (built-in: nitrogen) and keeps it in its file.
     assert_eq!(info_gas(&mut s), ("Nitrogen".into(), 1, "job".into()));
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
@@ -7315,15 +6843,11 @@ fn an_agent_sets_the_jobs_gas_by_name_or_number() {
     let r = call(&mut s, "new", Some(other.to_str().unwrap()), json!({"material": "mild steel", "thickness": 12, "gas": "Oxygen"}));
     assert!(r["message"].as_str().unwrap().contains("Oxygen (3)"), "{r}");
     assert_eq!(info_gas(&mut s), ("Oxygen".into(), 3, "job".into()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_unknown_gas_is_refused_with_the_list_of_gases() {
-    let d = dir("gas_refused");
-    let job = d.join("DEMO-1.snjob");
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"thickness": 3}));
+    let (d, job, mut s) = made_job("gas_refused", "DEMO-1.snjob", json!({"thickness": 3}));
     let before = std::fs::read(&job).unwrap();
     for bad in [json!("helium"), json!(0), json!(6), json!("2.5"), json!("")] {
         let e = err(&mut s, "set-sheet", json!({"gas": bad}));
@@ -7335,17 +6859,11 @@ fn an_unknown_gas_is_refused_with_the_list_of_gases() {
     let e = s.call("new", Some(other.to_str().unwrap()), &json!({"gas": "helium"})).err().expect("new with gas helium should be refused");
     assert!(e.contains("5 Water"), "{e}");
     assert!(!other.exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_lc5_job_set_to_oxygen_names_oxygen_3_in_every_program_and_xml() {
-    let d = dir("gas_lc5");
-    let job = d.join("DEMO-OX.snjob");
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (d, _, mut s) = made_job_on("gas_lc5", "DEMO-OX.snjob", |_| blm_ctx(true), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 2, "name": "DEMO-P1"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
     call(&mut s, "place", None, json!({"part": 1, "sheet": "new", "x": 50, "y": 50}));
@@ -7360,19 +6878,13 @@ fn an_lc5_job_set_to_oxygen_names_oxygen_3_in_every_program_and_xml() {
     for x in &xmls {
         assert!(x.contains("\t<GasId>3</GasId>\r\n\t<GasName>Oxygen</GasName>\r\n"), "{x}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_lc5_job_set_to_water_names_gas_5_h2o_as_the_lc5_list_does() {
     // GS2: the LC5 names gas 5 H2O; people see Water. Agents may say either.
     for given in ["water", "H2O", "h2o"] {
-        let d = dir(&format!("gas_water_{given}"));
-        let job = d.join("DEMO-H2O.snjob");
-        let mut ctx = Ctx::builtin();
-        ctx.blm.on = true;
-        let mut s = Session::new(ctx);
-        call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "stainless", "thickness": 3}));
+        let (d, _, mut s) = made_job_on(&format!("gas_water_{given}"), "DEMO-H2O.snjob", |_| blm_ctx(true), json!({"w": 1000, "h": 500, "material": "stainless", "thickness": 3}));
         call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1, "name": "DEMO-P1"}));
         call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
         let r = call(&mut s, "set-sheet", None, json!({"gas": given}));
@@ -7384,7 +6896,6 @@ fn an_lc5_job_set_to_water_names_gas_5_h2o_as_the_lc5_list_does() {
         let f = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).find(|f| f.ends_with(".XML")).unwrap();
         let x = std::fs::read_to_string(f).unwrap();
         assert!(x.contains("\t<GasId>5</GasId>\r\n\t<GasName>H2O</GasName>\r\n"), "{given}: {x}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -7460,7 +6971,6 @@ fn switching_the_gas_switches_the_section_the_record_the_leads_and_the_cut_time(
         assert_eq!(t["data"]["section"]["number"].as_u64(), Some(2), "{t}");
         assert_eq!(info_gas(&mut s).1, 3);
         assert!(err(&mut s, "machine-tech", json!({"gas": "helium"})).contains("3 Oxygen"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -7502,7 +7012,6 @@ fn changing_the_gas_of_a_nested_job_keeps_every_sheet_and_says_what_changed() {
     // With a thickness change too, the nestings question still comes first.
     assert!(err(&mut s, "set-sheet", json!({"gas": "nitrogen", "thickness": 2})).contains("nestings=keep"));
     assert_eq!(info_gas(&mut s).1, 3, "a refused change changed the gas");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Sheet 1's piece `item` (from 1) as planned: its turn beyond the quarter
@@ -7518,11 +7027,8 @@ fn piece_leads(job: &Path, item: usize) -> (crate::nest::Spin, Vec<P>, f64) {
 
 #[test]
 fn setting_the_sheet_a_job_already_has_saves_nothing_and_adds_no_undo_step() {
-    let d = dir("gas_same");
-    let job = d.join("DEMO-SAME.snjob");
+    let (_d, job, mut s) = made_job("gas_same", "DEMO-SAME.snjob", json!({"material": "mild steel", "thickness": 3}));
     let jp = job.to_str().unwrap();
-    let mut s = Session::new(Ctx::builtin());
-    call(&mut s, "new", Some(jp), json!({"material": "mild steel", "thickness": 3}));
     call(&mut s, "set-sheet", None, json!({"gas": "oxygen"}));
     let backup = backup_path(&job);
     let (file, kept) = (std::fs::read(&job).unwrap(), std::fs::read(&backup).unwrap());
@@ -7537,9 +7043,7 @@ fn setting_the_sheet_a_job_already_has_saves_nothing_and_adds_no_undo_step() {
     assert_eq!(info_gas(&mut s), ("Nitrogen".into(), 1, "job".into()));
     // A job saved before jobs carried a gas: picking the gas it shows (the
     // machine's) is a change, and the job keeps it.
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-    v["spec"].as_object_mut().unwrap().remove("gas");
-    std::fs::write(&job, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    rewrite_json(&job, true, |v| { v["spec"].as_object_mut().unwrap().remove("gas"); });
     call(&mut s, "info", Some(jp), json!({}));
     assert_eq!(info_gas(&mut s), ("Nitrogen".into(), 1, "machine".into()));
     let r = call(&mut s, "set-sheet", None, json!({"gas": "nitrogen"}));
@@ -7547,7 +7051,6 @@ fn setting_the_sheet_a_job_already_has_saves_nothing_and_adds_no_undo_step() {
     assert_eq!(info_gas(&mut s), ("Nitrogen".into(), 1, "job".into()));
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert_eq!(v["spec"]["gas"].as_u64(), Some(1));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7559,15 +7062,11 @@ fn a_new_job_starts_with_the_machines_gas_and_keeps_it() {
     call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "mild steel", "thickness": 3}));
     assert_eq!(info_gas(&mut s), ("Oxygen".into(), 3, "job".into()));
     // The machine's gas changed in Settings later: the job keeps its own.
-    s.ctx.cfg.machines[0].gas_id = 1;
-    s.ctx.cfg.machines[0].gas_name = "Nitrogen".into();
-    let _on2 = apply_machine(&mut s);
+    let _on2 = machine_gas(&mut s, 1, "Nitrogen");
     assert_eq!(info_gas(&mut s), ("Oxygen".into(), 3, "job".into()));
     // A machine saved as 2 named Oxygen (not the list's pair): a new job has
     // no gas of its own and writes the machine's as saved.
-    s.ctx.cfg.machines[0].gas_id = 2;
-    s.ctx.cfg.machines[0].gas_name = "Oxygen".into();
-    let _on3 = apply_machine(&mut s);
+    let _on3 = machine_gas(&mut s, 2, "Oxygen");
     let other = d.join("DEMO-NEW2.snjob");
     call(&mut s, "new", Some(other.to_str().unwrap()), json!({"material": "mild steel", "thickness": 3}));
     assert_eq!(info_gas(&mut s), ("Oxygen".into(), 2, "machine".into()));
@@ -7579,9 +7078,7 @@ fn a_new_job_starts_with_the_machines_gas_and_keeps_it() {
     // Saved as 5 named Water: not the LC5's pair (5 is H2O, GS2), so a new
     // job keeps writing it as saved. Saved as 5 named H2O: a water job.
     for (name, own, written) in [("Water", "machine", ";IDGAS=5\r\n;NOMEGAS=Water\r\n"), ("H2O", "job", ";IDGAS=5\r\n;NOMEGAS=H2O\r\n")] {
-        s.ctx.cfg.machines[0].gas_id = 5;
-        s.ctx.cfg.machines[0].gas_name = name.into();
-        let _on = apply_machine(&mut s);
+        let _on = machine_gas(&mut s, 5, name);
         let job = d.join(format!("DEMO-NEW-{name}.snjob"));
         call(&mut s, "new", Some(job.to_str().unwrap()), json!({"material": "mild steel", "thickness": 3}));
         let (shown, no, from) = info_gas(&mut s);
@@ -7591,7 +7088,6 @@ fn a_new_job_starts_with_the_machines_gas_and_keeps_it() {
         call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
         assert!(programs(&mut s)[0].contains(written), "{name}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7630,7 +7126,6 @@ fn a_job_saved_with_a_gas_opens_with_it_on_another_pc_sharing_the_library() {
     assert_eq!(info_gas(&mut two), ("Oxygen".into(), 3, "job".into()));
     let t = call(&mut two, "machine-tech", None, json!({}));
     assert_eq!(t["data"]["section"]["gas"].as_i64(), Some(3), "{t}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -7666,7 +7161,6 @@ fn picking_oxygen_on_the_sheet_tab_gives_the_same_job_as_set_sheet_gas_oxygen() 
     assert!(!again.changed);
     assert_eq!(again.note, "Gas: already Oxygen (3).");
     assert_eq!(spec, by_agent.spec);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7684,9 +7178,7 @@ fn the_library_list_shows_each_jobs_gas_and_listing_rewrites_nothing() {
         call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 1, "name": format!("{name}-P1")}));
         if gas.is_none() {
             // As saved before jobs carried a gas.
-            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&jp).unwrap()).unwrap();
-            v["spec"].as_object_mut().unwrap().remove("gas");
-            std::fs::write(&jp, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+            rewrite_json(&jp, true, |v| { v["spec"].as_object_mut().unwrap().remove("gas"); });
             call(&mut s, "info", Some(jp.to_str().unwrap()), json!({}));
         }
         call(&mut s, "library", None, json!({"mode": "save-job"}));
@@ -7713,13 +7205,10 @@ fn the_library_list_shows_each_jobs_gas_and_listing_rewrites_nothing() {
         assert_eq!(&std::fs::read(f).unwrap(), bytes, "{} was rewritten by listing", f.display());
     }
     // The machine saved as 2 named Oxygen: the old job shows it as saved.
-    s.ctx.cfg.machines[0].gas_id = 2;
-    s.ctx.cfg.machines[0].gas_name = "Oxygen".into();
-    let _on2 = apply_machine(&mut s);
+    let _on2 = machine_gas(&mut s, 2, "Oxygen");
     let l = call(&mut s, "library", None, json!({"mode": "list"}));
     let old = l["data"].as_array().unwrap().iter().find(|r| r["name"] == "DEMO-OLD").unwrap().clone();
     assert_eq!((old["gas"].as_str(), old["gas_no"].as_u64(), old["gas_from"].as_str()), (Some("Oxygen"), Some(2), Some("machine")), "{old}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7742,20 +7231,15 @@ fn the_message_after_programs_are_written_names_the_material_thickness_and_gas()
         assert!(m.starts_with("3 programs written: Mild steel 12.7 mm, Oxygen. "), "{m}");
         assert!(m.contains("a parts report") && m.contains(&out.join("DEMO-WRITTEN").display().to_string()), "{m}");
         // A job saved before jobs carried a gas names the machine's, as such.
-        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
-        v["spec"].as_object_mut().unwrap().remove("gas");
-        std::fs::write(&job, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        rewrite_json(&job, true, |v| { v["spec"].as_object_mut().unwrap().remove("gas"); });
         let e = call(&mut s, "export", Some(job.to_str().unwrap()), json!({"dir": out.to_str().unwrap()}));
         let m = e["message"].as_str().unwrap();
         assert!(m.starts_with("3 programs written: Mild steel 12.7 mm, Nitrogen (the machine's). "), "{m}");
         // ... and a machine saved as 2 named Oxygen, as saved, with its number.
-        s.ctx.cfg.machines[0].gas_id = 2;
-        s.ctx.cfg.machines[0].gas_name = "Oxygen".into();
-        let _on2 = apply_machine(&mut s);
+        let _on2 = machine_gas(&mut s, 2, "Oxygen");
         let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
         let m = e["message"].as_str().unwrap();
         assert!(m.starts_with("3 programs written: Mild steel 12.7 mm, Oxygen (gas 2, the machine's as saved). "), "{m}");
-        let _ = std::fs::remove_dir_all(&d);
     }
     // One program, and the thickness in inches as the window shows it.
     let spec = SheetSpec { thickness: 12.7, gas: Some(crate::gas::Gas::Water), ..crate::engine::default_spec() };
@@ -7779,7 +7263,6 @@ fn the_machines_report_flags_a_saved_gas_that_isnt_on_the_list() {
         if flagged {
             assert!(m["gas_note"].as_str().unwrap().contains("until you pick a gas"), "{m}");
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -7804,7 +7287,6 @@ fn a_new_gas_with_a_new_thickness_and_nestings_removed_says_no_sheet_was_kept() 
     let r = call(&mut s, "set-sheet", None, json!({"thickness": 2.5, "gas": "oxygen", "nestings": "keep"}));
     let m = r["message"].as_str().unwrap();
     assert!(m.contains("Kept the nested sheets") && m.contains("2 nested sheet(s) kept; cut time"), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -7831,8 +7313,7 @@ fn lc5_set_of(d: &Path, name: &str, material: &str, gas: Option<(&str, &str)>, x
         call_at(1, 10),
         call_at(2, 200)
     );
-    let part = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
-    let files = vec![(format!("{name}.SPF"), sheet), (format!("{sub}.SPF"), part.to_string())];
+    let files = vec![(format!("{name}.SPF"), sheet), (format!("{sub}.SPF"), LC5_PLATE.to_string())];
     let zip = d.join(format!("{name}.zip"));
     std::fs::write(&zip, crate::blm::zip(&files)).unwrap();
     let gas_tags = xml_gas.map_or(String::new(), |(n, g)| format!("\t<GasId>{n}</GasId>\r\n\t<GasName>{g}</GasName>\r\n"));
@@ -7843,30 +7324,40 @@ fn lc5_set_of(d: &Path, name: &str, material: &str, gas: Option<(&str, &str)>, x
     zip
 }
 
+/// The subprogram of a made-up 100 × 50 plate.
+const LC5_PLATE: &str = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
+
+/// The made-up LC5 set `DEMO<x>.zip` in `d`: a 3 mm STEEL 1000 × 500 sheet
+/// program making `calls`, and `subs` as its subprograms `DEMO<x>701`,
+/// `DEMO<x>702`, … Opened as job `DEMO-<x>.snjob` with the LC5 on: the
+/// session, the job and its sheet 1 program written again.
+fn lc5_opened(d: &Path, x: &str, calls: &str, subs: &[&str]) -> (Session, PathBuf, String) {
+    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
+    let mut files = vec![(format!("DEMO{x}.SPF"), sheet)];
+    files.extend(subs.iter().enumerate().map(|(k, t)| (format!("DEMO{x}{}.SPF", 701 + k), t.to_string())));
+    let set = d.join(format!("DEMO{x}.zip"));
+    std::fs::write(&set, crate::blm::zip(&files)).unwrap();
+    let mut s = Session::new(blm_ctx(true));
+    let job = d.join(format!("DEMO-{x}.snjob"));
+    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    (s, job, text)
+}
+
 #[test]
 fn a_subprogram_called_turned_opens_as_the_same_part_turned_and_writes_back_the_same_way() {
     // BL81: the second call turns the plate's subprogram 90° about ORIG.
     let d = dir("lc5_turned_call");
     let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOTURN701_spf\"\r\nORIG(400,10,90)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOTURN701_spf\"\r\n";
-    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
-    let part = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
-    let set = d.join("DEMOTURN.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOTURN.SPF".into(), sheet), ("DEMOTURN701.SPF".into(), part.into())])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-TURN.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let (_s, job, text) = lc5_opened(&d, "TURN", calls, &[LC5_PLATE]);
     let j = jobfile::load(&job).unwrap();
     assert_eq!((j.parts.len(), j.parts[0].qty, j.parts[0].w, j.parts[0].h), (1, 2, 100.0, 50.0), "one part, placed twice");
     let turned = j.sheets[0][1];
     assert_eq!(turned.angle(), 90.0);
     let box_ = [turned.x, turned.y, turned.w, turned.h].map(|v| (v * 1000.0).round() / 1000.0);
     assert_eq!(box_, [350.0, 10.0, 50.0, 100.0], "turned about ORIG");
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
     assert_eq!(text.matches("INITPART").count(), 1, "{text}");
     assert_eq!(text.lines().filter(|l| l.starts_with("ORIG(") && l.ends_with(",90)")).count(), 1, "{text}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7876,24 +7367,15 @@ fn a_part_opened_from_a_program_keeps_its_leads_where_the_program_put_them() {
     // there, and written again every copy (one turned 180°) starts there.
     let d = dir("lc5_kept_starts");
     let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOKEEP701_spf\"\r\nORIG(400,200,180)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOKEEP701_spf\"\r\n";
-    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
     let part = "INITPART(1)\r\nNEXT_L(60,55,0,1,3)\r\nG01 G41 X60. Y50.\r\nPROFILE\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nLASTLINE(0,0,0,1,100.,50.,60.,50.,0,0)\r\nENDGEO\r\n";
-    let set = d.join("DEMOKEEP.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOKEEP.SPF".into(), sheet), ("DEMOKEEP701.SPF".into(), part.into())])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-KEEP.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
+    let (mut s, _, text) = lc5_opened(&d, "KEEP", calls, &[part]);
     let info = call(&mut s, "part-info", None, json!({"part": 1}));
     let outline = info["data"]["contours"].as_array().unwrap().iter().find(|c| c["kind"] == "outside").unwrap().clone();
     assert_eq!(outline["lead_start"], json!([60.0, 50.0]), "{info}");
     assert_eq!(info["data"]["technology"]["corner_start"], json!(false), "{info}");
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
     let sub = text.split("INITPART").nth(1).unwrap();
     assert_eq!(text.matches("INITPART").count(), 1, "{text}");
     assert!(sub.contains(" X60. Y50.\r\nPROFILE"), "starts on the top edge: {sub}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7904,24 +7386,15 @@ fn a_part_opened_from_a_program_cuts_its_holes_in_the_programs_order() {
     // subprogram.
     let d = dir("lc5_kept_order");
     let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOORDER701_spf\"\r\nORIG(10,300,0)\r\nN2 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOORDER701_spf\"\r\n";
-    let sheet = format!(";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{calls}ENDNEST\r\nRET\r\n");
     let hole = |x: f64, first: u8| format!("NEXT_L({x},50,{first},2,1)\r\nG01 G41 X{}. Y50.\r\nPROFILE\r\nG03 X{}. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,{}.,50.,{}.,50.,5.,0.)\r\n", x + 5.0, x - 5.0, x - 5.0, x + 5.0);
     let outline = "NEXT_L(100,105,1,1,3)\r\nG01 G41 X100. Y100.\r\nPROFILE\r\nG01 X0. Y100.\r\nG01 X0. Y0.\r\nG01 X200. Y0.\r\nG01 X200. Y100.\r\nLASTLINE(0,0,0,1,200.,100.,100.,100.,0,0)\r\n";
     let part = format!("INITPART(1)\r\n{}{}{}{outline}ENDGEO\r\n", hole(170.0, 0), hole(30.0, 1), hole(100.0, 1));
-    let set = d.join("DEMOORDER.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOORDER.SPF".into(), sheet), ("DEMOORDER701.SPF".into(), part)])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-ORDER.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let (_s, _, text) = lc5_opened(&d, "ORDER", calls, &[&part]);
     assert_eq!(text.matches("INITPART").count(), 1, "both copies call one subprogram: {text}");
     let sub = text.split("INITPART").nth(1).unwrap();
     let xs: Vec<f64> = sub.match_indices("NEXT_L(").map(|(i, _)| sub[i + 7..].split(',').next().unwrap().parse().unwrap()).collect();
     let near = |x: f64, want: f64| (x - want).abs() < 10.0;
     assert!(xs.len() == 4 && near(xs[0], 170.0) && near(xs[1], 30.0) && near(xs[2], 100.0), "holes in the program's order: {xs:?}\n{sub}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7932,20 +7405,12 @@ fn a_part_opened_from_a_program_keeps_each_cuts_lead_and_its_arcs() {
     // BL83: the right hole was cut as three arcs, where its drawing's arcs
     // met, and is written back as three, not as two halves.
     let d = dir("lc5_kept_leads");
-    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOLEADS701_spf\"\r\nENDNEST\r\nRET\r\n";
     let left = "NEXT_L(32.5,50.,0,2,1)\r\nG01 G41 X35. Y50.\r\nPROFILE\r\nG03 X25. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,25.,50.,35.,50.,5.,0.)\r\n";
     let middle = "NEXT_L(102.,49.,1,2,1)\r\nG01 G41 X104. Y49.\r\nPROFILE\r\nG03 X105. Y50. I0. J1.\r\nG03 X95. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,95.,50.,105.,50.,5.,0.)\r\n";
     let right = "NEXT_L(172.5,50.,1,2,1)\r\nG01 G41 X175. Y50.\r\nPROFILE\r\nG03 X170. Y55. I-5. J0.\r\nG03 X165. Y50. I0. J-5.\r\nLASTLINE(0,0,0,3,165.,50.,175.,50.,5.,0.)\r\n";
     let outline = "NEXT_L(100.,107.,1,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG01 X200. Y100.\r\nG01 X200. Y0.\r\nG01 X0. Y0.\r\nG01 X0. Y100.\r\nLASTLINE(0,0,0,1,0.,100.,100.,100.,0,0)\r\n";
     let part = format!("INITPART(1)\r\n{left}{middle}{right}{outline}ENDGEO\r\n");
-    let set = d.join("DEMOLEADS.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOLEADS.SPF".into(), sheet.into()), ("DEMOLEADS701.SPF".into(), part)])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-LEADS.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let (_s, job, text) = lc5_opened(&d, "LEADS", "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOLEADS701_spf\"\r\n", &[&part]);
     let sub = text.split("INITPART").nth(1).unwrap();
     for want in [
         "NEXT_L(32.5,50.,",
@@ -7965,7 +7430,6 @@ fn a_part_opened_from_a_program_keeps_each_cuts_lead_and_its_arcs() {
     let geo = &v["parts"][0]["custom"];
     assert_eq!(geo["program_leads"].as_array().map(Vec::len), Some(4), "{geo}");
     assert!(geo["program_ends"].as_array().is_some_and(|e| e.len() >= 6), "{geo}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -7974,24 +7438,15 @@ fn a_part_opened_from_a_program_keeps_its_end_micro_joints() {
     // automatic end micro-joint and the outline it wrote with 0 keeps none,
     // whatever the size classes say now (the machine here has it off).
     let d = dir("lc5_kept_end_joints");
-    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOJOINT701_spf\"\r\nENDNEST\r\nRET\r\n";
     let hole = "NEXT_L(32.5,50.,0,2,1)\r\nG01 G41 X35. Y50.\r\nPROFILE\r\nG03 X25. Y50. I-5. J0.\r\nLASTLINE(1,0,0,3,25.,50.,35.,50.,5.,0.)\r\n";
     let outline = "NEXT_L(100.,107.,1,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG01 X200. Y100.\r\nG01 X200. Y0.\r\nG01 X0. Y0.\r\nG01 X0. Y100.\r\nLASTLINE(0,0,0,1,0.,100.,100.,100.,0,0)\r\n";
-    let set = d.join("DEMOJOINT.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOJOINT.SPF".into(), sheet.into()), ("DEMOJOINT701.SPF".into(), format!("INITPART(1)\r\n{hole}{outline}ENDGEO\r\n"))])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-JOINT.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let (_s, job, text) = lc5_opened(&d, "JOINT", "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOJOINT701_spf\"\r\n", &[&format!("INITPART(1)\r\n{hole}{outline}ENDGEO\r\n")]);
     let sub = text.split("INITPART").nth(1).unwrap();
     assert!(sub.contains("LASTLINE(1,0.,0,3,25.,50.,35.,50.,"), "{sub}");
     assert!(sub.contains("LASTLINE(0,0,0,1,0.,100.,100.,100.,"), "{sub}");
     // The job file keeps it, so agents see it too.
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert_eq!(v["parts"][0]["custom"]["program_end_joints"].as_array().map(Vec::len), Some(1), "{v}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8000,7 +7455,6 @@ fn an_opened_program_writes_back_what_it_kept() {
     // the low-left corner of what it cuts. Opened and written again, the
     // subprogram comes back as it was:
     let d = dir("lc5_written_back");
-    let sheet = ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOPLATE701_spf\"\r\nENDNEST\r\nRET\r\n";
     // BL95: a stroke ended on a plain move, its one move split too.
     let plain = "NEXT_L(20.,80.,0,0,9)\r\nG01 G40 X24. Y80.\r\nPROFILE\r\nG01 X30. Y80.\r\n";
     // BL89: a closed square, then one move run back on from its start: no PROFILE.
@@ -8016,14 +7470,7 @@ fn an_opened_program_writes_back_what_it_kept() {
     let round = "NEXT_L(102.,29.,1,2,1)\r\nG01 G41 X104. Y29.\r\nPROFILE\r\nG03 X105. Y30. I0. J1.005\r\nG03 X95. Y30. I-5. J0.\r\nLASTLINE(1,1.,0,3,95.,30.,105.,30.,5.,0.)\r\n";
     let outline = "NEXT_L(105.,112.,1,2,3)\r\nG01 G41 X105. Y105.\r\nPROFILE\r\nG01 X205. Y105.\r\nG01 X205. Y5.\r\nG01 X5. Y5.\r\nG01 X5. Y105.\r\nLASTLINE(0,0,0,1,5.,105.,105.,105.,0,0)\r\n";
     let part = format!(";M01\r\nR16=chk_pret\r\nCICLA:\r\nINITPART(1)\r\n;DEMO-PLATE\r\n{plain}{square}{retrace}{split}{hole}{round}{outline}ENDGEO\r\n");
-    let set = d.join("DEMOPLATE.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOPLATE.SPF".into(), sheet.into()), ("DEMOPLATE701.SPF".into(), part)])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-PLATE.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let (_s, job, text) = lc5_opened(&d, "PLATE", "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOPLATE701_spf\"\r\n", &[&part]);
     let (main, sub) = text.split_once("INITPART").unwrap();
     // BL93: called from the program's own zero, not the low-left corner.
     assert!(main.contains("ORIG(10,10,0)\r\n"), "{main}");
@@ -8046,7 +7493,6 @@ fn an_opened_program_writes_back_what_it_kept() {
     assert_eq!(v["parts"][0]["name"], "DEMO-PLATE", "{v}");
     assert_eq!(geo["program_plain_ends"].as_array().map(Vec::len), Some(1), "{geo}");
     assert!(geo["program_origin"].is_array(), "{geo}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8061,21 +7507,8 @@ fn a_sheet_opened_from_a_program_keeps_where_it_called_its_cut_off() {
     let made = crate::blm::sheet_set(1, &[], &[], &spec, &plan, &[line], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec, "LC5", "J-1"), 1);
     let cut = made.spf.iter().find(|f| f.0.ends_with("701.SPF")).unwrap().1.clone();
     let called = |n: usize, at: &str, sub: &str| format!("ORIG({at},0)\r\nN{n} CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOCUT{sub}_spf\"\r\n");
-    let sheet = format!(
-        ";ADILAS\r\n;STEEL,1000,500,3\r\n;IDMAT=0010\r\n;NOMEMAT=STEEL\r\n;ALIASMAT=STEEL\r\n;Postprocessor version 2.0.0\r\nR12=3\r\nR21=1000\r\nR22=500\r\nINITNEST\r\n{}{}{}ENDNEST\r\nRET\r\n",
-        called(1, "10,10", "701"),
-        called(2, "600,-0.02", "702"),
-        called(3, "200,10", "701")
-    );
-    let part = "INITPART(1)\r\nNEXT_L(0,0,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nLASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)\r\nENDGEO\r\n";
-    let set = d.join("DEMOCUT.zip");
-    std::fs::write(&set, crate::blm::zip(&[("DEMOCUT.SPF".into(), sheet), ("DEMOCUT701.SPF".into(), part.into()), ("DEMOCUT702.SPF".into(), cut)])).unwrap();
-    let mut ctx = Ctx::builtin();
-    ctx.blm.on = true;
-    let mut s = Session::new(ctx);
-    let job = d.join("DEMO-CUT.snjob");
-    call(&mut s, "import-program", Some(job.to_str().unwrap()), json!({"path": set.to_str().unwrap()}));
-    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let calls = [called(1, "10,10", "701"), called(2, "600,-0.02", "702"), called(3, "200,10", "701")].concat();
+    let (_s, job, text) = lc5_opened(&d, "CUT", &calls, &[LC5_PLATE, &cut]);
     let main = text.split("ENDNEST").next().unwrap();
     let calls: Vec<&str> = main.lines().filter(|l| l.contains(" CALL")).collect();
     assert_eq!(calls.len(), 3, "{main}");
@@ -8083,7 +7516,6 @@ fn a_sheet_opened_from_a_program_keeps_where_it_called_its_cut_off() {
     // The job file keeps it, so agents see it too.
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert!(v["formats"][0]["cut_off_after"].is_array(), "{}", v["formats"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8101,7 +7533,6 @@ fn a_job_opened_from_an_lc5_set_written_with_oxygen_is_an_oxygen_job() {
     assert_eq!(v["spec"]["gas"].as_u64(), Some(3), "kept in the job file");
     // Its programs name oxygen again.
     assert!(programs(&mut s)[0].contains(";IDGAS=3\r\n;NOMEGAS=Oxygen\r\n"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Open the made-up set `set` as job `name` in `d`: the reply's message, and
@@ -8145,7 +7576,6 @@ fn a_set_that_names_no_gas_of_the_list_starts_the_job_with_the_machines() {
     assert!(programs(&mut s)[0].contains(";IDGAS=2\r\n;NOMEGAS=Oxygen\r\n"));
     let v: Value = serde_json::from_str(&std::fs::read_to_string(d.join("DEMO-EMPTY-2.snjob")).unwrap()).unwrap();
     assert!(v["spec"].get("gas").is_none(), "{}", v["spec"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8173,7 +7603,6 @@ fn when_the_sheet_program_and_its_xml_name_different_gases_the_program_wins() {
     assert_eq!(g, ("Oxygen".into(), 3, "job".into()), "{m}");
     let (m, g) = open_set(&mut s, &d, "DEMO-B", &folder.join("DEMOB.SPF"));
     assert_eq!(g, ("Nitrogen".into(), 1, "job".into()), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8205,7 +7634,6 @@ fn every_way_an_agent_makes_a_job_gives_it_the_machines_gas() {
         let j = jobfile::load(f).unwrap();
         assert_eq!((j.spec.material, j.spec.thickness, j.spec.gas), (0, 3.0, Some(crate::gas::Gas::Oxygen)), "{}", f.display());
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8227,7 +7655,6 @@ fn a_job_saved_with_its_gas_keeps_it_when_the_machines_gas_changes() {
     assert_eq!(info_gas(&mut s), ("Oxygen".into(), 3, "job".into()));
     assert!(programs(&mut s)[0].contains(";IDGAS=3\r\n;NOMEGAS=Oxygen\r\n"));
     assert_eq!(std::fs::read(&job).unwrap(), saved, "opening the job rewrote it");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -8305,8 +7732,6 @@ fn automatic_micro_joints_follow_the_gas_to_the_new_sections_gap_and_spacing() {
     // Back to nitrogen: its joints again.
     call(&mut s, "set-sheet", None, json!({"gas": "nitrogen"}));
     assert_eq!(outline_joints(&job, 1), (6, vec![0.5]));
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&d2);
 }
 
 #[test]
@@ -8327,7 +7752,6 @@ fn each_part_takes_the_joint_spacing_of_its_own_cut_quality_for_the_new_gas() {
     assert_eq!((outline_joints(&job, 1), outline_joints(&job, 2)), ((18, vec![2.0]), (26, vec![2.0])));
     let every = |s: &mut Session, p: usize| call(s, "part-info", None, json!({"part": p}))["data"]["technology"]["joint_every"].as_f64();
     assert_eq!((every(&mut s, 1), every(&mut s, 2)), (Some(60.0), Some(40.0)));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8358,7 +7782,6 @@ fn a_joint_gap_or_spacing_set_by_hand_stays_when_the_gas_changes() {
     // And back: the same joints as before, so the same program.
     call(&mut s, "set-sheet", None, json!({"gas": "nitrogen"}));
     assert_eq!(programs(&mut s), program);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Take `keys` out of every part's technology in the job file at `job`, and
@@ -8404,7 +7827,6 @@ fn a_job_saved_before_with_automatic_joints_writes_the_same_program_and_keeps_it
     let r = call(&mut s, "set-sheet", None, json!({"gas": "nitrogen"}));
     assert!(r["message"].as_str().unwrap().contains("automatic micro-joints unchanged"), "{r}");
     assert_eq!(outline_joints(&job, 1), (18, vec![2.0]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8434,7 +7856,6 @@ fn joints_take_the_built_in_values_or_the_machines_own_when_the_gas_has_none_of_
     // Back to nitrogen: its own joints again.
     call(&mut s, "set-sheet", None, json!({"gas": "nitrogen"}));
     assert_eq!(outline_joints(&job, 1), (6, vec![0.5]));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8455,7 +7876,6 @@ fn picking_the_gas_on_the_sheet_tab_moves_the_joints_as_set_sheet_does() {
     assert_eq!(serde_json::to_string(&parts).unwrap(), serde_json::to_string(&by_agent.parts).unwrap());
     assert_ne!(serde_json::to_string(&parts).unwrap(), serde_json::to_string(&as_saved.parts).unwrap(), "the joints didn't follow");
     assert!(r["message"].as_str().unwrap().ends_with(&pick.note), "{r}\n{}", pick.note);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8508,7 +7928,6 @@ fn an_agent_finds_materials_grouped_by_kind_and_sees_which_are_in_stock() {
         on(&mut s),
         json!([{"material": 1, "name": "Stainless steel", "qty": 1}, {"material": 3, "name": "DEMO 316 Stainless", "qty": 2}]),
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -8536,9 +7955,7 @@ fn material_names(s: &mut Session) -> Vec<String> {
 fn a_renamed_material_shows_its_new_name_and_no_file_changes_until_saved() {
     // MA19: files point at the material's number, so renaming DEMO 316
     // rewrites nothing; a job and a stock sheet reopened show the new name.
-    let d = dir("material_rename");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_rename");
     add_demo_316(&mut s);
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "DEMO-316-A", "material": "DEMO 316 Stainless", "w": 2000, "h": 1000, "thickness": 3}));
     let jp = d.join("DEMO-R1.snjob");
@@ -8580,15 +7997,12 @@ fn a_renamed_material_shows_its_new_name_and_no_file_changes_until_saved() {
     let j = jobfile::load(Path::new(jp)).unwrap();
     assert_eq!((j.spec.material, j.material_name.as_str(), j.parts.len()), (3, "DEMO 316L Stainless", 1));
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["parts"], parts);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_material_a_job_and_a_stock_sheet_use_cant_be_deleted_and_the_refusal_names_both() {
     // MA20, invariant 4.
-    let d = dir("material_delete_used");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_used");
     add_demo_316(&mut s);
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "DEMO-316-A", "material": "DEMO 316 Stainless", "w": 2000, "h": 1000, "thickness": 3}));
     library_job_in(&mut s, &d, "DEMO-J1", "DEMO-316");
@@ -8600,16 +8014,13 @@ fn a_material_a_job_and_a_stock_sheet_use_cant_be_deleted_and_the_refusal_names_
     assert!(!e.contains("library part"), "nothing it doesn't use: {e}");
     assert_eq!(std::fs::read(&list_file).unwrap(), before, "nothing changed");
     assert!(material_names(&mut s).contains(&"DEMO 316 Stainless".to_string()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_first_three_materials_are_never_deleted() {
     // MA20: 0 mild steel, 1 stainless steel and 2 aluminium are what files
     // saved before the list mean (invariant 1), by name or by number.
-    let d = dir("material_delete_old_three");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (_d, _lib, mut s) = page_session("material_delete_old_three");
     for which in ["Mild steel", "1", "aluminum", "0"] {
         let e = delete_material(&mut s, which).unwrap_err();
         assert!(e.contains("can't be deleted") && e.contains("first three materials") && e.contains("rename"), "{which}: {e}");
@@ -8618,14 +8029,11 @@ fn the_first_three_materials_are_never_deleted() {
     call(&mut s, "material", None, json!({"mode": "edit", "material": "0", "name": "DEMO Mild"}));
     assert!(delete_material(&mut s, "DEMO Mild").unwrap_err().contains("first three materials"));
     assert_eq!(material_names(&mut s), ["DEMO Mild", "Stainless steel", "Aluminium"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_material_nothing_uses_is_deleted_by_name_or_number_and_its_number_never_comes_back() {
-    let d = dir("material_delete_unused");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (_d, _lib, mut s) = page_session("material_delete_unused");
     add_demo_316(&mut s);
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let e = delete_material(&mut s, "DEMO 9999").unwrap_err();
@@ -8642,15 +8050,12 @@ fn a_material_nothing_uses_is_deleted_by_name_or_number_and_its_number_never_com
     assert_eq!(a["data"]["material"].as_u64(), Some(5), "{a}");
     // Its name is free again, and so is a deleted material's other name.
     call(&mut s, "material", None, json!({"mode": "edit", "material": "DEMO 316 Stainless", "other_names": "DEMO-316"}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_material_used_only_by_a_remnant_a_library_part_or_a_library_job_is_kept() {
     // MA20: each of them alone stops the delete.
-    let d = dir("material_delete_each_user");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_each_user");
     // A remnant left from a sheet that is gone from stock.
     add_demo_316(&mut s);
     call(&mut s, "stock", None, json!({"mode": "create", "ref": "DEMO-316-B", "material": "DEMO 316 Stainless", "w": 2000, "h": 1000, "thickness": 4}));
@@ -8686,7 +8091,6 @@ fn a_material_used_only_by_a_remnant_a_library_part_or_a_library_job_is_kept() {
     let mut s = Session::new(stock_ctx_again(&lib));
     let e = delete_material(&mut s, "DEMO 904").unwrap_err();
     assert!(e.contains("1 job (DEMO-J2)") && !e.contains("stock item") && !e.contains("library part"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8695,9 +8099,7 @@ fn the_job_open_in_the_session_keeps_its_material_and_a_job_file_elsewhere_shows
     // Library or not. A job file outside the Library that nothing has open
     // can't be seen: once its material is gone it keeps its number and
     // name, and shows `?` (JOB-86).
-    let d = dir("material_delete_open_job");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_open_job");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let jp = d.join("DEMO-OPEN.snjob");
     let jp = jp.to_str().unwrap();
@@ -8710,14 +8112,11 @@ fn the_job_open_in_the_session_keeps_its_material_and_a_job_file_elsewhere_shows
     let info = call(&mut s, "info", Some(jp), json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("?"), Some(3)), "{info}");
     assert_eq!(std::fs::read(jp).unwrap(), before, "the file is left as it was");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_material_with_many_users_names_the_first_few_and_counts_the_rest() {
-    let d = dir("material_delete_many");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, _lib, mut s) = page_session("material_delete_many");
     add_demo_316(&mut s);
     for k in 1..=5 {
         call(&mut s, "stock", None, json!({"mode": "create", "ref": format!("DEMO-S{k}"), "material": "DEMO-316", "w": 2000, "h": 1000, "thickness": k}));
@@ -8728,15 +8127,12 @@ fn a_material_with_many_users_names_the_first_few_and_counts_the_rest() {
     let e = delete_material(&mut s, "DEMO-316").unwrap_err();
     assert!(e.contains("4 jobs (DEMO-J1, DEMO-J2, DEMO-J3 and 1 more)"), "{e}");
     assert!(e.contains("5 stock items (DEMO-S1, DEMO-S2, DEMO-S3 and 2 more)"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn deleting_a_material_is_refused_while_the_library_cant_be_reached() {
     // Invariant 5: nothing changed, nothing made in its place.
-    let d = dir("material_delete_unreachable");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_unreachable");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let away = d.join("library-away");
     std::fs::rename(&lib, &away).unwrap();
@@ -8746,7 +8142,6 @@ fn deleting_a_material_is_refused_while_the_library_cant_be_reached() {
     std::fs::rename(&away, &lib).unwrap();
     assert_eq!(material_names(&mut s).len(), 4, "still there");
     delete_material(&mut s, "DEMO 2205").unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8755,9 +8150,7 @@ fn an_undo_copy_beside_a_library_job_is_never_read_as_the_job() {
     // changed a Library job's material from mild steel to DEMO 316 on the
     // record file itself, leaving its undo copy (`1.snjob~`, mild steel)
     // beside it; a stray copy with no record (`2.snjob~`) is no job either.
-    let d = dir("material_delete_undo_copy");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_undo_copy");
     add_demo_316(&mut s);
     let jp = d.join("DEMO-B.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
@@ -8773,7 +8166,6 @@ fn an_undo_copy_beside_a_library_job_is_never_read_as_the_job() {
     let mut s = Session::new(stock_ctx_again(&lib));
     let e = delete_material(&mut s, "DEMO-316").unwrap_err();
     assert!(e.contains("1 job (DEMO-B)"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8781,9 +8173,7 @@ fn a_stock_sheet_whose_material_is_deleted_before_it_is_stored_is_refused() {
     // #146 review S2: this session picks DEMO 2205 for a new stock sheet;
     // before it takes the Library's write lock, another session deletes
     // DEMO 2205 (nothing used it yet). The sheet is refused under the lock.
-    let d = dir("material_delete_race_stock");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (_d, lib, mut s) = page_session("material_delete_race_stock");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let other = lib.clone();
     let mut once = true;
@@ -8798,7 +8188,6 @@ fn a_stock_sheet_whose_material_is_deleted_before_it_is_stored_is_refused() {
     let e = r.map(|r| r.json).unwrap_err();
     assert!(e.contains("DEMO 2205 (material 3) was deleted from the material list") && e.contains("Nothing was saved"), "{e}");
     assert!(crate::stock::Stock::load(&lib).unwrap().items.iter().all(|i| i.material != 3), "no sheet in the deleted material");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8807,9 +8196,7 @@ fn a_job_or_library_part_in_a_material_deleted_elsewhere_isnt_saved_into_the_lib
     // Library) can't be seen by another, which deletes its material
     // (JOB-88). Saving the job or one of its parts into the Library is then
     // refused under the lock, so no Library record is in a deleted material.
-    let d = dir("material_delete_race_library");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, lib, mut s) = page_session("material_delete_race_library");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let jp = d.join("DEMO-LATE.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "DEMO 2205", "thickness": 3}));
@@ -8820,16 +8207,13 @@ fn a_job_or_library_part_in_a_material_deleted_elsewhere_isnt_saved_into_the_lib
         assert!(e.contains("was deleted from the material list") && e.contains("Nothing was saved"), "{args}: {e}");
     }
     assert!(crate::library::Library::at(&lib, &Who::new("demo", "DEMO-PC"), &Clock::pc()).rescan().is_empty(), "nothing saved");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_open_jobs_file_is_read_again_before_a_material_is_deleted() {
     // #146 review S3: the window changed the open job's material to DEMO
     // 2205 in its file after this session read it.
-    let d = dir("material_delete_open_job_changed");
-    let lib = stock_ctx(&d).library_dir;
-    let mut s = Session::new(stock_ctx_again(&lib));
+    let (d, _lib, mut s) = page_session("material_delete_open_job_changed");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO 2205", "standard": "stainless"}));
     let jp = d.join("DEMO-WIN.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
@@ -8838,7 +8222,6 @@ fn the_open_jobs_file_is_read_again_before_a_material_is_deleted() {
     jobfile::save(&jp, &j).unwrap();
     let e = delete_material(&mut s, "DEMO 2205").unwrap_err();
     assert!(e.contains("the job open here (DEMO-WIN)"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -8888,7 +8271,7 @@ fn page_session(name: &str) -> (crate::testdir::TestDir, PathBuf, Session) {
 fn adding_from_the_catalogue_takes_the_standards_name_and_follows_its_values() {
     // MA21: any of the catalogue's 34 standards, by number or name; named
     // as the standard unless a name is given; every value its standard's.
-    let (d, _lib, mut s) = page_session("material_from_catalogue");
+    let (_d, _lib, mut s) = page_session("material_from_catalogue");
     let r = call(&mut s, "material", None, json!({"mode": "add", "standard": "0110"}));
     let m = &r["data"];
     assert_eq!((m["material"].as_u64(), m["name"].as_str(), m["standard"].as_str(), m["standard_kind"].as_str()), (Some(3), Some("X3CrNiMo 17-13-3"), Some("0110 X3CrNiMo 17-13-3"), Some("Stainless steel")), "{r}");
@@ -8902,7 +8285,6 @@ fn adding_from_the_catalogue_takes_the_standards_name_and_follows_its_values() {
     let l = call(&mut s, "material", None, json!({"mode": "list"}));
     assert_eq!(l["data"]["standards"].as_array().unwrap().len(), 34);
     assert_eq!((l["data"]["standards"][9]["standard"].as_str(), l["data"]["standards"][9]["kind"].as_str()), (Some("0110 X3CrNiMo 17-13-3"), Some("Stainless steel")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8910,7 +8292,7 @@ fn a_standard_whose_name_is_taken_is_refused_naming_the_material_that_has_it() {
     // MA16 + MA21: adding from a standard whose name another material has,
     // as its name or one of its other names, is refused; given a name of
     // its own it is added.
-    let (d, lib, mut s) = page_session("material_standard_taken");
+    let (_d, lib, mut s) = page_session("material_standard_taken");
     call(&mut s, "material", None, json!({"mode": "add", "standard": "0110"}));
     let file = crate::materials::Home::Library(lib.clone()).file();
     let before = std::fs::read(&file).unwrap();
@@ -8927,14 +8309,13 @@ fn a_standard_whose_name_is_taken_is_refused_naming_the_material_that_has_it() {
     assert_eq!(std::fs::read(&file).unwrap(), before, "nothing refused was stored");
     let r = call(&mut s, "material", None, json!({"mode": "add", "standard": "AlMg3", "name": "DEMO 5754"}));
     assert_eq!((r["data"]["name"].as_str(), r["data"]["standard"].as_str()), (Some("DEMO 5754"), Some("0210 AlMg3")), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_blank_material_needs_a_name_of_its_own_and_starts_on_the_first_standard() {
     // MA22: no standard given, a blank material; it needs a name, which no
     // other material may have.
-    let (d, _lib, mut s) = page_session("material_blank");
+    let (_d, _lib, mut s) = page_session("material_blank");
     let e = err(&mut s, "material", json!({"mode": "add"}));
     assert!(e.contains("needs the new material's name"), "{e}");
     let e = err(&mut s, "material", json!({"mode": "add", "name": "  MILD   steel "}));
@@ -8951,7 +8332,6 @@ fn a_blank_material_needs_a_name_of_its_own_and_starts_on_the_first_standard() {
     p.rows[k].m.name = "DEMO Blank 2".into();
     save_page(&s, &p).unwrap();
     assert_eq!(material_names(&mut s), ["Mild steel", "Stainless steel", "Aluminium", "DEMO Blank", "DEMO Blank 2"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -8959,7 +8339,7 @@ fn a_blank_field_shows_the_standards_value_a_typed_one_overrides_it_and_clearing
     // MA16, MA21: on the page, a value left blank is its standard's (shown
     // greyed in the field); one typed is the material's own; cleared, it is
     // the standard's again.
-    let (d, _lib, mut s) = page_session("material_page_values");
+    let (_d, _lib, mut s) = page_session("material_page_values");
     let mut p = page(&s);
     let k = p.add_from_standard(110).unwrap();
     p.rows[k].m.name = "DEMO 316L".into();
@@ -8997,7 +8377,6 @@ fn a_blank_field_shows_the_standards_value_a_typed_one_overrides_it_and_clearing
     p.rows[k].set(Field::Density, "heavy");
     let e = save_page(&s, &p).unwrap_err();
     assert!(e.starts_with("DEMO 316L: density heavy"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 const FIELDS_SHOWN: [Field; 4] = [Field::Density, Field::ProgramName, Field::ProgramCode, Field::MachineRef];
@@ -9006,7 +8385,7 @@ const FIELDS_SHOWN: [Field; 4] = [Field::Density, Field::ProgramName, Field::Pro
 fn save_materials_stores_every_change_of_the_page_together_or_none() {
     // MA21: a rename, a new material from a standard, a blank one and a
     // deletion are stored together; a page with one name taken stores none.
-    let (d, lib, mut s) = page_session("material_page_save");
+    let (_d, lib, mut s) = page_session("material_page_save");
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO Old", "standard": "stainless"}));
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO Gone", "standard": "stainless"}));
     let mut p = page(&s);
@@ -9045,7 +8424,6 @@ fn save_materials_stores_every_change_of_the_page_together_or_none() {
     assert!(e.contains("'aisi304' is already another name of Stainless steel (material 1)"), "{e}");
     assert_eq!(std::fs::read(&file).unwrap(), before, "nothing stored");
     assert!(material_names(&mut s).contains(&"DEMO G90".to_string()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9069,12 +8447,11 @@ fn deleting_on_the_page_is_refused_for_the_first_three_and_for_what_is_used() {
     p.delete(k, check).unwrap();
     assert_eq!(p.rows.len(), 4, "the new row went");
     assert!(!p.changed());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn undo_changes_after_several_edits_gives_back_the_list_as_stored() {
-    let (d, lib, mut s) = page_session("material_page_undo");
+    let (_d, lib, mut s) = page_session("material_page_undo");
     add_demo_316(&mut s);
     let file = crate::materials::Home::Library(lib.clone()).file();
     let before = std::fs::read(&file).unwrap();
@@ -9096,7 +8473,6 @@ fn undo_changes_after_several_edits_gives_back_the_list_as_stored() {
     assert!(!p.changed());
     assert_eq!(std::fs::read(&file).unwrap(), before, "nothing stored");
     assert_eq!(material_names(&mut s), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 316 Stainless"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9120,30 +8496,28 @@ fn the_page_says_why_it_cant_edit_while_the_library_cant_be_reached() {
     std::fs::rename(&away, &lib).unwrap();
     save_page(&s, &p).unwrap();
     assert!(material_names(&mut s).contains(&"DEMO 316L".to_string()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn try_a_name_finds_any_material_of_the_list_by_an_other_name() {
     // The page's Try a name looks over the whole list (MA6, MA16).
-    let (d, _lib, s) = page_session("material_try_name");
+    let (_d, _lib, s) = page_session("material_try_name");
     let mut p = page(&s);
     let k = p.add_from_standard(110).unwrap();
     p.rows[k].m.name = "DEMO 316L".into();
     p.rows[k].other_names = "DEMO-AISI 316L".into();
     save_page(&s, &p).unwrap();
-    let id = s.ctx.cfg.material_for("  demo-aisi   316l ");
+    let id = material::find("  demo-aisi   316l ");
     assert_eq!(id.map(|i| material::name_or(i, "?")).as_deref(), Some("DEMO 316L"));
-    assert_eq!(s.ctx.cfg.material_for("aisi304"), Some(1));
-    assert_eq!(s.ctx.cfg.material_for("DEMO-NOTHING"), None);
-    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(material::find("aisi304"), Some(1));
+    assert_eq!(material::find("DEMO-NOTHING"), None);
 }
 
 #[test]
 fn two_pcs_changing_different_values_of_one_material_both_count() {
     // Invariant 5: a save takes only what its page changed, so another PC's
     // change to another value meanwhile stays.
-    let (d, lib, mut s) = page_session("material_page_two_pcs");
+    let (_d, lib, mut s) = page_session("material_page_two_pcs");
     add_demo_316(&mut s);
     let other = Session::new(stock_ctx_again(&lib));
     let mut a = page(&s);
@@ -9155,14 +8529,13 @@ fn two_pcs_changing_different_values_of_one_material_both_count() {
     save_page(&other, &b).unwrap();
     let m = listed(&mut s, "DEMO 316 Stainless");
     assert_eq!((m["density"].as_f64(), m["other_names"].clone()), (Some(7.98), json!(["DEMO-316", "DEMO-1.4401", "DEMO-316S"])), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_pages_kind_is_the_group_the_material_picker_puts_a_material_in() {
     // MA21 + MA23: Settings → Materials and every Material ▾ name a
     // material's kind the same way, from one engine function.
-    let (d, _lib, mut s) = page_session("material_page_kinds");
+    let (_d, _lib, mut s) = page_session("material_page_kinds");
     for (name, std) in [("DEMO 5754", "0210"), ("DEMO G90", "0300"), ("DEMO CuZn37", "0590"), ("DEMO Ti", "0400"), ("DEMO S355", "0040")] {
         call(&mut s, "material", None, json!({"mode": "add", "name": name, "standard": std}));
     }
@@ -9175,7 +8548,6 @@ fn the_pages_kind_is_the_group_the_material_picker_puts_a_material_in() {
     }
     let kind = |n: &str| crate::engine::catalogue::kind_name(l.materials.iter().find(|m| m.name == n).unwrap().standard);
     assert_eq!([kind("Aluminium"), kind("DEMO 5754"), kind("DEMO G90"), kind("DEMO CuZn37"), kind("DEMO Ti"), kind("DEMO S355")], ["Aluminium", "Aluminium", "Galvanized", "Copper and brass", "Other", "Carbon steel"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -9235,7 +8607,6 @@ fn a_grade_weighs_with_its_own_density_else_its_standards() {
     assert_eq!(rem.material, 3);
     assert!((stock_weight(&mut s, "DEMO-AL-2-R") - rem.area_m2() * 2.0 * 2.68).abs() < 0.0006, "rounded to grams");
     assert!(rem.area_m2() > 0.3 && rem.area_m2() < 0.45, "{}", rem.area_m2());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A made-up laser's machine file with 2.2–3.2 mm sections for mild steel
@@ -9301,7 +8672,6 @@ fn a_grade_with_no_key_of_its_own_cuts_with_its_standards_sections() {
     // Back to the standard's.
     call(&mut s, "material", None, json!({"mode": "edit", "material": "DEMO 316", "machine_ref": "standard"}));
     assert_eq!(section_for(&mut s, "DEMO 316"), stainless);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9326,7 +8696,6 @@ fn each_standard_gives_its_grades_its_own_machine_file_key() {
     assert_eq!(["mild steel", "stainless", "aluminium"].map(|m| key(&mut s, m).0), ["##MATEXP0010##", "##MATEXP0100##", "##MATEXP0210##"]);
     // A material number not in the list: no key, only a `*` section fits.
     assert_eq!(crate::ct1::key_of_material(41), "");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The LC5 sheet program's material lines for the open job's sheet 1.
@@ -9377,7 +8746,6 @@ fn a_grades_lc5_program_carries_its_standards_code_until_it_has_its_own() {
     let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     let xml = e["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.to_uppercase().ends_with(".XML")).map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_else(|| panic!("no XML: {e}"));
     assert!(xml.contains("<MatName>STAINLESS</MatName>") && xml.contains("<MatId>0316</MatId>") && xml.contains("<MatAlias>STAINLESS</MatAlias>"), "{xml}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9402,7 +8770,6 @@ fn a_grade_on_a_newer_standard_writes_that_standards_name_and_number() {
     let spec = SheetSpec { material: 41, ..crate::engine::default_spec() };
     let set = crate::engine::blm_for(&spec, &s.ctx.blm, "DEMO");
     assert_eq!((set.mat_name.as_str(), set.mat_id.as_str()), ("STEEL", "0010"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -9467,7 +8834,6 @@ fn a_pc_joining_a_library_keeps_one_mild_steel_and_both_grades() {
     // The PC's job saved before the rename still means it.
     let info = call(&mut other, "info", Some(jp), json!({}));
     assert_eq!(info["data"]["sheet"]["material"], "DEMO 316 Brushed", "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9489,7 +8855,6 @@ fn a_pc_joins_once_the_library_can_be_reached() {
     let r = call(&mut pc, "material", None, json!({"mode": "list"}));
     assert!(r["materials_joined"].as_str().unwrap().contains("added DEMO 316"), "{r}");
     assert_eq!(material_names(&mut pc), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 316L", "DEMO 316"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9506,7 +8871,6 @@ fn a_library_with_no_list_yet_takes_the_joining_pcs_own() {
     assert!(list_file.is_file(), "stored, so every PC sees the same list");
     let mut other = Session::new(stock_ctx_again(&lib));
     assert_eq!(material_names(&mut other), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 316"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9523,7 +8887,6 @@ fn a_pc_with_settings_from_before_joins_with_nothing_to_add() {
     assert!(r.get("materials_joined").is_none(), "{r}");
     assert_eq!(std::fs::read(&list_file).unwrap(), before);
     assert_eq!(material_names(&mut pc), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 316L"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9535,7 +8898,6 @@ fn a_new_install_without_a_library_starts_with_the_starter_materials() {
     c.pc_dir = d.join("settings");
     let mut s = Session::new(c);
     assert_eq!(material_names(&mut s), ["Mild steel", "Stainless steel", "Aluminium", "X5CrNi + Film", "AlMg3", "Galvanized", "Copper", "Brass"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9577,7 +8939,6 @@ fn a_job_whose_material_is_missing_says_so_and_keeps_its_name() {
     std::fs::write(&bare, serde_json::to_string(&j).unwrap()).unwrap();
     let info = call(&mut s, "info", Some(bare.to_str().unwrap()), json!({}));
     assert_eq!(info["data"]["sheet"]["material_unknown"]["note"], "This job's material (number 42) isn't in the material list. The job keeps it until another material is picked.");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A shop Library in `d/library` whose list has DEMO 304 as material 3 and
@@ -9608,7 +8969,6 @@ fn a_pc_grade_taken_as_a_library_one_by_an_other_name_keeps_its_jobs() {
     assert_eq!(material_names(&mut other), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 304", "DEMO 316"], "nothing added: the names stay the Library's");
     let info = call(&mut other, "info", Some(jp.to_str().unwrap()), json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("DEMO 316"), Some(4)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9627,7 +8987,6 @@ fn a_pc_grade_renamed_before_joining_keeps_jobs_saved_before_the_rename() {
     assert_eq!(material_names(&mut other), ["Mild steel", "Stainless steel", "Aluminium", "DEMO 304", "DEMO 316 Polished"]);
     let info = call(&mut other, "info", Some(jp.to_str().unwrap()), json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("DEMO 316 Polished"), Some(4)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9636,34 +8995,7 @@ fn starting_offline_after_joining_never_takes_this_pcs_own_numbers() {
     // DEMO 304. Started again while the Library can't be reached, a job in
     // DEMO 304 is unknown (not this PC's starter 3, X5CrNi + Film), keeps its
     // number and name when saved, and is DEMO 304 again once it is back.
-    let d = dir("join_offline_start");
-    let lib = shop_library_with_304(&d, &[]);
-    let fresh = |lib: &Path| {
-        let mut c = Ctx::builtin();
-        c.cfg = crate::settings::AppSettings { stock: c.cfg.stock.clone(), ..crate::settings::AppSettings::load_from(&d.join("settings").join("settings.ini")) };
-        c.library_dir = lib.to_path_buf();
-        c.pc_dir = d.join("settings");
-        let ctx = c.library_at();
-        load_materials(&c.library_dir, &c.pc_dir, &c.cfg, true, Some(&|| ctx.saved())).ok();
-        Session::new(c)
-    };
-    let mut pc = fresh(&lib);
-    assert!(crate::materials::has_joined(&d.join("settings"), &lib));
-    let jp = d.join("DEMO-304.snjob");
-    call(&mut pc, "new", Some(jp.to_str().unwrap()), json!({"w": 1000, "h": 500, "thickness": 3, "material": "DEMO 304"}));
-    let away = d.join("library-away");
-    std::fs::rename(&lib, &away).unwrap();
-    let mut pc = fresh(&lib);
-    let info = call(&mut pc, "info", Some(jp.to_str().unwrap()), json!({}));
-    let sheet = &info["data"]["sheet"];
-    assert_eq!((sheet["material"].as_str(), sheet["material_no"].as_u64(), sheet["material_known"].as_bool()), (Some("?"), Some(3), Some(false)), "{info}");
-    call(&mut pc, "set-sheet", None, json!({"gap": 7}));
-    let saved = jobfile::load(&jp).unwrap();
-    assert_eq!((saved.spec.material, saved.material_name.as_str()), (3, "DEMO 304"));
-    std::fs::rename(&away, &lib).unwrap();
-    let info = call(&mut pc, "info", None, json!({}));
-    assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("DEMO 304"), Some(3)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
+    starts_offline_after_joining("join_offline_start", None);
 }
 
 #[test]
@@ -9703,7 +9035,6 @@ fn two_pcs_whose_old_names_clash_leave_their_jobs_unknown_not_switched() {
     call(&mut other, "set-sheet", None, json!({"material": "DEMO B Copper"}));
     let info = call(&mut other, "info", None, json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("DEMO B Copper"), Some(5)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9711,12 +9042,21 @@ fn starting_offline_after_joining_never_reads_a_grade_through_this_pcs_other_nam
     // MA28: this PC's mild steel has an old other name DEMO 304; the
     // Library's 3 is DEMO 304. Started while the Library can't be reached,
     // the job in DEMO 304 is unknown, not mild steel, and saves unchanged.
-    let d = dir("join_offline_other_name");
+    starts_offline_after_joining("join_offline_other_name", Some("S235, DEMO 304"));
+}
+
+/// A PC joins the Library of `shop_library_with_304`, makes a job in DEMO
+/// 304 and starts again while the Library can't be reached (MA28); `alias`
+/// is its mild steel's other names.
+fn starts_offline_after_joining(tag: &str, alias: Option<&str>) {
+    let d = dir(tag);
     let lib = shop_library_with_304(&d, &[]);
     let fresh = |lib: &Path| {
         let mut c = Ctx::builtin();
         let mut cfg = crate::settings::AppSettings::load_from(&d.join("settings").join("settings.ini"));
-        cfg.material_aliases[0] = "S235, DEMO 304".into();
+        if let Some(a) = alias {
+            cfg.material_aliases[0] = a.into();
+        }
         c.cfg = crate::settings::AppSettings { stock: c.cfg.stock.clone(), ..cfg };
         c.library_dir = lib.to_path_buf();
         c.pc_dir = d.join("settings");
@@ -9741,7 +9081,6 @@ fn starting_offline_after_joining_never_reads_a_grade_through_this_pcs_other_nam
     std::fs::rename(&away, &lib).unwrap();
     let info = call(&mut pc, "info", None, json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("DEMO 304"), Some(3)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9794,24 +9133,15 @@ fn a_job_whose_material_cant_be_told_writes_its_own_number_everywhere() {
     assert!(!rems.is_empty(), "{stock}");
     assert!(rems.iter().all(|i| i["material"] == 7 && i["material_name"] == "DEMO Shared"), "{stock}");
     let mut found = 0;
-    let mut todo = vec![lib.clone()];
-    while let Some(p) = todo.pop() {
-        for e in std::fs::read_dir(&p).unwrap().flatten() {
-            let f = e.path();
-            if f.is_dir() {
-                todo.push(f);
-                continue;
-            }
-            let text = std::fs::read_to_string(&f).unwrap_or_default();
-            assert!(!text.contains(&stand_in), "{}", f.display());
-            if let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v.get("part").is_some()) {
-                assert_eq!((v["material"].as_u64(), v["material_name"].as_str()), (Some(7), Some("DEMO Shared")), "{}", f.display());
-                found += 1;
-            }
+    for f in walk_all(&lib) {
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        assert!(!text.contains(&stand_in), "{}", f.display());
+        if let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v.get("part").is_some()) {
+            assert_eq!((v["material"].as_u64(), v["material_name"].as_str()), (Some(7), Some("DEMO Shared")), "{}", f.display());
+            found += 1;
         }
     }
     assert_eq!(found, 1, "the library part");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A session on a Library that two PCs joined, each with its own material
@@ -9869,7 +9199,6 @@ fn a_job_saved_before_a_rename_keeps_its_material_when_another_takes_the_old_nam
         call(&mut s, "stock", None, json!({"mode": "create", "ref": format!("DEMO-MS-{round}"), "material": "mild steel", "w": 1000, "h": 500, "thickness": 3}));
         assert_eq!((stock_of()["material"].as_u64(), stock_of()["material_name"].as_str().map(str::to_string)), (Some(3), Some("DEMO 304 Brushed".to_string())), "round {round}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A record's stored material: (number, name).
@@ -9898,7 +9227,6 @@ fn a_job_whose_number_is_one_of_the_former_holders_stays_unknown_through_saves()
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO Shared", "standard": "stainless"}));
     let info = call(&mut s, "info", Some(jp), json!({}));
     assert_eq!((info["data"]["sheet"]["material"].as_str(), info["data"]["sheet"]["material_no"].as_u64()), (Some("?"), Some(3)), "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9921,7 +9249,6 @@ fn a_library_part_from_a_job_whose_material_cant_be_told_keeps_its_number_and_na
     // Saved again over itself, as read.
     l.save_product_in(&pf.part, &pf.folder, (pf.material, &pf.material_name), pf.thickness, crate::library::SaveTo::Read(crate::library::Record { id, revision: pf.revision, restore: 0 }), &crate::folders::PartsFolder::Path(pf.folder.clone())).unwrap();
     assert_eq!(stored_material(&on_disk()), (Some(3), Some("DEMO Shared")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -9944,7 +9271,6 @@ fn a_remnant_from_a_job_whose_material_cant_be_told_keeps_its_number_and_name() 
     // An unrelated change saves the stock again.
     call(&mut other, "stock", None, json!({"mode": "create", "ref": "DEMO-OTHER", "material": "mild steel", "w": 1000, "h": 500, "thickness": 3}));
     assert_eq!(rems(&on_disk()), first);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10022,7 +9348,6 @@ fn a_joining_pcs_name_the_library_shows_now_still_leaves_a_renamed_number_unknow
     assert!(rems().iter().all(|r| *r == kept), "{:?}", rems());
     assert_eq!(job_on_disk(), kept);
     unknown(&mut fresh(), Some(jp));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -10033,19 +9358,7 @@ fn a_joining_pcs_name_the_library_shows_now_still_leaves_a_renamed_number_unknow
 
 /// The `.snjob` record files of the Library in `lib`.
 fn job_records(lib: &Path) -> Vec<PathBuf> {
-    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
-        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
-            let q = e.path();
-            if q.is_dir() {
-                walk(&q, out);
-            } else if q.extension().is_some_and(|x| x == "snjob") {
-                out.push(q);
-            }
-        }
-    }
-    let mut out = vec![];
-    walk(lib, &mut out);
-    out
+    walk(lib).into_iter().filter(|q| q.extension().is_some_and(|x| x == "snjob")).collect()
 }
 
 #[test]
@@ -10076,7 +9389,6 @@ fn a_delete_reads_what_uses_the_material_against_the_list_as_stored_now() {
     assert!(e.contains("1 job (DEMO-J4)"), "{e}");
     let stored = crate::materials::read(&crate::materials::Home::Library(lib.clone()).file()).unwrap().unwrap();
     assert_eq!(stored.get(4).map(|m| m.name.as_str()), Some("DEMO A"), "not deleted");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10096,7 +9408,14 @@ fn a_rename_elsewhere_while_a_delete_looks_counts_the_files_it_now_names() {
     j.spec.material = 41;
     j.material_name = "DEMO C".into();
     jobfile::save(&rec[0], &j).unwrap();
-    let lib2 = lib.clone();
+    let e = delete_while_renamed(&mut s, &lib);
+    assert!(e.contains("1 job (DEMO-J41)"), "{e}");
+}
+
+/// `s` deletes DEMO Y while another PC renames it DEMO C, after this session
+/// looked at what uses it and before it takes the lock: the refusal.
+fn delete_while_renamed(s: &mut Session, lib: &Path) -> String {
+    let lib2 = lib.to_path_buf();
     let mut done = false;
     crate::shared::hooks::set(move |step| {
         if step == "materials scanned" && !done {
@@ -10108,11 +9427,9 @@ fn a_rename_elsewhere_while_a_delete_looks_counts_the_files_it_now_names() {
             material::install((*before).clone());
         }
     });
-    let r = delete_material(&mut s, "DEMO Y");
+    let r = delete_material(s, "DEMO Y");
     crate::shared::hooks::clear();
-    let e = r.unwrap_err();
-    assert!(e.contains("1 job (DEMO-J41)"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
+    r.unwrap_err()
 }
 
 /// A job file `d/<name>.snjob` from elsewhere, in material `number` named
@@ -10167,7 +9484,6 @@ fn an_unknown_job_open_when_the_pc_joins_is_found_by_its_name_never_by_its_numbe
     call(&mut pc2, "set-sheet", None, json!({"gap": 7}));
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&jp).unwrap()).unwrap();
     assert_eq!((saved["spec"]["material"].as_u64(), saved["material_name"].as_str()), (Some(5), Some("DEMO 904L")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10186,7 +9502,6 @@ fn an_unknown_jobs_number_given_to_a_new_material_elsewhere_doesnt_switch_it() {
     let mut other = Session::new(stock_ctx_again(&lib));
     call(&mut other, "material", None, json!({"mode": "add", "name": "DEMO 2507", "standard": "stainless"}));
     assert_eq!(job_material(&mut s), ("DEMO 2507".into(), 4, true));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10205,7 +9520,6 @@ fn a_material_this_session_adds_never_takes_its_unknown_jobs_number() {
     call(&mut s, "set-sheet", None, json!({"gap": 7}));
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&jp).unwrap()).unwrap();
     assert_eq!((saved["spec"]["material"].as_u64(), saved["material_name"].as_str()), (Some(3), Some("DEMO 304")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10219,25 +9533,10 @@ fn a_rename_elsewhere_while_a_delete_looks_counts_the_open_job_it_now_names() {
     let mut s = Session::new(stock_ctx_again(&lib));
     call(&mut s, "material", None, json!({"mode": "add", "name": "DEMO Y", "standard": "stainless"}));
     open_unknown_job(&mut s, &d, "DEMO-J41", 41, "DEMO C");
-    let lib2 = lib.clone();
-    let mut done = false;
-    crate::shared::hooks::set(move |step| {
-        if step == "materials scanned" && !done {
-            done = true;
-            // Another PC: its list never reaches this session's.
-            let before = material::current();
-            let mut other = Session::new(stock_ctx_again(&lib2));
-            call(&mut other, "material", None, json!({"mode": "edit", "material": "DEMO Y", "name": "DEMO C"}));
-            material::install((*before).clone());
-        }
-    });
-    let r = delete_material(&mut s, "DEMO Y");
-    crate::shared::hooks::clear();
-    let e = r.unwrap_err();
+    let e = delete_while_renamed(&mut s, &lib);
     assert!(e.contains("DEMO-J41"), "{e}");
     let stored = crate::materials::read(&crate::materials::Home::Library(lib.clone()).file()).unwrap().unwrap();
     assert_eq!(stored.get(3).map(|m| m.name.as_str()), Some("DEMO C"), "not deleted");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10265,7 +9564,6 @@ fn two_pcs_with_settings_from_before_answer_from_the_first_ones_list() {
     assert_eq!(std::fs::read(&list_file).unwrap(), stored, "B adds nothing");
     assert_eq!(material::program(0), ("DEMO-STEEL-A".to_string(), "0011".to_string()));
     assert_eq!((material::find("DEMO-INOX-A"), material::find("DEMO-INOX-B")), (Some(1), None));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SD2, SD3, SD8, BL40: an agent cuts the leftover into the shop's standard
@@ -10304,7 +9602,6 @@ fn an_agent_cuts_the_leftover_into_standard_drops() {
     assert!(e["files"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().ends_with(".zip")), "{e}");
     assert!(err(&mut s, "remnant", json!({"mode": "drops", "layout": 99})).contains("give 1 to"));
     assert!(err(&mut s, "remnant", json!({"mode": "drops", "sizes": "4000x2000"})).contains("No standard drop fits"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10338,7 +9635,6 @@ fn an_omax_waterjet_gets_omax_path_files() {
     s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
     call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     assert!(!omx.exists() && out.join("squares").join("SQUARESX1.CNC").is_file());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10377,7 +9673,6 @@ fn an_agent_reads_the_posts_and_a_post_this_version_lacks_writes_nothing() {
     s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
     call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     assert!(out.join("squares").join("SQUARESX1.CNC").is_file());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10415,7 +9710,6 @@ fn a_post_file_that_cant_be_read_stops_the_program_and_the_export() {
     let lc5 = crate::settings::Machine { output: crate::settings::Output::BlmSiemens, blm_ps1: d.join("NONE.PS1").to_string_lossy().into(), ..Default::default() };
     assert_eq!(crate::engine::unreadable_post_files(&lc5).len(), 1);
     assert!(crate::engine::unreadable_post_files(&crate::settings::Machine::default()).is_empty());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10464,7 +9758,6 @@ fn an_agent_names_the_machine_for_one_export_and_the_settings_stay() {
     assert!(e.contains("set-sheet machine=waterjet") && e.contains("1 Demo laser (laser, iso), 2 Demo LC5 (laser, blm)."), "{e}");
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["sheet"]["machine"], json!(MachineKind::Laser.label()));
     assert_eq!(s.ctx.cfg, cfg);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10583,7 +9876,6 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     assert!(why.contains("micro-joints"), "{why}");
     assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j), &none).is_ok(), "the G-code laser takes it");
     assert_eq!(crate::ct1::active(), tech);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10627,7 +9919,6 @@ fn an_agent_turns_a_part_to_the_grain_and_the_nest_never_turns_it_across() {
     assert_eq!((info["data"]["rotations"]["grain"].as_str(), &info["data"]["rotations"]["plain"]), (Some("free"), &json!([true, true, true, true])));
     assert!(err(&mut s, "turn-part", json!({"part": 1, "by": 45})).contains("quarter turns"));
     assert!(err(&mut s, "edit-part", json!({"part": 1, "grain": "sideways"})).contains("free, grain or fixed"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -10648,7 +9939,6 @@ fn a_grain_lock_holds_for_a_copy_at_another_angle_and_through_a_mirror_change() 
     let info = call(&mut s, "part-info", None, json!({"part": 1}));
     assert_eq!(info["data"]["rotations"]["grain"], "fixed", "{info}");
     assert_eq!(info["data"]["rotations"]["mirrored"][2], false, "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The operations the other tests don't reach, run the way an agent would.
@@ -10688,7 +9978,6 @@ fn an_agent_reads_the_choices_sets_loops_draws_a_cut_line_and_saves_a_part_as_dx
     let layers = call(&mut s, "drawing-layers", None, json!({"path": dxf.to_str().unwrap()}));
     let size = &layers["data"]["sizes"][0];
     assert!((size["w"].as_f64().unwrap() - 300.0).abs() < 0.01 && (size["h"].as_f64().unwrap() - 120.0).abs() < 0.01, "{layers}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every operation is run at least once above, through `Session::call` like
@@ -10711,19 +10000,7 @@ fn every_operation_is_tested_like_an_agent_calls_it() {
 
 /// Every file under `dir` and its bytes, by its path inside `dir`.
 fn files_under(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                todo.push(p);
-            } else {
-                out.insert(p.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&p).unwrap());
-            }
-        }
-    }
-    out
+    walk_all(dir).into_iter().map(|p| (p.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&p).unwrap())).collect()
 }
 
 /// A test Library with a saved job, a library part and stock in it, as a
@@ -10742,13 +10019,17 @@ fn used_library(d: &Path, who: Who, clock: &Clock) -> Session {
     s
 }
 
+/// The test folder `name` and a clock at 2026-11-09 09:20 UTC.
+fn shop_dir(name: &str) -> (crate::testdir::TestDir, Clock) {
+    (dir(name), Clock::at(1_794_216_000))
+}
+
 /// SH1, SH2: starting a shop on a Library that already holds jobs, library
 /// parts and stock adds the shop file and its Shop, Updates and Backups
 /// folders in that folder, and leaves every file already there as it was.
 #[test]
 fn starting_a_shop_on_a_used_library_adds_the_shop_and_moves_nothing() {
-    let d = dir("shop_start");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
+    let (d, clock) = shop_dir("shop_start");
     let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let before = files_under(&lib);
@@ -10772,7 +10053,6 @@ fn starting_a_shop_on_a_used_library_adds_the_shop_and_moves_nothing() {
     assert_eq!(st["data"]["folder"], lib.display().to_string(), "{st}");
     assert_eq!(st["data"]["admin_pc"], "PC-A", "{st}");
     assert_eq!(st["data"]["shop_settings"], "only on the admin PC", "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH18, SH19: `app-folders` lists every folder the program keeps for this
@@ -10781,8 +10061,7 @@ fn starting_a_shop_on_a_used_library_adds_the_shop_and_moves_nothing() {
 /// where each machine's post files are. Asking makes nothing.
 #[test]
 fn app_folders_lists_each_folder_and_where_each_post_file_is() {
-    let d = dir("app_folders");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
+    let (d, clock) = shop_dir("app_folders");
     let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let post = d.join("Laser01.CFF");
@@ -10824,7 +10103,6 @@ fn app_folders_lists_each_folder_and_where_each_post_file_is() {
         assert_eq!(f["there"], true, "{f}");
     }
     assert!(r["message"].as_str().unwrap().contains("In the shop folder"), "{}", r["message"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH4, SH5: two sessions acting as two PCs, on two versions, both record
@@ -10832,11 +10110,7 @@ fn app_folders_lists_each_folder_and_where_each_post_file_is() {
 /// `shop status` with who, their version and when they were last seen.
 #[test]
 fn two_pcs_using_the_shop_at_once_both_show_with_their_version_and_last_seen() {
-    let d = dir("shop_two_pcs");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut a = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = a.ctx.library_dir.clone();
-    call(&mut a, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let (_d, clock, _a, lib) = shop_test("shop_two_pcs");
     clock.advance(std::time::Duration::from_secs(10 * 60));
     // PC-B, a version behind, and PC-A use the program at the same moment:
     // each asks for the shop's status, as an agent does, again and again.
@@ -10844,11 +10118,8 @@ fn two_pcs_using_the_shop_at_once_both_show_with_their_version_and_last_seen() {
         for (who, version) in [(Who::new("kim", "PC-B").as_agent(), "0.1.0"), (Who::new("sam", "PC-A").as_agent(), "0.2.0")] {
             let (lib, clock) = (&lib, &clock);
             t.spawn(move || {
-                let mut ctx = stock_ctx_again(lib);
-                ctx.who = who;
-                ctx.clock = clock.clone();
-                ctx.version = version.into();
-                let mut s = Session::new(ctx);
+                let mut s = shop_session(lib, who, clock);
+                s.ctx.version = version.into();
                 for _ in 0..10 {
                     let st = call(&mut s, "shop", None, json!({"mode": "status"}));
                     assert_eq!(st["data"]["this_pc_recorded"], true, "{st}");
@@ -10856,11 +10127,8 @@ fn two_pcs_using_the_shop_at_once_both_show_with_their_version_and_last_seen() {
             });
         }
     });
-    let mut ctx = stock_ctx_again(&lib);
-    ctx.who = Who::new("lee", "PC-C").as_agent();
-    ctx.clock = clock.clone();
-    ctx.version = "0.3.0".into();
-    let mut c = Session::new(ctx);
+    let mut c = shop_session(&lib, Who::new("lee", "PC-C").as_agent(), &clock);
+    c.ctx.version = "0.3.0".into();
     let st = call(&mut c, "shop", None, json!({}));
     let pcs = st["data"]["pcs"].as_array().unwrap();
     let row = |pc: &str| pcs.iter().find(|p| p["pc"] == pc).cloned().unwrap_or_else(|| panic!("{pc} isn't listed: {st}"));
@@ -10872,7 +10140,6 @@ fn two_pcs_using_the_shop_at_once_both_show_with_their_version_and_last_seen() {
     // Each PC wrote only its own record; no lock or temporary file is left.
     let left: Vec<String> = std::fs::read_dir(&lib).unwrap().chain(std::fs::read_dir(lib.join("Shop")).unwrap()).flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp") || n.ends_with(".lock")).collect();
     assert!(left.is_empty(), "{left:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH7: an agent asking to change the admin PC is refused with the reason
@@ -10880,11 +10147,7 @@ fn two_pcs_using_the_shop_at_once_both_show_with_their_version_and_last_seen() {
 /// and the shop records who did it and when.
 #[test]
 fn only_a_person_changes_the_admin_pc_and_the_shop_records_who_and_when() {
-    let d = dir("shop_admin");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = s.ctx.library_dir.clone();
-    call(&mut s, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let (_d, clock, mut s, lib) = shop_test("shop_admin");
     let file = std::fs::read(lib.join(crate::shop::FILE)).unwrap();
     // An agent on PC-B asks.
     s.ctx.who = Who::new("kim", "PC-B").as_agent();
@@ -10902,7 +10165,6 @@ fn only_a_person_changes_the_admin_pc_and_the_shop_records_who_and_when() {
     assert_eq!(st["data"]["admin_set_by"], "kim on PC-B", "{st}");
     assert_eq!(st["data"]["admin_set_at"], "2026-11-09 10:20", "{st}");
     assert_eq!(st["data"]["admin_was"], "PC-A", "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH8 (LB11): a shop folder that can't be reached says so and names it,
@@ -10928,7 +10190,6 @@ fn a_shop_folder_that_cant_be_reached_is_named_and_nothing_is_made() {
     let e = err(&mut s, "setup", json!({"start": r"\\srv\Nesting", "name": "Acme"}));
     assert!(e.contains(r"\\srv\Nesting can't be reached"), "{e}");
     assert!(!Path::new(r"\\srv\Nesting").exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH1, SH8: what starting a shop refuses, each naming the folder and
@@ -10937,8 +10198,7 @@ fn a_shop_folder_that_cant_be_reached_is_named_and_nothing_is_made() {
 /// that isn't a shop says so.
 #[test]
 fn starting_a_shop_refuses_what_it_cant_start_and_changes_nothing() {
-    let d = dir("shop_refusals");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("shop_refusals");
     let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let st = call(&mut s, "shop", None, json!({}));
@@ -10979,7 +10239,6 @@ fn starting_a_shop_refuses_what_it_cant_start_and_changes_nothing() {
         }
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -11019,7 +10278,6 @@ fn an_agent_sees_the_newest_release_for_a_pc_of_its_own() {
     assert_eq!(r["data"]["offer"], Value::Null, "{r}");
     assert!(r["message"].as_str().unwrap().contains("up to date"), "{r}");
     assert_eq!(r["data"]["this_version"], "0.10.0", "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP11: no connection is said plainly, not as a refusal; a PC in a shop
@@ -11041,7 +10299,6 @@ fn an_agent_checking_updates_offline_or_in_a_shop() {
     assert_eq!(r["data"]["shop"], "Acme", "{r}");
     assert_eq!(r["data"]["offer"], Value::Null, "{r}");
     assert!(r["message"].as_str().unwrap().contains("never from GitHub"), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A session as `who` (an agent) in the shop folder `lib`, on `clock`.
@@ -11058,8 +10315,7 @@ fn shop_session(lib: &Path, who: Who, clock: &Clock) -> Session {
 /// are: it never takes away what another PC may be using.
 #[test]
 fn a_setup_that_loses_the_lock_leaves_the_folders_the_other_pc_started_the_shop_with() {
-    let d = dir("shop_lost_lock");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("shop_lost_lock");
     let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let other = lib.clone();
@@ -11079,7 +10335,6 @@ fn a_setup_that_loses_the_lock_leaves_the_folders_the_other_pc_started_the_shop_
     }
     assert_eq!(std::fs::read_to_string(lib.join(crate::shop::FILE)).unwrap(), "PC-B's shop");
     assert!(std::fs::read_to_string(lib.join(crate::shared::LOCK_FILE)).unwrap().contains("PC-B-token"), "PC-B's lock was taken away");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH2, SH8: a Library that goes away while a shop is being started (the
@@ -11089,8 +10344,7 @@ fn a_setup_that_loses_the_lock_leaves_the_folders_the_other_pc_started_the_shop_
 #[test]
 fn a_library_that_goes_while_a_shop_is_started_is_never_made_again() {
     for step in ["shop locked", "shop folders made"] {
-        let d = dir(&format!("shop_gone_{}", step.replace(' ', "_")));
-        let clock = Clock::at(1_794_216_000);
+        let (d, clock) = shop_dir(&format!("shop_gone_{}", step.replace(' ', "_")));
         let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
         let lib = s.ctx.library_dir.clone();
         let (from, to) = (lib.clone(), d.join("moved"));
@@ -11105,7 +10359,6 @@ fn a_library_that_goes_while_a_shop_is_started_is_never_made_again() {
         assert!(e.contains(&lib.display().to_string()) && e.contains("can't be reached"), "{step}: {e}");
         assert!(!lib.exists(), "{step}: the Library folder was made again in its place");
         assert!(!d.join("moved").join(crate::shop::FILE).exists(), "{step}: a shop was started");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -11114,11 +10367,7 @@ fn a_library_that_goes_while_a_shop_is_started_is_never_made_again() {
 /// the admin PC is now.
 #[test]
 fn confirming_an_admin_change_after_another_pc_took_it_changes_nothing() {
-    let d = dir("shop_admin_race");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = s.ctx.library_dir.clone();
-    call(&mut s, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let (_d, clock, mut s, lib) = shop_test("shop_admin_race");
     clock.advance(std::time::Duration::from_secs(600));
     crate::engine::shop::make_admin(&lib, &Who::new("lee", "PC-C"), &clock).unwrap();
     let e = crate::engine::shop::replace_admin(&lib, &Who::new("kim", "PC-B"), &clock, "PC-A").unwrap_err();
@@ -11129,7 +10378,6 @@ fn confirming_an_admin_change_after_another_pc_took_it_changes_nothing() {
     crate::engine::shop::replace_admin(&lib, &Who::new("kim", "PC-B"), &clock, "PC-C").unwrap();
     let st = call(&mut s, "shop", None, json!({}));
     assert_eq!((st["data"]["admin_pc"].as_str(), st["data"]["admin_was"].as_str()), (Some("PC-B"), Some("PC-C")), "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH4, SH6: a PC that can't add itself to the PCs list (its folder is
@@ -11140,11 +10388,7 @@ fn confirming_an_admin_change_after_another_pc_took_it_changes_nothing() {
 #[test]
 fn shop_status_shows_the_shop_when_this_pc_cant_be_added_and_never_an_empty_list_it_cant_read() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("shop_status_failures");
-    let clock = Clock::at(1_794_216_000);
-    let mut a = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = a.ctx.library_dir.clone();
-    call(&mut a, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let (_d, clock, _a, lib) = shop_test("shop_status_failures");
     let pcs = lib.join(crate::shop::PCS);
     std::fs::set_permissions(&pcs, std::fs::Permissions::from_mode(0o555)).unwrap();
     // (Someone allowed to write anyway, as root, can't play this PC.)
@@ -11160,7 +10404,6 @@ fn shop_status_shows_the_shop_when_this_pc_cant_be_added_and_never_an_empty_list
         assert!(e.contains(&pcs.display().to_string()) && e.contains("can't be read"), "{e}");
     }
     std::fs::set_permissions(&pcs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH1, SH4: when the PC starting a shop can't be added to its PCs list,
@@ -11170,8 +10413,7 @@ fn shop_status_shows_the_shop_when_this_pc_cant_be_added_and_never_an_empty_list
 #[test]
 fn setup_says_when_the_admin_pc_cant_be_added_and_it_adds_itself_later() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("shop_admin_unrecorded");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("shop_admin_unrecorded");
     let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let pcs = lib.join(crate::shop::PCS);
@@ -11188,14 +10430,12 @@ fn setup_says_when_the_admin_pc_cant_be_added_and_it_adds_itself_later() {
         assert!(st["data"]["pcs"].as_array().unwrap().iter().any(|p| p["pc"] == "PC-A"), "{st}");
     }
     std::fs::set_permissions(&pcs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH4: two PCs whose long names start alike each keep their own record.
 #[test]
 fn two_pcs_whose_long_names_start_alike_each_keep_their_record() {
-    let d = dir("shop_long_names");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("shop_long_names");
     let (one, two) = ("PROGRAMMING-STATION-IN-THE-NORTH-WORKSHOP-1", "PROGRAMMING-STATION-IN-THE-NORTH-WORKSHOP-2");
     let mut a = used_library(&d, Who::new("sam", one).as_agent(), &clock);
     let lib = a.ctx.library_dir.clone();
@@ -11205,7 +10445,6 @@ fn two_pcs_whose_long_names_start_alike_each_keep_their_record() {
     let st = call(&mut a, "shop", None, json!({}));
     let pcs: Vec<&str> = st["data"]["pcs"].as_array().unwrap().iter().map(|p| p["pc"].as_str().unwrap()).collect();
     assert_eq!(pcs, vec![one, two], "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH5: a shop whose PCs list folder is missing (starting the shop made it,
@@ -11213,11 +10452,7 @@ fn two_pcs_whose_long_names_start_alike_each_keep_their_record() {
 /// "no PCs".
 #[test]
 fn a_missing_pcs_list_folder_is_named_never_shown_as_no_pcs() {
-    let d = dir("shop_pcs_missing");
-    let clock = Clock::at(1_794_216_000);
-    let mut s = used_library(&d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = s.ctx.library_dir.clone();
-    call(&mut s, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
+    let (_d, _, mut s, lib) = shop_test("shop_pcs_missing");
     let pcs = lib.join(crate::shop::PCS);
     std::fs::remove_dir_all(&pcs).unwrap();
     let e = crate::engine::shop::status(&lib).err().expect("a missing PCs list was shown as a list");
@@ -11234,7 +10469,6 @@ fn a_missing_pcs_list_folder_is_named_never_shown_as_no_pcs() {
         }
         std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH2 (LB2): the shop's writer puts nothing in the shop folder, and takes
@@ -11280,15 +10514,13 @@ fn the_shop_writer_touches_nothing_once_the_lock_is_lost() {
         assert_eq!(tmps(&lib), 1, "the temporary file was removed without the lock");
         assert!(!target.exists());
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH6: a shop started by another PC just after this PC looked (and found
 /// none) is shown, but this PC isn't counted as added.
 #[test]
 fn a_shop_started_while_this_pc_looked_doesnt_count_it_as_added() {
-    let d = dir("shop_started_meanwhile");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("shop_started_meanwhile");
     let mut s = used_library(&d, Who::new("kim", "PC-B").as_agent(), &clock);
     let lib = s.ctx.library_dir.clone();
     let (l, c) = (lib.clone(), clock.clone());
@@ -11303,7 +10535,6 @@ fn a_shop_started_while_this_pc_looked_doesnt_count_it_as_added() {
     assert_eq!(st["data"]["name"], "Acme", "{st}");
     assert_eq!(st["data"]["this_pc_recorded"], false, "{st}");
     assert!(st["message"].as_str().unwrap().contains("PC-B wasn't added"), "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -11313,24 +10544,20 @@ fn a_shop_started_while_this_pc_looked_doesnt_count_it_as_added() {
 
 /// A session on PC `pc`, running version `version`, on the Library `lib`.
 fn pc_on(lib: &Path, pc: &str, version: &str, clock: &Clock) -> Session {
-    let mut ctx = stock_ctx_again(lib);
-    ctx.who = Who::new("sam", pc).as_agent();
-    ctx.clock = clock.clone();
-    ctx.version = version.into();
-    Session::new(ctx)
+    let mut s = shop_session(lib, Who::new("sam", pc).as_agent(), clock);
+    s.ctx.version = version.into();
+    s
 }
 
-/// A shop `Acme` started in a new Library under `d`, its shop version set
-/// to `shop_version` as rolling a release out sets it.
-fn shop_on(d: &Path, shop_version: &str, clock: &Clock) -> PathBuf {
-    let lib = stock_ctx(d).library_dir;
-    let mut a = pc_on(&lib, "PC-A", shop_version, clock);
+/// A shop `Acme` started on 0.5.0 in a new Library in `shop_dir(name)`,
+/// its shop version set to 0.5.0 as rolling a release out sets it.
+fn shop_on(name: &str) -> (crate::testdir::TestDir, Clock, PathBuf) {
+    let (d, clock) = shop_dir(name);
+    let lib = stock_ctx(&d).library_dir;
+    let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
-    let f = lib.join(crate::shop::FILE);
-    let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
-    v[crate::shop::SHOP_VERSION] = json!(shop_version);
-    std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-    lib
+    set_shop_version(&lib, "0.5.0");
+    (d, clock, lib)
 }
 
 /// The program version a file records (UP5).
@@ -11346,9 +10573,7 @@ const UPDATE: &str = "Made by version 0.5.0. Update this PC: the shop is on 0.5.
 /// saving it.
 #[test]
 fn a_job_saved_by_a_newer_version_opens_read_only_on_an_older_pc_and_is_never_saved_over() {
-    let d = dir("version_job");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_job");
     let jp = d.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap();
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
@@ -11379,14 +10604,12 @@ fn a_job_saved_by_a_newer_version_opens_read_only_on_an_older_pc_and_is_never_sa
     let mut a2 = pc_on(&lib, "PC-C", "0.5.0", &clock);
     let r = call(&mut a2, "rename", Some(job), json!({"name": "DEMO-001"}));
     assert!(r.get("read_only").is_none(), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP8: outside a shop the message names only the file's version.
 #[test]
 fn outside_a_shop_the_message_names_only_the_files_version() {
-    let d = dir("version_no_shop");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("version_no_shop");
     let lib = stock_ctx(&d).library_dir;
     let jp = d.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap();
@@ -11395,7 +10618,6 @@ fn outside_a_shop_the_message_names_only_the_files_version() {
     let mut b = pc_on(&lib, "PC-B", "0.9.0", &clock);
     let info = call(&mut b, "info", Some(job), json!({}));
     assert_eq!(info["read_only"], "This job is read-only on this PC. Made by version 0.10.0. Update this PC to 0.10.0 or later.", "{info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP5: a job file saved before versions were recorded opens and saves as
@@ -11404,9 +10626,7 @@ fn outside_a_shop_the_message_names_only_the_files_version() {
 /// newer layout is refused by the layout check, which stays.
 #[test]
 fn files_from_before_versions_save_as_before_and_awkward_versions_are_never_saved_over() {
-    let d = dir("version_old_files");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_old_files");
     let jp = d.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap();
     let mut a = pc_on(&lib, "PC-A", "0.4.0", &clock);
@@ -11438,7 +10658,6 @@ fn files_from_before_versions_save_as_before_and_awkward_versions_are_never_save
     let e = b.call("info", Some(job), &json!({})).err().expect("a newer layout opened");
     assert!(e.contains("made by a newer version (layout"), "{e}");
     assert_eq!(std::fs::read(&jp).unwrap(), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP5, UP7, UP9: a library part saved by the newer PC is used by the older
@@ -11447,9 +10666,7 @@ fn files_from_before_versions_save_as_before_and_awkward_versions_are_never_save
 /// too, while another part still saves.
 #[test]
 fn a_library_part_saved_by_a_newer_version_is_never_saved_over_by_an_older_pc() {
-    let d = dir("version_part");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_part");
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "new", Some(d.join("a.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000}));
     call(&mut a, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": "DEMO-P1"}));
@@ -11476,15 +10693,12 @@ fn a_library_part_saved_by_a_newer_version_is_never_saved_over_by_an_older_pc() 
     assert_eq!((std::fs::read(&part).unwrap(), std::fs::read(lib.join(crate::library::INDEX)).unwrap()), (part_bytes.clone(), index), "the older PC changed the Library");
     // The list as an older version wrote it, with the newer part in it: the
     // part is still refused, and another part saves.
-    let mut v: Value = serde_json::from_slice(&std::fs::read(lib.join(crate::library::INDEX)).unwrap()).unwrap();
-    v["program_version"] = json!("0.4.0");
-    std::fs::write(lib.join(crate::library::INDEX), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    hand_edit_json(&lib.join(crate::library::INDEX), |v| v["program_version"] = json!("0.4.0"));
     let e = err(&mut b, "library", json!({"mode": "save-part", "parts": "1"}));
     assert!(e.starts_with(&format!("Library part SHP{ids:06} is read-only")), "{e}");
     call(&mut b, "library", None, json!({"mode": "save-part", "parts": "2"}));
     assert_eq!(std::fs::read(&part).unwrap(), part_bytes);
     assert_eq!(recorded(&lib.join(crate::library::INDEX)).as_deref(), Some("0.4.0"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP7, UP9: a Library job saved by the newer PC isn't opened into an older
@@ -11493,9 +10707,7 @@ fn a_library_part_saved_by_a_newer_version_is_never_saved_over_by_an_older_pc() 
 /// version wrote: nothing is taken from stock.
 #[test]
 fn a_library_job_saved_by_a_newer_version_is_never_opened_or_saved_over_by_an_older_pc() {
-    let d = dir("version_library_job");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_library_job");
     let mut old = pc_on(&lib, "PC-B", "0.4.0", &clock);
     // Stock made while the whole shop was on 0.4.0.
     call(&mut old, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 5}));
@@ -11516,16 +10728,13 @@ fn a_library_job_saved_by_a_newer_version_is_never_opened_or_saved_over_by_an_ol
     let e = err(&mut old, "library", json!({"mode": "save-job"}));
     assert!(e.contains(UPDATE), "{e}");
     assert_eq!(std::fs::read(crate::stock::Stock::file(&lib)).unwrap(), stock, "a refused save took sheets from stock");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP5, UP7: the sheet stock changed on the newer PC is refused on the older
 /// one, with the message, and left as it was; the newer PC goes on.
 #[test]
 fn stock_changed_by_a_newer_version_is_never_changed_by_an_older_pc() {
-    let d = dir("version_stock");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (_d, clock, lib) = shop_on("version_stock");
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
     call(&mut b, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 5}));
     let file = crate::stock::Stock::file(&lib);
@@ -11542,16 +10751,13 @@ fn stock_changed_by_a_newer_version_is_never_changed_by_an_older_pc() {
     // Reading it still works.
     call(&mut b, "stock", None, json!({"mode": "list"}));
     call(&mut a, "stock", None, json!({"mode": "remove", "ref": "S1", "qty": 1}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP5, UP7: the material list changed on the newer PC is refused on the
 /// older one, with the message, and left as it was.
 #[test]
 fn the_material_list_changed_by_a_newer_version_is_never_changed_by_an_older_pc() {
-    let d = dir("version_materials");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (_d, clock, lib) = shop_on("version_materials");
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "material", None, json!({"mode": "add", "name": "DEMO 316", "standard": "stainless steel"}));
     let file = crate::materials::Home::Library(lib.clone()).file();
@@ -11563,16 +10769,13 @@ fn the_material_list_changed_by_a_newer_version_is_never_changed_by_an_older_pc(
     assert_eq!(std::fs::read(&file).unwrap(), bytes, "the older PC changed the material list");
     let list = call(&mut b, "material", None, json!({"mode": "list"}));
     assert!(list.to_string().contains("DEMO 316"), "{list}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP5, UP7: the shop file records who wrote it; a PC on an older version
 /// never writes over it (here: making itself the admin PC, in the window).
 #[test]
 fn the_shop_file_written_by_a_newer_version_is_never_written_by_an_older_pc() {
-    let d = dir("version_shop_file");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (_d, clock, lib) = shop_on("version_shop_file");
     let f = lib.join(crate::shop::FILE);
     let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
     assert_eq!(v["program_version"], "0.5.0");
@@ -11580,15 +10783,14 @@ fn the_shop_file_written_by_a_newer_version_is_never_written_by_an_older_pc() {
     v["program_version"] = json!("0.5.0");
     std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
     let bytes = std::fs::read(&f).unwrap();
-    let e = crate::engine::shop::make_admin_on(&lib, &Who::new("kim", "PC-B"), &clock, "0.4.0").unwrap_err();
+    let e = crate::engine::shop::change_admin(&lib, &Who::new("kim", "PC-B"), &clock, None, "0.4.0").unwrap_err();
     assert_eq!(e, format!("The shop file is read-only on this PC. {UPDATE} Nothing was saved."));
     assert_eq!(std::fs::read(&f).unwrap(), bytes);
     // On the shop's version it goes ahead, and the shop version it holds stays.
-    crate::engine::shop::make_admin_on(&lib, &Who::new("kim", "PC-B"), &clock, "0.5.0").unwrap();
+    crate::engine::shop::change_admin(&lib, &Who::new("kim", "PC-B"), &clock, None, "0.5.0").unwrap();
     let v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
     assert_eq!((v["admin"]["pc"].as_str(), v["shop_version"].as_str(), v["program_version"].as_str()), (Some("PC-B"), Some("0.5.0"), Some("0.5.0")), "{v}");
     assert_eq!(std::fs::read_to_string(&f).unwrap().matches("program_version").count(), 1);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP7 under the write lock (LB1): PC-A (0.5.0) and PC-B (0.4.0) change the
@@ -11597,9 +10799,7 @@ fn the_shop_file_written_by_a_newer_version_is_never_written_by_an_older_pc() {
 /// stored is ever lost. PC-B keeps trying until it is refused.
 #[test]
 fn two_pcs_on_two_versions_changing_the_stock_at_once_never_lose_the_newer_ones_work() {
-    let d = dir("version_stock_race");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (_d, clock, lib) = shop_on("version_stock_race");
     let go = std::sync::Arc::new(std::sync::Barrier::new(2));
     let runs: Vec<Vec<(String, Result<(), String>)>> = std::thread::scope(|t| {
         let hs: Vec<_> = [("PC-A", "0.5.0"), ("PC-B", "0.4.0")]
@@ -11647,7 +10847,6 @@ fn two_pcs_on_two_versions_changing_the_stock_at_once_never_lose_the_newer_ones_
     }
     assert!(refused, "PC-B was never refused after PC-A changed the stock");
     assert_eq!(recorded(&crate::stock::Stock::file(&lib)).as_deref(), Some("0.5.0"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// While this thread's next file write waits just before it lands (under
@@ -11684,9 +10883,7 @@ fn while_writing<F: FnOnce() + Send + 'static>(other: F) -> std::thread::JoinHan
 /// and is never replaced by the older one.
 #[test]
 fn an_older_pcs_job_save_never_lands_over_a_newer_save_made_at_the_same_moment() {
-    let d = dir("version_job_race");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (_d, clock, lib) = shop_on("version_job_race");
     let jp = lib.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap().to_string();
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
@@ -11702,7 +10899,6 @@ fn an_older_pcs_job_save_never_lands_over_a_newer_save_made_at_the_same_moment()
     r.unwrap();
     let j = jobfile::load(&jp).unwrap();
     assert_eq!((j.name.as_str(), j.program_version.as_deref()), ("DEMO-001 by A", Some("0.5.0")), "the older PC's save landed over the newer one");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S2 (UP7): PC-B (0.4.0) saves its job into the Library while PC-A (0.5.0)
@@ -11711,9 +10907,7 @@ fn an_older_pcs_job_save_never_lands_over_a_newer_save_made_at_the_same_moment()
 /// of it or none of it; here it does all, and PC-A's save follows.
 #[test]
 fn an_older_pc_never_stores_or_books_for_a_job_file_it_then_cant_save() {
-    let d = dir("version_job_book_race");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_job_book_race");
     let jp = d.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap().to_string();
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
@@ -11732,25 +10926,19 @@ fn an_older_pc_never_stores_or_books_for_a_job_file_it_then_cant_save() {
     let id = r.json["data"]["id"].as_u64().unwrap();
     assert!(crate::library::Library::at(&lib, &Who::new("sam", "PC-B"), &clock).entries().iter().any(|e| e.id == id));
     assert_eq!(jobfile::load(&jp).unwrap().name, "DEMO-001 by A", "PC-A's save after it was lost");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S5 (UP7): `save-part` of two parts, the second a newer version's, saves
 /// neither: every part and the list are checked before the first is saved.
 #[test]
 fn save_part_saves_none_when_one_of_the_parts_is_a_newer_versions() {
-    let d = dir("version_save_part_batch");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_save_part_batch");
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "new", Some(d.join("a.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000}));
     call(&mut a, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": "DEMO-P2"}));
     call(&mut a, "library", None, json!({"mode": "save-part"}));
     // The list as an older version wrote it: only the part is newer.
-    let index = lib.join(crate::library::INDEX);
-    let mut v: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
-    v["program_version"] = json!("0.4.0");
-    std::fs::write(&index, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    hand_edit_json(&lib.join(crate::library::INDEX), |v| v["program_version"] = json!("0.4.0"));
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
     call(&mut b, "new", Some(d.join("b.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000}));
     call(&mut b, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 100, "name": "DEMO-P1"}));
@@ -11759,16 +10947,13 @@ fn save_part_saves_none_when_one_of_the_parts_is_a_newer_versions() {
     assert!(e.contains(UPDATE) && e.contains("Nothing was saved"), "{e}");
     let names: Vec<String> = crate::library::Library::at(&lib, &Who::new("sam", "PC-B"), &clock).entries().into_iter().map(|e| e.name).collect();
     assert_eq!(names, vec!["DEMO-P2".to_string()], "a part was saved before the batch was refused");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S6 (UP7): `stock-book mode=book` into a stock a newer version changed is
 /// refused, and the job file stays unbooked.
 #[test]
 fn booking_into_a_stock_a_newer_version_changed_is_refused_and_the_job_stays_unbooked() {
-    let d = dir("version_stock_book");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_stock_book");
     call(&mut pc_on(&lib, "PC-A", "0.5.0", &clock), "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 5}));
     let jp = d.join("DEMO-001.snjob");
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
@@ -11776,31 +10961,26 @@ fn booking_into_a_stock_a_newer_version_changed_is_refused_and_the_job_stays_unb
     let e = err(&mut b, "stock-book", json!({"mode": "book"}));
     assert_eq!(e, format!("The sheet stock is read-only on this PC. {UPDATE} Nothing was saved."));
     assert!(!jobfile::load(&jp).unwrap().booked, "the job was saved as booked though nothing was booked");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S7 (UP5): the stamp is part of the job agents see (`JobFile`), from the
 /// same read as the job.
 #[test]
 fn a_job_file_carries_the_version_that_wrote_it() {
-    let d = dir("version_jobfile_field");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("version_jobfile_field");
     let lib = stock_ctx(&d).library_dir;
     let jp = d.join("DEMO-001.snjob");
     call(&mut pc_on(&lib, "PC-A", "0.5.0", &clock), "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000}));
     let (j, written) = jobfile::load_versioned(&jp).unwrap();
     assert_eq!((j.program_version.as_deref(), written.as_deref()), (Some("0.5.0"), Some("0.5.0")));
     assert!(std::fs::read_to_string(&jp).unwrap().starts_with("{\n  \"program_version\": \"0.5.0\","));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S8 (UP7): a picture or drawing is never written over the open job file,
 /// a job file, or the Library's own files, even while the job is read-only.
 #[test]
 fn render_and_part_drawings_never_write_over_job_or_library_files() {
-    let d = dir("version_protected_out");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_protected_out");
     let jp = d.join("DEMO-001.snjob");
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
@@ -11822,16 +11002,13 @@ fn render_and_part_drawings_never_write_over_job_or_library_files() {
     assert_eq!(files_under(&d), before, "a protected file was written");
     // A picture of its own still works.
     call(&mut b, "render", Some(jp.to_str().unwrap()), json!({"part": 1, "out": d.join("DEMO-001.png").to_str().unwrap()}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S9 (UP9): an older session that reads a job a newer version saved since
 /// leaves that version's undo copy alone.
 #[test]
 fn an_older_session_reading_a_newer_job_leaves_its_undo_copy_alone() {
-    let d = dir("version_undo_copy");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_undo_copy");
     let jp = d.join("DEMO-001.snjob");
     let job = jp.to_str().unwrap();
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
@@ -11845,16 +11022,13 @@ fn an_older_session_reading_a_newer_job_leaves_its_undo_copy_alone() {
     let r = call(&mut b, "info", Some(job), json!({}));
     assert!(r["read_only"].is_string(), "{r}");
     assert_eq!(std::fs::read(&undo).ok(), Some(copy), "the older session removed the newer PC's undo copy");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S10 (UP7): a forced XML import writes none of its job files when one of
 /// them is a newer version's, and says so with the shop's version.
 #[test]
 fn a_forced_xml_import_writes_nothing_when_one_job_file_is_a_newer_versions() {
-    let d = dir("version_xml_import");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_xml_import");
     std::fs::write(d.join("brk.dxf"), crate::dxf::SAMPLE_DXF).unwrap();
     let xml = d.join("order-77.xml");
     std::fs::write(&xml, r#"<?xml version="1.0"?><Import>
@@ -11872,7 +11046,6 @@ fn a_forced_xml_import_writes_nothing_when_one_job_file_is_a_newer_versions() {
     assert!(e.contains(UPDATE), "{e}");
     assert!(!Path::new(&files[0]).exists(), "a job file was written before the import was refused");
     assert_eq!(recorded(Path::new(&files[1])).as_deref(), Some("0.5.0"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S11 (UP7): a Library record that can't be read just now is never deleted
@@ -11881,9 +11054,7 @@ fn a_forced_xml_import_writes_nothing_when_one_job_file_is_a_newer_versions() {
 #[test]
 fn a_record_that_cant_be_read_is_never_deleted_unchecked() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("version_delete_unreadable");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_delete_unreadable");
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
     call(&mut b, "new", Some(d.join("b.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000}));
     call(&mut b, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": "DEMO-P1"}));
@@ -11900,7 +11071,6 @@ fn a_record_that_cant_be_read_is_never_deleted_unchecked() {
         assert!(!Path::new(&mark).exists(), "a deleted mark was left");
     }
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S2 (UP7): a booked job's `library` call checks the stock before it
@@ -11908,9 +11078,7 @@ fn a_record_that_cant_be_read_is_never_deleted_unchecked() {
 /// refused and the Library's parts and list stay as they were.
 #[test]
 fn a_booked_jobs_library_call_checks_the_stock_before_it_stores_anything() {
-    let d = dir("version_booked_save_part");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_booked_save_part");
     let mut b = pc_on(&lib, "PC-B", "0.4.0", &clock);
     call(&mut b, "stock", None, json!({"mode": "create", "ref": "S1", "w": 2000, "h": 1000, "thickness": 3, "qty": 5}));
     call(&mut b, "new", Some(d.join("b.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
@@ -11921,7 +11089,6 @@ fn a_booked_jobs_library_call_checks_the_stock_before_it_stores_anything() {
     let e = err(&mut b, "library", json!({"mode": "save-part"}));
     assert_eq!(e, format!("The sheet stock is read-only on this PC. {UPDATE} Nothing was saved."));
     assert_eq!(files_under(&lib), before, "the Library changed for a call that was refused");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// N2 (UP7): a picture is written beside a Library job, as `render` does by
@@ -11929,9 +11096,7 @@ fn a_booked_jobs_library_call_checks_the_stock_before_it_stores_anything() {
 /// Library's records themselves are refused.
 #[test]
 fn pictures_and_drawings_beside_a_library_job_are_written_and_only_records_are_refused() {
-    let d = dir("version_out_beside_record");
-    let clock = Clock::at(1_794_216_000);
-    let lib = shop_on(&d, "0.5.0", &clock);
+    let (d, clock, lib) = shop_on("version_out_beside_record");
     let mut a = pc_on(&lib, "PC-A", "0.5.0", &clock);
     call(&mut a, "new", Some(d.join("a.snjob").to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut a, "add-shape", None, json!({"shape": "rectangle", "w": 400, "h": 300, "name": "DEMO-P1"}));
@@ -11949,7 +11114,6 @@ fn pictures_and_drawings_beside_a_library_job_are_written_and_only_records_are_r
     let e = a.call("render", Some(job), &json!({"part": 1, "out": job})).err().expect("render wrote over the job record");
     assert!(e.contains("Nothing was written"), "{e}");
     assert_eq!(std::fs::read(&record).unwrap(), bytes);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -11957,12 +11121,28 @@ fn pictures_and_drawings_beside_a_library_job_are_written_and_only_records_are_r
 // second place, in a shop and on a PC of its own.
 // ---------------------------------------------------------------------------
 
-/// A shop Acme in a used test Library, started by PC-A (its admin PC).
+/// A shop Acme in a used test Library in `d/library`, started by PC-A (its
+/// admin PC).
 fn backup_shop(d: &Path, clock: &Clock) -> (Session, PathBuf) {
     let mut s = used_library(d, Who::new("sam", "PC-A").as_agent(), clock);
     let lib = s.ctx.library_dir.clone();
     call(&mut s, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
     (s, lib)
+}
+
+/// `shop_dir(name)` with `backup_shop`'s shop Acme in it.
+fn shop_test(name: &str) -> (crate::testdir::TestDir, Clock, Session, PathBuf) {
+    let (d, clock) = shop_dir(name);
+    let (s, lib) = backup_shop(&d, &clock);
+    (d, clock, s, lib)
+}
+
+/// The shop file of `lib` changed by `f` and written under the write lock.
+fn edit_shop_locked(lib: &Path, f: impl FnOnce(&mut crate::shop::ShopFile)) {
+    let lock = crate::shared::WriteLock::take(lib).unwrap();
+    let mut shop = crate::shop::read(lib).unwrap().unwrap();
+    f(&mut shop);
+    crate::shop::write(lib, &shop, &lock, crate::updates::VERSION).unwrap();
 }
 
 /// The names in a zip, and the bytes of each file in it.
@@ -12021,9 +11201,7 @@ fn file_of(r: &Value) -> String {
 #[test]
 fn the_first_pc_to_open_the_program_today_takes_the_backup_and_the_next_skips_it() {
     use crate::backup::Daily;
-    let d = dir("backup_daily");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, _s, lib) = shop_test("backup_daily");
     let own = crate::backup::Settings::default();
     let go = std::sync::Barrier::new(2);
     let got: Vec<Daily> = std::thread::scope(|t| {
@@ -12033,7 +11211,7 @@ fn the_first_pc_to_open_the_program_today_takes_the_backup_and_the_next_skips_it
                 let (lib, clock, own, go) = (&lib, &clock, &own, &go);
                 t.spawn(move || {
                     go.wait();
-                    super::shop::daily_backup(lib, own, &who, clock).unwrap()
+                    crate::backup::take(lib, own, &who, clock, crate::backup::Why::Daily).unwrap()
                 })
             })
             .collect();
@@ -12047,16 +11225,15 @@ fn the_first_pc_to_open_the_program_today_takes_the_backup_and_the_next_skips_it
     assert!(taken[0].entry.name.starts_with(&format!("Backup Acme {} 2026-11-09 0920 PC-", &id[..8])), "{}", taken[0].entry.name);
     // Later the same day, a third PC: done already.
     clock.advance(std::time::Duration::from_secs(6 * 3600));
-    assert!(matches!(super::shop::daily_backup(&lib, &own, &Who::new("lee", "PC-C"), &clock).unwrap(), Daily::AlreadyToday { .. }));
+    assert!(matches!(crate::backup::take(&lib, &own, &Who::new("lee", "PC-C"), &clock, crate::backup::Why::Daily).unwrap(), Daily::AlreadyToday { .. }));
     assert_eq!(backup_names(&lib, &backups).len(), 1);
     // The next morning PC-C is first.
     clock.advance(std::time::Duration::from_secs(18 * 3600));
-    match super::shop::daily_backup(&lib, &own, &Who::new("lee", "PC-C"), &clock).unwrap() {
+    match crate::backup::take(&lib, &own, &Who::new("lee", "PC-C"), &clock, crate::backup::Why::Daily).unwrap() {
         Daily::Taken(b) => assert_eq!(b.entry.name, format!("Backup Acme {} 2026-11-10 0920 PC-C.zip", &id[..8])),
         other => panic!("the next day's backup wasn't taken: {other:?}"),
     }
     assert_eq!(backup_names(&lib, &backups).len(), 2);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK1, BK7: `shop mode=backup` takes one now and says where it went. The
@@ -12066,9 +11243,7 @@ fn the_first_pc_to_open_the_program_today_takes_the_backup_and_the_next_skips_it
 /// is the Library's backup id.
 #[test]
 fn back_up_now_zips_the_library_and_the_shop_file_but_not_updates_or_backups() {
-    let d = dir("backup_now");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (_d, _, mut s, lib) = shop_test("backup_now");
     std::fs::write(lib.join("Updates").join("nestpro-0.2.0-full.nupkg"), b"a release").unwrap();
     std::fs::write(lib.join("Backups").join("Read me.txt"), b"kept by the shop").unwrap();
     std::fs::create_dir_all(lib.join("Drawings").join("Größe 2 mm")).unwrap();
@@ -12113,7 +11288,6 @@ fn back_up_now_zips_the_library_and_the_shop_file_but_not_updates_or_backups() {
     assert_eq!(st["data"]["backups"]["last"]["when"], "2026-11-09 09:20", "{st}");
     assert_eq!(st["data"]["backups"]["keep_days"], 30, "{st}");
     assert!(st["data"]["backups"]["second_place"].is_null(), "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK4: after a backup, those past Keep are removed, but only this
@@ -12122,9 +11296,7 @@ fn back_up_now_zips_the_library_and_the_shop_file_but_not_updates_or_backups() {
 /// merely named like one of its backups (review S1) is never removed.
 #[test]
 fn backups_past_keep_are_removed_and_nothing_else_is() {
-    let d = dir("backup_keep");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, mut s, lib) = shop_test("backup_keep");
     give_id(&lib);
     let backups = lib.join("Backups");
     let others = ["Read me.txt", "Backup copy.zip", "Backup 2026-01-01 0900 PC-A.zip", "Backup Acme 01234567 2026-01-01 0900 PC-A.zip.bak"];
@@ -12155,11 +11327,7 @@ fn backups_past_keep_are_removed_and_nothing_else_is() {
     assert!(backups.join(&lookalike).exists() && backups.join(&empty).exists(), "a file only named like a backup was removed");
     assert!(backups.join(old_backup(&clock, "Acme", 50)).is_dir());
     // A clock that went backwards: backups dated after today stay.
-    let mut shop = crate::shop::read(&lib).unwrap().unwrap();
-    shop.backups.keep_days = 1;
-    let lock = crate::shared::WriteLock::take(&lib).unwrap();
-    crate::shop::write(&lib, &shop, &lock, crate::updates::VERSION).unwrap();
-    drop(lock);
+    edit_shop_locked(&lib, |shop| shop.backups.keep_days = 1);
     let ahead = old_backup(&clock, "Acme", -3);
     marked_zip(&backups.join(&ahead), TEST_ID);
     let r = call(&mut s, "shop", None, json!({"mode": "backup"}));
@@ -12167,7 +11335,6 @@ fn backups_past_keep_are_removed_and_nothing_else_is() {
     let left = backup_names(&lib, &backups);
     assert!(left.contains(&ahead) && left.contains(&latest) && left.contains(&now), "{left:?}");
     assert!(!left.contains(&old_backup(&clock, "Acme", 1)) && !left.contains(&old_backup(&clock, "Acme", 29)), "{left:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S1: a file named like today's backup that isn't a whole backup
@@ -12175,16 +11342,13 @@ fn backups_past_keep_are_removed_and_nothing_else_is() {
 #[test]
 fn a_file_only_named_like_todays_backup_doesnt_count() {
     use crate::backup::Daily;
-    let d = dir("backup_lookalike");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, _s, lib) = shop_test("backup_lookalike");
     give_id(&lib);
     let backups = lib.join("Backups");
     std::fs::write(backups.join(old_backup(&clock, "Acme", 0)), b"").unwrap();
     marked_zip(&backups.join(old_backup(&clock, "Acme", 0).replace("0900", "0905")), "fedcba9876543210fedcba9876543210");
-    let got = super::shop::daily_backup(&lib, &Default::default(), &Who::new("sam", "PC-A"), &clock).unwrap();
+    let got = crate::backup::take(&lib, &Default::default(), &Who::new("sam", "PC-A"), &clock, crate::backup::Why::Daily).unwrap();
     assert!(matches!(got, Daily::Taken(_)), "a file only named like today's backup stopped it: {got:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S1: two PCs of their own sharing one second place on the NAS,
@@ -12192,8 +11356,7 @@ fn a_file_only_named_like_todays_backup_doesnt_count() {
 /// its own backups there, and never the other's `.part` file.
 #[test]
 fn two_libraries_sharing_a_second_place_never_touch_each_others_backups() {
-    let d = dir("backup_two_libraries");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("backup_two_libraries");
     let nas = d.join("NAS");
     std::fs::create_dir(&nas).unwrap();
     let mut pcs: Vec<Session> = ["a", "b"]
@@ -12222,15 +11385,13 @@ fn two_libraries_sharing_a_second_place_never_touch_each_others_backups() {
     let b_lib = pcs[1].ctx.library_dir.clone();
     assert_eq!(backup_names(&a_lib, &nas), vec![file_of(&a)]);
     assert_eq!(backup_names(&b_lib, &nas).len(), 1, "PC-B keeps 1 day of its own");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK4: Keep 0 counts as 1 day, so the newest backup is never removed,
 /// whatever the clock says; Settings refuse 0.
 #[test]
 fn keep_is_at_least_one_day_and_the_newest_backup_always_stays() {
-    let d = dir("backup_keep0");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("backup_keep0");
     let mut s = Session::new(stock_ctx(&d));
     s.ctx.clock = clock.clone();
     s.ctx.cfg.backups.keep_days = 0;
@@ -12250,7 +11411,6 @@ fn keep_is_at_least_one_day_and_the_newest_backup_always_stays() {
     let mut own = s.ctx.cfg.backups.clone();
     let e = super::shop::set_backup_settings(&lib, &mut own, &s.ctx.who, &crate::backup::Settings { keep_days: 0, second_place: String::new() }, crate::updates::VERSION).unwrap_err();
     assert!(e.contains("1 to 3650"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK5: with a second place set, each backup is copied there too, and its
@@ -12259,9 +11419,7 @@ fn keep_is_at_least_one_day_and_the_newest_backup_always_stays() {
 /// its place.
 #[test]
 fn the_second_place_gets_a_copy_and_one_that_cant_be_reached_is_reported() {
-    let d = dir("backup_second");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (d, clock, mut s, lib) = shop_test("backup_second");
     give_id(&lib);
     let nas = d.join("NAS backups");
     std::fs::create_dir(&nas).unwrap();
@@ -12303,15 +11461,13 @@ fn the_second_place_gets_a_copy_and_one_that_cant_be_reached_is_reported() {
         }
         std::fs::set_permissions(&nas, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S3: a file of the same name already in the second place is never
 /// replaced: it's reported, and the backup stands in Backups.
 #[test]
 fn a_file_of_the_same_name_in_the_second_place_is_never_replaced() {
-    let d = dir("backup_second_clash");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("backup_second_clash");
     let mut s = Session::new(stock_ctx(&d));
     s.ctx.clock = clock.clone();
     let nas = d.join("NAS");
@@ -12328,7 +11484,6 @@ fn a_file_of_the_same_name_in_the_second_place_is_never_replaced() {
     assert!(e.contains("already holds another file"), "{r}");
     assert_eq!(std::fs::read(nas.join(&name)).unwrap(), b"someone else's file", "the second place's file was replaced");
     assert!(std::fs::read_dir(&nas).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")), "a .part was left");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK5, review S12: when the PC that took today's backup stopped before
@@ -12337,18 +11492,16 @@ fn a_file_of_the_same_name_in_the_second_place_is_never_replaced() {
 #[test]
 fn a_backup_missing_from_the_second_place_is_copied_by_the_next_pc() {
     use crate::backup::Daily;
-    let d = dir("backup_second_retry");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (d, clock, _s, lib) = shop_test("backup_second_retry");
     let nas = d.join("NAS");
     let mut own = crate::backup::Settings::default();
     super::shop::set_backup_settings(&lib, &mut own, &Who::new("sam", "PC-A"), &crate::backup::Settings { keep_days: 30, second_place: nas.display().to_string() }, crate::updates::VERSION).unwrap();
     // The NAS is down when PC-A takes the day's backup.
-    let Daily::Taken(b) = super::shop::daily_backup(&lib, &own, &Who::new("sam", "PC-A"), &clock).unwrap() else { panic!() };
+    let Daily::Taken(b) = crate::backup::take(&lib, &own, &Who::new("sam", "PC-A"), &clock, crate::backup::Why::Daily).unwrap() else { panic!() };
     assert!(matches!(b.second, Some(Err(_))), "{:?}", b.second);
     std::fs::create_dir(&nas).unwrap();
     clock.advance(std::time::Duration::from_secs(3600));
-    match super::shop::daily_backup(&lib, &own, &Who::new("kim", "PC-B"), &clock).unwrap() {
+    match crate::backup::take(&lib, &own, &Who::new("kim", "PC-B"), &clock, crate::backup::Why::Daily).unwrap() {
         Daily::AlreadyToday { entry, second: Some(Ok(p)) } => {
             assert_eq!(entry.name, b.entry.name);
             assert_eq!(std::fs::read(&p).unwrap(), std::fs::read(&b.entry.path).unwrap());
@@ -12356,9 +11509,8 @@ fn a_backup_missing_from_the_second_place_is_copied_by_the_next_pc() {
         other => panic!("today's backup wasn't copied to the second place: {other:?}"),
     }
     // And the next PC finds it there: nothing more to do.
-    assert!(matches!(super::shop::daily_backup(&lib, &own, &Who::new("lee", "PC-C"), &clock).unwrap(), Daily::AlreadyToday { second: Some(Ok(_)), .. }));
+    assert!(matches!(crate::backup::take(&lib, &own, &Who::new("lee", "PC-C"), &clock, crate::backup::Why::Daily).unwrap(), Daily::AlreadyToday { second: Some(Ok(_)), .. }));
     assert_eq!(std::fs::read_dir(&nas).unwrap().count(), 1);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK3: a backup that stops halfway (a full disk) leaves no backup and no
@@ -12371,15 +11523,13 @@ fn a_backup_missing_from_the_second_place_is_copied_by_the_next_pc() {
 #[test]
 fn a_backup_that_stops_halfway_leaves_nothing_and_the_next_pc_takes_it() {
     use crate::backup::Daily;
-    let d = dir("backup_halfway");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, _s, lib) = shop_test("backup_halfway");
     give_id(&lib);
     let own = crate::backup::Settings::default();
     let backups = lib.join("Backups");
     let before = files_under(&lib);
     crate::backup::STOP_AFTER.with(|c| c.set(Some(2)));
-    let e = super::shop::daily_backup(&lib, &own, &Who::new("sam", "PC-A"), &clock).unwrap_err();
+    let e = crate::backup::take(&lib, &own, &Who::new("sam", "PC-A"), &clock, crate::backup::Why::Daily).unwrap_err();
     crate::backup::STOP_AFTER.with(|c| c.set(None));
     assert!(e.contains("No backup was taken") && e.contains("halfway"), "{e}");
     assert_eq!(files_under(&lib), before, "a backup that stopped left files or changed the Library");
@@ -12404,7 +11554,7 @@ fn a_backup_that_stops_halfway_leaves_nothing_and_the_next_pc_takes_it() {
             crate::shared::play_time(hold * 3 / 10);
         }
     });
-    let got = super::shop::daily_backup(&lib, &own, &Who::new("lee", "PC-C"), &clock);
+    let got = crate::backup::take(&lib, &own, &Who::new("lee", "PC-C"), &clock, crate::backup::Why::Daily);
     crate::shared::hooks::clear();
     drop(lock);
     let Daily::Taken(b) = got.unwrap() else { panic!("a crashed PC's half zip counted as the day's backup") };
@@ -12412,7 +11562,6 @@ fn a_backup_that_stops_halfway_leaves_nothing_and_the_next_pc_takes_it() {
     assert!(halves.iter().all(|h| !h.exists()), "a half-written zip was left");
     assert!(theirs.exists(), "another Library's half zip was removed");
     assert!(!zip_files(&b.entry.path).keys().any(|k| k.starts_with("library.lock")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S4: a file or folder that can't be read, or a file that changes
@@ -12420,16 +11569,10 @@ fn a_backup_that_stops_halfway_leaves_nothing_and_the_next_pc_takes_it() {
 /// backup is removed.
 #[test]
 fn a_file_that_cant_be_read_or_changes_stops_the_backup() {
-    let d = dir("backup_unreadable");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, mut s, lib) = shop_test("backup_unreadable");
     give_id(&lib);
     let backups = lib.join("Backups");
-    let mut shop = crate::shop::read(&lib).unwrap().unwrap();
-    shop.backups.keep_days = 1;
-    let lock = crate::shared::WriteLock::take(&lib).unwrap();
-    crate::shop::write(&lib, &shop, &lock, crate::updates::VERSION).unwrap();
-    drop(lock);
+    edit_shop_locked(&lib, |shop| shop.backups.keep_days = 1);
     let old = old_backup(&clock, "Acme", 5);
     marked_zip(&backups.join(&old), TEST_ID);
     let stopped = |s: &mut Session, what: &str| {
@@ -12477,7 +11620,6 @@ fn a_file_that_cant_be_read_or_changes_stops_the_backup() {
     // Readable again: it goes through.
     call(&mut s, "shop", None, json!({"mode": "backup"}));
     assert_eq!(backup_names(&lib, &backups).len(), 1);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S2: a Backups folder that is a link to somewhere else is refused
@@ -12485,9 +11627,7 @@ fn a_file_that_cant_be_read_or_changes_stops_the_backup() {
 #[cfg(unix)]
 #[test]
 fn a_backups_folder_that_links_elsewhere_is_refused() {
-    let d = dir("backup_linked");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (d, clock, mut s, lib) = shop_test("backup_linked");
     give_id(&lib);
     let elsewhere = d.join("Other Library backups");
     std::fs::create_dir(&elsewhere).unwrap();
@@ -12499,10 +11639,9 @@ fn a_backups_folder_that_links_elsewhere_is_refused() {
     std::os::unix::fs::symlink(&elsewhere, lib.join("Backups")).unwrap();
     let e = err(&mut s, "shop", json!({"mode": "backup"}));
     assert!(e.contains("is a link to another folder") && e.contains("Backups"), "{e}");
-    let e = super::shop::daily_backup(&lib, &Default::default(), &Who::new("sam", "PC-A"), &clock).unwrap_err();
+    let e = crate::backup::take(&lib, &Default::default(), &Who::new("sam", "PC-A"), &clock, crate::backup::Why::Daily).unwrap_err();
     assert!(e.contains("is a link"), "{e}");
     assert_eq!(files_under(&elsewhere), held, "something was changed through the link");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK6: a PC of its own backs its Library up into a Backups folder beside
@@ -12511,8 +11650,7 @@ fn a_backups_folder_that_links_elsewhere_is_refused() {
 /// nothing is made. Review S5: a Library named Backups is refused.
 #[test]
 fn a_pc_of_its_own_backs_up_beside_its_library() {
-    let d = dir("backup_own");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("backup_own");
     let mut s = Session::new(stock_ctx(&d));
     s.ctx.clock = clock.clone();
     let lib = s.ctx.library_dir.clone();
@@ -12543,16 +11681,13 @@ fn a_pc_of_its_own_backs_up_beside_its_library() {
     let e = err(&mut s, "shop", json!({"mode": "backup"}));
     assert!(e.contains(&lib.display().to_string()), "{e}");
     assert!(!lib.exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S7: a backup follows the settings as they are once it holds the
 /// write lock: the admin PC set a second place while this PC waited.
 #[test]
 fn a_backup_follows_the_settings_saved_while_it_waited_for_the_lock() {
-    let d = dir("backup_waited");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (d, clock, _s, lib) = shop_test("backup_waited");
     let nas = d.join("NAS");
     std::fs::create_dir(&nas).unwrap();
     let lock = crate::shared::WriteLock::take(&lib).unwrap();
@@ -12579,21 +11714,17 @@ fn a_backup_follows_the_settings_saved_while_it_waited_for_the_lock() {
     drop(lock);
     let b = pc_b.join().unwrap().unwrap();
     assert!(matches!(&b.second, Some(Ok(p)) if p.starts_with(&nas)), "the backup used the settings from before it waited: {:?}", b.second);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review S13: an agent's backup writes nothing else in the shop (no PC
 /// record): recording the PC is for opening the program and `shop` status.
 #[test]
 fn an_agents_backup_writes_no_pc_record() {
-    let d = dir("backup_agent_record");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (_d, clock, _s, lib) = shop_test("backup_agent_record");
     let mut b = shop_session(&lib, Who::new("kim", "PC-B").as_agent(), &clock);
     let before: Vec<String> = files_under(&lib.join("Shop")).into_keys().collect();
     call(&mut b, "shop", None, json!({"mode": "backup"}));
     assert_eq!(files_under(&lib.join("Shop")).into_keys().collect::<Vec<_>>(), before, "the backup wrote a PC record");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review round 2 (S7): when the next PC copies today's backup to the second
@@ -12602,21 +11733,16 @@ fn an_agents_backup_writes_no_pc_record() {
 #[test]
 fn a_second_place_retry_tidies_by_keep_as_it_is_under_the_lock() {
     use crate::backup::Daily;
-    let d = dir("backup_second_keep_now");
-    let clock = Clock::at(1_794_216_000);
-    let (_s, lib) = backup_shop(&d, &clock);
+    let (d, clock, _s, lib) = shop_test("backup_second_keep_now");
     give_id(&lib);
     let nas = d.join("NAS");
     let set_keep = |lib: &Path, keep: u32, place: &Path| {
-        let lock = crate::shared::WriteLock::take(lib).unwrap();
-        let mut shop = crate::shop::read(lib).unwrap().unwrap();
-        shop.backups = crate::backup::Settings { keep_days: keep, second_place: place.display().to_string() };
-        crate::shop::write(lib, &shop, &lock, crate::updates::VERSION).unwrap();
+        edit_shop_locked(lib, |shop| shop.backups = crate::backup::Settings { keep_days: keep, second_place: place.display().to_string() });
     };
     set_keep(&lib, 1, &nas);
     let own = crate::backup::Settings::default();
     // The NAS is down when PC-A takes the day's backup.
-    let Daily::Taken(b) = super::shop::daily_backup(&lib, &own, &Who::new("sam", "PC-A"), &clock).unwrap() else { panic!() };
+    let Daily::Taken(b) = crate::backup::take(&lib, &own, &Who::new("sam", "PC-A"), &clock, crate::backup::Why::Daily).unwrap() else { panic!() };
     assert!(matches!(b.second, Some(Err(_))));
     std::fs::create_dir(&nas).unwrap();
     let old: Vec<String> = (2..=4).map(|k| old_backup(&clock, "Acme", k)).collect();
@@ -12632,13 +11758,12 @@ fn a_second_place_retry_tidies_by_keep_as_it_is_under_the_lock() {
             }
         });
     }
-    let got = super::shop::daily_backup(&lib, &own, &Who::new("kim", "PC-B"), &clock);
+    let got = crate::backup::take(&lib, &own, &Who::new("kim", "PC-B"), &clock, crate::backup::Why::Daily);
     crate::shared::hooks::clear();
     assert!(matches!(got.unwrap(), Daily::AlreadyToday { second: Some(Ok(_)), .. }));
     for o in &old {
         assert!(nas.join(o).exists(), "{o} was removed by Keep from before the lock");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP7 with BK1: a backup only reads the Library, so one whose files a
@@ -12648,15 +11773,10 @@ fn a_second_place_retry_tidies_by_keep_as_it_is_under_the_lock() {
 /// is refused like any other save over it.
 #[test]
 fn a_library_a_newer_version_wrote_is_backed_up_as_it_is() {
-    let d = dir("backup_newer_files");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (_d, _, mut s, lib) = shop_test("backup_newer_files");
     // A newer version saved the shop file and the Library's list.
     for f in [crate::shop::FILE, crate::library::INDEX] {
-        let t = std::fs::read_to_string(lib.join(f)).unwrap();
-        let mut v: serde_json::Map<String, Value> = serde_json::from_str(&t).unwrap();
-        v.insert(crate::shared::VERSION_FIELD.into(), json!("9.0.0"));
-        std::fs::write(lib.join(f), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        hand_edit_json(&lib.join(f), |v| v[crate::shared::VERSION_FIELD] = json!("9.0.0"));
     }
     let before = files_under(&lib);
     let r = call(&mut s, "shop", None, json!({"mode": "backup"}));
@@ -12672,7 +11792,6 @@ fn a_library_a_newer_version_wrote_is_backed_up_as_it_is() {
     let e = super::shop::set_backup_settings(&lib, &mut own, &Who::new("sam", "PC-A"), &crate::backup::Settings { keep_days: 7, second_place: String::new() }, "0.1.0").unwrap_err();
     assert!(e.contains("read-only") && e.contains("9.0.0"), "{e}");
     assert_eq!(std::fs::read(lib.join(crate::shop::FILE)).unwrap(), before[crate::shop::FILE]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -12687,20 +11806,9 @@ fn pc_session(lib: &Path, who: Who, clock: &Clock) -> Session {
     shop_session(lib, who, clock)
 }
 
-/// A shop Acme started by PC-A in `d/library`, a used Library.
-fn acme_shop(d: &Path, clock: &Clock) -> (Session, PathBuf) {
-    let mut a = used_library(d, Who::new("sam", "PC-A").as_agent(), clock);
-    let lib = a.ctx.library_dir.clone();
-    call(&mut a, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
-    (a, lib)
-}
-
 /// The shop version in the shop file, as rolling out will set it (ADR 0006).
 fn set_shop_version(lib: &Path, v: &str) {
-    let f = lib.join(crate::shop::FILE);
-    let mut s: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
-    s["shop_version"] = json!(v);
-    std::fs::write(&f, serde_json::to_vec_pretty(&s).unwrap()).unwrap();
+    hand_edit_json(&lib.join(crate::shop::FILE), |s| s[crate::shop::SHOP_VERSION] = json!(v));
 }
 
 /// What each check of a join said, by its key.
@@ -12719,9 +11827,7 @@ fn saved_library_setting(s: &Session) -> Option<String> {
 /// it was. The shop folder gets nothing but PC-B's record.
 #[test]
 fn joining_a_shop_from_a_second_pc_lists_it_and_leaves_its_own_library_unchanged() {
-    let d = dir("join_second_pc");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let (mut a, shop) = acme_shop(&d, &clock);
+    let (d, clock, mut a, shop) = shop_test("join_second_pc");
     let pc_b = d.join("pc-b");
     std::fs::create_dir_all(&pc_b).unwrap();
     let mut b = used_library(&pc_b, Who::new("kim", "PC-B").as_agent(), &clock);
@@ -12757,22 +11863,18 @@ fn joining_a_shop_from_a_second_pc_lists_it_and_leaves_its_own_library_unchanged
             assert_eq!(after.get(k), Some(v), "{k} changed in the shop folder");
         }
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH10 (MA28): a PC's own materials join the shop's list when it joins.
 #[test]
 fn joining_a_shop_brings_this_pcs_materials_into_the_shops_list() {
-    let d = dir("join_materials");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, shop) = acme_shop(&d, &clock);
+    let (d, _, mut a, shop) = shop_test("join_materials");
     let mut pc = pc_without_library(&d);
     pc.ctx.who = Who::new("kim", "PC-B").as_agent();
     call(&mut pc, "material", None, json!({"mode": "add", "name": "DEMO 316", "standard": "stainless"}));
     let r = call(&mut pc, "setup", None, json!({"join": shop.to_str().unwrap()}));
     assert_eq!(r["materials_joined"], "This PC's materials joined the Library's material list: added DEMO 316.", "{r}");
     assert!(material_names(&mut a).contains(&"DEMO 316".to_string()), "{:?}", material_names(&mut a));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH11: what a join refuses, each saying what to fix and listing the
@@ -12780,8 +11882,7 @@ fn joining_a_shop_brings_this_pcs_materials_into_the_shops_list() {
 /// and nothing is made in the folder.
 #[test]
 fn joining_refuses_a_folder_it_cant_use_and_makes_nothing_there() {
-    let d = dir("join_refusals");
-    let clock = Clock::at(1_794_216_000);
+    let (d, clock) = shop_dir("join_refusals");
     let pc_b = d.join("pc-b");
     std::fs::create_dir_all(&pc_b).unwrap();
     let mut b = used_library(&pc_b, Who::new("kim", "PC-B").as_agent(), &clock);
@@ -12818,7 +11919,6 @@ fn joining_refuses_a_folder_it_cant_use_and_makes_nothing_there() {
     let e = err(&mut b, "setup", json!({"join": plain.to_str().unwrap(), "start": plain.to_str().unwrap(), "name": "Acme"}));
     assert!(e.contains("not both"), "{e}");
     unchanged(&b);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH11: a shop folder this PC can only read is refused at the write lock,
@@ -12827,9 +11927,7 @@ fn joining_refuses_a_folder_it_cant_use_and_makes_nothing_there() {
 #[test]
 fn joining_a_shop_folder_this_pc_cant_write_to_is_refused_and_nothing_is_made() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("join_read_only");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_read_only");
     let mut b = pc_session(&d.join("pc-b-none"), Who::new("kim", "PC-B").as_agent(), &clock);
     let before = files_under(&shop);
     std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -12842,7 +11940,6 @@ fn joining_a_shop_folder_this_pc_cant_write_to_is_refused_and_nothing_is_made() 
     }
     std::fs::set_permissions(&shop, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(files_under(&shop), before, "a refused join left something in the shop folder");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH12: the shop version against this PC's: an older PC may join and is
@@ -12850,9 +11947,7 @@ fn joining_a_shop_folder_this_pc_cant_write_to_is_refused_and_nothing_is_made() 
 /// so; versions are compared as numbers (0.10.0 is newer than 0.9.0).
 #[test]
 fn joining_compares_this_pcs_version_with_the_shops() {
-    let d = dir("join_versions");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_versions");
     set_shop_version(&shop, "0.9.0");
     for (mine, said, update) in [
         ("0.4.0", "This PC runs 0.4.0, older than the shop version 0.9.0. It may join.", Some("Update this PC: the shop is on 0.9.0.")),
@@ -12878,7 +11973,6 @@ fn joining_compares_this_pcs_version_with_the_shops() {
     let mut b = pc_session(&d.join("pc-odd"), Who::new("kim", "PC-B").as_agent(), &clock);
     let r = call(&mut b, "setup", None, json!({"join": shop.to_str().unwrap()}));
     assert!(r["message"].as_str().unwrap().contains("The shop version next and this PC's 0.") && r["data"]["update"].is_null(), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH13, SH14: a PC already in the shop, joining it again with the folder
@@ -12887,9 +11981,7 @@ fn joining_compares_this_pcs_version_with_the_shops() {
 /// leaves it, told which, and how to join it again.
 #[test]
 fn a_pc_already_in_the_shop_or_in_another_is_told_so() {
-    let d = dir("join_again");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, shop) = acme_shop(&d, &clock);
+    let (d, clock, mut a, shop) = shop_test("join_again");
     let typed = format!("{}//", shop.display()).replacen('/', "//", 1);
     let r = call(&mut a, "setup", None, json!({"join": typed}));
     let m = r["message"].as_str().unwrap();
@@ -12914,7 +12006,6 @@ fn a_pc_already_in_the_shop_or_in_another_is_told_so() {
     assert!(m.contains(&format!("It left shop Other ({})", other.display())) && m.contains(&format!("setup --join {} --leave", other.display())), "{m}");
     assert_eq!(r["data"]["left_shop"]["name"], "Other", "{r}");
     assert_eq!(b.ctx.library_dir, shop);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH11 (LB1): two PCs joining the shop at the same moment both get in,
@@ -12922,9 +12013,7 @@ fn a_pc_already_in_the_shop_or_in_another_is_told_so() {
 /// check file behind.
 #[test]
 fn two_pcs_joining_at_once_both_get_in() {
-    let d = dir("join_two_at_once");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, shop) = acme_shop(&d, &clock);
+    let (d, clock, mut a, shop) = shop_test("join_two_at_once");
     let go = std::sync::Arc::new(std::sync::Barrier::new(2));
     std::thread::scope(|t| {
         for pc in ["PC-B", "PC-C"] {
@@ -12943,7 +12032,6 @@ fn two_pcs_joining_at_once_both_get_in() {
     assert_eq!(pcs, ["PC-A", "PC-B", "PC-C"], "{st}");
     let left: Vec<String> = std::fs::read_dir(&shop).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp") || n.ends_with(".lock")).collect();
     assert!(left.is_empty(), "{left:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH15: `nestpro setup --join` exits non-zero on a refusal, and 2 when the
@@ -12956,7 +12044,6 @@ fn the_command_line_join_exits_non_zero_on_a_refusal() {
     assert_eq!(crate::cli::main(argv(&["--join", gone.to_str().unwrap(), "--text"])), 1);
     assert_eq!(crate::cli::main(argv(&["--join"])), 2);
     assert!(!d.join("srv").exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -12975,9 +12062,7 @@ fn the_command_line_join_exits_non_zero_on_a_refusal() {
 fn a_refused_join_names_what_it_couldnt_remove() {
     use std::os::unix::fs::PermissionsExt;
     for at in ["lock checked", "join check file written"] {
-        let d = dir(&format!("join_left_{}", at.replace(' ', "_")));
-        let clock = Clock::at(1_794_216_000);
-        let (_a, shop) = acme_shop(&d, &clock);
+        let (d, clock, _a, shop) = shop_test(&format!("join_left_{}", at.replace(' ', "_")));
         // (Someone allowed to write anyway, as root, can't play this PC.)
         let ro = d.join("read-only");
         std::fs::create_dir_all(&ro).unwrap();
@@ -12985,7 +12070,6 @@ fn a_refused_join_names_what_it_couldnt_remove() {
         let root = std::fs::write(ro.join("probe"), "").is_ok();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
         if root {
-            let _ = std::fs::remove_dir_all(&d);
             return;
         }
         let mut b = pc_session(&d.join("pc-b"), Who::new("kim", "PC-B").as_agent(), &clock);
@@ -13006,7 +12090,6 @@ fn a_refused_join_names_what_it_couldnt_remove() {
             assert!(e.contains(&shop.join(n).display().to_string()), "{at}: {n} isn't named in: {e}");
         }
         assert_eq!(saved_library_setting(&b), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -13018,9 +12101,7 @@ fn a_refused_join_names_what_it_couldnt_remove() {
 #[test]
 fn joining_checks_the_shop_folder_where_this_pcs_record_goes() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("join_shop_folder");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_shop_folder");
     let pcs = shop.join(crate::shop::PCS);
     std::fs::set_permissions(&pcs, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(pcs.join("probe"), "").is_err() {
@@ -13038,7 +12119,6 @@ fn joining_checks_the_shop_folder_where_this_pcs_record_goes() {
     assert!(m.starts_with("Joined shop Acme") && m.contains("[!!] PC-C couldn't be added to the shop's PCs list") && m.contains("Add this PC"), "{m}");
     assert_eq!((r["data"]["this_pc_recorded"].as_bool(), c.ctx.library_dir == shop), (Some(false), true), "{r}");
     assert!(checks_of(&r).contains(&("pc".to_string(), true)), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH10: when this PC's materials can't join the shop's list (its Sheets
@@ -13047,9 +12127,7 @@ fn joining_checks_the_shop_folder_where_this_pcs_record_goes() {
 #[test]
 fn a_material_list_that_cant_be_joined_is_said() {
     use std::os::unix::fs::PermissionsExt;
-    let d = dir("join_materials_fail");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, _, _a, shop) = shop_test("join_materials_fail");
     let sheets = shop.join(crate::stock::FOLDER);
     std::fs::set_permissions(&sheets, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(sheets.join("probe"), "").is_err() {
@@ -13062,7 +12140,6 @@ fn a_material_list_that_cant_be_joined_is_said() {
         assert!(r["materials_joined"].is_null(), "{r}");
     }
     std::fs::set_permissions(&sheets, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH10: when this PC's settings can't be saved, the join is refused and
@@ -13070,9 +12147,7 @@ fn a_material_list_that_cant_be_joined_is_said() {
 /// PC that isn't in it.
 #[test]
 fn a_join_whose_settings_cant_be_saved_takes_this_pc_off_the_list() {
-    let d = dir("join_settings_fail");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, shop) = acme_shop(&d, &clock);
+    let (d, clock, mut a, shop) = shop_test("join_settings_fail");
     let mut b = pc_session(&d.join("pc-b"), Who::new("kim", "PC-B").as_agent(), &clock);
     // Its settings folder is a file: nothing can be saved in it.
     b.ctx.pc_dir = d.join("settings-is-a-file");
@@ -13083,7 +12158,6 @@ fn a_join_whose_settings_cant_be_saved_takes_this_pc_off_the_list() {
     let st = call(&mut a, "shop", None, json!({}));
     let pcs: Vec<&str> = st["data"]["pcs"].as_array().unwrap().iter().map(|p| p["pc"].as_str().unwrap()).collect();
     assert_eq!(pcs, ["PC-A"], "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH10: joining closes the job open in the session, its undo steps and
@@ -13091,9 +12165,7 @@ fn a_join_whose_settings_cant_be_saved_takes_this_pc_off_the_list() {
 /// never goes into the shop's Library as that job.
 #[test]
 fn joining_closes_the_job_open_in_the_session() {
-    let d = dir("join_closes_job");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_closes_job");
     let pc_b = d.join("pc-b");
     std::fs::create_dir_all(&pc_b).unwrap();
     let mut b = used_library(&pc_b, Who::new("kim", "PC-B").as_agent(), &clock);
@@ -13106,7 +12178,6 @@ fn joining_closes_the_job_open_in_the_session() {
     assert!(e.contains("No job open"), "{e}");
     let jobs = |m: &std::collections::BTreeMap<String, Vec<u8>>| m.keys().filter(|k| k.starts_with("Jobs")).cloned().collect::<Vec<_>>();
     assert_eq!(jobs(&files_under(&shop)), jobs(&shop_before), "a job went into the shop's Library");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH11: a refused join writes nothing in this PC's own Library first, not
@@ -13124,7 +12195,6 @@ fn a_refused_join_writes_nothing_in_this_pcs_own_library() {
     let e = err(&mut s, "setup", json!({"join": d.join("srv").join("Nesting").to_str().unwrap()}));
     assert!(e.contains("can't be reached"), "{e}");
     assert_eq!(files_under(&own), before, "setup wrote in this PC's own Library");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH10: a folder given as `.` is checked, named and saved as its full path.
@@ -13135,16 +12205,13 @@ fn a_relative_folder_is_joined_by_its_full_path() {
     let here = std::env::current_dir().unwrap();
     let e = err(&mut s, "setup", json!({"join": "."}));
     assert!(e.contains(&format!("{} ", here.display())) && !e.contains(" . "), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH12: the shop version is read again under the write lock: a version
 /// rolled out while this PC waited for the lock is the one compared.
 #[test]
 fn joining_compares_the_shop_version_read_under_the_lock() {
-    let d = dir("join_version_locked");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_version_locked");
     set_shop_version(&shop, "0.1.0");
     let mut b = pc_session(&d.join("pc-b"), Who::new("kim", "PC-B").as_agent(), &clock);
     b.ctx.version = "0.4.0".into();
@@ -13158,7 +12225,6 @@ fn joining_compares_the_shop_version_read_under_the_lock() {
     crate::shared::hooks::clear();
     let r = r.unwrap().json;
     assert_eq!((r["data"]["shop_version"].as_str(), r["data"]["update"].as_str()), (Some("0.9.0"), Some("Update this PC: the shop is on 0.9.0.")), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -13170,9 +12236,7 @@ fn joining_compares_the_shop_version_read_under_the_lock() {
 /// name) fails the check, naming it; nothing is made.
 #[test]
 fn a_shop_folder_that_isnt_a_folder_fails_the_check() {
-    let d = dir("join_shop_not_folder");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_shop_not_folder");
     let pcs = shop.join(crate::shop::PCS);
     std::fs::remove_dir_all(&pcs).unwrap();
     std::fs::write(&pcs, "not a folder").unwrap();
@@ -13182,7 +12246,6 @@ fn a_shop_folder_that_isnt_a_folder_fails_the_check() {
     assert!(e.contains(&format!("{} isn't a folder this PC can read", pcs.display())) && e.contains("[no]"), "{e}");
     assert_eq!(files_under(&shop), before);
     assert_eq!(saved_library_setting(&b), None);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SH15: `--text` prints why this PC's materials couldn't join the shop's
@@ -13202,9 +12265,7 @@ fn the_text_answer_says_what_happened_to_the_materials() {
 /// made) is in no shop and isn't asked.
 #[test]
 fn a_pc_whose_shop_cant_be_reached_joins_another_only_when_asked() {
-    let d = dir("join_current_offline");
-    let clock = Clock::at(1_794_216_000);
-    let (_a, shop) = acme_shop(&d, &clock);
+    let (d, clock, _a, shop) = shop_test("join_current_offline");
     let gone = d.join("srv").join("Other");
     let mut b = shop_session(&gone, Who::new("kim", "PC-B").as_agent(), &clock);
     let before = files_under(&shop);
@@ -13219,7 +12280,6 @@ fn a_pc_whose_shop_cant_be_reached_joins_another_only_when_asked() {
     let mut c = pc_without_library(&d);
     c.ctx.who = Who::new("lee", "PC-C").as_agent();
     call(&mut c, "setup", None, json!({"join": shop.to_str().unwrap()}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -13274,6 +12334,17 @@ fn restore_as(lib: &Path, pc: &str, name: &str, clock: &Clock) -> Result<super::
     super::shop::restore(lib, name, &Who::new("sam", pc), clock, crate::updates::VERSION)
 }
 
+/// The admin PC's restore of a backup crafted with `files` is refused,
+/// saying each of `why`, and changes nothing. Gives the backup's name.
+fn refuses_backup(lib: &Path, clock: &Clock, files: &[(&str, &[u8])], why: &[&str]) -> String {
+    let name = crafted_backup(lib, clock, files);
+    let before = files_under(lib);
+    let e = restore_as(lib, "PC-A", &name, clock).err().unwrap_or_else(|| panic!("{files:?} was restored"));
+    assert!(why.iter().all(|w| e.contains(w)) && e.contains("Nothing was restored"), "{files:?}: {e}");
+    assert_eq!(files_under(lib), before, "{files:?}");
+    name
+}
+
 /// AC 1 (BK8–BK12): restoring a backup brings back its jobs, library parts,
 /// stock and other files (names with spaces and accents too), takes out
 /// what was made since, and keeps the Library as it was first in a "before
@@ -13284,9 +12355,7 @@ fn restore_as(lib: &Path, pc: &str, name: &str, clock: &Clock) -> Result<super::
 /// admin PC.
 #[test]
 fn restoring_a_backup_brings_back_its_jobs_and_stock_and_keeps_what_was_there() {
-    let d = dir("restore_brings_back");
-    let clock = Clock::at(1_794_216_000); // 2026-11-09 09:20 UTC
-    let (mut s, lib) = backup_shop(&d, &clock);
+    let (d, clock, mut s, lib) = shop_test("restore_brings_back");
     std::fs::create_dir_all(lib.join("Drawings").join("Größe 2 mm")).unwrap();
     std::fs::write(lib.join("Drawings").join("Größe 2 mm").join("Flansch ø40.dxf"), b"0\nEOF\n").unwrap();
     let r = call(&mut s, "shop", None, json!({"mode": "backup"}));
@@ -13367,7 +12436,6 @@ fn restoring_a_backup_brings_back_its_jobs_and_stock_and_keeps_what_was_there() 
     // Nothing is left of the restore's own working folder.
     let left: Vec<String> = std::fs::read_dir(lib.join("Backups")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".zip")).collect();
     assert!(left.is_empty(), "{left:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// AC 2 (BK8): a restore from another PC, even a person's and even when
@@ -13375,17 +12443,9 @@ fn restoring_a_backup_brings_back_its_jobs_and_stock_and_keeps_what_was_there() 
 /// is refused with the reason. Nothing changes and no backup is taken.
 #[test]
 fn restore_is_refused_on_other_pcs_and_for_agents() {
-    let d = dir("restore_refused");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    let chosen = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
+    let (d, clock, _s, lib, chosen) = restore_shop("restore_refused");
     // Shop settings from any PC: restoring still isn't.
-    {
-        let lock = crate::shared::WriteLock::take(&lib).unwrap();
-        let mut f = crate::shop::read(&lib).unwrap().unwrap();
-        f.settings_by = crate::shop::SettingsBy::AnyPc;
-        crate::shop::write(&lib, &f, &lock, crate::updates::VERSION).unwrap();
-    }
+    edit_shop_locked(&lib, |f| f.settings_by = crate::shop::SettingsBy::AnyPc);
     let before = files_under(&lib);
     let e = restore_as(&lib, "PC-B", &chosen, &clock).err().unwrap();
     assert!(e.contains("only on the admin PC (PC-A)") && e.contains("Nothing was restored"), "{e}");
@@ -13402,7 +12462,6 @@ fn restore_is_refused_on_other_pcs_and_for_agents() {
     crate::library::create(&own.join("Library")).unwrap();
     let e = restore_as(&own.join("Library"), "PC-A", &chosen, &clock).err().unwrap();
     assert!(e.contains("isn't a shop"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// AC 3 (BK12, BK13, LB7): another session sees the restore, and a job it
@@ -13413,9 +12472,7 @@ fn restore_is_refused_on_other_pcs_and_for_agents() {
 /// saves again under its own number, never over another job.
 #[test]
 fn another_session_sees_the_restore_and_its_old_job_cant_overwrite() {
-    let d = dir("restore_old_job");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, lib) = backup_shop(&d, &clock);
+    let (d, clock, mut a, lib) = shop_test("restore_old_job");
     let job_id = call(&mut a, "library", None, json!({"mode": "list"}))["data"].as_array().unwrap().iter().find(|e| e["kind"] == "job").unwrap()["id"].as_u64().unwrap();
     let chosen = file_of(&call(&mut a, "shop", None, json!({"mode": "backup"})));
     clock.advance(std::time::Duration::from_secs(3600));
@@ -13456,7 +12513,6 @@ fn another_session_sees_the_restore_and_its_old_job_cant_overwrite() {
     let gone = crate::library::Library::at(&lib, &Who::new("x", "y"), &clock).path(crate::library::Kind::Job, made_since);
     assert!(!gone.exists(), "the job the restore took out was put back");
     assert_eq!(std::fs::read(&record).unwrap(), theirs);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK12 (review S1): a job saved after the backup, with a sheet booked from
@@ -13467,10 +12523,7 @@ fn another_session_sees_the_restore_and_its_old_job_cant_overwrite() {
 /// from the stock as restored, never trusted from before the restore.
 #[test]
 fn a_job_a_restore_took_out_is_not_saved_back_and_its_copy_books_afresh() {
-    let d = dir("restore_gone_job");
-    let clock = Clock::at(1_794_216_000);
-    let (mut a, lib) = backup_shop(&d, &clock);
-    let chosen = file_of(&call(&mut a, "shop", None, json!({"mode": "backup"})));
+    let (d, clock, _a, lib, chosen) = restore_shop("restore_gone_job");
     let sheets = || crate::stock::Stock::load(&lib).unwrap().get("S1").map_or(0, |i| i.qty);
     assert_eq!(sheets(), 2);
     clock.advance(std::time::Duration::from_secs(3600));
@@ -13499,7 +12552,6 @@ fn a_job_a_restore_took_out_is_not_saved_back_and_its_copy_books_afresh() {
     let held: i32 = jobfile::load(&bp).unwrap().held.values().sum();
     assert!(held > 0, "{copy}");
     assert_eq!(sheets(), 2 - held, "{copy}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK11, UP7: a backup holding a file a newer version wrote can't be
@@ -13507,16 +12559,8 @@ fn a_job_a_restore_took_out_is_not_saved_back_and_its_copy_books_afresh() {
 /// "before restore" backup either.
 #[test]
 fn a_backup_a_newer_version_wrote_is_refused() {
-    let d = dir("restore_newer");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    call(&mut s, "shop", None, json!({"mode": "backup"}));
-    let name = crafted_backup(&lib, &clock, &[("index.json", br#"{"program_version": "9.0.0", "format": "nestpro-library", "version": 1, "entries": []}"#)]);
-    let before = files_under(&lib);
-    let e = restore_as(&lib, "PC-A", &name, &clock).err().unwrap();
-    assert!(e.contains("9.0.0") && e.contains("Update this PC") && e.contains("Nothing was restored"), "{e}");
-    assert_eq!(files_under(&lib), before);
-    let _ = std::fs::remove_dir_all(&d);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_newer");
+    refuses_backup(&lib, &clock, &[("index.json", br#"{"program_version": "9.0.0", "format": "nestpro-library", "version": 1, "entries": []}"#)], &["9.0.0", "Update this PC"]);
 }
 
 /// BK11: a backup with a name that would go outside the shop folder, or a
@@ -13524,17 +12568,10 @@ fn a_backup_a_newer_version_wrote_is_refused() {
 /// outside the shop folder.
 #[test]
 fn a_backup_with_names_outside_the_shop_folder_is_refused() {
-    let d = dir("restore_outside");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    call(&mut s, "shop", None, json!({"mode": "backup"}));
-    let before = files_under(&lib);
+    let (d, clock, _s, lib, _) = restore_shop("restore_outside");
     for bad in ["../outside.txt", "Jobs/../../outside.txt", "/tmp/outside.txt", "\\outside.txt", "C:\\outside.txt", "C:outside.txt", "..\\outside.txt", "Jobs\\..\\..\\outside.txt", "\\\\srv\\Nesting\\outside.txt"] {
-        let name = crafted_backup(&lib, &clock, &[("index.json", b"{}"), (bad, b"x")]);
-        let e = restore_as(&lib, "PC-A", &name, &clock).err().unwrap();
-        assert!(e.contains("outside the shop folder") && e.contains("Nothing was restored"), "{bad}: {e}");
+        let name = refuses_backup(&lib, &clock, &[("index.json", b"{}"), (bad, b"x")], &["outside the shop folder"]);
         std::fs::remove_file(lib.join("Backups").join(&name)).unwrap();
-        assert_eq!(files_under(&lib), before, "{bad}");
     }
     assert!(!d.join("outside.txt").exists() && !lib.parent().unwrap().join("outside.txt").exists());
     // A link in the zip.
@@ -13548,17 +12585,13 @@ fn a_backup_with_names_outside_the_shop_folder_is_refused() {
     }
     let e = restore_as(&lib, "PC-A", &name, &clock).err().unwrap();
     assert!(e.contains("link") && e.contains("Nothing was restored"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK11: a backup made by another tool on Windows (`\` between folders),
 /// with names with spaces and accents, is put back in its folders.
 #[test]
 fn a_backup_with_windows_paths_and_accents_is_put_back_in_its_folders() {
-    let d = dir("restore_windows_paths");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    call(&mut s, "shop", None, json!({"mode": "backup"}));
+    let (_d, clock, _s, lib, _) = restore_shop("restore_windows_paths");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     let name = crafted_backup(&lib, &clock, &[("index.json", &index), ("Drawings\\Größe 2 mm\\", b""), ("Drawings\\Größe 2 mm\\Flansch ø40.dxf", b"0\nEOF\n"), ("Kunden Ä/Notiz é.txt", b"hello")]);
     restore_as(&lib, "PC-A", &name, &clock).unwrap();
@@ -13567,17 +12600,13 @@ fn a_backup_with_windows_paths_and_accents_is_put_back_in_its_folders() {
     assert!(!lib.join("Sheets").exists(), "the stock isn't in this backup, but stayed");
     let records: Vec<String> = files_under(&lib).into_keys().filter(|k| k.ends_with(".snjob") || k.starts_with("Products")).collect();
     assert!(records.iter().all(|k| k.ends_with(".deleted")), "records that aren't in the backup stayed: {records:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK9: when the "before restore" backup can't be taken, nothing is
 /// restored and the Library is as it was.
 #[test]
 fn a_restore_whose_before_restore_backup_fails_restores_nothing() {
-    let d = dir("restore_before_fails");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    let chosen = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_before_fails");
     clock.advance(std::time::Duration::from_secs(3600));
     std::fs::write(lib.join("Notes from today.txt"), b"made after the backup").unwrap();
     let before = files_under(&lib);
@@ -13587,7 +12616,6 @@ fn a_restore_whose_before_restore_backup_fails_restores_nothing() {
     assert!(e.contains("Nothing was restored") && e.contains("backed up first") && e.contains("The Library is as it was"), "{e}");
     assert_eq!(files_under(&lib), before);
     assert!(crate::shop::read(&lib).unwrap().unwrap().restored.is_none(), "a restore that didn't happen was recorded");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK11, BK12: a restore that stops halfway says what state the Library is
@@ -13595,10 +12623,7 @@ fn a_restore_whose_before_restore_backup_fails_restores_nothing() {
 /// restore" backup puts the Library back as it was.
 #[test]
 fn a_restore_that_stops_halfway_says_so_and_its_before_backup_puts_it_back() {
-    let d = dir("restore_halfway");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    let chosen = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
+    let (d, clock, mut s, lib, chosen) = restore_shop("restore_halfway");
     clock.advance(std::time::Duration::from_secs(3600));
     let jp = d.join("DEMO-002 brackets.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
@@ -13617,7 +12642,6 @@ fn a_restore_that_stops_halfway_says_so_and_its_before_backup_puts_it_back() {
     restore_as(&lib, "PC-A", &before, &clock).unwrap();
     assert_eq!(library_files(&lib).into_iter().filter(|(k, _)| !k.ends_with(".deleted")).collect::<std::collections::BTreeMap<_, _>>(), was, "the before restore backup didn't put the Library back as it was");
     assert_eq!(record_names(&mut s), ["job DEMO-001 frames", "job DEMO-002 brackets", "product DEMO-P1"]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// BK1, BK4, BK9: the "before restore" backup is one of the Library's
@@ -13625,33 +12649,25 @@ fn a_restore_that_stops_halfway_says_so_and_its_before_backup_puts_it_back() {
 /// day's backup isn't taken again on that day.
 #[test]
 fn the_before_restore_backup_counts_and_stays_its_first_day() {
-    let d = dir("restore_keep");
-    let clock = Clock::at(1_794_216_000);
-    let (mut s, lib) = backup_shop(&d, &clock);
-    {
-        let lock = crate::shared::WriteLock::take(&lib).unwrap();
-        let mut f = crate::shop::read(&lib).unwrap().unwrap();
-        f.backups.keep_days = 1;
-        crate::shop::write(&lib, &f, &lock, crate::updates::VERSION).unwrap();
-    }
+    let (_d, clock, mut s, lib) = shop_test("restore_keep");
+    edit_shop_locked(&lib, |f| f.backups.keep_days = 1);
     let chosen = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
     clock.advance(std::time::Duration::from_secs(600));
     let done = restore_as(&lib, "PC-A", &chosen, &clock).unwrap();
     // Back up now the same day, Keep 1: both of today's stay.
     let third = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
     assert_eq!(backup_names(&lib, &lib.join("Backups")), vec![chosen, done.done.before.name.clone(), third]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 1 of the restore (PR #205): each finding's test fails
 // without its fix.
 
-/// A test shop with one backup of today, and the backup's file name.
-fn restore_shop(tag: &str, clock: &Clock) -> (crate::testdir::TestDir, Session, PathBuf, String) {
-    let d = dir(tag);
-    let (mut s, lib) = backup_shop(&d, clock);
+/// The test shop of `shop_test(tag)` with one backup of today, and the
+/// backup's file name.
+fn restore_shop(tag: &str) -> (crate::testdir::TestDir, Clock, Session, PathBuf, String) {
+    let (d, clock, mut s, lib) = shop_test(tag);
     let chosen = file_of(&call(&mut s, "shop", None, json!({"mode": "backup"})));
-    (d, s, lib, chosen)
+    (d, clock, s, lib, chosen)
 }
 
 /// Make the Library's lock another PC's, as a PC that took it over would.
@@ -13664,8 +12680,7 @@ fn steal_lock(lib: &Path) {
 /// entry is read through its check sum before anything is changed.
 #[test]
 fn a_damaged_before_restore_backup_restores_nothing() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, chosen) = restore_shop("restore_r1_damaged", &clock);
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_r1_damaged");
     std::fs::write(lib.join("Notes from today.txt"), b"made after the backup").unwrap();
     let before = library_files(&lib);
     let backups = lib.join("Backups");
@@ -13691,24 +12706,18 @@ fn a_damaged_before_restore_backup_restores_nothing() {
     assert!(e.contains("Nothing was restored") && e.contains("can't be trusted"), "{e}");
     assert_eq!(library_files(&lib), before);
     assert!(crate::shop::read(&lib).unwrap().unwrap().restored.is_none());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S1: a Library holding a file a newer version wrote isn't restored: the
 /// "before restore" backup couldn't be put back on this PC.
 #[test]
 fn a_library_holding_newer_files_is_not_restored_on_an_older_pc() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, chosen) = restore_shop("restore_r1_newer_live", &clock);
-    let t = std::fs::read_to_string(lib.join(crate::library::INDEX)).unwrap();
-    let mut v: serde_json::Map<String, Value> = serde_json::from_str(&t).unwrap();
-    v.insert(crate::shared::VERSION_FIELD.into(), json!("9.0.0"));
-    std::fs::write(lib.join(crate::library::INDEX), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_r1_newer_live");
+    hand_edit_json(&lib.join(crate::library::INDEX), |v| v[crate::shared::VERSION_FIELD] = json!("9.0.0"));
     let before = files_under(&lib);
     let e = restore_as(&lib, "PC-A", &chosen, &clock).err().expect("restored over newer files");
     assert!(e.contains("Update this PC first") && e.contains("index.json") && e.contains("9.0.0") && e.contains("Nothing was restored"), "{e}");
     assert_eq!(files_under(&lib), before, "a refused restore changed something (a before restore backup?)");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S2: names Windows would read as another (trailing dots or spaces, short
@@ -13716,10 +12725,8 @@ fn a_library_holding_newer_files_is_not_restored_on_an_older_pc() {
 /// only in capitals are refused before anything changes.
 #[test]
 fn a_backup_with_names_windows_reads_as_others_is_refused() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_alias", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r1_alias");
     let index = std::fs::read(lib.join("index.json")).unwrap();
-    let before = files_under(&lib);
     let cases: &[&[(&str, &[u8])]] = &[
         &[("Shop./PC-Z.json", b"{}")],
         &[("Shop /PC-Z.json", b"{}")],
@@ -13732,13 +12739,9 @@ fn a_backup_with_names_windows_reads_as_others_is_refused() {
     for files in cases {
         let mut all: Vec<(&str, &[u8])> = vec![("index.json", &index)];
         all.extend_from_slice(files);
-        let name = crafted_backup(&lib, &clock, &all);
-        let e = restore_as(&lib, "PC-A", &name, &clock).err().unwrap_or_else(|| panic!("{files:?} was restored"));
-        assert!(e.contains("Nothing was restored"), "{files:?}: {e}");
+        let name = refuses_backup(&lib, &clock, &all, &[]);
         std::fs::remove_file(lib.join("Backups").join(&name)).unwrap();
-        assert_eq!(files_under(&lib), before, "{files:?}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S2, S3: a place the backup goes that is a link in the Library (a folder
@@ -13747,8 +12750,7 @@ fn a_backup_with_names_windows_reads_as_others_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_restore_never_goes_through_or_replaces_a_link() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_links", &clock);
+    let (d, clock, _s, lib, _) = restore_shop("restore_r1_links");
     let outside = d.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), b"not the Library's").unwrap();
@@ -13766,7 +12768,6 @@ fn a_restore_never_goes_through_or_replaces_a_link() {
     assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"not the Library's");
     assert!(!outside.join("x.dxf").exists());
     assert!(std::fs::symlink_metadata(lib.join("Note.txt")).unwrap().file_type().is_symlink());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S3: a folder where the backup has a file is taken out file by file, and
@@ -13774,8 +12775,7 @@ fn a_restore_never_goes_through_or_replaces_a_link() {
 /// link no backup holds is refused, and the link stays.
 #[test]
 fn a_folder_the_backup_has_a_file_in_place_of() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_dir_to_file", &clock);
+    let (d, clock, _s, lib, _) = restore_shop("restore_r1_dir_to_file");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     std::fs::create_dir_all(lib.join("Notes").join("Old")).unwrap();
     for f in ["a.txt", "b.txt"] {
@@ -13800,15 +12800,13 @@ fn a_folder_the_backup_has_a_file_in_place_of() {
     assert_eq!(std::fs::read(lib.join("Notes")).unwrap(), b"a file now");
     let kept = zip_files(&done.done.before.path);
     assert_eq!(kept.get("Notes/Old/c.txt").map(Vec::as_slice), Some(&b"c"[..]), "{:?}", kept.keys());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S4: a restore that loses the write lock while it takes a folder out
 /// stops at once: nothing more is removed after the lock isn't its own.
 #[test]
 fn a_restore_that_loses_the_lock_stops_removing_at_once() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_fence", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r1_fence");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     std::fs::create_dir_all(lib.join("Old")).unwrap();
     for f in ["1.txt", "2.txt", "3.txt"] {
@@ -13828,16 +12826,13 @@ fn a_restore_that_loses_the_lock_stops_removing_at_once() {
     assert!(e.contains("stopped halfway") && e.contains("took over"), "{e}");
     let left = std::fs::read_dir(lib.join("Old")).unwrap().count();
     assert_eq!(left, 2, "files were removed after the lock was lost");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S5: a job read before a restore asks before saving even when the
 /// restored job has the very revision it read.
 #[test]
 fn a_job_read_before_a_restore_asks_even_at_the_same_revision() {
-    let clock = Clock::at(1_794_216_000);
-    let d = dir("restore_r1_same_revision");
-    let (mut a, lib) = backup_shop(&d, &clock);
+    let (d, clock, mut a, lib) = shop_test("restore_r1_same_revision");
     let job_id = call(&mut a, "library", None, json!({"mode": "list"}))["data"].as_array().unwrap().iter().find(|e| e["kind"] == "job").unwrap()["id"].as_u64().unwrap();
     let mut b = shop_session(&lib, Who::new("kim", "PC-B").as_agent(), &clock);
     let bp = d.join("PC-B frames.snjob");
@@ -13858,47 +12853,32 @@ fn a_job_read_before_a_restore_asks_even_at_the_same_revision() {
     call(&mut c, "new", Some(cp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut c, "library", None, json!({"mode": "open", "id": job_id}));
     call(&mut c, "library", None, json!({"mode": "save-job"}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S6: with Keep 1 day, restoring yesterday's only backup works: the
 /// "before restore" backup removes none past Keep.
 #[test]
 fn restoring_yesterdays_only_backup_with_keep_one_day() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, chosen) = restore_shop("restore_r1_keep1", &clock);
-    {
-        let lock = crate::shared::WriteLock::take(&lib).unwrap();
-        let mut f = crate::shop::read(&lib).unwrap().unwrap();
-        f.backups.keep_days = 1;
-        crate::shop::write(&lib, &f, &lock, crate::updates::VERSION).unwrap();
-    }
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_r1_keep1");
+    edit_shop_locked(&lib, |f| f.backups.keep_days = 1);
     clock.advance(std::time::Duration::from_secs(86400 + 60));
     let done = restore_as(&lib, "PC-A", &chosen, &clock).unwrap();
     assert_eq!(backup_names(&lib, &lib.join("Backups")), vec![chosen, done.done.before.name.clone()]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S7: a backup whose shop file a newer version wrote is refused, though
 /// the shop file is never taken from a backup.
 #[test]
 fn a_backup_whose_shop_file_a_newer_version_wrote_is_refused() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_newer_shop", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r1_newer_shop");
     let index = std::fs::read(lib.join("index.json")).unwrap();
-    let name = crafted_backup(&lib, &clock, &[("index.json", &index), ("shop.json", br#"{"program_version": "9.0.0", "name": "Acme"}"#)]);
-    let before = files_under(&lib);
-    let e = restore_as(&lib, "PC-A", &name, &clock).err().expect("restored a backup with a newer shop file");
-    assert!(e.contains("shop.json") && e.contains("9.0.0") && e.contains("Nothing was restored"), "{e}");
-    assert_eq!(files_under(&lib), before);
-    let _ = std::fs::remove_dir_all(&d);
+    refuses_backup(&lib, &clock, &[("index.json", &index), ("shop.json", br#"{"program_version": "9.0.0", "name": "Acme"}"#)], &["shop.json", "9.0.0"]);
 }
 
 /// S8: a zip naming one file twice (its reader keeps only one) is refused.
 #[test]
 fn a_backup_naming_a_file_twice_is_refused() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_twice", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r1_twice");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     let name = crafted_backup(&lib, &clock, &[("index.json", &index), ("DUPA.txt", b"first"), ("DUPB.txt", b"second")]);
     let p = lib.join("Backups").join(&name);
@@ -13913,7 +12893,6 @@ fn a_backup_naming_a_file_twice_is_refused() {
     let e = restore_as(&lib, "PC-A", &name, &clock).err().expect("restored a zip naming a file twice");
     assert!(e.contains("more than once") && e.contains("Nothing was restored"), "{e}");
     assert_eq!(files_under(&lib), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S9: reading a big backup over a slow share renews the lock as it goes,
@@ -13924,8 +12903,7 @@ fn a_backup_naming_a_file_twice_is_refused() {
 /// reads, the third read runs the time out.
 #[test]
 fn reading_a_big_backup_keeps_the_lock() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r1_lease", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r1_lease");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     let files: Vec<(String, Vec<u8>)> = (0..6).map(|i| (format!("Notes/{i}.json"), b"{}".to_vec())).collect();
     let mut all: Vec<(&str, &[u8])> = vec![("index.json", &index)];
@@ -13946,15 +12924,13 @@ fn reading_a_big_backup_keeps_the_lock() {
     // through: far more than the lock's time to write, played.
     assert!(reads.get() >= 14, "only {} reads were played", reads.get());
     assert!(lib.join("Notes").join("5.json").is_file());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S10: the number of a record the restore takes out is kept taken before
 /// it is taken out, and a deleted record's mark that is there now stays.
 #[test]
 fn the_numbers_of_records_a_restore_takes_out_are_kept_first() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, mut s, lib, chosen) = restore_shop("restore_r1_marks", &clock);
+    let (d, clock, mut s, lib, chosen) = restore_shop("restore_r1_marks");
     let jp = d.join("DEMO-002 brackets.snjob");
     call(&mut s, "new", Some(jp.to_str().unwrap()), json!({"w": 2000, "h": 1000, "thickness": 3}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "qty": 4, "name": "DEMO-P2"}));
@@ -13977,7 +12953,6 @@ fn the_numbers_of_records_a_restore_takes_out_are_kept_first() {
     assert_eq!(marked_first.get(), Some(true), "a record was taken out before its number was kept taken");
     assert!(mark.exists() && !rec.exists());
     assert!(old_mark.exists(), "a deleted record's mark was removed");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S11: while a restore puts files back, other PCs are told it's running
@@ -13986,8 +12961,7 @@ fn the_numbers_of_records_a_restore_takes_out_are_kept_first() {
 /// from the shop file.
 #[test]
 fn other_pcs_tell_a_running_restore_from_one_that_stopped() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, chosen) = restore_shop("restore_r1_running", &clock);
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_r1_running");
     let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
     let (l2, c2, s2) = (lib.clone(), clock.clone(), seen.clone());
     crate::shared::hooks::set(move |step| {
@@ -14018,7 +12992,6 @@ fn other_pcs_tell_a_running_restore_from_one_that_stopped() {
     assert!(note.contains("stopped halfway") && note.contains(&r.before), "{note}");
     let (warn, line) = crate::settings_ui::restore_line(&r, st, &clock);
     assert!(warn && line.contains("stopped halfway") && line.contains("before restore"), "{line}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S13: agents' `shop` takes no backup name: restoring is refused whatever
@@ -14027,11 +13000,9 @@ fn other_pcs_tell_a_running_restore_from_one_that_stopped() {
 fn agents_shop_takes_no_backup_name() {
     let op = super::ops::find("shop").unwrap();
     assert!(op.args.iter().all(|a| a.name != "backup"), "shop still takes a backup name");
-    let clock = Clock::at(1_794_216_000);
-    let (d, mut s, _lib, _) = restore_shop("restore_r1_no_arg", &clock);
+    let (_d, _, mut s, _lib, _) = restore_shop("restore_r1_no_arg");
     let e = err(&mut s, "shop", json!({"mode": "restore"}));
     assert!(e.contains("refused for agents"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 2 of the restore (PR #205).
@@ -14041,14 +13012,12 @@ fn agents_shop_takes_no_backup_name() {
 /// couldn't be put back. Said up front, naming it; nothing changes.
 #[test]
 fn a_library_holding_a_name_a_restore_refuses_is_not_restored() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, chosen) = restore_shop("restore_r2_names", &clock);
+    let (_d, clock, _s, lib, chosen) = restore_shop("restore_r2_names");
     std::fs::write(lib.join("Notes~1.txt"), b"a short name").unwrap();
     let before = files_under(&lib);
     let e = restore_as(&lib, "PC-A", &chosen, &clock).err().expect("restored a Library whose before restore backup couldn't be put back");
     assert!(e.contains("Notes~1.txt") && e.contains("Rename it") && e.contains("Nothing was restored"), "{e}");
     assert_eq!(files_under(&lib), before);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S10 rest: a backup that would replace a folder of records with a file,
@@ -14056,23 +13025,17 @@ fn a_library_holding_a_name_a_restore_refuses_is_not_restored() {
 /// numbers must stay taken.
 #[test]
 fn a_backup_changing_the_shape_of_records_is_refused() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, _s, lib, _) = restore_shop("restore_r2_shape", &clock);
+    let (_d, clock, _s, lib, _) = restore_shop("restore_r2_shape");
     let index = std::fs::read(lib.join("index.json")).unwrap();
     let job = files_under(&lib).into_keys().find(|k| k.ends_with(".snjob")).unwrap().replace('\\', "/");
     let job_dir = job.rsplit_once('/').unwrap().0.to_string();
-    let before = files_under(&lib);
     let as_folder = format!("{job}/");
     for files in [vec![(job_dir.as_str(), b"a file now" as &[u8])], vec![(as_folder.as_str(), b"" as &[u8])]] {
         let mut all: Vec<(&str, &[u8])> = vec![("index.json", &index)];
         all.extend(files.clone());
-        let name = crafted_backup(&lib, &clock, &all);
-        let e = restore_as(&lib, "PC-A", &name, &clock).err().unwrap_or_else(|| panic!("{files:?} was restored over records"));
-        assert!(e.contains("record") && e.contains("Nothing was restored"), "{e}");
+        let name = refuses_backup(&lib, &clock, &all, &["record"]);
         std::fs::remove_file(lib.join("Backups").join(&name)).unwrap();
-        assert_eq!(files_under(&lib), before, "{files:?}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S5 rest: a job another PC reads while the restore is recorded but before
@@ -14080,8 +13043,7 @@ fn a_backup_changing_the_shape_of_records_is_refused() {
 /// generation the finished restore has: saving it afterwards asks.
 #[test]
 fn a_job_read_while_a_restore_runs_asks_before_saving() {
-    let clock = Clock::at(1_794_216_000);
-    let (d, mut s, lib, chosen) = restore_shop("restore_r2_running_read", &clock);
+    let (d, clock, mut s, lib, chosen) = restore_shop("restore_r2_running_read");
     let job_id = call(&mut s, "library", None, json!({"mode": "list"}))["data"].as_array().unwrap().iter().find(|e| e["kind"] == "job").unwrap()["id"].as_u64().unwrap();
     let read = std::rc::Rc::new(std::cell::RefCell::new(None));
     let (l2, c2, r2) = (lib.clone(), clock.clone(), read.clone());
@@ -14104,7 +13066,6 @@ fn a_job_read_while_a_restore_runs_asks_before_saving() {
     assert_eq!(std::fs::read(&record).unwrap(), restored);
     // A shop never restored: saves are as they were (generation 0).
     assert_eq!(crate::shop::restore_generation(&d.join("library-none")), 0);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Trying a release and rolling it out (spec #178, UP15–UP22): the admin PC
@@ -14115,11 +13076,8 @@ fn a_job_read_while_a_restore_runs_asks_before_saving() {
 /// Shop Acme in a used test Library, PC-A its admin PC, with `version`
 /// rolled out by sam on PC-A.
 fn rolled_out_shop(d: &Path, version: &str) -> PathBuf {
-    let clock = Clock::at(1_794_216_000);
-    let mut a = used_library(d, Who::new("sam", "PC-A").as_agent(), &clock);
-    let lib = a.ctx.library_dir.clone();
-    call(&mut a, "setup", None, json!({"start": lib.to_str().unwrap(), "name": "Acme"}));
-    crate::engine::rollout::rollout(&lib, &crate::engine::rollout::fake_release(d, version), &Who::new("sam", "PC-A"), version).unwrap();
+    let (_a, lib) = backup_shop(d, &Clock::at(1_794_216_000));
+    roll_out(&lib, d, version);
     lib
 }
 
@@ -14193,7 +13151,6 @@ fn a_release_rolled_out_reaches_another_pc_from_the_shop_folder_not_github() {
     assert_eq!(applied, Some(crate::updates::Source::Folder(lib.join("Updates").join("0.5.0"))));
     crate::engine::rollout::rollout(&lib, &crate::engine::rollout::fake_release(&d, "0.6.0"), &Who::new("sam", "PC-A"), "0.6.0").unwrap();
     assert!(matches!(c.stands(), Err(crate::updates::NotStandalone::Moved(e)) if e.contains("0.6.0")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP19: an agent asking to roll out is refused with the reason, and
@@ -14210,7 +13167,6 @@ fn an_agent_asking_to_roll_out_is_refused_with_the_reason() {
     assert_eq!(files_under(&lib), before, "a refused roll out changed the shop folder");
     let st = call(&mut a, "shop", None, json!({}));
     assert_eq!(st["data"]["shop_version"], "0.4.0", "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 fn moved_machines(dir: &Path, lock: &crate::shared::WriteLock) -> Result<(), String> {
@@ -14295,7 +13251,6 @@ fn a_trial_works_on_a_copy_and_never_changes_the_shop_folder() {
     assert!(matches!(rollout::trial_now(&t.copy, "0.5.0"), TrialNow::Over { said, .. } if said.contains("rolled out 0.5.0")));
     // Now on the shop version, the same PC saves in the shop again.
     call(&mut on_shop, "library", None, json!({"mode": "save-job"}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -14303,11 +13258,13 @@ fn a_trial_works_on_a_copy_and_never_changes_the_shop_folder() {
 // makes the previous release kept in Updates the shop version again.
 // ---------------------------------------------------------------------------
 
-/// The shop of `rolled_out_shop` with `later` rolled out after `first`.
-fn shop_rolled_to(d: &Path, first: &str, later: &str) -> PathBuf {
-    let lib = rolled_out_shop(d, first);
-    crate::engine::rollout::rollout(&lib, &crate::engine::rollout::fake_release(d, later), &Who::new("sam", "PC-A"), later).unwrap();
-    lib
+/// The shop of `rolled_out_shop` in the test folder `tag`, with 0.5.0
+/// rolled out after 0.4.0.
+fn shop_rolled_to(tag: &str) -> (crate::testdir::TestDir, PathBuf) {
+    let d = dir(tag);
+    let lib = rolled_out_shop(&d, "0.4.0");
+    roll_out(&lib, &d, "0.5.0");
+    (d, lib)
 }
 
 /// UP23: with no layout change, roll back makes the previous release the
@@ -14315,8 +13272,7 @@ fn shop_rolled_to(d: &Path, first: &str, later: &str) -> PathBuf {
 /// Updates (going back), and one on it is up to date.
 #[test]
 fn rolling_back_makes_the_previous_release_the_shop_version_and_other_pcs_are_offered_it() {
-    let d = dir("rollback_plain");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_plain");
     let back = crate::engine::rollout::rollback(&lib, &Who::new("sam", "PC-A"), "0.5.0").unwrap();
     assert_eq!((back.from.as_str(), back.to.as_str()), ("0.5.0", "0.4.0"));
     let mut b = pc_running(&lib, Who::new("kim", "PC-B").as_agent(), "0.5.0");
@@ -14334,7 +13290,6 @@ fn rolling_back_makes_the_previous_release_the_shop_version_and_other_pcs_are_of
     assert_eq!(st["data"]["releases_in_updates"], json!(["0.4.0", "0.5.0"]), "{st}");
     assert_eq!(st["data"]["previous_shop_version"], Value::Null, "{st}");
     assert_eq!(st["data"]["rolled_back_from"], json!(["0.5.0"]), "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// sam on PC-A, the admin PC: a person in the window.
@@ -14375,8 +13330,7 @@ fn opens_and_saves(lib: &Path, jp: &Path, version: &str, new_name: &str) {
 /// normally on the shop version, and so does the stock it last wrote.
 #[test]
 fn after_a_roll_back_a_job_saved_by_the_release_left_saves_on_the_shop_version() {
-    let d = dir("rollback_job");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_job");
     let jp = job_saved_on(&lib, &lib, "0.5.0", "DEMO-001");
     let mut b = pc_running(&lib, Who::new("kim", "PC-B").as_agent(), "0.5.0");
     call(&mut b, "stock", None, json!({"mode": "create", "ref": "S5", "w": 1500, "h": 750, "thickness": 3, "qty": 1}));
@@ -14391,7 +13345,6 @@ fn after_a_roll_back_a_job_saved_by_the_release_left_saves_on_the_shop_version()
     // The shop file too: a PC on the shop version changes it again.
     let mut sam = crate::backup::Settings::default();
     crate::engine::shop::set_backup_settings(&lib, &mut sam, &admin(), &crate::backup::Settings { keep_days: 20, second_place: String::new() }, "0.4.0").unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP25: rolled back from 0.5.0, then 0.6.0 rolled out and rolled back
@@ -14399,8 +13352,7 @@ fn after_a_roll_back_a_job_saved_by_the_release_left_saves_on_the_shop_version()
 /// list keeps both releases.
 #[test]
 fn rolling_back_twice_keeps_every_release_rolled_back_from() {
-    let d = dir("rollback_twice");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_twice");
     let j5 = job_saved_on(&lib, &lib, "0.5.0", "DEMO-005");
     crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap();
     roll_out(&lib, &d, "0.6.0");
@@ -14415,7 +13367,6 @@ fn rolling_back_twice_keeps_every_release_rolled_back_from() {
     // There is nothing further back: roll back again is refused.
     let e = crate::engine::rollout::rollback(&lib, &admin(), "0.4.0").unwrap_err();
     assert_eq!(e, "The shop keeps no release before 0.4.0 to go back to. Restore a backup instead. Nothing was changed.");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP21, UP26: a PC still on the release left (not in a trial) finds the
@@ -14423,8 +13374,7 @@ fn rolling_back_twice_keeps_every_release_rolled_back_from() {
 /// installed it; on the release kept, it saves again.
 #[test]
 fn a_pc_still_on_the_release_left_opens_the_shop_read_only_with_the_restart_message() {
-    let d = dir("rollback_left");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_left");
     // A job kept in the shop folder, and one on the desktop.
     let jp = job_saved_on(&lib, &lib, "0.5.0", "DEMO-001");
     let own = job_saved_on(&lib, &d, "0.5.0", "DEMO-002");
@@ -14445,7 +13395,6 @@ fn a_pc_still_on_the_release_left_opens_the_shop_read_only_with_the_restart_mess
     assert!(r["message"].as_str().unwrap().contains("Restart to go back to 0.4.0"), "{r}");
     // Once it runs 0.4.0 again (installed when its program closed).
     opens_and_saves(&lib, &jp, "0.4.0", "DEMO-001 back");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP21 (review S5): a PC on the release the shop rolled back from changes
@@ -14454,8 +13403,7 @@ fn a_pc_still_on_the_release_left_opens_the_shop_read_only_with_the_restart_mess
 /// trees stay as they were. On the shop version it changes them.
 #[test]
 fn a_pc_on_the_release_left_changes_no_library_folder() {
-    let d = dir("rollback_folders");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_folders");
     job_saved_on(&lib, &d, "0.5.0", "DEMO-001");
     let mut a = pc_running(&lib, admin().as_agent(), "0.5.0");
     call(&mut a, "job-folders", None, json!({"mode": "new", "name": "Acme"}));
@@ -14477,7 +13425,6 @@ fn a_pc_on_the_release_left_changes_no_library_folder() {
     assert_eq!(trees(), before, "a PC on the release left changed the Library's folders");
     let mut c = pc_running(&lib, Who::new("lee", "PC-C").as_agent(), "0.4.0");
     call(&mut c, "job-folders", None, json!({"mode": "move", "saved_job": "DEMO-001", "to": "Acme"}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP7, UP21 (review S9): `program out=` is never written over a job file
@@ -14486,8 +13433,7 @@ fn a_pc_on_the_release_left_changes_no_library_folder() {
 /// writes no program into the shop folder, and writes one elsewhere.
 #[test]
 fn a_program_is_never_written_over_the_librarys_files_nor_into_a_read_only_shop() {
-    let d = dir("program_out");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("program_out");
     let jp = job_saved_on(&lib, &d, "0.5.0", "DEMO-001");
     let mut s = pc_running(&lib, Who::new("lee", "PC-C").as_agent(), "0.5.0");
     let job = jp.to_str().unwrap();
@@ -14507,7 +13453,6 @@ fn a_program_is_never_written_over_the_librarys_files_nor_into_a_read_only_shop(
     let own = d.join("DEMO-001 sheet 1.cnc");
     call(&mut b, "program", Some(job), json!({"sheet": 1, "out": own.to_str().unwrap()}));
     assert!(own.is_file());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP27 (review S11): the shop file can't be read (damaged) while the
@@ -14518,8 +13463,7 @@ fn a_program_is_never_written_over_the_librarys_files_nor_into_a_read_only_shop(
 /// Readable again, the restart message is back.
 #[test]
 fn a_shop_file_that_cant_be_read_lets_nothing_be_written_in_the_shop() {
-    let d = dir("shop_file_unreadable");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("shop_file_unreadable");
     let jp = job_saved_on(&lib, &d, "0.5.0", "DEMO-001");
     crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap();
     let shop = lib.join(crate::shop::FILE);
@@ -14544,7 +13488,6 @@ fn a_shop_file_that_cant_be_read_lets_nothing_be_written_in_the_shop() {
     std::fs::write(&shop, &good).unwrap();
     let e = b.call("library", Some(job), &json!({"mode": "save-job"})).err().expect("saved into the shop");
     assert!(e.contains("Restart to go back to 0.4.0"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP25: 0.5.0 rolled out again after the shop rolled back from it: a
@@ -14552,8 +13495,7 @@ fn a_shop_file_that_cant_be_read_lets_nothing_be_written_in_the_shop() {
 /// (what 0.5.0 saves is read-only there).
 #[test]
 fn rolling_out_the_release_left_again_works_normally_on_it() {
-    let d = dir("rollback_again");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_again");
     let jp = job_saved_on(&lib, &lib, "0.5.0", "DEMO-001");
     crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap();
     opens_and_saves(&lib, &jp, "0.4.0", "DEMO-001 on 0.4.0");
@@ -14570,24 +13512,22 @@ fn rolling_out_the_release_left_again_works_normally_on_it() {
     assert_eq!(info["read_only"], "This job is read-only on this PC. Made by version 0.5.0. Update this PC: the shop is on 0.5.0.", "{info}");
     // And it can be rolled back again, to 0.4.0.
     assert_eq!(crate::engine::rollout::rollback_ask(&lib, &admin(), "0.5.0").unwrap().to, "0.4.0");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The shop file's layouts set by hand: the release kept for roll back
 /// wrote jobs in an older layout than the shop version does.
 fn kept_release_wrote_older_jobs(lib: &Path) {
-    edit_shop_file(lib, |v| {
+    hand_edit_json(&lib.join(crate::shop::FILE), |v| {
         let jobs = v[crate::shop::RELEASE_LAYOUTS]["0.4.0"]["jobs"].as_u64().unwrap();
         v[crate::shop::RELEASE_LAYOUTS]["0.4.0"]["jobs"] = json!(jobs - 1);
     });
 }
 
-/// The shop file of `lib`, changed by hand.
-fn edit_shop_file(lib: &Path, f: impl FnOnce(&mut Value)) {
-    let p = lib.join(crate::shop::FILE);
-    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+/// The JSON file `p` (a shop file, a job, a Library's list), changed by hand.
+fn hand_edit_json(p: &Path, f: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
     f(&mut v);
-    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    std::fs::write(p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
 }
 
 /// UP24: roll back after the shop's files were saved in a layout the
@@ -14595,8 +13535,7 @@ fn edit_shop_file(lib: &Path, f: impl FnOnce(&mut Value)) {
 /// nothing: the warning is refused alike.
 #[test]
 fn rolling_back_after_a_newer_layout_was_written_is_refused_and_changes_nothing() {
-    let d = dir("rollback_layout");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_layout");
     job_saved_on(&lib, &d, "0.5.0", "DEMO-001");
     kept_release_wrote_older_jobs(&lib);
     let before = files_under(&lib);
@@ -14605,17 +13544,15 @@ fn rolling_back_after_a_newer_layout_was_written_is_refused_and_changes_nothing(
     assert_eq!(crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap_err(), want);
     assert_eq!(files_under(&lib), before, "a refused roll back changed the shop folder");
     // A kind the release kept reads in no layout it can read: refused.
-    edit_shop_file(&lib, |v| v[crate::shop::RELEASE_LAYOUTS]["0.4.0"]["stock"] = json!(0));
+    hand_edit_json(&lib.join(crate::shop::FILE), |v| v[crate::shop::RELEASE_LAYOUTS]["0.4.0"]["stock"] = json!(0));
     assert_eq!(crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap_err(), "Jobs and the sheet stock were saved in a layout 0.4.0 can't read. Restore a backup instead. Nothing was changed.");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP23: an agent asking to roll back is refused with the reason, and
 /// nothing changes; the agent still reads what roll back would go to.
 #[test]
 fn an_agent_asking_to_roll_back_is_refused_with_the_reason() {
-    let d = dir("rollback_agent");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_agent");
     let before = files_under(&lib);
     let mut a = pc_running(&lib, Who::new("sam", "PC-A").as_agent(), "0.5.0");
     assert_eq!(err(&mut a, "shop", json!({"mode": "rollback"})), crate::engine::rollout::AGENT_ROLLBACK);
@@ -14625,7 +13562,6 @@ fn an_agent_asking_to_roll_back_is_refused_with_the_reason() {
     assert_eq!(crate::engine::rollout::rollback_ask(&lib, &admin().as_agent(), "0.5.0").unwrap_err(), crate::engine::rollout::AGENT_ROLLBACK);
     let st = call(&mut a, "shop", None, json!({}));
     assert_eq!((st["data"]["shop_version"].as_str(), st["data"]["previous_shop_version"].as_str()), (Some("0.5.0"), Some("0.4.0")), "{st}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP23: what else roll back refuses, each changing nothing: no release
@@ -14639,7 +13575,8 @@ fn roll_back_refuses_without_a_whole_release_kept_or_from_the_wrong_pc() {
     // Only one release rolled out: nothing kept.
     let lone = rolled_out_shop(&d.join("lone"), "0.4.0");
     assert!(rollout::rollback(&lone, &admin(), "0.4.0").unwrap_err().contains("keeps no release before 0.4.0"));
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let lib = rolled_out_shop(&d, "0.4.0");
+    roll_out(&lib, &d, "0.5.0");
     let before = files_under(&lib);
     let e = rollout::rollback(&lib, &Who::new("kim", "PC-B"), "0.5.0").unwrap_err();
     assert_eq!(e, "Rolling back is done on the admin PC (PC-A). Nothing was rolled back.");
@@ -14652,9 +13589,7 @@ fn roll_back_refuses_without_a_whole_release_kept_or_from_the_wrong_pc() {
     const MOVED: &[OneTimeChange] = &[OneTimeChange { name: "machines-into-shop", release: "0.5.0", what: "Moves the machines into the shop", run: nothing }];
     let f = lib.join(crate::shop::FILE);
     let shop_file = std::fs::read(&f).unwrap();
-    let mut v: Value = serde_json::from_slice(&shop_file).unwrap();
-    v[crate::shop::CHANGES_MADE] = json!(["machines-into-shop"]);
-    std::fs::write(&f, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    hand_edit_json(&f, |v| v[crate::shop::CHANGES_MADE] = json!(["machines-into-shop"]));
     let e = rollout::rollback_with(&lib, &admin(), "0.5.0", MOVED, None).unwrap_err();
     assert_eq!(e, "0.5.0 changed the shop's files in a way 0.4.0 doesn't know about (Moves the machines into the shop). Restore a backup instead. Nothing was changed.");
     std::fs::write(&f, &shop_file).unwrap();
@@ -14679,7 +13614,6 @@ fn roll_back_refuses_without_a_whole_release_kept_or_from_the_wrong_pc() {
     // kept too (its shop file is then written by 0.4.0, over 0.5.0's).
     rollout::rollback(&lib, &admin(), "0.4.0").unwrap();
     assert_eq!(crate::shop::read(&lib).unwrap().unwrap().shop_version(), Some("0.4.0"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP23, UP17: the admin PC rolls back while it is trying a release (not
@@ -14689,8 +13623,7 @@ fn roll_back_refuses_without_a_whole_release_kept_or_from_the_wrong_pc() {
 #[test]
 fn a_roll_back_during_a_trial_never_touches_the_copy_and_ends_the_trial() {
     use crate::engine::rollout::{self, TrialNow};
-    let d = dir("rollback_trial");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_trial");
     let t = rollout::start_trial(&lib, &d.join("Trials"), "0.6.0", &admin(), &Clock::at(1_794_216_600), "0.5.0", &Default::default()).unwrap();
     let copy = files_under(&t.copy);
     assert!(rollout::rollback(&t.copy, &admin(), "0.5.0").unwrap_err().contains("is a trial copy, not the shop. Stop trying first."));
@@ -14699,7 +13632,6 @@ fn a_roll_back_during_a_trial_never_touches_the_copy_and_ends_the_trial() {
     rollout::rollback(&lib, &admin(), "0.5.0").unwrap();
     assert_eq!(files_under(&t.copy), copy, "the roll back changed the trial copy");
     assert!(matches!(rollout::trial_now(&t.copy, "0.5.0"), TrialNow::Over { said, .. } if said.contains("rolled back to 0.4.0")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP23, LB1: the admin PC rolls back while another PC saves into the
@@ -14709,8 +13641,7 @@ fn a_roll_back_during_a_trial_never_touches_the_copy_and_ends_the_trial() {
 /// half.
 #[test]
 fn a_roll_back_while_another_pc_saves_lands_whole() {
-    let d = dir("rollback_two_pcs");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_two_pcs");
     std::thread::scope(|t| {
         let l = &lib;
         t.spawn(move || crate::engine::rollout::rollback(l, &admin(), "0.5.0").unwrap());
@@ -14727,7 +13658,6 @@ fn a_roll_back_while_another_pc_saves_lands_whole() {
     // The stock it saved on 0.5.0 before the roll back saves on 0.4.0.
     let mut c = pc_running(&lib, Who::new("lee", "PC-C").as_agent(), "0.4.0");
     call(&mut c, "stock", None, json!({"mode": "create", "ref": "S-after", "w": 1500, "h": 750, "thickness": 3, "qty": 1}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP24 (review S7): the warning before Roll back: what may be lost, every
@@ -14736,8 +13666,7 @@ fn a_roll_back_while_another_pc_saves_lands_whole() {
 /// that installs it, and that the release left stays in Updates.
 #[test]
 fn the_roll_back_warning_names_what_may_be_lost_and_the_pcs() {
-    let d = dir("rollback_warning");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_warning");
     let c = Clock::at(1_794_216_600);
     for (who, v) in [(admin(), "0.5.0"), (Who::new("kim", "PC-B"), "0.5.0"), (Who::new("lee", "PC-C"), "0.4.0"), (Who::new("max", "PC-D"), "0.3.2")] {
         crate::engine::shop::record_pc(&lib, &who, &c, v).unwrap();
@@ -14753,7 +13682,6 @@ fn the_roll_back_warning_names_what_may_be_lost_and_the_pcs() {
             "0.5.0 stays in the shop folder's Updates, so it can be rolled out again.",
         ]
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP26 (review S1): the shop is rolled back while an agent's change waits
@@ -14762,8 +13690,7 @@ fn the_roll_back_warning_names_what_may_be_lost_and_the_pcs() {
 /// into the shop folder, and a change to the shop's material list.
 #[test]
 fn a_roll_back_landing_while_an_agents_change_waits_leaves_the_shop_untouched() {
-    let d = dir("rollback_while_waiting");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_while_waiting");
     std::fs::write(d.join("brk.dxf"), crate::dxf::SAMPLE_DXF).unwrap();
     let xml = d.join("order-77.xml");
     std::fs::write(&xml, r#"<?xml version="1.0"?><Import>
@@ -14798,7 +13725,6 @@ fn a_roll_back_landing_while_an_agents_change_waits_leaves_the_shop_untouched() 
     let e = e.expect("the material list was changed after the shop was rolled back");
     assert!(e.contains("Restart to go back to 0.4.0"), "{e}");
     assert_eq!(std::fs::read(&list).ok(), before, "the material list was written");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP25 (review S2): what a release the shop rolled back from wrote counts
@@ -14808,8 +13734,7 @@ fn a_roll_back_landing_while_an_agents_change_waits_leaves_the_shop_untouched() 
 /// a job in the shop folder that release wrote saves on the shop version.
 #[test]
 fn files_outside_the_shop_folder_keep_the_ordinary_version_check_after_a_roll_back() {
-    let d = dir("rollback_desktop");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_desktop");
     let in_shop = job_saved_on(&lib, &lib, "0.5.0", "DEMO-001");
     crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").unwrap();
     // PC-B, still on 0.5.0, saves a job of its own on its desktop.
@@ -14828,7 +13753,6 @@ fn files_outside_the_shop_folder_keep_the_ordinary_version_check_after_a_roll_ba
     assert_eq!(std::fs::read(&mine).unwrap(), bytes);
     // The job in the shop folder 0.5.0 wrote saves on 0.4.0.
     opens_and_saves(&lib, &in_shop, "0.4.0", "DEMO-001 on 0.4.0");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// What a close installs (review S3), as `finish_on_close` hands it to the
@@ -14852,8 +13776,7 @@ fn close_installs(h: &'static crate::updates::Handoff, this: &str) -> (Result<Op
 /// installs it. Nothing was queued before.
 #[test]
 fn closing_right_after_a_roll_back_installs_the_shop_version() {
-    let d = dir("rollback_close");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_close");
     let h: &'static crate::updates::Handoff = Box::leak(Box::new(crate::updates::Handoff::new()));
     h.set_place(&lib, &d.join("own"));
     // On the shop version: nothing to install.
@@ -14863,7 +13786,6 @@ fn closing_right_after_a_roll_back_installs_the_shop_version() {
     assert_eq!(r, Ok(Some("0.4.0".into())));
     assert_eq!(fetched, ["0.4.0"]);
     assert_eq!(applied, [("0.4.0".to_string(), crate::updates::Source::Folder(lib.join("Updates").join("0.4.0")), crate::updates::Why::Shop)]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP17, UP26 (review S3): the admin PC queued the release it tries; the
@@ -14872,8 +13794,7 @@ fn closing_right_after_a_roll_back_installs_the_shop_version() {
 #[test]
 fn a_trial_queued_before_a_roll_back_never_installs_after_it() {
     use crate::updates::{Chosen, Source, Why};
-    let d = dir("rollback_close_trial");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (d, lib) = shop_rolled_to("rollback_close_trial");
     let t = crate::engine::rollout::start_trial(&lib, &d.join("Trials"), "0.6.0", &admin(), &Clock::at(1_794_216_600), "0.5.0", &Default::default()).unwrap();
     let rel = crate::engine::rollout::fake_release(&d, "0.6.0");
     let h: &'static crate::updates::Handoff = Box::leak(Box::new(crate::updates::Handoff::new()));
@@ -14886,7 +13807,6 @@ fn a_trial_queued_before_a_roll_back_never_installs_after_it() {
     let (r, applied, _) = close_installs(h, "0.5.0");
     assert_eq!(r, Ok(Some("0.4.0".into())));
     assert_eq!(applied, [("0.4.0".to_string(), Source::Folder(lib.join("Updates").join("0.4.0")), Why::Shop)]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP24 (review S5): roll back goes only to a release that recorded its
@@ -14896,11 +13816,10 @@ fn a_trial_queued_before_a_roll_back_never_installs_after_it() {
 /// only the shop's layouts, is refused, changing nothing.
 #[test]
 fn roll_back_goes_only_to_a_release_that_recorded_its_own_layouts() {
-    let d = dir("rollback_unaware");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_unaware");
     // As a release from before roll back rolled 0.4.0 out: no record of
     // 0.4.0's own layouts (the shop's `layouts` stay).
-    edit_shop_file(&lib, |v| {
+    hand_edit_json(&lib.join(crate::shop::FILE), |v| {
         v[crate::shop::RELEASE_LAYOUTS].as_object_mut().unwrap().remove("0.4.0");
     });
     let before = files_under(&lib);
@@ -14908,7 +13827,6 @@ fn roll_back_goes_only_to_a_release_that_recorded_its_own_layouts() {
     assert_eq!(e, "0.4.0 didn't record the file layouts it saves in when it was rolled out: it is from before roll back, and can't save what 0.5.0 wrote. Restore a backup instead. Nothing was changed.");
     assert_eq!(crate::engine::rollout::rollback_ask(&lib, &admin(), "0.5.0").unwrap_err(), e);
     assert_eq!(files_under(&lib), before, "a refused roll back changed the shop folder");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// UP24 (review S6): the layouts the shop's files are recorded in must be
@@ -14916,8 +13834,7 @@ fn roll_back_goes_only_to_a_release_that_recorded_its_own_layouts() {
 /// missing, damaged or partial records refuse roll back, never pass it.
 #[test]
 fn roll_back_refuses_layout_records_that_are_missing_damaged_or_partial() {
-    let d = dir("rollback_layout_records");
-    let lib = shop_rolled_to(&d, "0.4.0", "0.5.0");
+    let (_d, lib) = shop_rolled_to("rollback_layout_records");
     let shop_file = std::fs::read(lib.join(crate::shop::FILE)).unwrap();
     let cases: [(&str, fn(&mut Value)); 6] = [
         ("shop's layouts missing", |v| {
@@ -14935,13 +13852,12 @@ fn roll_back_refuses_layout_records_that_are_missing_damaged_or_partial() {
     ];
     for (what, f) in cases {
         std::fs::write(lib.join(crate::shop::FILE), &shop_file).unwrap();
-        edit_shop_file(&lib, f);
+        hand_edit_json(&lib.join(crate::shop::FILE), f);
         let before = files_under(&lib);
         let e = crate::engine::rollout::rollback(&lib, &admin(), "0.5.0").expect_err(what);
         assert!(e.contains("Restore a backup instead") && e.ends_with("Nothing was changed."), "{what}: {e}");
         assert_eq!(files_under(&lib), before, "{what}: a refused roll back changed the shop folder");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// S10: an MCP session started before Try on this PC follows this PC's
@@ -14984,7 +13900,6 @@ fn a_session_started_before_a_trial_follows_this_pcs_library() {
     let r = call(&mut s, "stock", None, json!({"mode": "list"}));
     assert!(r["library_changed"].as_str().is_some_and(|t| t.contains(&live.display().to_string())), "{r}");
     assert_eq!(s.ctx.library_dir, live);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -15035,7 +13950,6 @@ fn feedback_is_saved_in_the_librarys_feedback_folder_and_listed_newest_first() {
     std::fs::write(&not_job, "hello").unwrap();
     assert!(err(&mut s, "feedback", json!({"mode": "send", "text": "x", "attach_job": not_job.to_str().unwrap()})).contains("not a job file"));
     assert_eq!(std::fs::read_dir(d.join("library").join("Feedback")).unwrap().count(), 3, "nothing saved by a refusal");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -15055,7 +13969,6 @@ fn feedback_without_a_library_is_saved_on_this_pc() {
     let l = call(&mut s, "feedback", None, json!({"mode": "list"}));
     assert!(l["data"]["notes"].as_array().unwrap().iter().any(|n| n["text"] == json!("The share dropped")), "{l}");
     let _ = std::fs::remove_dir_all(&folder);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SR13: Nest all cuts a sheet again, as one nesting with cycles, while the
@@ -15087,7 +14000,6 @@ fn agent_nest_cuts_equal_sheets_as_cycles() {
     assert!(j.sheets.len() as u64 > sheets.len() as u64);
     assert!(j.formats.iter().all(|f| f.runs() == 1));
     assert_eq!(crate::nest::pieces_on(&j.sheets, &j.formats), 100);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SR3, SR7, SR8, SR10, SR20: sheet-cycles cuts a sheet more times only as
@@ -15131,7 +14043,6 @@ fn agent_sheet_cycles_follow_the_parts_left() {
     assert_eq!(i["data"]["totals"]["sheets"], 2, "{i}");
     assert_eq!(i["data"]["parts"][0]["missing"], 2 * per, "{i}");
     assert_eq!(i["data"]["parts"][1]["missing"], 2, "{i}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SR2, SR4, SS16: a stock sheet cut several times takes a stock sheet each
@@ -15175,7 +14086,6 @@ fn agent_sheet_cycles_take_stock_and_store_remnants_per_cycle() {
     assert_eq!(items.iter().find(|x| x["ref"] == "S").map(|x| x["qty"].as_i64().unwrap()), Some(2), "{list}");
     let rem: Vec<&Value> = items.iter().filter(|x| x["remnant"] == true && x["qty"].as_i64().unwrap() > 0).collect();
     assert_eq!((rem.len(), rem[0]["qty"].as_i64()), (1, Some(1)), "{list}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SS16, ST12 with cycles: a sheet cut twice stores 2 of its remnant; release
@@ -15215,7 +14125,6 @@ fn remnants_stored_per_cycle_go_back_whole_and_stay_once_used() {
     call(&mut s, "stock-book", None, json!({"mode": "book"}));
     assert_eq!(jobfile::load(Path::new(jp)).unwrap().formats[0].made, made, "the used batch is kept");
     assert_eq!(qty(&made[0]), 1);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// SR1: the sheets said in a message, a long list of sheets cut several
@@ -15405,7 +14314,6 @@ fn an_agent_snips_overhanging_lines_and_cuts_a_bridge_across_a_hole() {
     let r = call(&mut s, "break-elements", None, json!({"part": 1, "mode": "break", "at": "70,0"}));
     assert!(r["message"].as_str().unwrap().contains("stays closed"), "{r}");
     assert_eq!(kinds(&mut s), (3, 0, 100.0));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// DR9–DR11: an agent measures a part like the part screen's Measure tools:
@@ -16214,7 +15122,6 @@ fn a_written_program_is_read_back_and_no_mark_is_cut_in_it() {
         assert_eq!(readback::check_set(&set, &job_now.parts, &job_now.sheets[0], &plan, &[], &[]), Vec::<String>::new(), "practice {n}");
     }
     assert!(marks > 50 && never > 5 && strokes > 20, "marks {marks}, never {never}, strokes {strokes}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16272,7 +15179,6 @@ fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
     let e = err(&mut s, "text", json!({"mode": "add", "parts": "1", "text": "X", "kind": "mark", "area": "here"}));
     assert!(e.contains("is not x1,y1,x2,y2"), "{e}");
     assert_eq!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["texts"], json!([]), "nothing was added by a refusal");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -16436,7 +15342,6 @@ fn older_jobs_open_unchanged_and_tube_parts_are_kept() {
     call(&mut s, "tube-feature", None, json!({"part": 1, "kind": "hole", "face": "top", "along": 100, "diameter": 10}));
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert_eq!((v["tube_parts"][0]["material"].as_u64(), v["tube_parts"][0]["material_name"].as_str()), (Some(2), Some("Aluminium")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// TU13–TU17: an agent changes a feature's place and size, moves one in
@@ -16499,7 +15404,6 @@ fn an_agent_mitres_and_bevels_a_tube_parts_ends() {
     v["tube_parts"][0]["ends"] = json!(["square", "square"]);
     std::fs::write(&job, v.to_string()).unwrap();
     assert!(jobfile::load(&job).unwrap().tube_parts[0].ends.iter().all(|e| e.is_square()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16579,7 +15483,6 @@ fn an_agent_orders_a_tube_parts_cuts_and_draws_its_run() {
     assert!(err(&mut s, "render", json!({"tube": 1, "run": t, "view": "back"})).contains("view=front"));
     assert!(err(&mut s, "render", json!({"run": 3})).contains("tube=…"));
     assert!(err(&mut s, "render", json!({"tube": 1, "run": -1})).contains("0 to"));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -16768,7 +15671,6 @@ fn a_bystar_fiber_job_opens_with_its_parts_qualities_and_sheets() {
     assert!((s2[0].x - 10.0).abs() < 1e-9 && (s2[0].y - 10.0).abs() < 1e-9);
     // The unknown command is skipped and named; gas and material in the note.
     assert!(m.contains("FancyNewCommand ×1") && m.contains("on 2 sheets") && m.contains("(sheet 2 ×3)") && m.contains("gas N2"), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16786,7 +15688,6 @@ fn an_inch_bystar_fiber_job_opens_at_the_same_size_in_mm() {
     for (a, b) in mm.sheets.iter().flatten().zip(inch.sheets.iter().flatten()) {
         assert!((a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && a.turns == b.turns, "{a:?} vs {b:?}");
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16806,7 +15707,6 @@ fn a_bystar_fiber_remnant_cut_off_is_a_remnant_line() {
     assert!(j.cut_lines[1..].iter().all(Vec::is_empty), "nest 2 has no cut-off");
     // And it isn't a part.
     assert_eq!(j.parts.len(), 2);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16839,7 +15739,6 @@ fn a_file_that_isnt_a_bystar_fiber_job_is_refused_with_its_reason() {
     assert!(e.contains("nest 'DEMO-02' has no cut program"), "{e}");
     // None of them left a job file behind.
     assert!(!d.join("x.snjob").exists());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16864,7 +15763,6 @@ fn a_part_cut_two_ways_in_two_nests_opens_as_two_parts() {
     // The same part cut the same way in both nests stays one part.
     let (j, _) = open_bvc(&d, "same", &write_bvc(&d, "same.bvc", &demo_bvc(DemoBvc::default())));
     assert_eq!(j.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect::<Vec<_>>(), [("DEMO-001", 3), ("DEMO-002", 4)]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -16880,7 +15778,6 @@ fn a_part_drawn_with_more_points_stays_one_part_with_its_ordered_quantity() {
     let (j, m) = open_bvc(&d, "taller", &write_bvc(&d, "taller.bvc", &demo_bvc(DemoBvc { taller: true, ..Default::default() })));
     assert_eq!(j.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["DEMO-001", "DEMO-002", "DEMO-001 (DEMO-02)"], "{m}");
     assert!((j.parts[2].h - 60.02).abs() < 1e-9 && m.contains("DEMO-001 is cut 2 different ways"), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 
@@ -16922,11 +15819,7 @@ fn bystar_settings(d: &Path, on_bystar: bool) -> crate::settings::AppSettings {
 /// upright, DEMO-002 turned 90° and DEMO-003 turned 180° (one of each, so
 /// each part is cut one way), automatic leads.
 fn bystar_job(d: &Path, near: bool) -> Session {
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-BVC.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(d, "DEMO-BVC");
     for n in ["DEMO-001", "DEMO-002", "DEMO-003"] {
         call(&mut s, "import-drawing", None, json!({"path": plate_with_holes_and_slot(d, near, n).to_str().unwrap(), "qty": 1}));
     }
@@ -16935,6 +15828,30 @@ fn bystar_job(d: &Path, near: bool) -> Session {
     call(&mut s, "place", None, json!({"part": 2, "x": 400, "y": 50, "angle": 90}));
     call(&mut s, "place", None, json!({"part": 3, "x": 600, "y": 300, "angle": 180}));
     s
+}
+
+/// `bystar_job` without near holes in the test folder `name`.
+fn bystar_test(name: &str) -> (crate::testdir::TestDir, Session) {
+    let d = dir(name);
+    let s = bystar_job(&d, false);
+    (d, s)
+}
+
+/// A session on the made-up ByStar Fiber laser of `bystar_settings(d, true)`.
+fn bystar_session(d: &Path) -> Session {
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = bystar_settings(d, true);
+    use_machine(&mut s, 1);
+    s
+}
+
+/// `bystar_session(d)` with a new job `d/<name>.snjob` on a 1000 × 500 ×
+/// 3 mm mild steel sheet, and the job's file.
+fn bystar_new(d: &Path, name: &str) -> (Session, PathBuf) {
+    let mut s = bystar_session(d);
+    let job = d.join(format!("{name}.snjob"));
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    (s, job)
 }
 
 /// Work on machine `k` of the settings from the next call, as picking it in
@@ -17004,6 +15921,21 @@ fn bvc_cuts(bytes: &[u8]) -> Vec<Vec<P>> {
     out
 }
 
+/// The `.bvc` file `bvc` opened by `s` as the job `d/BACK.snjob`: the
+/// answer, and the job as saved.
+fn reopen_bvc(s: &mut Session, d: &Path, bvc: &Path) -> (Value, JobFile) {
+    let back = d.join("BACK.snjob");
+    let r = call(s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    (r, jobfile::load(&back).unwrap())
+}
+
+/// The cut quality of each contour of a job's first plan, sorted.
+fn bvc_quals(j: &JobFile) -> Vec<usize> {
+    let mut q: Vec<usize> = j.plans()[0].contours.iter().map(|c| c.quality).collect();
+    q.sort();
+    q
+}
+
 /// Is every point of `a` within `tol` of the path through `b`?
 fn on_path(a: &[P], b: &[P], tol: f64) -> bool {
     let seg = |p: P, u: P, v: P| {
@@ -17049,11 +15981,9 @@ fn a_bystar_job_writes_a_bvc_that_opens_back_to_the_same_parts_placements_qualit
     assert!(calls.iter().all(|c| !c.0.contains('.') && !c.1.contains('.')), "{calls:?}");
 
     // Opened again (#124's reader): the same part, placements, qualities.
-    let back = d.join("BACK.snjob");
-    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    let (r, again) = reopen_bvc(&mut s, &d, &bvc);
     assert!(!r["message"].as_str().unwrap().contains("different ways"), "{r}");
     let orig = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
-    let again = jobfile::load(&back).unwrap();
     let names: Vec<(&str, u32)> = again.parts.iter().map(|p| (p.name.as_str(), p.qty)).collect();
     assert_eq!(names, vec![("DEMO-001", 1), ("DEMO-002", 1), ("DEMO-003", 1)]);
     assert_eq!(again.sheets.len(), 1);
@@ -17078,13 +16008,8 @@ fn a_bystar_job_writes_a_bvc_that_opens_back_to_the_same_parts_placements_qualit
             assert!(qh.iter().any(|g| on_path(h, g, TOL) && on_path(g, h, TOL)), "a hole is missing: {:?} in {:?}", &h[..3], qh.iter().map(|g| (g.len(), g[0])).collect::<Vec<_>>());
         }
     }
-    let quals = |j: &JobFile| {
-        let mut q: Vec<usize> = j.plans()[0].contours.iter().map(|c| c.quality).collect();
-        q.sort();
-        q
-    };
-    assert_eq!(quals(&again), quals(&orig));
-    assert!(quals(&orig).contains(&4));
+    assert_eq!(bvc_quals(&again), bvc_quals(&orig));
+    assert!(bvc_quals(&orig).contains(&4));
     // Written again from the opened job (its name is the file's): the same
     // cut-outs (its leads are planned again by the machine, BV18).
     assert_eq!(again.name, "DEMO-BVC");
@@ -17095,7 +16020,6 @@ fn a_bystar_job_writes_a_bvc_that_opens_back_to_the_same_parts_placements_qualit
     for x in &c1 {
         assert!(c2.iter().any(|y| on_path(x, y, TOL) && on_path(y, x, TOL)), "a cut isn't written again: {:?}", &x[..2]);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Change switches of the ByStar Fiber laser through the agents' operation.
@@ -17108,10 +16032,18 @@ fn bystar_program_text(s: &mut Session, k: usize) -> String {
     call(s, "program", None, json!({"sheet": k}))["data"].as_str().unwrap().to_string()
 }
 
+/// An inch post library (CF1 A006 = 25.4) for the made-up machine, with
+/// B001 (the inch text) and whole-inch cut-off distances.
+fn bystar_inch(s: &mut Session, d: &Path) {
+    let cf1 = d.join("DEMO-INCH.CF1");
+    std::fs::write(&cf1, "A005 0.005 ; tolerance\nA006 25.4 ; inch\n").unwrap();
+    call(s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": cf1.to_str().unwrap()}));
+    switches(s, "B001=1, B003=1, B004=1, B005=1");
+}
+
 #[test]
 fn a_bystar_contour_is_written_in_bv29_order_with_the_bv33_pierce() {
-    let d = dir("bystar_order");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_order");
     let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
     // BV29: the first contour of the program: mode, sensor (BV37: on for
     // the first pierce inside the sheet), compensation, rapid, lead-in with
@@ -17165,13 +16097,11 @@ fn a_bystar_contour_is_written_in_bv29_order_with_the_bv33_pierce() {
     assert!(((p1[0] - p0[0]).hypot(p1[1] - p0[1]) - 2.0).abs() < 1e-6, "{mv:?} {a:?}");
     // Every one of these was read back and exported.
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn each_cut_quality_gets_the_bv32_operation_mode_with_the_table_switch_off_and_on() {
-    let d = dir("bystar_modes");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_modes");
     let modes = |s: &mut Session| -> Vec<i64> {
         let cmds = ccp_commands(&bystar_program_text(s, 1));
         cmds.iter().filter(|c| c.0 == "SetOperationMode").map(|c| attr(c, "Value").unwrap().parse().unwrap()).collect()
@@ -17193,13 +16123,11 @@ fn each_cut_quality_gets_the_bv32_operation_mode_with_the_table_switch_off_and_o
         assert_eq!(modes(&mut s), vec![20 + q as i64; 3], "quality {q}, B015 on, table changed");
         call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "mode": (1..=12).map(|q| format!("{q}={}", crate::bystar::seed_mode(q))).collect::<Vec<_>>().join(",")}));
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_bvc_that_doesnt_read_back_as_planned_is_refused_and_leaves_no_files() {
-    let d = dir("bystar_fault");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_fault");
     call(&mut s, "export", None, json!({}));
     let out = bystar_dir(&d, "DEMO-BVC");
     assert!(out.join("DEMOBVCX1.bvc").is_file());
@@ -17224,16 +16152,13 @@ fn a_bvc_that_doesnt_read_back_as_planned_is_refused_and_leaves_no_files() {
     crate::bystar::FAULT.with(|f| f.set(0.0));
     assert!(e.contains("wouldn't cut what's planned"), "{e}");
     assert!(!bystar_dir(&d2, "DEMO-BVC").exists() && !d2.join("shared").exists());
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&d2);
 }
 
 #[test]
 fn a_sheet_cut_twice_is_its_nest_run_twice_and_opens_back_so() {
     // SR1, BV59: a sheet's cycles are its nest's Multiplicity and its
     // material's quantity; the .bvc opens back as one sheet cut that often.
-    let d = dir("bystar_cycles");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_cycles");
     for p in 1..=3 {
         call(&mut s, "edit-part", None, json!({"part": p, "qty": 2}));
     }
@@ -17245,20 +16170,16 @@ fn a_sheet_cut_twice_is_its_nest_run_twice_and_opens_back_so() {
     assert_eq!((b.nests.len(), b.nests[0].plan.multiplicity), (1, 2));
     let info = std::fs::read_to_string(out.join("JobInfo.xml")).unwrap();
     assert!(info.contains("Multiplicity=\"2\"") && info.contains("Quantity=\"2\""), "{info}");
-    let back = d.join("BACK.snjob");
-    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    let (r, j) = reopen_bvc(&mut s, &d, &bvc);
     assert!(r["message"].as_str().unwrap().contains("(sheet 1 ×2)"), "{r}");
-    let j = jobfile::load(&back).unwrap();
     assert_eq!((j.sheets.len(), j.formats[0].runs(), j.sheets[0].len()), (1, 2, 3));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn also_written_for_a_bystar_takes_the_technology_file_beside_its_post_files() {
     // EXP4, BV61: a .CT1 beside a ByStar Fiber machine's .ps1 is its own;
     // without one it isn't written for (the LC5's isn't its).
-    let d = dir("bystar_ct1");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_ct1");
     use_machine(&mut s, 0);
     let posts = d.join("posts");
     std::fs::create_dir_all(&posts).unwrap();
@@ -17284,7 +16205,6 @@ fn also_written_for_a_bystar_takes_the_technology_file_beside_its_post_files() {
     assert_eq!(s.ctx.tech.source, None);
     call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "ps1": posts.join("DEMO-BYSTAR.ps1").to_str().unwrap()}));
     assert_eq!(s.ctx.tech.source, Some(posts.join("DEMO-BYSTAR.CT1")));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -17292,8 +16212,7 @@ fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     // AG4, EXP3, EXP6: the BLM's job written for the ByStar Fiber laser
     // (this call only) goes into the ByStar's programs folder as a .bvc;
     // written for the BLM again, the .bvc there goes.
-    let d = dir("bystar_two_machines");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_two_machines");
     use_machine(&mut s, 0);
     let names = |dir: PathBuf| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
@@ -17316,17 +16235,12 @@ fn a_job_on_the_blm_is_written_for_the_bystar_into_its_own_folder_and_back() {
     let blm = names(d.join("blm-programs").join("DEMO-BVC"));
     assert!(blm.iter().any(|f| f.ends_with(".zip")) && blm.iter().any(|f| f.ends_with(".XML")) && !blm.iter().any(|f| f.ends_with(".bvc")) && blm.contains(&"JobInfo.xml".to_string()), "{blm:?}");
     assert_eq!(names(bystar_dir(&d, "DEMO-BVC")), vec!["JOB-NAME.txt", "parts.csv"], "EXP6: the ByStar's programs of this job go");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn identical_sheets_fold_into_one_nest_and_b017_puts_every_nest_in_one_bvc() {
     let d = dir("bystar_nests");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-NESTS.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-NESTS");
     call(&mut s, "import-drawing", None, json!({"path": plate_with_holes_and_slot(&d, false, "DEMO-001").to_str().unwrap(), "qty": 3}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     // Sheets 1 and 2 the same, sheet 3 another nest.
@@ -17354,17 +16268,13 @@ fn identical_sheets_fold_into_one_nest_and_b017_puts_every_nest_in_one_bvc() {
     let runs: Vec<(String, i64)> = all.nests.iter().map(|n| (n.plan.name.clone(), n.plan.multiplicity)).collect();
     assert_eq!(runs, vec![("DEMONESTSX1".to_string(), 2), ("DEMONESTSX3".to_string(), 1)]);
     // Opened again: the nest run twice is one sheet cut twice (SR1).
-    let back = d.join("BACK.snjob");
-    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": out.join("DEMONESTSX1.bvc").to_str().unwrap()}));
-    let j = jobfile::load(&back).unwrap();
+    let (_, j) = reopen_bvc(&mut s, &d, &out.join("DEMONESTSX1.bvc"));
     assert_eq!((j.sheets.len(), j.formats[0].runs(), j.formats[1].runs()), (2, 2, 1));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_inch_bystar_program_is_written_in_inches_only_with_the_inch_post_library() {
-    let d = dir("bystar_inch");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_inch");
     // BV25: B001 alone only changes the text, so the numbers would be read
     // 25.4 times too big: the read-back refuses it.
     switches(&mut s, "B001=1");
@@ -17379,13 +16289,11 @@ fn an_inch_bystar_program_is_written_in_inches_only_with_the_inch_post_library()
     assert!(ccp.contains("MeasurementSystem=\"Imperial\" Thickness=\"0.118110236\"") && ccp.contains("SheetWidth=\"39.37007874\""), "{}", &ccp[..300]);
     let info = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("JobInfo.xml")).unwrap();
     assert!(info.contains("MeasurementSystem=\"Metric\"") && info.contains("Thickness=\"3\""), "the job file stays metric: {info}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn bystar_switches_change_the_frame_names_and_job_file() {
-    let d = dir("bystar_frame");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_frame");
     switches(&mut s, "C004=P, B016=1, B041=1, B021=1, B029=1, B030=1, B039=2");
     call(&mut s, "export", None, json!({}));
     let out = bystar_dir(&d, "DEMO-BVC");
@@ -17404,13 +16312,11 @@ fn bystar_switches_change_the_frame_names_and_job_file() {
     // The ids count up in writing order from 1 (BV24).
     let ids: Vec<usize> = ccp.lines().filter_map(|l| l.split("Id=\"").nth(1)?.split('"').next()?.parse().ok()).collect();
     assert_eq!(ids, (1..=ids.len()).collect::<Vec<_>>());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_empty_technology_table_pierce_writes_no_pierce() {
-    let d = dir("bystar_table");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_table");
     let all_empty: Vec<String> = (0..=12).map(|q| format!("{q}=")).collect();
     call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B014=1", "pierce": all_empty.join(", ")}));
     let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
@@ -17419,13 +16325,11 @@ fn an_empty_technology_table_pierce_writes_no_pierce() {
     let cmds = ccp_commands(&bystar_program_text(&mut s, 1));
     assert!(cmds.iter().filter(|c| c.0 == "SetPiercingMode").all(|c| attr(c, "Value") == Some("Drilled")));
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
-    let d = dir("bystar_switch_op");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_switch_op");
     let r = call(&mut s, "machine-switches", None, json!({"machine": "demo bystar FIBER laser"}));
     let sw = r["data"]["switches"].as_array().unwrap();
     assert_eq!(sw.len(), crate::bystar::SWITCHES.len());
@@ -17485,13 +16389,11 @@ fn machine_switches_reads_and_sets_a_bystar_post_and_refuses_what_isnt_one() {
     let e = err(&mut s, "machine-switches", json!({"machine": "Demo BLM laser", "set": "B016=0"}));
     assert!(e.contains("Start the session again"), "{e}");
     assert!(crate::settings::AppSettings::read_from(&file).unwrap().machines[0].bystar.set.is_empty(), "nothing was saved");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_bystar_sheet_with_what_its_programs_cant_carry_yet_is_refused() {
-    let d = dir("bystar_refused");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_refused");
     // A remnant line is written since #127 (BV64); corner loops still aren't.
     call(&mut s, "remnant", None, json!({"sheet": 1, "mode": "line", "x": 900}));
     call(&mut s, "export", None, json!({}));
@@ -17504,7 +16406,6 @@ fn a_bystar_sheet_with_what_its_programs_cant_carry_yet_is_refused() {
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 2}));
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("micro-joints with their own leads"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -17512,8 +16413,7 @@ fn an_opened_bvc_says_which_machine_its_programs_are_written_for() {
     // BV62: an opened .bvc's programs are written for the machine in use; on
     // another machine the note names the ByStar Fiber laser to pick, or says
     // to add one.
-    let d = dir("bystar_open");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_open");
     call(&mut s, "export", None, json!({}));
     let bvc = bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc");
     let open = |s: &mut Session, name: &str| -> String {
@@ -17529,17 +16429,12 @@ fn an_opened_bvc_says_which_machine_its_programs_are_written_for() {
     use_machine(&mut s, 0);
     let m = open(&mut s, "NO-BYSTAR.snjob");
     assert!(m.contains("no ByStar Fiber laser in Settings → Machines") && m.contains("Demo BLM laser") && m.contains("add one"), "{m}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_mark_is_written_in_mode_2_without_a_pierce_and_reopens_as_a_mark() {
     let d = dir("bystar_marks");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-MARK.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-MARK");
     call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
@@ -17557,16 +16452,13 @@ fn a_mark_is_written_in_mode_2_without_a_pierce_and_reopens_as_a_mark() {
     assert_eq!(b[..3], ["SetOperationMode", "MoveLineTo", "BeginCutOut"], "{b:?}");
     call(&mut s, "export", None, json!({}));
     // Opened again, the mark is a mark.
-    let back = d.join("BACK.snjob");
-    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-MARK").join("DEMOMARKX1.bvc").to_str().unwrap()}));
-    let j = jobfile::load(&back).unwrap();
+    let (_, j) = reopen_bvc(&mut s, &d, &bystar_dir(&d, "DEMO-MARK").join("DEMOMARKX1.bvc"));
     assert!(j.parts[0].custom.as_ref().unwrap().contours.iter().any(|c| c.state == crate::dxf::ContourState::Mark));
     // B036 (new marking treatment) is written since #127 (BV65): the opened
     // job's mark too.
     call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B036=1"}));
     call(&mut s, "import-program", Some(d.join("AGAIN.snjob").to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-MARK").join("DEMOMARKX1.bvc").to_str().unwrap()}));
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 1 (#126): each test fails without its fix.
@@ -17618,11 +16510,7 @@ fn a_reused_subprogram_leaves_the_height_sensor_as_its_commands_do() {
     // S1: four copies cut inside the sheet, at its edge, inside, at its
     // edge: each edge pierce has the sensor off, each inside one on (BV37).
     let d = dir("bystar_sensor_reuse");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-SENSOR.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-SENSOR");
     call(&mut s, "set-sheet", None, json!({"margin": 0}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 4, "name": "DEMO-001"}));
     call(&mut s, "leads", None, json!({"mode": "delete"}));
@@ -17640,14 +16528,12 @@ fn a_reused_subprogram_leaves_the_height_sensor_as_its_commands_do() {
         assert_eq!(*on, inside(*p), "the sensor at the pierce at {p:?}: {at:?}");
     }
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_contour_in_the_b026_marking_quality_counts_as_marking_for_b036() {
     // S2: no drawn mark, but a contour cut in the marking quality B026.
-    let d = dir("bystar_b026_b036");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_b026_b036");
     call(&mut s, "contour-tech", None, json!({"part": 1, "contours": "1", "quality": 4}));
     switches(&mut s, "B026=4, B036=1");
     // Written since #127 (BV65): the hole as engraving, Interior, uncompensated.
@@ -17657,83 +16543,58 @@ fn a_contour_in_the_b026_marking_quality_counts_as_marking_for_b036() {
     let b = k + cmds[k..].iter().position(|c| c.0 == "BeginCutOut").unwrap();
     assert_eq!(attr(&cmds[b], "Contour"), Some("Interior"));
     assert!(!cmds[k..b].iter().any(|c| c.0 == "SetToolCorrection"), "{:?}", &cmds[k..b]);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_read_back_refuses_compensation_switched_on_late_and_commands_the_plan_doesnt_have() {
     // S3: compensation only set after the cutting moves, just before the
     // cut-out ends.
-    let d = dir("bystar_inforce");
-    let mut s = bystar_job(&d, false);
-    let late = |t: String| -> String {
-        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let (_d, mut s) = bystar_test("bystar_inforce");
+    let late = |t: String| edit_ccp_lines(&t, |lines| {
         let k = lines.iter().position(|l| l.contains("<SetToolCorrection") && !l.contains("\"None\"")).unwrap();
         let comp = lines.remove(k);
         let e = k + lines[k..].iter().position(|l| l.contains("<EndCutOut")).unwrap();
         lines.insert(e, comp);
-        lines.join("\r\n")
-    };
-    crate::bystar::EDIT.with(|e| e.set(Some(late)));
-    let e = s.call("export", None, &json!({})).err();
-    crate::bystar::EDIT.with(|e| e.set(None));
+    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, late);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("compensation")), "{e:?}");
     // An unplanned micro-joint, and a command the plan doesn't have.
-    for extra in ["<ExecMicrojoint Id=\"9999\" />", "<ExecDwell Id=\"9999\" />"] {
-        thread_local!(static EXTRA: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
-        EXTRA.with(|x| *x.borrow_mut() = extra.to_string());
-        let add = |t: String| -> String {
-            let k = t.find("<BeginCutOut").unwrap();
-            let k = k + t[k..].find("\r\n").unwrap() + 2;
-            let k = k + t[k..].find("\r\n").unwrap() + 2;
-            format!("{}        {}\r\n{}", &t[..k], EXTRA.with(|x| x.borrow().clone()), &t[k..])
-        };
-        crate::bystar::EDIT.with(|e| e.set(Some(add)));
-        let e = s.call("export", None, &json!({})).err();
-        crate::bystar::EDIT.with(|e| e.set(None));
+    for (extra, add) in [("micro-joint", (|t: String| inside_first_cut_out(&t, "<ExecMicrojoint Id=\"9999\" />")) as fn(String) -> String), ("dwell", |t: String| inside_first_cut_out(&t, "<ExecDwell Id=\"9999\" />"))] {
+        let e = export_edited(&mut s, &crate::bystar::EDIT, add);
         assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{extra}: {e:?}");
     }
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn every_planned_sheet_of_a_folded_nest_is_compared() {
     // S4: a writer that folds sheet 2 into sheet 1's nest though sheet 2
     // has other placements.
-    let d = dir("bystar_fold");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_fold");
     call(&mut s, "place", None, json!({"part": 1, "sheet": "new", "x": 300, "y": 200}));
     crate::bystar::FOLD_ALL.with(|f| f.set(true));
     let e = s.call("export", None, &json!({})).err();
     crate::bystar::FOLD_ALL.with(|f| f.set(false));
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("sheet 2")), "{e:?}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_refused_machine_switches_change_changes_nothing() {
     // S5: B015 is good, B099 isn't a switch: neither is kept.
-    let d = dir("bystar_switch_atomic");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_switch_atomic");
     let e = err(&mut s, "machine-switches", json!({"machine": "Demo ByStar Fiber laser", "set": "B015=1, B099=1"}));
     assert!(e.contains("B099"), "{e}");
     let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser"}));
     let b015 = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "B015").unwrap().clone();
     assert_eq!((b015["value"].as_str(), b015["from"].as_str()), (Some("0"), Some("default")), "{b015}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn the_read_back_refuses_a_height_sensor_left_on_at_the_edge() {
     // S1: the read-back follows the sensor through the calls (BV37).
     let d = dir("bystar_sensor_readback");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-SENSOR.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-SENSOR");
     call(&mut s, "set-sheet", None, json!({"margin": 0}));
     call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 2, "name": "DEMO-001"}));
     call(&mut s, "leads", None, json!({"mode": "delete"}));
@@ -17742,20 +16603,18 @@ fn the_read_back_refuses_a_height_sensor_left_on_at_the_edge() {
     }
     call(&mut s, "export", None, json!({}));
     let no_off = |t: String| t.split("\r\n").filter(|l| !l.contains("Value=\"Off\"") || !l.contains("SetSensingSensor")).collect::<Vec<_>>().join("\r\n");
-    crate::bystar::EDIT.with(|e| e.set(Some(no_off)));
-    let e = s.call("export", None, &json!({})).err();
-    crate::bystar::EDIT.with(|e| e.set(None));
+    let e = export_edited(&mut s, &crate::bystar::EDIT, no_off);
     assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is on")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 2 (#126): each test fails without its fix.
 
-/// Export with the cut program's text changed by `edit`: the refusal, or None.
-fn export_edited(s: &mut Session, edit: fn(String) -> String) -> Option<String> {
-    crate::bystar::EDIT.with(|e| e.set(Some(edit)));
+/// Export with the text `hook` hands over (the cut program's, `EDIT`, or the
+/// job file's, `EDIT_INFO`) changed by `edit`: the refusal, or None.
+fn export_edited(s: &mut Session, hook: &'static std::thread::LocalKey<std::cell::Cell<Option<fn(String) -> String>>>, edit: fn(String) -> String) -> Option<String> {
+    hook.with(|e| e.set(Some(edit)));
     let e = s.call("export", None, &json!({})).err();
-    crate::bystar::EDIT.with(|e| e.set(None));
+    hook.with(|e| e.set(None));
     e
 }
 
@@ -17767,43 +16626,50 @@ fn inside_first_cut_out(t: &str, line: &str) -> String {
     format!("{}        {line}\r\n{}", &t[..k], &t[k..])
 }
 
+/// `t` without the line where `tag` first is.
+fn drop_ccp_line(t: &str, tag: &str) -> String {
+    let k = t.find(tag).unwrap();
+    let a = t[..k].rfind("\r\n").unwrap();
+    let b = k + t[k..].find("\r\n").unwrap();
+    format!("{}{}", &t[..a], &t[b..])
+}
+
+/// `t` with its (CRLF) lines changed by `f`.
+fn edit_ccp_lines(t: &str, f: impl FnOnce(&mut Vec<String>)) -> String {
+    let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    f(&mut lines);
+    lines.join("\r\n")
+}
+
 #[test]
 fn the_sensor_switched_on_after_the_pierce_is_refused() {
     // S6: `SetSensingSensor On` moved to just after the first `ExecPiercing`.
-    let d = dir("bystar_sensor_after_pierce");
-    let mut s = bystar_job(&d, false);
-    let late = |t: String| -> String {
-        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let (_d, mut s) = bystar_test("bystar_sensor_after_pierce");
+    let late = |t: String| edit_ccp_lines(&t, |lines| {
         let k = lines.iter().position(|l| l.contains("<SetSensingSensor") && l.contains("\"On\"")).unwrap();
         let on = lines.remove(k);
         let p = lines.iter().position(|l| l.contains("<ExecPiercing")).unwrap();
         lines.insert(p + 1, on);
-        lines.join("\r\n")
-    };
-    let e = export_edited(&mut s, late);
+    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, late);
     assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is off")), "{e:?}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_head_lift_inside_a_cut_out_is_refused() {
     // S7: an `ExecHighPositioning` inside a cut-out.
-    let d = dir("bystar_lift_inside");
-    let mut s = bystar_job(&d, false);
-    let e = export_edited(&mut s, |t| inside_first_cut_out(&t, "<ExecHighPositioning Id=\"9999\" />"));
+    let (_d, mut s) = bystar_test("bystar_lift_inside");
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| inside_first_cut_out(&t, "<ExecHighPositioning Id=\"9999\" />"));
     assert!(e.as_deref().is_some_and(|e| e.contains("head lift")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn clamps_set_inside_a_subprogram_are_refused() {
     // S8: `SetClamps` is only planned once, in the main program, Off.
-    let d = dir("bystar_clamps_inside");
-    let mut s = bystar_job(&d, false);
-    let e = export_edited(&mut s, |t| inside_first_cut_out(&t, "<SetClamps Id=\"9999\" Value=\"On\" />"));
+    let (_d, mut s) = bystar_test("bystar_clamps_inside");
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| inside_first_cut_out(&t, "<SetClamps Id=\"9999\" Value=\"On\" />"));
     assert!(e.as_deref().is_some_and(|e| e.contains("SetClamps")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 3 (#126): fails without its fix.
@@ -17813,29 +16679,24 @@ fn an_extra_pierce_before_the_planned_one_is_refused() {
     // S9: after the rapid, an extra pierce with the sensor still off, then
     // the sensor on and the planned pierce. The last pierce alone reads as
     // the plan.
-    let d = dir("bystar_extra_pierce");
-    let mut s = bystar_job(&d, false);
-    let extra = |t: String| -> String {
-        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let (_d, mut s) = bystar_test("bystar_extra_pierce");
+    let extra = |t: String| edit_ccp_lines(&t, |lines| {
         let k = lines.iter().position(|l| l.contains("<SetSensingSensor") && l.contains("\"On\"")).unwrap();
         let on = lines.remove(k);
         let m = k + lines[k..].iter().position(|l| l.contains("<MoveLineTo")).unwrap();
         lines.insert(m + 1, on);
         lines.insert(m + 1, "        <ExecPiercing Id=\"9999\" />".into());
-        lines.join("\r\n")
-    };
-    let e = export_edited(&mut s, extra);
+    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, extra);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && (e.contains("pierced 2 time(s)") || e.contains("height sensor is off"))), "{e:?}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // The owner's answer on #126: the gas as the original writes it.
 
 #[test]
 fn the_job_file_names_the_gas_only_with_the_apps_own_switch() {
-    let d = dir("bystar_process_gas");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_process_gas");
     let info = |s: &mut Session| -> String {
         call(s, "export", None, json!({}));
         std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("JobInfo.xml")).unwrap()
@@ -17864,7 +16725,6 @@ fn the_job_file_names_the_gas_only_with_the_apps_own_switch() {
     let r = call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser"}));
     let x = r["data"]["switches"].as_array().unwrap().iter().find(|v| v["switch"] == "X001").unwrap().clone();
     assert_eq!((x["value"].as_str(), x["from"].as_str()), (Some("0"), Some("default")), "{x}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ---------------------------------------------------------------------------
@@ -17894,8 +16754,7 @@ fn close(a: P, b: P) -> bool {
 #[test]
 fn micro_joints_are_marked_at_each_gaps_middle_and_read_back() {
     // BV63: automatic joints on DEMO-001 (outline, holes and the slot's arcs).
-    let d = dir("bystar_joints");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_joints");
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
     let r = call(&mut s, "export", None, json!({}));
     let ccp = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.ccp")).unwrap();
@@ -17924,27 +16783,17 @@ fn micro_joints_are_marked_at_each_gaps_middle_and_read_back() {
         assert!(mids.iter().any(|g| (g[0] - m[0]).hypot(g[1] - m[1]) < 0.125), "marker {m:?} not at a gap's middle {mids:?}");
     }
     // Opened again, the part keeps a joint at each.
-    let back = d.join("BACK.snjob");
-    call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").to_str().unwrap()}));
-    let again = jobfile::load(&back).unwrap();
+    let (_, again) = reopen_bvc(&mut s, &d, &bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc"));
     let picks = again.parts.iter().find(|p| p.name == "DEMO-001").unwrap().tech.as_ref().unwrap().joint_picks.iter().flatten().count();
     assert_eq!(picks, mids.len().min(12));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_joint_gap_cut_through_is_refused_by_the_read_back() {
     // BV63: a joint marker dropped leaves the path running through the gap.
-    let d = dir("bystar_joint_through");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_joint_through");
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
-    let drop_one = |t: String| -> String {
-        let k = t.find("<ExecMicrojoint").unwrap();
-        let a = t[..k].rfind("\r\n").unwrap();
-        let b = k + t[k..].find("\r\n").unwrap();
-        format!("{}{}", &t[..a], &t[b..])
-    };
-    let e = export_edited(&mut s, drop_one);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| drop_ccp_line(&t, "<ExecMicrojoint"));
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("micro-joint")), "{e:?}");
     assert!(!bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").exists());
     // B038: a cut-out that runs on through a gap instead of stopping.
@@ -17961,9 +16810,8 @@ fn a_joint_gap_cut_through_is_refused_by_the_read_back() {
         let keep: Vec<String> = lines.iter().enumerate().filter(|(k, _)| *k < e || *k > b || *k == mv).map(|(_, l)| l.clone()).collect();
         keep.join("\r\n")
     };
-    let e = export_edited(&mut s, join);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, join);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The made-up job with a cut line drawn through `points` on sheet 1.
@@ -17974,8 +16822,7 @@ fn with_cut_line(s: &mut Session, points: &str) {
 #[test]
 fn a_remnant_cut_off_is_pierced_inside_sensed_off_near_each_edge_and_run_past_it() {
     // BV38, BV64: B003 = 3 (overrun), B004 = 5 (sensing off), B005 = 2 (run-up).
-    let d = dir("bystar_cutoff");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_cutoff");
     with_cut_line(&mut s, "900,0;900,500");
     // The shipped values (all 0): pierced on the edge, no overrun, one piece.
     let ccp = bystar_program_text(&mut s, 1);
@@ -18017,13 +16864,11 @@ fn a_remnant_cut_off_is_pierced_inside_sensed_off_near_each_edge_and_run_past_it
     let mv = c.iter().find(|x| x.0 == "MoveLineTo").unwrap();
     assert_eq!((attr(mv, "X"), attr(mv, "Y")), (Some("900"), Some("10")));
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_remnant_line_from_each_sheet_edge_is_pierced_inside_that_edge_and_run_past_the_far_one() {
-    let d = dir("bystar_cutoff_edges");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_cutoff_edges");
     switches(&mut s, "B003=4, B004=3, B005=1");
     // (points, the pierce, the far end's overrun, the call's shift)
     let cases = [
@@ -18043,37 +16888,28 @@ fn a_remnant_line_from_each_sheet_edge_is_pierced_inside_that_edge_and_run_past_
         assert!(close(on_sheet(last, o), far), "{pts}: {:?}", on_sheet(last, o));
         call(&mut s, "export", None, json!({}));
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_cut_off_that_misses_the_edge_is_refused_by_the_read_back() {
-    let d = dir("bystar_cutoff_short");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_cutoff_short");
     with_cut_line(&mut s, "900,0;900,500");
     call(&mut s, "export", None, json!({}));
     // The cut stops 20 mm short of the top edge.
-    let e = export_edited(&mut s, |t| t.replace("<LineTo Id=", "<LineTo Id=").replacen("X=\"900\" Y=\"500\"", "X=\"900\" Y=\"480\"", 1));
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| t.replace("<LineTo Id=", "<LineTo Id=").replacen("X=\"900\" Y=\"500\"", "X=\"900\" Y=\"480\"", 1));
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cut-off line")), "{e:?}");
     // The head lift after it left out.
-    let e = export_edited(&mut s, |t| {
-        let k = t.find("<ExecHighPositioning").unwrap();
-        let a = t[..k].rfind("\r\n").unwrap();
-        let b = k + t[k..].find("\r\n").unwrap();
-        format!("{}{}", &t[..a], &t[b..])
-    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| drop_ccp_line(&t, "<ExecHighPositioning"));
     assert!(e.as_deref().is_some_and(|e| e.contains("head lift")), "{e:?}");
     // The sensor left on past the edge.
     switches(&mut s, "B003=3");
-    let e = export_edited(&mut s, |t| t.split("\r\n").filter(|l| !(l.contains("SetSensingSensor") && l.contains("Off"))).collect::<Vec<_>>().join("\r\n"));
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| t.split("\r\n").filter(|l| !(l.contains("SetSensingSensor") && l.contains("Off"))).collect::<Vec<_>>().join("\r\n"));
     assert!(e.as_deref().is_some_and(|e| e.contains("height sensor is on")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn cut_off_switches_b025_b045_b016_and_b028() {
-    let d = dir("bystar_cutoff_switches");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_cutoff_switches");
     // A free cut path that starts inside the sheet, then the remnant line.
     with_cut_line(&mut s, "700,450;950,450");
     with_cut_line(&mut s, "900,0;900,500");
@@ -18107,7 +16943,6 @@ fn cut_off_switches_b025_b045_b016_and_b028() {
         assert!(e.contains(k) && e.contains("cut-off"), "{e}");
         switches(&mut s, &format!("{k}=0"));
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -18116,8 +16951,7 @@ fn switches_that_change_nothing_in_this_apps_programs_leave_them_as_they_are() {
     // mark: it is after every cut-out), B020 (every cut line is a cut-off
     // line), B027 (every subprogram has PartHeight), B032 (no subprogram ends
     // inside a cut-out): BV66.
-    let d = dir("bystar_no_change");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_no_change");
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
     with_cut_line(&mut s, "900,0;900,500");
     let before = bystar_program_text(&mut s, 1);
@@ -18130,17 +16964,12 @@ fn switches_that_change_nothing_in_this_apps_programs_leave_them_as_they_are() {
     switches(&mut s, "B047=1");
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("B047") && e.contains("micro-joints"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn engraved_lines_are_pierced_only_as_b044_b024_or_b036_say() {
     let d = dir("bystar_engraving");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-MARK.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-MARK");
     call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
@@ -18178,18 +17007,13 @@ fn engraved_lines_are_pierced_only_as_b044_b024_or_b036_say() {
         .count();
     assert_eq!(interior_fine, 2, "the mark and the B026 hole");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn an_inch_bystar_program_cuts_off_in_whole_inches() {
     // BV25, BV54: with the inch post library B003–B005 are whole inches.
-    let d = dir("bystar_inch_cutoff");
-    let mut s = bystar_job(&d, false);
-    let cf1 = d.join("DEMO-INCH.CF1");
-    std::fs::write(&cf1, "A005 0.005 ; tolerance\nA006 25.4 ; inch\n").unwrap();
-    call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "cf1": cf1.to_str().unwrap()}));
-    switches(&mut s, "B001=1, B003=1, B004=1, B005=1");
+    let (d, mut s) = bystar_test("bystar_inch_cutoff");
+    bystar_inch(&mut s, &d);
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
     with_cut_line(&mut s, "900,0;900,500");
     let ccp = bystar_program_text(&mut s, 1);
@@ -18201,7 +17025,6 @@ fn an_inch_bystar_program_cuts_off_in_whole_inches() {
     let last = c.iter().filter(|x| x.0 == "LineTo").last().unwrap();
     assert_eq!(attr(last, "Y"), Some("21.68503937"), "500 mm + 1 in past the edge, + 1 in shift: {ccp}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The made-up test job for the machine proof (#129), built from scratch:
@@ -18237,9 +17060,7 @@ fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
     // #129's made-up test nest, kept in testdata (NESTPRO_RECORD rebuilds it).
     let stored = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/testdata/bystar-proof.snjob");
     let d = dir("bystar_proof");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
+    let mut s = bystar_session(&d);
     if std::env::var_os("NESTPRO_RECORD").is_some() {
         let made = make_bystar_proof_job(&d, &mut s);
         std::fs::copy(&made, &stored).unwrap();
@@ -18262,10 +17083,8 @@ fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
     assert!(orig.cut_lines.iter().flatten().any(|c| c.kind == crate::cutoff::CutKind::Remnant));
 
     // Opened again: the same parts, placements, qualities, marks, joints and remnant line.
-    let back = d.join("BACK.snjob");
-    let r = call(&mut s, "import-program", Some(back.to_str().unwrap()), json!({"path": bvc.to_str().unwrap()}));
+    let (r, again) = reopen_bvc(&mut s, &d, &bvc);
     assert!(!r["message"].as_str().unwrap().contains("different ways"), "{r}");
-    let again = jobfile::load(&back).unwrap();
     let names = |j: &JobFile| j.parts.iter().map(|p| (p.name.clone(), p.qty)).collect::<Vec<_>>();
     let mut a = names(&orig);
     let mut b = names(&again);
@@ -18274,12 +17093,7 @@ fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
     assert_eq!(a, b);
     assert_eq!((again.sheets.len(), again.sheets[0].len()), (1, 3));
     assert_eq!((again.spec.w, again.spec.h, again.spec.thickness), (1000.0, 500.0, 3.0));
-    let quals = |j: &JobFile| {
-        let mut q: Vec<usize> = j.plans()[0].contours.iter().map(|c| c.quality).collect();
-        q.sort();
-        q
-    };
-    assert_eq!(quals(&again), quals(&orig));
+    assert_eq!(bvc_quals(&again), bvc_quals(&orig));
     let marks = |j: &JobFile| j.plans()[0].paths.iter().filter(|p| p.cut.is_none()).count();
     assert_eq!(marks(&again), marks(&orig), "the label's strokes come back as marks");
     let joints_again: usize = again.plans()[0].contours.iter().map(|c| c.joints.len()).sum();
@@ -18296,7 +17110,6 @@ fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
     for x in &c1 {
         assert!(c2.iter().any(|y| on_path(x, y, 0.125) && on_path(y, x, 0.125)), "a cut isn't written again: {:?}", &x[..2]);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 1 (#127): each test fails without its fix.
@@ -18305,59 +17118,49 @@ fn the_machine_proof_job_writes_a_bvc_that_opens_back_to_the_same_job() {
 fn a_cut_that_comes_back_through_a_joint_marker_and_goes_on_again_is_refused() {
     // S1: after a marker, the cut runs on along the edge, comes back to the
     // marker and goes on again: the gap is cut through twice, unmarked.
-    let d = dir("bystar_joint_return");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_joint_return");
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
     call(&mut s, "export", None, json!({}));
-    let back_and_on = |t: String| -> String {
-        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let back_and_on = |t: String| edit_ccp_lines(&t, |lines| {
         let k = (1..lines.len() - 1).find(|&k| lines[k].contains("<ExecMicrojoint") && lines[k + 1].contains("<LineTo")).unwrap();
         let xy = |l: &str| -> String { format!("X={}", l.split(" X=").nth(1).unwrap().split(" />").next().unwrap()) };
         let marker = xy(&lines[k - 1]);
         let next = lines[k + 1].clone();
         lines.insert(k + 2, format!("        <LineTo Id=\"9998\" {marker} />"));
         lines.insert(k + 3, next);
-        lines.join("\r\n")
-    };
-    let e = export_edited(&mut s, back_and_on);
+    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, back_and_on);
     // Refused by the gap's passes or, since round 3, by the order check first.
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && (e.contains("micro-joint gap") || e.contains("again"))), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_cut_off_pierced_away_from_its_bv38_point_is_refused() {
     // S2: B003 = 3, B004 = 5, B005 = 2: both pierces must be at Y 7 (Y 10 in
     // the subprogram); moved to Y 1 they still lie on the line.
-    let d = dir("bystar_cutoff_pierce_at");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_cutoff_pierce_at");
     with_cut_line(&mut s, "900,0;900,500");
     switches(&mut s, "B003=3, B004=5, B005=2");
     call(&mut s, "export", None, json!({}));
-    let e = export_edited(&mut s, |t| t.replace("X=\"900\" Y=\"10\"", "X=\"900\" Y=\"4\""));
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| t.replace("X=\"900\" Y=\"10\"", "X=\"900\" Y=\"4\""));
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("pierced at")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_head_lift_after_the_next_rapid_is_refused() {
     // S3: the cut-off's first lift moved past the rapid back to the pierce
     // point: the head travels before it lifts.
-    let d = dir("bystar_lift_late");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_lift_late");
     with_cut_line(&mut s, "900,0;900,500");
     switches(&mut s, "B003=3, B004=5, B005=2");
     call(&mut s, "export", None, json!({}));
-    let late = |t: String| -> String {
-        let mut lines: Vec<String> = t.split("\r\n").map(str::to_string).collect();
+    let late = |t: String| edit_ccp_lines(&t, |lines| {
         let k = lines.iter().position(|l| l.contains("<ExecHighPositioning")).unwrap();
         assert!(lines[k + 1].contains("<MoveLineTo"));
         lines.swap(k, k + 1);
-        lines.join("\r\n")
-    };
-    let e = export_edited(&mut s, late);
+    });
+    let e = export_edited(&mut s, &crate::bystar::EDIT, late);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("head lift")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -18366,8 +17169,7 @@ fn an_overrun_without_sensing_or_run_up_distances_runs_past_both_edges() {
     // it, then on from the same point (no-time) to 3 past the far edge.
     // Before the fix the start's overrun was left out and the read-back
     // refused the sheet.
-    let d = dir("bystar_overrun_only");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_overrun_only");
     with_cut_line(&mut s, "900,0;900,500");
     switches(&mut s, "B003=3");
     let ccp = bystar_program_text(&mut s, 1);
@@ -18382,15 +17184,13 @@ fn an_overrun_without_sensing_or_run_up_distances_runs_past_both_edges() {
     // (Sensing goes off at the far edge itself, between its two moves, BV38.)
     assert_eq!(seq, ["MoveLineTo 900 0", "Fine", "LineTo 900 -3", "MoveLineTo 900 0", "NoTime", "LineTo 900 500", "LineTo 900 503"], "{ccp}");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_cut_off_with_an_empty_table_pierce_is_written_without_its_first_pierce() {
     // S5: B014 with quality 1's pierce empty: BV33 writes no first pierce;
     // the no-time re-pierce stays and is still checked.
-    let d = dir("bystar_cutoff_no_pierce");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_cutoff_no_pierce");
     with_cut_line(&mut s, "900,0;900,500");
     call(&mut s, "machine-switches", None, json!({"machine": "Demo ByStar Fiber laser", "set": "B014=1, B003=3, B004=5, B005=2", "pierce": "1="}));
     let ccp = bystar_program_text(&mut s, 1);
@@ -18399,12 +17199,11 @@ fn a_cut_off_with_an_empty_table_pierce_is_written_without_its_first_pierce() {
     assert_eq!(pierces, ["NoTime"], "{ccp}");
     call(&mut s, "export", None, json!({}));
     // The re-pierce moved off its point is still refused.
-    let e = export_edited(&mut s, |t| {
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| {
         let k = t.rfind("X=\"900\" Y=\"10\"").unwrap();
         format!("{}X=\"900\" Y=\"4\"{}", &t[..k], &t[k + "X=\"900\" Y=\"10\"".len()..])
     });
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 3 (#127): each cut once, in its planned order.
@@ -18423,8 +17222,7 @@ fn twice(t: &str, a: usize, b: usize) -> String {
 fn a_cut_off_piece_cut_twice_is_refused_and_nothing_is_written() {
     // S1: the second piece (its rapid, no-time pierce, sensing and lift)
     // written twice: the union of the cuts still covers the line once.
-    let d = dir("bystar_cutoff_twice");
-    let mut s = bystar_job(&d, false);
+    let (d, mut s) = bystar_test("bystar_cutoff_twice");
     with_cut_line(&mut s, "900,0;900,500");
     switches(&mut s, "B003=3, B004=5, B005=2");
     let again = |t: String| -> String {
@@ -18434,19 +17232,17 @@ fn a_cut_off_piece_cut_twice_is_refused_and_nothing_is_written() {
         let b = a + lines[a..].iter().position(|l| l.contains("<ExecHighPositioning")).unwrap();
         twice(&t, a, b)
     };
-    let e = export_edited(&mut s, again);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, again);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cut-off line") && e.contains("piece")), "{e:?}");
     assert!(!bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.bvc").exists(), "nothing written");
     call(&mut s, "export", None, json!({}));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_stretch_of_a_contour_cut_twice_is_refused() {
     // S1's pattern on a part: one move cut, back and cut again. Its path is
     // still the plan's both ways, but that stretch would be cut three times.
-    let d = dir("bystar_stretch_twice");
-    let mut s = bystar_job(&d, false);
+    let (_d, mut s) = bystar_test("bystar_stretch_twice");
     let back_and_again = |t: String| -> String {
         let lines: Vec<&str> = t.split("\r\n").collect();
         let k = (1..lines.len()).find(|&k| lines[k].contains("<LineTo") && lines[k - 1].contains("<LineTo") && !lines[k + 1].contains("Microjoint")).unwrap();
@@ -18456,9 +17252,8 @@ fn a_stretch_of_a_contour_cut_twice_is_refused() {
         v.insert(k + 2, lines[k].to_string());
         v.join("\r\n")
     };
-    let e = export_edited(&mut s, back_and_again);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, back_and_again);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("again")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -18467,11 +17262,7 @@ fn an_engraving_a_point_mark_or_a_joint_cut_twice_is_refused() {
     // cut too many; a joint's cut to its middle and marker written twice is
     // one marker too many.
     let d = dir("bystar_mark_twice");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-MARK.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-MARK");
     call(&mut s, "import-drawing", None, json!({"path": plate_with_two_holes(&d).to_str().unwrap(), "qty": 1, "layers": "MARK=mark"}));
     call(&mut s, "leads", None, json!({"mode": "auto"}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 100, "parts": 1}));
@@ -18483,16 +17274,15 @@ fn an_engraving_a_point_mark_or_a_joint_cut_twice_is_refused() {
         let b = a + lines[a..].iter().position(|l| l.contains("<EndCutOut")).unwrap() + 1;
         twice(&t, a, b)
     };
-    let e = export_edited(&mut s, mark_twice);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, mark_twice);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("cuts")), "{e:?}");
     let joint_twice = |t: String| -> String {
         let lines: Vec<&str> = t.split("\r\n").collect();
         let k = lines.iter().position(|l| l.contains("<ExecMicrojoint")).unwrap();
         twice(&t, k - 1, k)
     };
-    let e = export_edited(&mut s, joint_twice);
+    let e = export_edited(&mut s, &crate::bystar::EDIT, joint_twice);
     assert!(e.as_deref().is_some_and(|e| e.contains("wouldn't cut what's planned") && e.contains("micro-joint")), "{e:?}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // Review round 4 (#127): a correct program with tiny features is written.
@@ -18502,11 +17292,7 @@ fn a_part_with_a_tiny_notch_and_a_small_fillet_is_written_and_read_back_in_order
     // S1: a 100 × 50 plate with a 0.2 × 0.2 mm notch in its top edge, an
     // R1 fillet at one corner (beside a straight) and a 0.1 mm step.
     let d = dir("bystar_tiny_features");
-    let mut s = Session::new(Ctx::builtin());
-    s.ctx.cfg = bystar_settings(&d, true);
-    use_machine(&mut s, 1);
-    let job = d.join("DEMO-TINY.snjob");
-    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1000, "h": 500, "material": "mild steel", "thickness": 3}));
+    let (mut s, _) = bystar_new(&d, "DEMO-TINY");
     // Vertices (x, y, bulge): the fillet is the arc from (99, 0) to (100, 1).
     let v = [(0.0, 0.0, 0.0), (99.0, 0.0, 0.414213562), (100.0, 1.0, 0.0), (100.0, 50.0, 0.0), (50.1, 50.0, 0.0), (50.1, 49.8, 0.0), (49.9, 49.8, 0.0), (49.9, 50.0, 0.0), (0.1, 50.0, 0.0), (0.1, 49.9, 0.0), (0.0, 49.9, 0.0)];
     let mut pl = format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n1\n", v.len());
@@ -18530,7 +17316,6 @@ fn a_part_with_a_tiny_notch_and_a_small_fillet_is_written_and_read_back_in_order
     call(&mut s, "tech-set", None, json!({"parts": 1, "overlap": 1}));
     let r = call(&mut s, "export", None, json!({}));
     assert!(bystar_dir(&d, "DEMO-TINY").join("DEMOTINYX1.bvc").is_file(), "{r}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 

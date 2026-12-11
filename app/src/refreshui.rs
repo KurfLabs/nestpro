@@ -123,9 +123,7 @@ impl App {
         };
         // BK13: the shop was restored since the last look: said, and
         // everything is read again, so open jobs reload or ask (LB15).
-        if self.refresh_restored(&dir) {
-            full = true;
-        }
+        full |= self.refresh_restored(&dir);
         crate::shared::pause("refresh stamp taken");
         let lib = Library::at(&dir, &self.who, &self.clock);
         let seen = self.autorefresh.seen.clone();
@@ -190,19 +188,8 @@ impl App {
     /// it's closed.
     pub fn restore_note_card(&mut self, ctx: &egui::Context) {
         let Some(note) = self.autorefresh.restore_note.clone() else { return };
-        let mut close = false;
         let top = 70.0 + crate::ui_parts::RIBBON_H;
-        egui::Area::new(egui::Id::unique("restore_note")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
-            egui::Frame::new().fill(th().warn_bg).stroke(egui::Stroke::new(1.0, th().warn_fg)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("↺ {note}.")).strong().color(th().text_strong));
-                    ui.label(RichText::new("What you have open may be from before it: saving it asks first.").color(th().text));
-                    ui.add_space(6.0);
-                    close = ui.small_button("✖").on_hover_text("Close this note").clicked();
-                });
-            });
-        });
-        if close {
+        if crate::widgets::top_note(ctx, "restore_note", top, th().warn_bg, th().warn_fg, RichText::new(format!("↺ {note}.")).strong().color(th().text_strong), RichText::new("What you have open may be from before it: saving it asks first.").color(th().text), "Close this note", |_| {}) {
             self.autorefresh.restore_note = None;
         }
     }
@@ -222,7 +209,6 @@ impl App {
             self.libui.entries.clear();
             self.libui.products.clear();
             self.libui.products_dir = None;
-            self.libui.status = e.clone();
             self.libui.error = Some(e.clone());
         }
         if self.stockui.loaded {
@@ -286,13 +272,11 @@ impl App {
         }
         products.sort_by(|a, b| b.0.updated.cmp(&a.0.updated));
         self.libui.entries = entries;
-        *self.libui.view(Kind::Job).tree = tree;
-        *self.libui.view(Kind::Product).tree = part_tree;
+        self.libui.view(Kind::Job).tree = tree;
+        self.libui.view(Kind::Product).tree = part_tree;
         self.libui.products = products;
         self.libui.products_dir = Some(lib.dir.clone());
-        if self.libui.error.take().is_some() {
-            self.libui.status.clear();
-        }
+        self.libui.error = None;
         // The jobs other PCs have in use, for the same lists (CU10): looked
         // at in the background, read-only.
         self.look_at_holds();
@@ -377,7 +361,6 @@ impl App {
         self.jobs[i] = job;
         if i == self.cur_job {
             let (sheet, part) = (self.cur_sheet, self.sel_part);
-            self.cur_job = usize::MAX;
             self.open_job_forced(i);
             // Through `select_sheet`, so the program and overlaps shown are
             // that sheet's.
@@ -462,20 +445,9 @@ impl App {
             self.autorefresh.notes.remove(&id);
             return;
         }
-        let mut close = false;
         // Below the note of a restore (BK13) when there is one.
         let top = 70.0 + crate::ui_parts::RIBBON_H + if self.autorefresh.restore_note.is_some() { 44.0 } else { 0.0 };
-        egui::Area::new(egui::Id::unique("reload_note")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
-            egui::Frame::new().fill(th().accent_soft).stroke(egui::Stroke::new(1.0, th().accent_border)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("↻ {} was reloaded", self.job_name)).strong().color(th().text_strong));
-                    ui.label(RichText::new(format!("{note}.")).color(th().text));
-                    ui.add_space(6.0);
-                    close = ui.small_button("✖").on_hover_text("Close this note").clicked();
-                });
-            });
-        });
-        if close {
+        if crate::widgets::top_note(ctx, "reload_note", top, th().accent_soft, th().accent_border, RichText::new(format!("↻ {} was reloaded", self.job_name)).strong().color(th().text_strong), RichText::new(format!("{note}.")).color(th().text), "Close this note", |_| {}) {
             self.autorefresh.notes.remove(&id);
         }
     }
@@ -486,11 +458,7 @@ impl App {
     /// note. `ask`: DEMO-7 has a change here that isn't saved, so the check
     /// asks instead. Made-up users and PCs on a clock set to 9 Nov 09:20.
     pub fn demo_reload_note(&mut self, ask: bool) {
-        let dir = self.library_dir();
-        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
-            self.status = "--reload-note needs --library-dir= set to a new, empty folder".into();
-            return;
-        }
+        let Some(dir) = self.demo_library_dir("--reload-note") else { return };
         let clock = crate::shared::Clock::at(1_794_216_000 - 10 * 60);
         self.clock = clock.clone();
         self.who = crate::shared::Who::new("kim", "PROG-1");
@@ -498,13 +466,8 @@ impl App {
         let r = (|| -> Result<(), String> {
             crate::library::create(&dir)?;
             let sam = Library::open(&dir, &crate::shared::Who::new("Sam", "PROG-2"), &clock)?;
-            let mut j = self.current_jobfile();
-            j.name = "DEMO-7".into();
-            j.week = "Acme".into();
-            j.library = None;
-            j.held.clear();
             // Filed in folder Acme, named like its Open jobs folder (JX15).
-            let rec = sam.save_job(&j, crate::library::SaveTo::New)?;
+            let rec = sam.save_job(&self.demo_job("DEMO-7"), crate::library::SaveTo::New)?;
             self.open_library_job(rec.id);
             self.refresh_tick(false);
             clock.advance(std::time::Duration::from_secs(10 * 60));
@@ -532,11 +495,7 @@ impl App {
     /// and this window's next quick check says so (BK13). Made-up shop, users
     /// and PCs on a clock set to 9 Nov.
     pub fn demo_restore_note(&mut self) {
-        let dir = self.library_dir();
-        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
-            self.status = "--restore-note needs --library-dir= set to a new, empty folder".into();
-            return;
-        }
+        let Some(dir) = self.demo_library_dir("--restore-note") else { return };
         let clock = crate::shared::Clock::at(1_794_216_000 - 80 * 60);
         self.clock = clock.clone();
         let sam = crate::shared::Who::new("sam", "PC-A");
@@ -546,12 +505,7 @@ impl App {
             crate::library::create(&dir)?;
             crate::engine::shop::start(&dir, "Acme", &sam, &clock, crate::updates::VERSION)?;
             let lib = Library::open(&dir, &sam, &clock)?;
-            let mut j = self.current_jobfile();
-            j.name = "DEMO-7".into();
-            j.week = "Acme".into();
-            j.library = None;
-            j.held.clear();
-            let rec = lib.save_job(&j, crate::library::SaveTo::New)?;
+            let rec = lib.save_job(&self.demo_job("DEMO-7"), crate::library::SaveTo::New)?;
             let backup = crate::engine::shop::backup_now(&dir, &Default::default(), &sam, &clock)?.entry.name;
             clock.advance(std::time::Duration::from_secs(70 * 60));
             self.open_library_job(rec.id);
@@ -584,6 +538,19 @@ mod refreshui_tests {
         clock.advance(Duration::from_secs(secs));
     }
 
+    /// A few seconds later, `a`'s next quick check (LB14).
+    fn next_check(clock: &Clock, a: &mut App) {
+        later(clock, QUICK_S);
+        a.refresh_tick(false);
+    }
+
+    /// `a`'s job nested for its first part `qty` times, and saved into the Library.
+    fn save_qty(a: &mut App, qty: u32) {
+        a.parts[0].qty = qty;
+        a.run_nesting();
+        a.save_job_to_library();
+    }
+
     /// The names of the jobs in the Job Explorer's Library section.
     fn saved_jobs(a: &App) -> Vec<String> {
         let mut v: Vec<String> = a.lib_jobs().into_iter().map(|e| e.name).collect();
@@ -612,6 +579,16 @@ mod refreshui_tests {
         a.stock_reload();
         a.refresh_tick(false);
         a
+    }
+
+    /// PC 2 (kim on PROG-2) with the Sheet stock shown and auto-refresh on
+    /// (5 minutes), library job `id` opened and its first look taken.
+    fn watching_job(dir: &Path, clock: &Clock, id: u64) -> App {
+        let mut pc2 = stock_window(dir, "kim", "PROG-2", clock);
+        pc2.cfg.refresh_minutes = 5;
+        pc2.open_library_job(id);
+        pc2.refresh_tick(false);
+        pc2
     }
 
     /// PC 1 (sam on PROG-1) saves job `name` into the Library as a new job
@@ -647,7 +624,6 @@ mod refreshui_tests {
         assert_eq!(listed(&pc2, Kind::Job), [("DEMO-7".to_string(), "Saved by sam on PROG-1, 9 Nov 09:20".to_string())]);
         assert_eq!(add_product_list(&pc2), ["DEMO-P1 ×3"]);
         assert_eq!(pc2.stockui.stock.get("S3000").map(|i| i.qty), Some(12));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Acceptance 3: with the option off (the default), nothing reloads by
@@ -672,7 +648,6 @@ mod refreshui_tests {
         assert!(!pc2.parts.is_empty(), "the open job is as it was opened");
         pc2.lib_refresh();
         assert_eq!(saved_jobs(&pc2), ["DEMO-7", "DEMO-8"], "Refresh reads it again");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB14: a save landing during one of PC 2's checks, after it took the
@@ -686,8 +661,7 @@ mod refreshui_tests {
         let id = save_new_job(&dir, &clock, "DEMO-7");
         let mut pc2 = watching(&dir, "kim", "PROG-2", &clock, 10);
         pc2.open_library_job(id);
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         save_new_job(&dir, &clock, "DEMO-9");
         let (d, c) = (dir.to_path_buf(), clock.clone());
         let mut once = true;
@@ -696,14 +670,11 @@ mod refreshui_tests {
                 save_new_job(&d, &c, "DEMO-8");
             }
         });
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         crate::shared::hooks::clear();
         assert_eq!(saved_jobs(&pc2), ["DEMO-7", "DEMO-9"], "read before DEMO-8 was saved");
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(saved_jobs(&pc2), ["DEMO-7", "DEMO-8", "DEMO-9"], "the next check reads it");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB14: the window coming back to the front checks at once, without
@@ -721,10 +692,8 @@ mod refreshui_tests {
             pc2.refresh_tick(true);
             assert_eq!(saved_jobs(&pc2), ["DEMO-7"], "back to the front: checked at once");
             save_new_job(&dir, &clock, "DEMO-8");
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
             assert_eq!(saved_jobs(&pc2), ["DEMO-7", "DEMO-8"], "{minutes} min: a few seconds later");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -740,21 +709,17 @@ mod refreshui_tests {
         let sam = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
         let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
         let rec = sam.save_product(&p, "Acme", 0, 10.0, SaveTo::New).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(add_product_list(&pc2), ["DEMO-P1 ×3"]);
         let mut pf = sam.load_product(rec.id).unwrap();
         pf.part.qty = 9;
         std::fs::write(sam.path(Kind::Product, rec.id), serde_json::to_string_pretty(&pf).unwrap()).unwrap();
         for _ in 0..(60 / QUICK_S - 2) {
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
             assert_eq!(add_product_list(&pc2), ["DEMO-P1 ×3"], "quick checks: the list didn't change");
         }
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(add_product_list(&pc2), ["DEMO-P1 ×9"], "the full reload, a minute after the last");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15, acceptance 2: PC 2 has library job DEMO-7 open and unchanged,
@@ -783,8 +748,7 @@ mod refreshui_tests {
         remnant_line(&mut pc1);
         pc1.save_job_to_library();
         let stock = stock_file(&dir);
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(pc2.libui.question.is_none(), "nothing asked: {}", pc2.status);
         assert_eq!(pc2.job_name, front, "the job in front stays in front");
         assert_eq!(pc2.jobs[demo7_at].parts[0].qty, 25, "{}", pc2.status);
@@ -797,21 +761,15 @@ mod refreshui_tests {
         assert_eq!(note.as_deref(), Some("sam on PROG-1 saved this job at 09:21"));
         // The job in front reloads by itself too, staying in front.
         later(&clock, 60);
-        pc1.parts[0].qty = 26;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 26);
+        next_check(&clock, &mut pc2);
         assert_eq!((pc2.cur_job, pc2.parts[0].qty), (demo7_at, 26), "{}", pc2.status);
         // Its remembered revision moved on: PC 2's save goes over it.
         later(&clock, 60);
-        pc2.parts[0].qty = 30;
-        pc2.run_nesting();
-        pc2.save_job_to_library();
+        save_qty(&mut pc2, 30);
         assert!(pc2.libui.question.is_none(), "{}", pc2.status);
         assert_eq!(pc2.library().unwrap().load_job(id).unwrap().parts[0].qty, 30);
         assert!(!pc2.autorefresh.notes.contains_key(&id) || pc2.autorefresh.notes[&id].0 != pc2.lib_read.revision, "the note goes with PC 2's own save");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// PC 1 (sam on PROG-1) and PC 2 (kim on PROG-2) have library job DEMO-7
@@ -832,10 +790,7 @@ mod refreshui_tests {
         let clock = Clock::at(NOV_9_0920);
         let mut pc1 = demo7(&dir, &clock);
         let id = pc1.job_lib_id.unwrap();
-        let mut pc2 = stock_window(&dir, "kim", "PROG-2", &clock);
-        pc2.cfg.refresh_minutes = 5;
-        pc2.open_library_job(id);
-        pc2.refresh_tick(false);
+        let mut pc2 = watching_job(&dir, &clock, id);
         later(&clock, 10 * 60);
         pc1.parts[0].qty = 25;
         pc1.run_nesting();
@@ -843,8 +798,7 @@ mod refreshui_tests {
         pc1.save_job_to_library();
         pc2.parts[0].qty = 40;
         pc2.run_nesting();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         let q = pc2.libui.question.clone().expect("PC 2 is asked");
         assert!(matches!(&q, SaveQuestion::Theirs(c) if c.saved_by(&clock) == "sam on PROG-1, 9 Nov 09:30"), "{q:?}");
         assert_eq!(pc2.parts[0].qty, 40, "nothing dropped");
@@ -869,21 +823,15 @@ mod refreshui_tests {
         let id = pc1.job_lib_id.unwrap();
         let backup = crate::engine::shop::backup_now(&dir, &Default::default(), &sam, &clock).unwrap().entry.name;
         later(&clock, 10 * 60);
-        pc1.parts[0].qty = 25;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        let mut pc2 = stock_window(&dir, "kim", "PROG-2", &clock);
-        pc2.cfg.refresh_minutes = 5;
-        pc2.open_library_job(id);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 25);
+        let mut pc2 = watching_job(&dir, &clock, id);
         assert!(pc2.autorefresh.restore_note.is_none());
         pc2.parts[0].qty = 40;
         pc2.run_nesting();
         later(&clock, 60);
         crate::engine::shop::restore(&dir, &backup, &sam, &clock, crate::updates::VERSION).unwrap();
         let restored = std::fs::read(pc2.library().unwrap().path(Kind::Job, id)).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(pc2.autorefresh.restore_note.as_deref(), Some("The shop was restored to 9 Nov 09:20. Reopen your job"), "{}", pc2.status);
         assert!(matches!(pc2.libui.question, Some(SaveQuestion::Theirs(_))), "its job isn't asked about: {:?}", pc2.libui.question);
         assert_eq!(pc2.parts[0].qty, 40, "nothing dropped");
@@ -894,16 +842,13 @@ mod refreshui_tests {
         assert_eq!(pc2.library().unwrap().load_job(id).unwrap().parts[0].qty, 20);
         // Told once; a window opened after the restore isn't told.
         pc2.autorefresh.restore_note = None;
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(pc2.autorefresh.restore_note.is_none(), "told again");
         let mut pc3 = stock_window(&dir, "lee", "PROG-3", &clock);
         pc3.cfg.refresh_minutes = 5;
         pc3.refresh_tick(false);
-        later(&clock, QUICK_S);
-        pc3.refresh_tick(false);
+        next_check(&clock, &mut pc3);
         assert!(pc3.autorefresh.restore_note.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// BK13, review S12: a window open with auto-refresh off when the shop
@@ -922,14 +867,11 @@ mod refreshui_tests {
         pc2.refresh_tick(false);
         later(&clock, 60);
         crate::engine::shop::restore(&dir, &backup, &sam, &clock, crate::updates::VERSION).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(pc2.autorefresh.restore_note.is_none(), "told with auto-refresh off");
         pc2.cfg.refresh_minutes = 5;
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(pc2.autorefresh.restore_note.as_deref(), Some("The shop was restored to 9 Nov 09:20. Reopen your job"), "{}", pc2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// BK13, review S5 rest: while a restore puts files back, an open job
@@ -942,27 +884,21 @@ mod refreshui_tests {
         crate::engine::shop::start(&dir, "Acme", &sam, &clock, crate::updates::VERSION).unwrap();
         let pc1 = demo7(&dir, &clock);
         let id = pc1.job_lib_id.unwrap();
-        let mut pc2 = stock_window(&dir, "kim", "PROG-2", &clock);
-        pc2.cfg.refresh_minutes = 5;
-        pc2.open_library_job(id);
-        pc2.refresh_tick(false);
+        let mut pc2 = watching_job(&dir, &clock, id);
         // A restore is recorded and running: it holds the write lock.
         let lock = crate::shared::WriteLock::take(&dir).unwrap();
         let mut s = crate::shop::read(&dir).unwrap().unwrap();
         s.restored = Some(crate::shop::Restore { backup: "b.zip".into(), backup_when: "2026-11-09 09:00".into(), before: "a.zip".into(), by: sam.clone(), at: clock.now(), finished: false, revision_floor: 5, generation: 1, lock: lock.token() });
         crate::shop::write(&dir, &s, &lock, crate::updates::VERSION).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(pc2.autorefresh.restore_note.as_deref().is_some_and(|n| n.contains("being restored")), "{:?}", pc2.autorefresh.restore_note);
         assert!(pc2.autorefresh.notes.is_empty() && pc2.libui.question.is_none(), "an open job was looked at mid-restore");
         // It finishes: the open job reloads.
         s.restored.as_mut().unwrap().finished = true;
         crate::shop::write(&dir, &s, &lock, crate::updates::VERSION).unwrap();
         drop(lock);
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(pc2.autorefresh.notes.contains_key(&id), "not reloaded once the restore was done: {}", pc2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Review N1: the notice and the baseline come from one read of the shop
@@ -988,12 +924,10 @@ mod refreshui_tests {
                 std::fs::write(&f2, b"not a shop file").unwrap();
             }
         });
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         crate::shared::hooks::clear();
         std::fs::write(&shop_file, &good).unwrap();
         assert_eq!(pc2.autorefresh.restore_note.as_deref(), Some("The shop was restored to 9 Nov 09:20. Reopen your job"), "{}", pc2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15 Reload theirs: the job becomes the job as PC 1 saved it, PC 2's
@@ -1002,8 +936,7 @@ mod refreshui_tests {
     #[test]
     fn a_changed_open_job_asks_and_reload_theirs_takes_their_save() {
         let Asked { dir, clock, pc1, mut pc2, id, stock } = asked("refresh_ask_reload");
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert!(matches!(pc2.libui.question, Some(SaveQuestion::Theirs(_))), "still the one question");
         pc2.refresh_reload_theirs();
         assert!(pc2.libui.question.is_none(), "{}", pc2.status);
@@ -1011,7 +944,6 @@ mod refreshui_tests {
         assert_eq!((&pc2.held, made(&pc2)), (&pc1.held, made(&pc1)));
         assert!(!pc2.job_unsaved(pc2.cur_job));
         assert_eq!(stock_file(&dir), stock);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15 Keep mine: PC 2's changes stay, nothing is saved and it isn't
@@ -1025,8 +957,7 @@ mod refreshui_tests {
         assert!(pc2.libui.question.is_none());
         assert_eq!(pc2.parts[0].qty, 40);
         for _ in 0..3 {
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
         }
         assert!(pc2.libui.question.is_none(), "not asked again for the same save");
         pc2.save_job_to_library();
@@ -1035,31 +966,23 @@ mod refreshui_tests {
         assert_eq!(pc2.library().unwrap().load_job(id).unwrap().parts[0].qty, 25);
         pc2.libui.question = None;
         later(&clock, 60);
-        pc1.parts[0].qty = 26;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 26);
+        next_check(&clock, &mut pc2);
         assert!(matches!(&pc2.libui.question, Some(SaveQuestion::Theirs(c)) if c.saved_by(&clock) == "sam on PROG-1, 9 Nov 09:31"), "a newer save asks again: {:?}", pc2.libui.question);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15: PC 1 saves DEMO-7 again before PC 2 answers. The question names
     /// PC 1's latest save, and Reload theirs takes it.
     #[test]
     fn a_second_save_before_the_answer_is_the_one_asked_about() {
-        let Asked { dir, clock, mut pc1, mut pc2, .. } = asked("refresh_twice");
+        let Asked { dir: _dir, clock, mut pc1, mut pc2, .. } = asked("refresh_twice");
         later(&clock, 60);
-        pc1.parts[0].qty = 26;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 26);
+        next_check(&clock, &mut pc2);
         assert!(matches!(&pc2.libui.question, Some(SaveQuestion::Theirs(c)) if c.saved_by(&clock) == "sam on PROG-1, 9 Nov 09:31"), "{:?}", pc2.libui.question);
         pc2.refresh_reload_theirs();
         assert_eq!(pc2.parts[0].qty, 26, "{}", pc2.status);
         assert!(!pc2.job_unsaved(pc2.cur_job));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15 Save mine as a copy, as LB9: PC 2's job is saved as a new job
@@ -1088,7 +1011,6 @@ mod refreshui_tests {
         assert_eq!(left, sheets - holds(&pc2), "the copy took its own sheets");
         assert_eq!(made(&pc2).len(), 1, "{}", pc2.status);
         assert!(remnants.iter().all(|r| now.contains(r)) && now.contains(&made(&pc2)[0]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A remnant line across the last sheet of open job `i` (not in front).
@@ -1108,9 +1030,7 @@ mod refreshui_tests {
         let clock = Clock::at(NOV_9_0920);
         let mut pc1 = demo7(&dir, &clock);
         let id = pc1.job_lib_id.unwrap();
-        pc1.parts[0].qty = 60;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
+        save_qty(&mut pc1, 60);
         let mut pc2 = stock_window(&dir, "kim", "PROG-2", &clock);
         pc2.cfg.refresh_minutes = 5;
         pc2.open_library_job(id);
@@ -1118,16 +1038,12 @@ mod refreshui_tests {
         pc2.select_sheet(1);
         pc2.refresh_tick(false);
         later(&clock, 60);
-        pc1.parts[0].qty = 61;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 61);
+        next_check(&clock, &mut pc2);
         assert_eq!((pc2.parts[0].qty, pc2.cur_sheet), (61, 1), "{}", pc2.status);
         let shown = pc2.program_text().to_string();
         pc2.refresh();
         assert_eq!(pc2.program_text(), shown, "the program shown is the second sheet's");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB15: no open job reloads by itself while a save waits for an answer;
@@ -1141,26 +1057,18 @@ mod refreshui_tests {
         let mut pc1 = demo7(&dir, &clock);
         let id = pc1.job_lib_id.unwrap();
         pc1.save_part_to_library(0);
-        let mut pc2 = stock_window(&dir, "kim", "PROG-2", &clock);
-        pc2.cfg.refresh_minutes = 5;
-        pc2.open_library_job(id);
-        pc2.refresh_tick(false);
+        let mut pc2 = watching_job(&dir, &clock, id);
         pc2.save_part_to_library(0);
         assert!(matches!(pc2.libui.question, Some(SaveQuestion::Part { .. })), "{}", pc2.status);
         assert!(!pc2.job_unsaved(pc2.cur_job));
         later(&clock, 60);
-        pc1.parts[0].qty = 25;
-        pc1.run_nesting();
-        pc1.save_job_to_library();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        save_qty(&mut pc1, 25);
+        next_check(&clock, &mut pc2);
         assert_eq!(pc2.parts[0].qty, 20, "not reloaded under the question");
         assert!(matches!(pc2.libui.question, Some(SaveQuestion::Part { .. })));
         pc2.keep_theirs();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(pc2.parts[0].qty, 25, "{}", pc2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB16 (JOB-62): PC 1 deletes DEMO-7 while PC 2 has it open with
@@ -1185,8 +1093,7 @@ mod refreshui_tests {
             t.put(moved, f).map(|_| f)
         })
         .unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(saved_jobs(&pc2), ["DEMO-8"]);
         assert!(pc2.status.contains("DEMO-7 was deleted from the Library on another PC"), "{}", pc2.status);
         assert_eq!((pc2.job_name.as_str(), pc2.job_lib_id), ("DEMO-7", Some(gone)), "still open, still linked");
@@ -1194,8 +1101,7 @@ mod refreshui_tests {
         assert!(pc2.libui.question.is_none());
         pc2.status.clear();
         save_new_job(&dir, &clock, "DEMO-9");
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         assert_eq!(saved_jobs(&pc2), ["DEMO-8", "DEMO-9"]);
         assert_eq!(pc2.status, "", "told once");
         assert_eq!(pc2.libui.tree_of(Kind::Job).folder_of(moved), elsewhere, "the moved job shows in its new folder");
@@ -1209,7 +1115,6 @@ mod refreshui_tests {
         pc2.save_job_to_library();
         pc2.lib_refresh();
         assert_eq!(pc2.libui.tree_of(Kind::Job).folder_of(moved), elsewhere, "its save leaves it where PC 1 put it: {}", pc2.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// JX18 with LB14: on PC 1, a part folder is made, library part DEMO-P1
@@ -1233,8 +1138,7 @@ mod refreshui_tests {
             assert_eq!(pc2.library_parts_outline(), ["DEMO-P1"]);
             // A look a few seconds after each change on PC 1.
             let look = |pc2: &mut App| {
-                later(&clock, QUICK_S);
-                pc2.refresh_tick(false);
+                next_check(&clock, pc2);
                 if minutes == 0 {
                     pc2.lib_refresh();
                 }
@@ -1259,7 +1163,6 @@ mod refreshui_tests {
             look(&mut pc2);
             assert_eq!(pc2.library_parts_outline(), ["Brackets 2026/", "Brackets 2026/DEMO-P1"], "{minutes} min");
             assert_eq!(pc2.libui.part_folder(part), "Brackets 2026");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -1288,14 +1191,12 @@ mod refreshui_tests {
         let away = dir.with_extension("away");
         let _ = std::fs::remove_dir_all(&away);
         std::fs::rename(&dir, &away).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         let said = crate::library::unreachable(&dir);
         assert_eq!((pc2.libui.error.as_deref(), pc2.stockui.unreachable.as_deref(), pc2.status.as_str()), (Some(said.as_str()), Some(said.as_str()), said.as_str()));
         pc2.status.clear();
         for _ in 0..30 {
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
             settle(&pc2);
         }
         assert_eq!(pc2.status, "", "said once, not at every look");
@@ -1305,15 +1206,13 @@ mod refreshui_tests {
         std::fs::rename(&away, &dir).unwrap();
         save_new_job(&dir, &clock, "DEMO-8");
         for _ in 0..3 {
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
             settle(&pc2);
         }
         assert_eq!(pc2.libui.error, None);
         assert_eq!(pc2.stockui.unreachable, None);
         assert_eq!(saved_jobs(&pc2), ["DEMO-7", "DEMO-8"]);
         assert!(pc2.job_unsaved(pc2.cur_job), "its changes still kept");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MA14, MA21 with LB14: the Materials page is open with a change typed
@@ -1333,16 +1232,14 @@ mod refreshui_tests {
         let away = dir.with_extension("away");
         let _ = std::fs::remove_dir_all(&away);
         std::fs::rename(&dir, &away).unwrap();
-        later(&clock, QUICK_S);
-        pc2.refresh_tick(false);
+        next_check(&clock, &mut pc2);
         let why = pc2.setui.mat_locked.clone().expect("the automatic look locks the page");
         assert_eq!(why, crate::materials::cant_change(&crate::library::unreachable(&dir)));
         pc2.materials_page_ready();
         assert_eq!(pc2.setui.mat_locked.as_deref(), Some(why.as_str()), "still locked when drawn");
         std::fs::rename(&away, &dir).unwrap();
         for _ in 0..3 {
-            later(&clock, QUICK_S);
-            pc2.refresh_tick(false);
+            next_check(&clock, &mut pc2);
             settle(&pc2);
         }
         assert_eq!(pc2.setui.mat_locked, None, "the automatic look unlocks it");
@@ -1352,6 +1249,5 @@ mod refreshui_tests {
         pc2.save_materials();
         let stored = crate::materials::read(&crate::materials::Home::Library(dir.to_path_buf()).file()).unwrap().unwrap();
         assert_eq!(stored.get(1).unwrap().name, "DEMO Inox");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

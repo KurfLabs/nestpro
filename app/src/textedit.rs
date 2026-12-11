@@ -3,7 +3,7 @@
 //! you can just type. New texts are then placed with a click (or along the selected
 //! element); an existing text changes live as you type.
 
-use crate::nest::{PartText, TextKind, P, TEXT_PARAMS};
+use crate::nest::{seg_dist, PartText, TextKind, P, TEXT_PARAMS};
 use crate::theme::th;
 use crate::ui_parts::with_alpha;
 use crate::App;
@@ -70,13 +70,6 @@ pub fn text_in_window(t: &PartText, w: &crate::engine::selection::Window) -> boo
     w.takes_area(&text_box(t), &[])
 }
 
-fn seg_dist(p: P, a: P, b: P) -> f64 {
-    let ab = [b[0] - a[0], b[1] - a[1]];
-    let l2 = ab[0] * ab[0] + ab[1] * ab[1];
-    let t = if l2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    ((p[0] - a[0] - ab[0] * t).powi(2) + (p[1] - a[1] - ab[1] * t).powi(2)).sqrt()
-}
-
 /// Change a text's arc radius, keeping the middle of its baseline in place.
 pub fn with_curve(t: &PartText, curve: f64) -> PartText {
     let mut n = t.clone();
@@ -86,13 +79,9 @@ pub fn with_curve(t: &PartText, curve: f64) -> PartText {
     }
     let w = crate::font::width(&t.text, t.height);
     // Middle of the baseline now.
-    let mid = if t.curve.abs() > 1e-9 {
-        let a = t.angle.to_radians();
-        [t.at[0] + t.curve.abs() * a.cos(), t.at[1] + t.curve.abs() * a.sin()]
-    } else {
-        let a = t.angle.to_radians();
-        [t.at[0] + w / 2.0 * a.cos(), t.at[1] + w / 2.0 * a.sin()]
-    };
+    let a = t.angle.to_radians();
+    let r = if t.curve.abs() > 1e-9 { t.curve.abs() } else { w / 2.0 };
+    let mid = [t.at[0] + r * a.cos(), t.at[1] + r * a.sin()];
     if curve.abs() > 1e-9 {
         // Curved: centre below (over the top) or above (round the bottom).
         n.at = [mid[0], mid[1] - curve];
@@ -166,9 +155,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).strong().color(th().text_strong));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Cancel (Esc)").clicked() {
-                                cancel = true;
-                            }
+                            cancel |= ui.small_button("✖").on_hover_text("Cancel (Esc)").clicked();
                         });
                     });
                     ui.add_space(4.0);
@@ -182,9 +169,7 @@ impl App {
                         te.request_focus();
                         focused = true;
                     }
-                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        commit = true;
-                    }
+                    commit |= te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -219,19 +204,13 @@ impl App {
                             TextTarget::New { on_element: true } => "Put on element ↵",
                             TextTarget::Existing { .. } => "Done ↵",
                         };
-                        if ui.add_enabled(ok, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(th().accent)).clicked() {
-                            commit = true;
-                        }
-                        if matches!(ed.target, TextTarget::Existing { .. }) && ui.button("Delete text").clicked() {
-                            delete = true;
-                        }
+                        commit |= ui.add_enabled(ok, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(th().accent)).clicked();
+                        delete |= matches!(ed.target, TextTarget::Existing { .. }) && ui.button("Delete text").clicked();
                     });
                 });
         });
         let rect = area.response.rect;
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            cancel = true;
-        }
+        cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // Clicking outside: keep an edited text, drop an unplaced new one.
         let outside = ctx.input(|i| i.pointer.primary_pressed()) && ctx.pointer_latest_pos().is_some_and(|p| !rect.contains(p)) && ed.rect.is_some();
         if outside {

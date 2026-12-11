@@ -122,21 +122,7 @@ pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &smo
     // IMP-3: the same notes as every other import route (DW5).
     notes.extend(import_notes(&ip.name, &rep));
     notes.extend(smooth::on_import(&mut g, smooth, &ip.name));
-    let part = Part {
-        name: crate::filename::part_reference("", &ip.name, ""),
-        shape: Shape::Custom,
-        w: g.w,
-        h: g.h,
-        qty: ip.qty(),
-        rotate: true,
-        color,
-        tech: None,
-        texts: g.texts.clone(),
-        group: String::new(),
-        custom: Some(std::sync::Arc::new(g)),
-        rots: Default::default(),
-        erp: ip.demands.clone(),
-    };
+    let part = Part { erp: ip.demands.clone(), ..Part::from_geo(crate::filename::part_reference("", &ip.name, ""), g, ip.qty(), color) };
     Ok((part, notes))
 }
 
@@ -238,7 +224,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
             (None, false) => format!("{} {}", mat.name, im.operation.name),
             (None, true) => format!("{} job", provider.name()),
         };
-        let link = ErpJob { material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), ..ErpJob::new(provider) };
+        let link = ErpJob { provider, material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), ..Default::default() };
         have.push((mat.clone(), Some(jobs.len())));
         jobs.push(NewJob { name: name.trim().to_string(), parts, spec, link });
     }

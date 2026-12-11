@@ -32,11 +32,6 @@ fn drawn(list: &[Contour]) -> Vec<Contour> {
     list.iter().map(|c| if c.state == ContourState::LeaveOut { Contour { pts: vec![], ..c.clone() } } else { c.clone() }).collect()
 }
 
-/// Whether a contour has a place in the cut order: it is cut or marked.
-fn in_order(c: &Contour) -> bool {
-    matches!(c.state, ContourState::Cut | ContourState::Mark)
-}
-
 /// The contour a click picks (CO11): the nearest drawn contour whose line
 /// passes within `half` mm of the point.
 pub fn pick_at(list: &[Contour], p: P, half: f64) -> Option<usize> {
@@ -99,7 +94,7 @@ impl Sweep {
     /// with no place in the order (No cut, Bend line) are passed over.
     pub fn to(&mut self, list: &[Contour], at: P, half: f64, ordered: &[usize]) {
         for k in cutpanel::contours_along_stroke(&drawn(list), self.last, at, half) {
-            if !in_order(&list[k]) || self.got.add.contains(&k) || self.got.already.contains(&k) {
+            if !cutorder::in_order(&list[k]) || self.got.add.contains(&k) || self.got.already.contains(&k) {
                 continue;
             }
             if ordered.contains(&k) {
@@ -297,12 +292,6 @@ pub fn quality_list(ui: &mut egui::Ui, m: &ContoursMenu) -> Option<CutQuality> {
     pick
 }
 
-/// A message from the engine as the status line shows it: first letter capital.
-fn capital(m: &str) -> String {
-    let mut c = m.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
-}
-
 impl App {
     /// What the Contours menu shows for the shown part.
     pub fn contours_menu(&self) -> ContoursMenu {
@@ -361,7 +350,7 @@ impl App {
                     self.push_undo(before);
                     self.refresh();
                 }
-                self.status = capital(&done.message);
+                self.status = crate::shared::cap(&done.message);
                 done.changed
             }
             Err(e) => {
@@ -542,7 +531,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cutpanel::tests::{app_with_plate, bend_plate};
+    use crate::cutpanel::tests::{app_with_plate, at, bend_plate};
 
     /// The made-up bend plate with its bend line (contour 7) etched: holes
     /// 1 (Ø44) and 2–5 (Ø12), the outline 6, the mark 7, a No cut line 8.
@@ -550,16 +539,6 @@ mod tests {
         let mut p = bend_plate();
         contours::set_state(&mut p, &[6], ContourState::Mark, false).unwrap();
         p
-    }
-
-    /// The contour of the plate centred on `c` (±0.5 mm).
-    fn at(list: &[Contour], c: P) -> usize {
-        list.iter()
-            .position(|k| {
-                let b = crate::nest::bbox_of(&k.pts);
-                ((b[0] + b[2]) / 2.0 - c[0]).abs() < 0.5 && ((b[1] + b[3]) / 2.0 - c[1]).abs() < 0.5
-            })
-            .unwrap_or_else(|| panic!("no contour centred on {c:?}"))
     }
 
     /// The plate's holes: the big one and the four small ones, by place.

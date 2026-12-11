@@ -177,18 +177,11 @@ impl crate::App {
     /// Take in what a start or join running in the background answered, once
     /// it has; asks for the window to be drawn again meanwhile.
     pub(crate) fn first_run_poll(&mut self, fr: &mut FirstRun, ctx: &eframe::egui::Context) {
-        if let Some(rx) = &fr.pending {
-            match rx.try_recv() {
-                Ok(a) => {
-                    fr.pending = None;
-                    self.first_run_answer(fr, a);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    fr.pending = None;
-                    fr.refused = Some("The try stopped before it answered. Nothing was changed. Try again.".into());
-                }
-            }
+        match crate::shared::take_done(&mut fr.pending) {
+            Some(Ok(a)) => self.first_run_answer(fr, a),
+            Some(Err(())) => fr.refused = Some("The try stopped before it answered. Nothing was changed. Try again.".into()),
+            None if fr.pending.is_some() => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+            None => {}
         }
         // A folder typed since the question was asked takes it away.
         if fr.ask.is_some() && fr.asked().is_none() {
@@ -214,9 +207,7 @@ impl crate::App {
                 ui.label(RichText::new(format!("✔ {done}")).color(t.ok_fg));
                 check_list(ui, &fr.checks);
                 ui.add_space(10.0);
-                if ui.button(RichText::new("Start working").strong()).clicked() {
-                    close = true;
-                }
+                close |= ui.button(RichText::new("Start working").strong()).clicked();
                 return;
             }
             ui.horizontal(|ui| {
@@ -262,9 +253,7 @@ impl crate::App {
                 check_list(ui, &fr.checks);
             }
             ui.add_space(8.0);
-            if ui.add_enabled_ui(!busy, |ui| ui.button("Cancel")).inner.clicked() {
-                close = true;
-            }
+            close |= ui.add_enabled_ui(!busy, |ui| ui.button("Cancel")).inner.clicked();
         });
         if !close {
             self.firstrun = Some(fr);
@@ -274,19 +263,11 @@ impl crate::App {
     /// Join a shop, in the background (SH10, SH11); `leave`: the person said
     /// to leave the shop this PC is in (SH14).
     pub(crate) fn first_run_join(&mut self, fr: &mut FirstRun, leave: bool) {
-        let (tx, rx) = std::sync::mpsc::channel();
         let (typed, current, who, clock) = (fr.folder.clone(), self.library_dir(), self.who.clone(), self.clock.clone());
-        std::thread::spawn(move || {
-            let a = match crate::engine::shop::join(&typed, &current, &who, &clock, crate::updates::VERSION, leave) {
-                Ok(j) => Answer::Joined(j),
-                Err(r) => Answer::Refused(r, typed),
-            };
-            let _ = tx.send(a);
-        });
+        fr.pending = Some(crate::shared::in_background(move || crate::engine::shop::join(&typed, &current, &who, &clock, crate::updates::VERSION, leave).map_or_else(|r| Answer::Refused(r, typed), Answer::Joined)));
         fr.checks.clear();
         fr.refused = None;
         fr.ask = None;
-        fr.pending = Some(rx);
     }
 
     /// Start a shop, in the background (SH1, SH16): in the folder picked,
@@ -295,11 +276,10 @@ impl crate::App {
     /// checked (never the box's text since), where a Library is made
     /// without making it or any folder above it.
     pub(crate) fn first_run_start(&mut self, fr: &mut FirstRun, make: Option<std::path::PathBuf>) {
-        let (tx, rx) = std::sync::mpsc::channel();
         let (typed, name, who, clock) = (fr.folder.clone(), fr.name.trim().to_string(), self.who.clone(), self.clock.clone());
-        std::thread::spawn(move || {
+        fr.pending = Some(crate::shared::in_background(move || {
             let dir = make.clone().unwrap_or_else(|| std::path::PathBuf::from(crate::shop::full_folder(&crate::shop::absolute_folder(&crate::shop::tidy_folder(&typed, cfg!(windows)))).0));
-            let a = if !dir.is_dir() {
+            if !dir.is_dir() {
                 // Never made in place of a share that's down (SH8, LB11).
                 Answer::Failed(format!("{} can't be reached. Check the folder's name, and that this PC is on the network. Nothing was made.", dir.display()))
             } else if !crate::library::holds_library(&dir) && make.is_none() {
@@ -309,12 +289,10 @@ impl crate::App {
                     Ok(st) => Answer::Started { folder: dir, name: st.shop.name, unrecorded: st.unrecorded },
                     Err(e) => Answer::Failed(e),
                 }
-            };
-            let _ = tx.send(a);
-        });
+            }
+        }));
         fr.refused = None;
         fr.ask = None;
-        fr.pending = Some(rx);
     }
 
     /// SH10 (S4, S6): this PC's Library becomes `folder` (empty: this PC's
@@ -381,11 +359,7 @@ impl crate::App {
                     }
                     Ok(m) => {
                         self.setui.shop_unrecorded = j.unrecorded.clone();
-                        let mut done = j.summary();
-                        if let Some(e) = m {
-                            done.push_str(&format!(" This PC's materials couldn't join the shop's material list just now ({e}); they join the next time the list is read."));
-                        }
-                        fr.done = Some(done);
+                        fr.done = Some(materials_note(j.summary(), m));
                         fr.checks = j.checks;
                     }
                 }
@@ -404,11 +378,7 @@ impl crate::App {
             Answer::Started { folder, name, unrecorded } => match self.use_library(&folder, &mut save) {
                 Ok(m) => {
                     self.setui.shop_unrecorded = unrecorded;
-                    let mut done = format!("Started shop {name} in {}. This PC is its admin PC; other PCs join it with Join a shop, or `nestpro setup --join {}`.", folder.display(), folder.display());
-                    if let Some(e) = m {
-                        done.push_str(&format!(" This PC's materials couldn't join the shop's material list just now ({e}); they join the next time the list is read."));
-                    }
-                    fr.done = Some(done);
+                    fr.done = Some(materials_note(format!("Started shop {name} in {}. This PC is its admin PC; other PCs join it with Join a shop, or `nestpro setup --join {}`.", folder.display(), folder.display()), m));
                 }
                 Err(e) => fr.refused = Some(format!("Started shop {name} in {}, but this PC's settings couldn't be saved ({e}): its Library is still {}. Point Settings → Folders at {} once they can be.", folder.display(), self.library_dir().display(), folder.display())),
             },
@@ -440,10 +410,7 @@ impl crate::App {
         self.cfg.library_dir = other.display().to_string();
         let mut fr = FirstRun::join_from_settings();
         fr.folder = dir.display().to_string();
-        let a = match crate::engine::shop::join(&fr.folder, &self.library_dir(), &self.who, &self.clock, crate::updates::VERSION, false) {
-            Ok(j) => Answer::Joined(j),
-            Err(r) => Answer::Refused(r, fr.folder.clone()),
-        };
+        let a = crate::engine::shop::join(&fr.folder, &self.library_dir(), &self.who, &self.clock, crate::updates::VERSION, false).map_or_else(|r| Answer::Refused(r, fr.folder.clone()), Answer::Joined);
         self.first_run_answer(&mut fr, a);
         self.firstrun = Some(fr);
     }
@@ -469,6 +436,12 @@ pub(crate) fn leave_question(name: Option<&str>, from: &std::path::Path) -> Stri
         Some(name) => format!("This PC is in shop {name} ({}). Leave it and join this shop?", from.display()),
         None => format!("This PC's shop folder {} can't be reached. Join this shop instead?", from.display()),
     }
+}
+
+/// What a start or join set up (`done`), and why this PC's materials
+/// couldn't join the shop's material list (`m`), when they couldn't.
+fn materials_note(done: String, m: Option<String>) -> String {
+    if let Some(e) = m { format!("{done} This PC's materials couldn't join the shop's material list just now ({e}); they join the next time the list is read.") } else { done }
 }
 
 /// Each check of a join, one per line, marked.
@@ -518,7 +491,6 @@ mod first_run_tests {
         // Settings saved: an existing user, after an update too.
         std::fs::write(&settings, "library_dir = \n").unwrap();
         assert!(!first_run(&settings, &lib));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// SH14, SH16: a question is about the folder checked: once the folder
@@ -544,7 +516,6 @@ mod first_run_tests {
         std::fs::create_dir_all(&gone).unwrap();
         crate::library::create_in_existing(&gone).unwrap();
         assert!(crate::library::holds_library(&gone));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// SH10 (S4, S6): the window switches to the shop only once its settings

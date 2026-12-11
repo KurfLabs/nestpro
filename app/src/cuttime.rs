@@ -63,8 +63,6 @@ pub struct TimeSettings {
     pub pierce_per_mm: f64,
     /// D016: fixed pierce seconds (mode Fixed).
     pub pierce_fixed: f64,
-    /// D167: pierce time on an already pierced or pre-cut point, % of the full one.
-    pub precut_pct: f64,
     /// D017 / D018: marking and cutting speed sources.
     pub mark_source: SpeedSource,
     pub cut_source: SpeedSource,
@@ -97,7 +95,6 @@ impl Default for TimeSettings {
             pierce_mode: PierceMode::PerMm,
             pierce_per_mm: 1.0,
             pierce_fixed: 0.0,
-            precut_pct: 100.0,
             mark_source: SpeedSource::Active,
             cut_source: SpeedSource::Active,
             v90: NO_LIMIT,
@@ -155,7 +152,6 @@ impl TimeSettings {
                 (b'D', 16) => s.pierce_fixed = num.unwrap_or(0.0),
                 (b'D', 17) => s.mark_source = src(num),
                 (b'D', 18) => s.cut_source = src(num),
-                (b'D', 167) => s.precut_pct = num.unwrap_or(100.0),
                 (b'D', 168) => s.v90 = num.unwrap_or(NO_LIMIT),
                 (b'D', 169) => cutoff_mode = num.unwrap_or(1.0) as i64,
                 (b'H', 5) => s.head_up = num.unwrap_or(0.0),

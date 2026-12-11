@@ -33,9 +33,10 @@ const ROW_H: f32 = 24.0;
 const MAX_CACHED: usize = 48;
 
 /// Which files the list shows ("Files of type").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Filter {
     /// Every drawing format and the Lantek import XML.
+    #[default]
     Drawings,
     Only(Format),
     Xml,
@@ -92,8 +93,9 @@ pub struct Entry {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SortBy {
+    #[default]
     Name,
     Date,
     Size,
@@ -403,6 +405,7 @@ fn read_preview(cfg: &AppSettings, spec: &crate::nest::SheetSpec, path: &Path) -
     crate::engine::feedback::caught(read).unwrap_or_else(|_| Err("This file could not be read (it looks damaged).".into())).unwrap_or_else(Shown::Failed)
 }
 
+#[derive(Default)]
 pub struct ImportUi {
     pub open: bool,
     pub dir: PathBuf,
@@ -428,8 +431,7 @@ pub struct ImportUi {
     /// Previews by file: its last change and the settings it was read with (`preview_key`).
     cache: HashMap<PathBuf, (Option<u64>, String, Shown)>,
     loading: Option<PathBuf>,
-    tx: mpsc::Sender<Loaded>,
-    rx: mpsc::Receiver<Loaded>,
+    chan: Chan,
     /// Which part of a file of several parts is shown.
     part_ix: usize,
     scroll_to_focus: bool,
@@ -457,43 +459,13 @@ pub struct ImportUi {
     pub meas_note: String,
 }
 
-impl Default for ImportUi {
+/// The previews read in the background come back on this.
+struct Chan(mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>);
+
+impl Default for Chan {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        ImportUi {
-            open: false,
-            dir: PathBuf::new(),
-            path_text: String::new(),
-            entries: vec![],
-            listed: 0,
-            rows_memo: None,
-            list_error: None,
-            filter: Filter::Drawings,
-            search: String::new(),
-            picked: BTreeSet::new(),
-            focus: None,
-            anchor: None,
-            sort: SortBy::Name,
-            desc: false,
-            cache: HashMap::new(),
-            loading: None,
-            tx,
-            rx,
-            part_ix: 0,
-            scroll_to_focus: false,
-            name_text: String::new(),
-            name_auto: String::new(),
-            places: vec![],
-            drives: vec![],
-            sync: false,
-            edited: HashMap::new(),
-            panel: CutPanel::default(),
-            undo: vec![],
-            shown: None,
-            note: String::new(),
-            meas: Default::default(),
-            meas_note: String::new(),
-        }
+        Chan(tx, rx)
     }
 }
 
@@ -578,7 +550,7 @@ impl ImportUi {
 
     /// Take in previews read in the background.
     fn poll(&mut self) {
-        while let Ok((p, m, k, s)) = self.rx.try_recv() {
+        while let Ok((p, m, k, s)) = self.chan.1.try_recv() {
             if self.loading.as_ref() == Some(&p) {
                 self.loading = None;
             }
@@ -613,7 +585,7 @@ impl ImportUi {
             return;
         }
         self.loading = Some(path.clone());
-        let (tx, cfg, spec, ctx) = (self.tx.clone(), cfg.clone(), spec.clone(), ctx.clone());
+        let (tx, cfg, spec, ctx) = (self.chan.0.clone(), cfg.clone(), spec.clone(), ctx.clone());
         std::thread::spawn(move || {
             let s = read_preview(&cfg, &spec, &path);
             let _ = tx.send((path, m, key, s));
@@ -859,16 +831,6 @@ impl App {
         self.apply_settings(false);
     }
 
-    /// The shown drawing's layer rows (IM11).
-    pub fn preview_layers(&mut self) -> Vec<LayerRow> {
-        self.importui.current(&self.cfg, &self.spec).map_or(vec![], |c| layer_rows(&c.d, &c.choices))
-    }
-
-    /// The part the shown drawing will come in as, with what was set for it.
-    pub fn preview_part(&mut self) -> Option<Part> {
-        self.importui.current(&self.cfg, &self.spec).and_then(|c| c.made.ok()).map(|m| m.0)
-    }
-
     /// Paint contours `picks` (numbers from 0) of the shown part with `row`, as
     /// a click in the preview does (IM11, CS6): one undo step; the panel says
     /// what it did or why not. True when something changed.
@@ -917,17 +879,11 @@ impl App {
                 undo = i.consume_key(Modifiers::COMMAND, Key::Z);
             });
             let last = rows.len().saturating_sub(1);
-            if down && !rows.is_empty() {
-                self.importui.focus_row(&rows, at.map_or(0, |i| (i + 1).min(last)), shift);
-            }
-            if up && !rows.is_empty() {
-                self.importui.focus_row(&rows, at.map_or(0, |i| i.saturating_sub(1)), shift);
-            }
-            if home && !rows.is_empty() {
-                self.importui.focus_row(&rows, 0, shift);
-            }
-            if end && !rows.is_empty() {
-                self.importui.focus_row(&rows, last, shift);
+            // An empty list has no row to focus (`focus_row`).
+            for (hit, to) in [(down, at.map_or(0, |i| (i + 1).min(last))), (up, at.map_or(0, |i| i.saturating_sub(1))), (home, 0), (end, last)] {
+                if hit {
+                    self.importui.focus_row(&rows, to, shift);
+                }
             }
             if all {
                 self.importui.picked = rows.iter().filter(|e| !e.dir).map(|e| e.path.clone()).collect();
@@ -1208,27 +1164,19 @@ impl App {
                     if !e.dir {
                         p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, size_text(e.size), FontId::proportional(12.0), th().text_dim);
                     }
-                    if box_hit {
-                        if !iu.picked.remove(&e.path) {
-                            iu.picked.insert(e.path.clone());
-                        }
-                        iu.focus = Some(e.path.clone());
-                        iu.anchor = Some(e.path.clone());
-                        iu.part_ix = 0;
-                    } else if r.clicked() {
+                    // The box and Ctrl turn one file's pick on or off, Shift
+                    // picks a range, a plain click picks only that file.
+                    if box_hit || r.clicked() {
                         let m = ui.input(|i| i.modifiers);
                         iu.focus = Some(e.path.clone());
                         iu.part_ix = 0;
-                        if m.shift {
+                        if !box_hit && m.shift {
                             iu.pick_range(rows, &e.path);
-                        } else if m.command {
-                            if !e.dir && !iu.picked.remove(&e.path) {
-                                iu.picked.insert(e.path.clone());
-                            }
-                            iu.anchor = Some(e.path.clone());
                         } else {
-                            iu.picked.clear();
-                            if !e.dir {
+                            if !box_hit && !m.command {
+                                iu.picked.clear();
+                            }
+                            if !e.dir && !iu.picked.remove(&e.path) {
                                 iu.picked.insert(e.path.clone());
                             }
                             iu.anchor = Some(e.path.clone());
@@ -1420,11 +1368,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_sized([label_w, btn.y], egui::Label::new("Files of type:"));
             let before = iu.filter;
-            egui::ComboBox::from_id_salt("import_filter").width(field_w).selected_text(iu.filter.label()).show_ui(ui, |ui| {
-                for f in Filter::list() {
-                    ui.selectable_value(&mut iu.filter, f, f.label());
-                }
-            });
+            crate::widgets::pick_list(ui, "import_filter", Some(field_w), iu.filter.label(), &mut iu.filter, Filter::list(), |f| f.label());
             // Files the new type hides aren't imported.
             if iu.filter != before {
                 let filter = iu.filter;
@@ -1850,7 +1794,6 @@ mod tests {
         cfg.nesting.units = LenUnit::Inch;
         iu.want_preview(&cfg, &spec, &ctx);
         assert!((width(&iu) - 2540.0).abs() < 1e-6);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The window open on a folder holding the made-up layered plate, the
@@ -1871,6 +1814,16 @@ mod tests {
         a.importui.picked.insert(f.clone());
         a.importui.want_preview(&a.cfg, &a.spec, &egui::Context::default());
         (a, d, f)
+    }
+
+    /// The shown drawing's layer rows (IM11).
+    fn preview_layers(a: &mut App) -> Vec<LayerRow> {
+        a.importui.current(&a.cfg, &a.spec).map_or(vec![], |c| layer_rows(&c.d, &c.choices))
+    }
+
+    /// The part the shown drawing will come in as, with what was set for it.
+    fn preview_part(a: &mut App) -> Option<Part> {
+        a.importui.current(&a.cfg, &a.spec).and_then(|c| c.made.ok()).map(|m| m.0)
     }
 
     fn states(part: &crate::nest::Part) -> Vec<&'static str> {
@@ -1895,17 +1848,17 @@ mod tests {
         use crate::cutpanel::Row;
         // IM11: the drawing's layer rows, the hidden and centre-line ones
         // starting as Leave out (DX3), with why.
-        let rows = a.preview_layers();
+        let rows = preview_layers(&mut a);
         let names: Vec<(&str, LayerRole)> = rows.iter().map(|r| (r.name.as_str(), r.role)).collect();
         assert_eq!(names, [("0", LayerRole::Cut), ("0 [CENTER]", LayerRole::Ignore), ("ETCH", LayerRole::Cut), ("OLD-REV [frozen]", LayerRole::Ignore)]);
         assert!(rows[3].why.as_deref().is_some_and(|w| w.contains("frozen")), "{:?}", rows[3].why);
-        assert_eq!(states(&a.preview_part().unwrap()), ["cut", "cut", "cut", "cut", "cut", "bend-line", "no-cut"]);
+        assert_eq!(states(&preview_part(&mut a).unwrap()), ["cut", "cut", "cut", "cut", "cut", "bend-line", "no-cut"]);
 
         // A click on the stray open line with Mark, one on the big hole with
         // Leave out: each paints at once.
         assert!(a.preview_paint(&[6], Row::Mark, false));
         assert!(a.preview_paint(&[0], Row::LeaveOut, false));
-        assert_eq!(states(&a.preview_part().unwrap()), ["leave-out", "cut", "cut", "cut", "cut", "bend-line", "mark"]);
+        assert_eq!(states(&preview_part(&mut a).unwrap()), ["leave-out", "cut", "cut", "cut", "cut", "bend-line", "mark"]);
         // The outline can't be marked: refused, saying why, nothing changes.
         assert!(!a.preview_paint(&[4], Row::Mark, false));
         assert!(a.importui.note.contains("outline"), "{}", a.importui.note);
@@ -1917,14 +1870,13 @@ mod tests {
         // ... the same part import-drawing makes with those choices.
         let agents = agents_part(&d, &f, serde_json::json!({"contours": "7=mark; 1=leave-out"}));
         assert_eq!(crate::engine::contours::list(&got), crate::engine::contours::list(&agents));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_layer_set_in_the_panel_paints_its_contours_and_single_contours_keep_their_paint() {
         let (mut a, d, f) = window_on_layered_plate("layers");
         use crate::cutpanel::Row;
-        let shown = |a: &mut App| states(&a.preview_part().unwrap()).join(" ");
+        let shown = |a: &mut App| states(&preview_part(a).unwrap()).join(" ");
         // The stray line marked and the etched frame (contour 4) No cut by hand.
         a.preview_paint(&[6], Row::Mark, false);
         a.preview_paint(&[3], Row::NoCut, false);
@@ -1947,7 +1899,7 @@ mod tests {
         assert_eq!(shown(&mut a), "cut cut cut cut cut bend-line mark");
         assert!(a.preview_undo());
         assert_eq!(shown(&mut a), "cut cut cut cut mark cut bend-line mark");
-        let roles: Vec<(String, LayerRole)> = a.preview_layers().into_iter().map(|r| (r.name, r.role)).collect();
+        let roles: Vec<(String, LayerRole)> = preview_layers(&mut a).into_iter().map(|r| (r.name, r.role)).collect();
         assert_eq!(roles[2], ("ETCH".to_string(), LayerRole::Mark));
         assert_eq!(roles[3], ("OLD-REV [frozen]".to_string(), LayerRole::Cut));
 
@@ -1957,7 +1909,6 @@ mod tests {
         let got = a.parts.last().unwrap().clone();
         let agents = agents_part(&d, &f, serde_json::json!({"layers": "ETCH=mark,OLD-REV [frozen]=cut", "contours": "8=mark"}));
         assert_eq!(crate::engine::contours::list(&got), crate::engine::contours::list(&agents));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1968,7 +1919,7 @@ mod tests {
         a.preview_paint(&[0], Row::LeaveOut, false);
         a.preview_set_layer("ETCH", LayerRole::Mark);
         let edited = ["leave-out", "cut", "cut", "mark", "cut", "bend-line", "no-cut"];
-        assert_eq!(states(&a.preview_part().unwrap()), edited);
+        assert_eq!(states(&preview_part(&mut a).unwrap()), edited);
         // Read the folder again (⟳) and preview more drawings than the window
         // keeps: the plate's preview is forgotten, the plate stays picked.
         let square = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n50\n20\n0\n10\n50\n20\n50\n10\n0\n20\n50\n0\nENDSEC\n0\nEOF\n";
@@ -1997,18 +1948,17 @@ mod tests {
         a.importui.refresh();
         // Even previewed again as it is now.
         a.importui.want_preview(&a.cfg, &a.spec, &egui::Context::default());
-        assert_eq!(states(&a.preview_part().unwrap())[0], "cut");
+        assert_eq!(states(&preview_part(&mut a).unwrap())[0], "cut");
         assert!(a.importui.note.contains("changed"), "{}", a.importui.note);
         a.import_from_window(vec![f.clone()]);
         assert_eq!(states(a.parts.last().unwrap())[0], "cut");
         let card = a.result_card.as_ref().expect("a result card").lines.join(" ");
         assert!(card.contains("changed") && card.contains("set them again"), "{card}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_drawing_replaced_on_disk_before_import_is_reported_not_imported_as_set() {
-        let (mut a, d, f) = window_on_layered_plate("replaced");
+        let (mut a, _d, f) = window_on_layered_plate("replaced");
         use crate::cutpanel::Row;
         assert!(a.preview_paint(&[0], Row::LeaveOut, false));
         // Replaced outside the app (another drawing), the folder not read again:
@@ -2020,12 +1970,11 @@ mod tests {
         assert_eq!(states(got), ["cut", "cut", "cut", "cut", "cut", "cut", "bend-line", "no-cut"], "the bend plate, as it starts");
         let card = a.result_card.as_ref().expect("a result card").lines.join(" ");
         assert!(card.contains("changed") && card.contains("set them again"), "{card}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_drawing_changed_with_the_same_size_and_time_is_reported_not_imported_as_set() {
-        let (mut a, d, f) = window_on_layered_plate("same_size");
+        let (mut a, _d, f) = window_on_layered_plate("same_size");
         use crate::cutpanel::Row;
         assert!(a.preview_paint(&[0], Row::LeaveOut, false));
         // The plate made 400 long instead of 300: the same number of bytes,
@@ -2043,12 +1992,11 @@ mod tests {
         assert_eq!(states(got)[0], "cut");
         let card = a.result_card.as_ref().expect("a result card").lines.join(" ");
         assert!(card.contains("changed") && card.contains("set them again"), "{card}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn showing_a_changed_drawing_while_a_row_is_chosen_keeps_the_change_warning() {
-        let (mut a, d, f) = window_on_layered_plate("passive");
+        let (mut a, _d, f) = window_on_layered_plate("passive");
         use crate::cutpanel::Row;
         a.importui.panel.open = true;
         a.importui.panel.row = Some(Row::Mark);
@@ -2068,7 +2016,6 @@ mod tests {
         assert_eq!(states(a.parts.last().unwrap())[0], "cut");
         let card = a.result_card.as_ref().expect("a result card").lines.join(" ");
         assert!(card.contains("changed") && card.contains("set them again"), "{card}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2084,7 +2031,6 @@ mod tests {
         assert!(a.importui.open && a.importui.panel.open);
         assert_eq!(a.importui.picked.iter().collect::<Vec<_>>(), [&f]);
         assert_eq!(a.importui.focus.as_ref(), Some(&f));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2118,7 +2064,6 @@ mod tests {
         iu.up();
         assert_eq!(iu.dir, *d);
         assert_eq!(iu.focus.as_deref(), Some(d.join("INCH").as_path()));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The window keeps its size while it is open: nothing in it is wider

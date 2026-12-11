@@ -257,17 +257,7 @@ fn row(ui: &mut egui::Ui, lt: LeadType, chosen: bool, lit: bool) -> egui::Respon
 /// A type by the name the screenshots flag gives (the operations' keys:
 /// machine, perpendicular, line, arc, line-arc, corner).
 pub fn named(s: &str) -> Option<LeadType> {
-    LeadType::ALL.into_iter().find(|&t| {
-        let key = match t {
-            LeadType::Machine => "machine",
-            LeadType::Perpendicular => "perpendicular",
-            LeadType::Line => "line",
-            LeadType::Arc => "arc",
-            LeadType::LineArc => "line-arc",
-            LeadType::Corner => "corner",
-        };
-        key == s
-    })
+    LeadType::ALL.into_iter().find(|t| t.key() == s)
 }
 
 #[cfg(test)]

@@ -80,26 +80,9 @@ pub fn parse_numbers(s: &str, n: usize) -> Result<Vec<usize>, String> {
 /// and with any repeats: "3,1,2" is 3, 1, 2, and a range runs the way it is
 /// written ("4-2" is 4, 3, 2).
 pub fn parse_in_order(s: &str, n: usize) -> Result<Vec<usize>, String> {
-    let mut v = vec![];
-    for tok in s.split([',', ' ', ';', '[', ']']).map(str::trim).filter(|t| !t.is_empty()) {
-        let (a, b) = match tok.split_once('-') {
-            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
-            None => (tok.parse::<usize>(), tok.parse::<usize>()),
-        };
-        let (Ok(a), Ok(b)) = (a, b) else { return Err(format!("contours: '{tok}' isn't a contour number (e.g. 5, 1,3 or 2-4; see part-info).")) };
-        if let Some(k) = [a, b].into_iter().find(|&k| k == 0 || k > n) {
-            return Err(no_contour(n, k));
-        }
-        if a <= b {
-            v.extend((a..=b).map(|k| k - 1));
-        } else {
-            v.extend((b..=a).rev().map(|k| k - 1));
-        }
-    }
-    if v.is_empty() {
-        return Err("Name the contours, e.g. contours=5 or contours=1,3 (numbers from part-info).".into());
-    }
-    Ok(v)
+    let bad = |tok: &str| format!("contours: '{tok}' isn't a contour number (e.g. 5, 1,3 or 2-4; see part-info).");
+    let none = "Name the contours, e.g. contours=5 or contours=1,3 (numbers from part-info).";
+    super::numbers_in_order(s, &[',', ' ', ';', '[', ']'], false, n, bad, |k| no_contour(n, k), none)
 }
 
 /// How near the points of two contours of the same shape must be, mm.

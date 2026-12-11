@@ -263,12 +263,10 @@ impl List {
             let mut m = Material {
                 id,
                 name: b.name.to_string(),
-                other_names: vec![],
-                standard: b.standard,
-                density: None,
                 program_name: Some(pn),
                 program_code: Some(pc),
                 machine_ref: Some(cfg.material_refs.get(id).cloned().unwrap_or_else(|| b.machine_ref.to_string())),
+                ..super::catalogue::blank_on(b.standard)
             };
             for o in split_names(&typed) {
                 let n = norm(&o);
@@ -302,14 +300,11 @@ impl List {
         // MA11: stainless steel's weight per volume and kind (corrected), its
         // own name and catalogue number in programs and as machine table key.
         let film = Material {
-            id: 0,
             name: "X5CrNi + Film".into(),
-            other_names: vec![],
-            standard: 100,
-            density: None,
             program_name: Some("X5CrNi + Film".into()),
             program_code: Some("3060".into()),
             machine_ref: Some("3060".into()),
+            ..super::catalogue::blank_on(100)
         };
         let rest = [210, 300, 510, 590].map(|n| super::catalogue::from_standard(n).expect("a starter's standard is in the catalogue"));
         for m in std::iter::once(film).chain(rest) {
@@ -620,11 +615,7 @@ impl Uses {
         let count = |v: &[String], one: &str, many: &str| (!v.is_empty()).then(|| format!("{} {} ({})", v.len(), if v.len() == 1 { one } else { many }, few(v)));
         let open = (!self.open.is_empty()).then(|| format!("{} ({})", if self.open.len() == 1 { "the job open here" } else { "the jobs open here" }, few(&self.open)));
         let all: Vec<String> = [open, count(&self.jobs, "job", "jobs"), count(&self.parts, "library part", "library parts"), count(&self.stock, "stock item", "stock items")].into_iter().flatten().collect();
-        match all.split_last() {
-            Some((last, [])) => last.clone(),
-            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-            None => String::new(),
-        }
+        super::and_list(&all)
     }
 }
 
@@ -680,15 +671,7 @@ thread_local! {
 /// read under the write lock, which may be newer than the one this window
 /// or session read last.
 pub fn reading_with<T>(list: &List, f: impl FnOnce() -> T) -> T {
-    struct Back(Option<Arc<List>>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            let b = self.0.take();
-            READING.with(|r| *r.borrow_mut() = b);
-        }
-    }
-    let _back = Back(READING.with(|r| r.borrow_mut().replace(Arc::new(list.clone()))));
-    f()
+    reading_shared(Arc::new(list.clone()), f)
 }
 
 /// `reading_with` a list already shared, without copying it: another
@@ -1221,7 +1204,7 @@ mod tests {
     fn a_new_grade_takes_its_standards_values_until_it_has_its_own() {
         seeded("");
         let mut l = (*current()).clone();
-        let id = l.add(Material { id: 0, name: " DEMO  316 ".into(), other_names: vec!["DEMO-316".into(), "demo 316".into()], standard: 100, density: None, program_name: None, program_code: None, machine_ref: None }).unwrap();
+        let id = l.add(grade(" DEMO  316 ", 100, &["DEMO-316", "demo 316"])).unwrap();
         assert_eq!(id, 3);
         install(l);
         assert_eq!(name(3).as_deref(), Some("DEMO 316"));
@@ -1242,7 +1225,7 @@ mod tests {
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!([p(10), p(100), p(200)], [pair("STEEL", "0010"), pair("STAINLESS", "0100"), pair("ALUMINIUM", "0200")]);
         assert_eq!([p(300), p(510), p(110), p(40), p(670)], [pair("Galvanized", "0300"), pair("Copper", "0510"), pair("X3CrNiMo 17-13-3", "0110"), pair("ST 52-3", "0040"), pair("PVC", "0670")]);
-        let odd = Material { id: 9, name: "DEMO odd".into(), other_names: vec![], standard: 9999, density: None, program_name: None, program_code: None, machine_ref: None };
+        let odd = Material { id: 9, ..grade("DEMO odd", 9999, &[]) };
         assert_eq!((odd.program(), odd.machine_key(), odd.density(), odd.kind()), (pair("STEEL", "0010"), "##MATEXP0010##".to_string(), 7.85, Kind::MildSteel));
         assert_eq!(group_of(9999), Group::Other);
     }
@@ -1254,14 +1237,9 @@ mod tests {
         seeded("");
         let mut l = (*current()).clone();
         let m = |name: &str, other: &[&str], standard: u32, program: Option<(&str, &str)>| Material {
-            id: 0,
-            name: name.into(),
-            other_names: other.iter().map(|s| s.to_string()).collect(),
-            standard,
-            density: None,
             program_name: program.map(|p| p.0.to_string()),
             program_code: program.map(|p| p.1.to_string()),
-            machine_ref: None,
+            ..grade(name, standard, other)
         };
         assert_eq!(l.add(m("DEMO 316", &["AISI 316", "DEMO-316", "DEMO1.4401"], 100, Some(("DEMO316", "0316")))), Ok(3));
         assert_eq!(l.add(m("DEMO 304", &[], 100, None)), Ok(4));
@@ -1288,7 +1266,7 @@ mod tests {
         // A name wins over another material's name in programs (names mean
         // one material; names in programs may repeat).
         let mut l = (*current()).clone();
-        let id = l.add(Material { id: 0, name: "DEMO316".into(), other_names: vec![], standard: 100, density: None, program_name: None, program_code: None, machine_ref: None }).unwrap();
+        let id = l.add(grade("DEMO316", 100, &[])).unwrap();
         install(l);
         assert_eq!((like("demo316"), like("0316")), (Some(id), Some(3)));
     }
@@ -1328,9 +1306,7 @@ mod tests {
     /// the catalogue doesn't have).
     fn demo_list() -> List {
         let mut l = List::seed(&AppSettings::parse(""));
-        let mut add = |name: &str, std: u32, other: &[&str]| {
-            l.add(Material { id: 0, name: name.into(), other_names: other.iter().map(|s| s.to_string()).collect(), standard: std, density: None, program_name: None, program_code: None, machine_ref: None }).unwrap()
-        };
+        let mut add = |name: &str, std: u32, other: &[&str]| l.add(grade(name, std, other)).unwrap();
         add("DEMO 316 Stainless", 100, &["DEMO-AISI 316"]);
         add("DEMO 304 Stainless", 100, &[]);
         add("DEMO A36", 10, &[]);
@@ -1402,7 +1378,7 @@ mod tests {
     #[test]
     fn accents_are_ignored_both_ways() {
         let mut l = demo_list();
-        l.add(Material { id: 0, name: "DEMO Acier inoxydable brossé".into(), other_names: vec![], standard: 100, density: None, program_name: None, program_code: None, machine_ref: None }).unwrap();
+        l.add(grade("DEMO Acier inoxydable brossé", 100, &[])).unwrap();
         assert_eq!(shown(&choose(&l, "brosse")), vec![("Stainless steel", vec!["DEMO Acier inoxydable brossé".to_string()])]);
         assert_eq!(shown(&choose(&l, "MYSTÉRY")), vec![("Other", vec!["DEMO Mystery".to_string()])]);
     }
@@ -1436,7 +1412,7 @@ mod tests {
     fn a_long_list_keeps_every_material_in_name_order() {
         let mut l = List::seed(&AppSettings::parse(""));
         for k in (0..300).rev() {
-            l.add(Material { id: 0, name: format!("DEMO-{k:03}"), other_names: vec![], standard: [10, 100, 200, 300][k % 4], density: None, program_name: None, program_code: None, machine_ref: None }).unwrap();
+            l.add(grade(&format!("DEMO-{k:03}"), [10, 100, 200, 300][k % 4], &[])).unwrap();
         }
         let g = choose(&l, "");
         assert_eq!(g.iter().map(|g| g.choices.len()).sum::<usize>(), 303);
@@ -1450,7 +1426,7 @@ mod tests {
     fn names_are_unique_without_case_or_spaces() {
         seeded("");
         let mut l = (*current()).clone();
-        let m = |name: &str, other: &[&str]| Material { id: 0, name: name.into(), other_names: other.iter().map(|s| s.to_string()).collect(), standard: 100, density: None, program_name: None, program_code: None, machine_ref: None };
+        let m = |name: &str, other: &[&str]| grade(name, 100, other);
         let e = l.add(m("  stainless   STEEL ", &[])).unwrap_err();
         assert!(e.contains("the name of material 1 (Stainless steel)"), "{e}");
         let e = l.add(m("aisi316", &[])).unwrap_err();
@@ -1649,8 +1625,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn settings_dir(name: &str) -> crate::testdir::TestDir {
-        let d = crate::testdir::TestDir::made(&format!("material_start_{name}"));
-        d
+        crate::testdir::TestDir::made(&format!("material_start_{name}"))
     }
 
     #[test]
@@ -1680,7 +1655,6 @@ mod tests {
         // Saved and read again, it still starts so.
         cfg.save_to(&d.join("settings.ini")).unwrap();
         assert_eq!(List::seed(&AppSettings::load_from(&d.join("settings.ini"))).materials.len(), 8);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1695,6 +1669,5 @@ mod tests {
         let l = List::seed(&AppSettings::load_from(&f));
         let m = l.get(0).unwrap();
         assert_eq!((l.materials.len(), m.program_name.as_deref(), m.program_code.as_deref(), m.machine_ref.as_deref(), m.other_names.len()), (3, Some(""), Some(""), Some(""), 0));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

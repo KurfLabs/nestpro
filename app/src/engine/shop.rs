@@ -146,12 +146,6 @@ pub fn make_admin(dir: &Path, who: &Who, clock: &Clock) -> Result<ShopFile, Stri
     change_admin(dir, who, clock, None, crate::updates::VERSION)
 }
 
-/// `make_admin` by a program on `version`: refused when a newer program
-/// wrote the shop file last (UP7).
-pub fn make_admin_on(dir: &Path, who: &Who, clock: &Clock, version: &str) -> Result<ShopFile, String> {
-    change_admin(dir, who, clock, None, version)
-}
-
 /// SH7: `make_admin` as the window asks it: "`who`'s PC in place of
 /// `replacing`", about the shop in `dir`. Checked under the lock: when the
 /// admin PC is no longer `replacing` (another PC was made the admin PC while
@@ -161,7 +155,7 @@ pub fn replace_admin(dir: &Path, who: &Who, clock: &Clock, replacing: &str) -> R
     change_admin(dir, who, clock, Some(replacing), crate::updates::VERSION)
 }
 
-fn change_admin(dir: &Path, who: &Who, clock: &Clock, replacing: Option<&str>, version: &str) -> Result<ShopFile, String> {
+pub(super) fn change_admin(dir: &Path, who: &Who, clock: &Clock, replacing: Option<&str>, version: &str) -> Result<ShopFile, String> {
     if who.agent {
         return Err(AGENT_ADMIN.into());
     }
@@ -210,14 +204,6 @@ impl Status {
 // Backups (BK1–BK7): the rules on where they go and what they hold are in
 // `crate::backup`; these say whose settings they follow and who changes them.
 // ---------------------------------------------------------------------------
-
-/// BK2: the day's backup, as the program takes it when it opens: none when
-/// one of today is there already (another PC, or this one, took it). It
-/// follows the shop file's settings in a shop and `own` (this PC's)
-/// otherwise, read once this PC holds the write lock.
-pub fn daily_backup(dir: &Path, own: &backup::Settings, who: &Who, clock: &Clock) -> Result<backup::Daily, String> {
-    backup::take(dir, own, who, clock, backup::Why::Daily)
-}
 
 /// BK7: Back up now (and agents' `shop mode=backup`): a backup whatever
 /// was taken today.
@@ -304,11 +290,6 @@ pub fn restore_notice(r: &shop::Restore, state: RestoreState, clock: &Clock) -> 
             r.before
         ),
     }
-}
-
-/// BK7: the backups of the Library in `dir`, for Settings → Shop and agents.
-pub fn backups(dir: &Path, own: &backup::Settings) -> Result<backup::Overview, String> {
-    backup::overview(dir, own)
 }
 
 /// BK4, BK5, BK7: change Keep and the second place. In a shop they are shop
@@ -531,12 +512,7 @@ pub struct Setup {
 }
 
 /// The `setup` operation (SH6, SH15): `start` starts a shop in a Library
-/// folder, `join` joins one.
-pub fn setup(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
-    setup_in(ctx, a).map(|s| s.outcome)
-}
-
-/// `setup`, saying which Library the session works in afterwards.
+/// folder, `join` joins one; says which Library the session works in afterwards.
 pub fn setup_in(ctx: &Ctx, a: &Args) -> Result<Setup, String> {
     match (a.str("start"), a.str("join")) {
         (Some(_), Some(_)) => Err("Give start= or join=, not both. Nothing was changed.".into()),
@@ -568,7 +544,7 @@ fn join_op(ctx: &Ctx, folder: &str, leave: bool) -> Result<Setup, String> {
         "admin_pc": s.admin.pc,
         "already_in_shop": j.already,
         "left_shop": j.left.as_ref().map(|(n, d)| json!({"name": n, "folder": d.display().to_string()})),
-        "shop_version": shop_version(s),
+        "shop_version": s.shop_version(),
         "this_pc_version": ctx.version,
         "update": j.update,
         "this_pc_recorded": j.unrecorded.is_none(),
@@ -687,13 +663,6 @@ pub struct Joined {
     /// This PC's record in the PCs list before joining (None: it had none),
     /// put back by `undo` when this PC's settings can't be saved (SH10).
     pub record_before: Option<Vec<u8>>,
-}
-
-/// The shop version in a shop file (rolled out by the admin PC, ADR 0006;
-/// what the version guard judges files by, UP8): None while the shop has
-/// none yet.
-pub fn shop_version(s: &ShopFile) -> Option<&str> {
-    s.shop_version()
 }
 
 /// SH12: this PC's version against the shop's, as a check, and the update
@@ -857,7 +826,9 @@ pub fn join(typed: &str, current: &Path, who: &Who, clock: &Clock, version: &str
         return fail(checks, "lock", format!("The Library's write lock didn't hold there ({e}). Try again; if it keeps failing, the share may not keep files as this program needs."), vec![], lock);
     }
     checks.push(Check::new("lock", Mark::Ok, "The Library's write lock works there."));
-    let (vc, update) = version_check(shop_version(&s), version);
+    // The shop version (rolled out by the admin PC, ADR 0006) is what the
+    // version guard judges files by (UP8).
+    let (vc, update) = version_check(s.shop_version(), version);
     checks.push(vc);
     let record_before = std::fs::read(shop::record_file(&dir, &who.pc)).ok();
     let unrecorded = write_record(&dir, who, clock.now(), version, &lock).err().map(|e| unrecorded(who, &e));

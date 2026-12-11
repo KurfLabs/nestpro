@@ -22,30 +22,17 @@ pub enum Dir {
 
 impl Dir {
     pub const ALL: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Down, Dir::Up];
+    /// Each direction's unit vector, name and arrow, in `ALL`'s order.
+    const NAMES: [(P, &'static str, &'static str); 4] = [([-1.0, 0.0], "left", "←"), ([1.0, 0.0], "right", "→"), ([0.0, -1.0], "down", "↓"), ([0.0, 1.0], "up", "↑")];
     /// The unit vector.
     pub fn u(self) -> P {
-        match self {
-            Dir::Left => [-1.0, 0.0],
-            Dir::Right => [1.0, 0.0],
-            Dir::Down => [0.0, -1.0],
-            Dir::Up => [0.0, 1.0],
-        }
+        Dir::NAMES[self as usize].0
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Dir::Left => "left",
-            Dir::Right => "right",
-            Dir::Down => "down",
-            Dir::Up => "up",
-        }
+        Dir::NAMES[self as usize].1
     }
     pub fn arrow(self) -> &'static str {
-        match self {
-            Dir::Left => "←",
-            Dir::Right => "→",
-            Dir::Down => "↓",
-            Dir::Up => "↑",
-        }
+        Dir::NAMES[self as usize].2
     }
     pub fn parse(s: &str) -> Option<Dir> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -572,27 +559,9 @@ pub fn parse_items(s: &str, n: usize) -> Result<Vec<usize>, String> {
 /// Placed parts ("3,1,2", "4-2", numbers from 1) in the order written, a
 /// range the way it runs (`4-2` is 4, 3, 2); numbers from 0.
 pub fn parse_items_in_order(s: &str, n: usize) -> Result<Vec<usize>, String> {
-    let mut v = vec![];
-    for tok in s.split([',', ' ', ';']).map(str::trim).filter(|t| !t.is_empty()) {
-        let tok = tok.trim_start_matches('#');
-        let (a, b) = match tok.split_once('-') {
-            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
-            None => (tok.parse::<usize>(), tok.parse::<usize>()),
-        };
-        let (Ok(a), Ok(b)) = (a, b) else { return Err(format!("'{tok}' isn't a part number (use e.g. 1,3,5 or 2-4).")) };
-        if a == 0 || b == 0 || a > n || b > n {
-            return Err(format!("There is no part #{} on this sheet (it has {n}).", if a == 0 || a > n { a } else { b }));
-        }
-        if a <= b {
-            v.extend((a..=b).map(|k| k - 1));
-        } else {
-            v.extend((b..=a).rev().map(|k| k - 1));
-        }
-    }
-    if v.is_empty() {
-        return Err("Name the parts, e.g. items=1,3,5.".into());
-    }
-    Ok(v)
+    let bad = |tok: &str| format!("'{tok}' isn't a part number (use e.g. 1,3,5 or 2-4).");
+    let out = |k| format!("There is no part #{k} on this sheet (it has {n}).");
+    super::numbers_in_order(s, &[',', ' ', ';'], true, n, bad, out, "Name the parts, e.g. items=1,3,5.")
 }
 
 #[cfg(test)]

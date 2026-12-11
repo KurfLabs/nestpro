@@ -234,10 +234,11 @@ fn coord(el: &El, k: &str) -> Result<f64, String> {
     Ok(v)
 }
 
-fn choice<'a>(el: &El, k: &str, names: &[&'a str], d: &'a str) -> Result<&'a str, String> {
+/// Which of `names` the attribute is (its index), `d` when it isn't given.
+fn choice(el: &El, k: &str, names: &[&str], d: usize) -> Result<usize, String> {
     match el.attr(k) {
         None => Ok(d),
-        Some(v) => names.iter().find(|n| **n == v.trim()).copied().ok_or_else(|| format!("<{}>{}: {k}=\"{v}\" isn't one of {}", el.name, el.id(), names.join(", "))),
+        Some(v) => names.iter().position(|n| *n == v.trim()).ok_or_else(|| format!("<{}>{}: {k}=\"{v}\" isn't one of {}", el.name, el.id(), names.join(", "))),
     }
 }
 
@@ -526,21 +527,8 @@ fn read_cuts(cmds: &El, k: f64, p: &mut Program) -> Result<(Vec<Cut>, Option<boo
                 }
             }
             "SetOperationMode" => mode = Some(int_or(c, "Value", 0)?),
-            "SetToolCorrection" => {
-                corr = match choice(c, "Value", &["None", "Left", "Right"], "None")? {
-                    "Left" => Correction::Left,
-                    "Right" => Correction::Right,
-                    _ => Correction::None,
-                }
-            }
-            "SetPiercingMode" => {
-                pmode = match choice(c, "Value", &["Normal", "Fine", "Drilled", "NoTime"], "Normal")? {
-                    "Fine" => Piercing::Fine,
-                    "Drilled" => Piercing::Drilled,
-                    "NoTime" => Piercing::NoTime,
-                    _ => Piercing::Normal,
-                }
-            }
+            "SetToolCorrection" => corr = [Correction::None, Correction::Left, Correction::Right][choice(c, "Value", &["None", "Left", "Right"], 0)?],
+            "SetPiercingMode" => pmode = [Piercing::Normal, Piercing::Fine, Piercing::Drilled, Piercing::NoTime][choice(c, "Value", &["Normal", "Fine", "Drilled", "NoTime"], 0)?],
             "ExecPiercing" => {
                 match cur.as_mut() {
                     Some(cut) => cut.pierces.push((pos, sensor)),
@@ -566,11 +554,7 @@ fn read_cuts(cmds: &El, k: f64, p: &mut Program) -> Result<(Vec<Cut>, Option<boo
                 if let Some(open) = cur.take() {
                     cuts.push(open);
                 }
-                let side = match choice(c, "Contour", &["Unknown", "Interior", "Exterior"], "Unknown")? {
-                    "Interior" => Side::Interior,
-                    "Exterior" => Side::Exterior,
-                    _ => Side::Unknown,
-                };
+                let side = [Side::Unknown, Side::Interior, Side::Exterior][choice(c, "Contour", &["Unknown", "Interior", "Exterior"], 0)?];
                 let sensor = if pierced.is_some() { pierced_sensor } else { sensor };
                 cur = Some(Cut { mode, side, sensor, pierces: std::mem::take(&mut pending), pierce: pierced.take(), lead_in: lead.take().filter(|l| !l.segs.is_empty()), path: Path { start: pos, segs: vec![] }, ..Default::default() });
                 br = Bracket::CutOut;
@@ -599,7 +583,7 @@ fn read_cuts(cmds: &El, k: f64, p: &mut Program) -> Result<(Vec<Cut>, Option<boo
                 None => *p.unread.entry("micro-joint outside a cut-out".into()).or_default() += 1,
             },
             "SetSensingSensor" => {
-                let on = choice(c, "Value", &["Off", "On"], "On")? == "On";
+                let on = choice(c, "Value", &["Off", "On"], 1)? == 1;
                 sensor = Some(on);
                 if let Some(cut) = cur.as_mut() {
                     cut.sensing.push((pos, on));
@@ -637,7 +621,7 @@ pub fn parse_program(text: &str) -> Result<Program, String> {
     if root.name != "CuttingControlProgram" {
         return Err(format!("it isn't a cut program (its root is <{}>)", root.name));
     }
-    let inch = choice(&root, "MeasurementSystem", &["Metric", "English", "Imperial"], "Metric")? != "Metric";
+    let inch = choice(&root, "MeasurementSystem", &["Metric", "English", "Imperial"], 0)? != 0;
     let k = if inch { MM_PER_INCH } else { 1.0 };
     let mut p = Program { inch, thickness: num_or(&root, "Thickness", 0.0)? * k, ..Default::default() };
     if let Some(a) = root.kid("ApplicationFlat") {
@@ -763,7 +747,7 @@ pub fn parse_job_info(text: &str) -> Result<JobInfo, String> {
     if root.name != "JobInfo" {
         return Err(format!("it isn't a job file (its root is <{}>)", root.name));
     }
-    let inch = choice(&root, "MeasurementSystem", &["Metric", "English", "Imperial"], "Metric")? != "Metric";
+    let inch = choice(&root, "MeasurementSystem", &["Metric", "English", "Imperial"], 0)? != 0;
     let k = if inch { MM_PER_INCH } else { 1.0 };
     let mut j = JobInfo {
         name: root.attr("Name").unwrap_or("").to_string(),
@@ -887,16 +871,12 @@ pub fn read(bytes: &[u8]) -> Result<Bvc, String> {
     if !extra.is_empty() {
         notes.push(format!("cut program(s) the job file doesn't list, not opened: {}", extra.join(", ")));
     }
-    let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unread: BTreeMap<String, usize> = BTreeMap::new();
-    for n in &nests {
-        for (k, v) in &n.program.unknown {
-            *unknown.entry(k.clone()).or_default() += v;
-        }
-        for (k, v) in &n.program.unread {
-            *unread.entry(k.clone()).or_default() += v;
-        }
-    }
+    // Each count summed over every nest's program.
+    let sum = |of: fn(&Program) -> &BTreeMap<String, usize>| nests.iter().flat_map(|n| of(&n.program)).fold(BTreeMap::<String, usize>::new(), |mut all, (k, v)| {
+        *all.entry(k.clone()).or_default() += v;
+        all
+    });
+    let (unknown, unread) = (sum(|p| &p.unknown), sum(|p| &p.unread));
     let list = |m: &BTreeMap<String, usize>| m.iter().map(|(k, v)| format!("{k} ×{v}")).collect::<Vec<_>>().join(", ");
     if !unknown.is_empty() {
         notes.push(format!("skipped {} command(s) this reader doesn't know: {}", unknown.values().sum::<usize>(), list(&unknown)));
@@ -1264,40 +1244,21 @@ pub fn nesting(b: &Bvc, color0: usize) -> Result<Nesting, String> {
                     for m in &sp.unknown_modes {
                         *unknown_modes.entry(*m).or_default() += 1;
                     }
+                    // Each pick takes the next free slot; the picks beyond the free slots are dropped.
+                    let fill = |slots: &mut [Option<(u8, P)>], picks: &[(usize, P)]| {
+                        let dropped = picks.len().saturating_sub(slots.iter().filter(|s| s.is_none()).count());
+                        slots.iter_mut().filter(|s| s.is_none()).zip(picks).for_each(|(s, &(ci, at))| *s = Some((ci as u8, at)));
+                        dropped
+                    };
                     let mut tech = crate::cnc::auto_tech();
-                    for &(ci, at) in &sp.starts {
-                        match tech.starts.iter_mut().find(|s| s.is_none()) {
-                            Some(s) => *s = Some((ci as u8, at)),
-                            None => dropped_starts += 1,
-                        }
-                    }
+                    dropped_starts += fill(&mut tech.starts, &sp.starts);
                     if !sp.joints.is_empty() {
                         // The file's joints are markers; the machine sets the
                         // gap (BV16). The app's own joint width stands in.
                         tech.joint_width = crate::nest::PartTech::default().joint_width;
                     }
-                    for &(ci, at) in &sp.joints {
-                        match tech.joint_picks.iter_mut().find(|s| s.is_none()) {
-                            Some(s) => *s = Some((ci as u8, at)),
-                            None => dropped_joints += 1,
-                        }
-                    }
-                    let g = sp.geo.clone();
-                    parts.push(Part {
-                        name,
-                        shape: crate::nest::Shape::Custom,
-                        w: g.w,
-                        h: g.h,
-                        qty: info.map(|i| i.quantity.max(0) as u32).unwrap_or(0),
-                        rotate: true,
-                        color: color0 + parts.len(),
-                        tech: Some(tech),
-                        custom: Some(std::sync::Arc::new(g)),
-                        rots: Default::default(),
-                        texts: vec![],
-                        group: String::new(),
-                        erp: vec![],
-                    });
+                    dropped_joints += fill(&mut tech.joint_picks, &sp.joints);
+                    parts.push(Part { tech: Some(tech), texts: vec![], ..Part::from_geo(name, sp.geo.clone(), info.map(|i| i.quantity.max(0) as u32).unwrap_or(0), color0 + parts.len()) });
                     known.push((key, sp.clone(), parts.len() - 1));
                     parts.len() - 1
                 }

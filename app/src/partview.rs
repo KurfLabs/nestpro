@@ -330,9 +330,7 @@ impl App {
         }
         let n = self.open_set.len() as i32;
         self.open_idx = ((self.open_idx as i32 + delta).rem_euclid(n)) as usize;
-        self.dv.modify_picks.clear();
-        self.dv.modify_note = None;
-        self.dv.modify_marks.clear();
+        self.dv.forget_modify_clicks();
         self.sel_part = Some(self.open_set[self.open_idx]);
     }
 
@@ -487,21 +485,13 @@ impl App {
 
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         // The last check of this part stays in view (top right) until closed.
-        if let Some((pi, title, ok, lines)) = self.dv.check.clone().filter(|c| c.0 == idx) {
-            let _ = pi;
+        if let Some((_, title, ok, lines)) = self.dv.check.clone().filter(|c| c.0 == idx) {
             let mut close = false;
             egui::Area::new(egui::Id::unique("part_check")).order(egui::Order::Foreground).fixed_pos(rect.right_top() + Vec2::new(-352.0, 12.0)).show(ui.ctx(), |ui| {
                 egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     ui.set_width(316.0);
-                    ui.horizontal(|ui| {
-                        let (mark, col) = if ok { ("✔", th().ok_fg) } else { ("⚠", th().warn_fg) };
-                        ui.label(RichText::new(format!("{mark} {title}")).strong().color(col));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Close").clicked() {
-                                close = true;
-                            }
-                        });
-                    });
+                    let (mark, col) = if ok { ("✔", th().ok_fg) } else { ("⚠", th().warn_fg) };
+                    close = crate::card_title(ui, RichText::new(format!("{mark} {title}")).strong().color(col));
                     for l in &lines {
                         ui.label(RichText::new(l).size(12.5));
                     }
@@ -518,14 +508,7 @@ impl App {
         if lantek {
             painter.rect_filled(rect, CornerRadius::ZERO, bg);
         } else {
-            let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(rect.left_top(), th().canvas_a);
-            mesh.colored_vertex(rect.right_top(), th().canvas_b);
-            mesh.colored_vertex(rect.right_bottom(), th().canvas_b);
-            mesh.colored_vertex(rect.left_bottom(), th().canvas_a);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            painter.add(EShape::mesh(mesh));
+            crate::theme::paint_gradient(&painter, rect, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
         }
         // "Zoom All" fits everything drawn — the part and its technology (leads,
         // lead-outs, loops) — like the original (rule V4: good + bad elements).
@@ -647,17 +630,13 @@ impl App {
         // Clicks, note and marks belong to one part: another part shown
         // (however it was picked) starts clean.
         if self.dv.modify_part != Some((idx, self.parts.len())) {
-            self.dv.modify_picks.clear();
+            self.dv.forget_modify_clicks();
             self.dv.modify_base_kept = false;
-            self.dv.modify_note = None;
-            self.dv.modify_marks.clear();
             self.dv.modify_part = Some((idx, self.parts.len()));
         }
         if self.dv.modify.is_some() && (self.dv.meas.on || self.dv.zoom_window || self.placing_text || painting) {
             self.dv.modify = None;
-            self.dv.modify_picks.clear();
-            self.dv.modify_note = None;
-            self.dv.modify_marks.clear();
+            self.dv.forget_modify_clicks();
         }
         // Escape leaves zoom window (measuring stops in its own canvas).
         if self.dv.zoom_window && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -841,13 +820,16 @@ impl App {
             }
         }
         self.sel_elems.retain(|&i| i < elems.len());
+        // A closed path through part points `pts`, back to its start.
+        let closed = |pts: &[P], st: Stroke| {
+            let mut line: Vec<Pos2> = pts.iter().map(|&q| to_s(q)).collect();
+            line.push(line[0]);
+            painter.add(EShape::line(line, st));
+        };
         // Selected texts: outlined; Delete removes them.
         self.sel_texts.retain(|&k| k < part.texts.len());
         for &k in &self.sel_texts {
-            let b = crate::textedit::text_box(&part.texts[k]);
-            let mut pts: Vec<Pos2> = b.iter().map(|&q| to_s(q)).collect();
-            pts.push(pts[0]);
-            painter.add(EShape::line(pts, Stroke::new(1.5, th().accent_fg)));
+            closed(&crate::textedit::text_box(&part.texts[k]), Stroke::new(1.5, th().accent_fg));
         }
         if !self.sel_texts.is_empty() && resp.hovered() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
             self.checkpoint();
@@ -878,21 +860,17 @@ impl App {
             let at = self.dv.shot_hover.or(resp.hover_pos().filter(|_| !space).map(to_w));
             self.paint_modify(ui, &painter, rect, part, at, ap, &to_s);
         }
-        let lead_label = lead_under.filter(|&ci| self.sel_lead != Some((idx, ci))).map(|ci| format!("Lead on contour {} · click to change its shape", crate::engine::contour_number(part, ci)));
-        if let (Some(txt), Some(hp)) = (lead_label, resp.hover_pos()) {
+        // The pointer's tag: the lead under it, or else the element (a lead
+        // under the pointer leaves no element hovered).
+        let tag = match lead_under {
+            Some(ci) => (self.sel_lead != Some((idx, ci))).then(|| format!("Lead on contour {} · click to change its shape", crate::engine::contour_number(part, ci))),
+            None => hover.filter(|_| !self.dv.meas.on).and_then(|i| elems.get(i)).map(|e| format!("{} {}", e.kind.label(), self.cfg.nesting.units.len(e.length, 1))),
+        };
+        if let (Some(txt), Some(hp)) = (tag, resp.hover_pos()) {
             let g = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::WHITE);
             let r = Rect::from_min_size(hp + Vec2::new(14.0, 12.0), g.size() + Vec2::new(12.0, 6.0));
             painter.rect_filled(r, CornerRadius::same(6), th().overlay);
             painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
-        }
-        if let Some(e) = hover.filter(|_| !self.dv.meas.on).and_then(|i| elems.get(i)) {
-            if let Some(hp) = resp.hover_pos() {
-                let txt = format!("{} {}", e.kind.label(), self.cfg.nesting.units.len(e.length, 1));
-                let g = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::WHITE);
-                let r = Rect::from_min_size(hp + Vec2::new(14.0, 12.0), g.size() + Vec2::new(12.0, 6.0));
-                painter.rect_filled(r, CornerRadius::same(6), th().overlay);
-                painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
-            }
         }
         self.sel_elem_info = self.sel_elems.iter().filter_map(|&i| elems.get(i).map(|e| (e.contour, e.kind, e.length, e.midpoint()))).collect();
 
@@ -932,20 +910,13 @@ impl App {
                     let r = Rect::from_center_size(at + Vec2::new(0.0, 16.0), g.size() + Vec2::new(12.0, 6.0));
                     painter.rect_filled(r, CornerRadius::same(5), with_alpha(Color32::from_rgb(20, 120, 160), 220));
                     painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
-                    let mut pts: Vec<Pos2> = c.points.iter().map(|&q| to_s(q)).collect();
-                    pts.push(pts[0]);
-                    painter.add(EShape::line(pts, Stroke::new(2.5, with_alpha(Color32::from_rgb(56, 220, 230), 160))));
+                    closed(&c.points, Stroke::new(2.5, with_alpha(Color32::from_rgb(56, 220, 230), 160)));
                 }
             }
             // Punched (combined / punching machine): the tool outline and its hits.
             if let Some(pu) = &c.punch {
-                match pu.tool {
-                    Some(_) => {
-                        let mut pts: Vec<Pos2> = c.points.iter().map(|&q| to_s(q)).collect();
-                        pts.push(pts[0]);
-                        painter.add(EShape::line(pts, Stroke::new(3.0, punch_col)));
-                    }
-                    None => {}
+                if pu.tool.is_some() {
+                    closed(&c.points, Stroke::new(3.0, punch_col));
                 }
                 for &h in &pu.hits {
                     let q = to_s(h);
@@ -960,9 +931,7 @@ impl App {
             }
             // System compensation: the beam's centre path, beside the part's edge (KC8).
             if c.comp.system {
-                let mut pts: Vec<Pos2> = c.points.iter().map(|&q| to_s(q)).collect();
-                pts.push(pts[0]);
-                painter.add(EShape::line(pts, Stroke::new(1.2, KERF_PATH)));
+                closed(&c.points, Stroke::new(1.2, KERF_PATH));
             }
             for (jk, &(a, _)) in c.joints.iter().enumerate() {
                 let (pa, pb) = plan.joint_ends(k)[jk];
@@ -1516,6 +1485,20 @@ impl App {
         }
     }
 
+    /// One zoom step in (`Some(true)`) or out, never past the limit it moves
+    /// towards, or fit (`None`); the view before is kept (V3).
+    pub fn zoom_part(&mut self, step_in: Option<bool>) {
+        self.push_part_view();
+        match step_in {
+            Some(true) => self.part_zoom = (self.part_zoom * ZOOM_STEP).min(PART_ZOOM_MAX),
+            Some(false) => self.part_zoom = (self.part_zoom * (1.0 / ZOOM_STEP)).max(PART_ZOOM_MIN),
+            None => {
+                self.part_zoom = 1.0;
+                self.part_pan = Vec2::ZERO;
+            }
+        }
+    }
+
     /// Back to the view before the last change (V3: Zoom Previous pops it).
     pub fn previous_part_view(&mut self) {
         match self.part_view_hist.pop() {
@@ -1566,19 +1549,9 @@ impl App {
             if resp.on_hover_text(tip).clicked() {
                 match label {
                     "↶" => self.previous_part_view(),
-                    "−" => {
-                        self.push_part_view();
-                        self.part_zoom = (self.part_zoom * (1.0 / ZOOM_STEP)).max(PART_ZOOM_MIN);
-                    }
-                    "+" => {
-                        self.push_part_view();
-                        self.part_zoom = (self.part_zoom * ZOOM_STEP).min(PART_ZOOM_MAX);
-                    }
-                    _ => {
-                        self.push_part_view();
-                        self.part_zoom = 1.0;
-                        self.part_pan = Vec2::ZERO;
-                    }
+                    "−" => self.zoom_part(Some(false)),
+                    "+" => self.zoom_part(Some(true)),
+                    _ => self.zoom_part(None),
                 }
             }
         }
@@ -1675,9 +1648,7 @@ impl App {
         let mut pick = kind;
         let (mut reset, mut close, mut remove) = (false, false, false);
         // Delete (or Backspace) on the picked lead removes it (LE11).
-        if !ui.ctx().egui_wants_keyboard_input() && self.sel_texts.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
-            remove = true;
-        }
+        remove |= !ui.ctx().egui_wants_keyboard_input() && self.sel_texts.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
         let shown = egui::Area::new(egui::Id::unique(("lead_card", idx, ci))).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
             egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(LEAD_CARD_W);
@@ -1688,10 +1659,7 @@ impl App {
                     });
                 });
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Shape").color(th().text_dim));
-                    crate::leadmenu::picker(ui, &mut pick, demo, "The shape of this one lead. It keeps where it starts and about how far it reaches.", &table);
-                });
+                crate::widgets::hrow(ui, RichText::new("Shape").color(th().text_dim), |ui| crate::leadmenu::picker(ui, &mut pick, demo, "The shape of this one lead. It keeps where it starts and about how far it reaches.", &table));
                 let small = |t: String, col: Color32| RichText::new(t).size(12.0).color(col);
                 let what = if own { format!("Its own shape. The part's other leads: {}.", part_kind.label()) } else { "The same shape as the part's other leads.".to_string() };
                 ui.label(small(what, th().text_dim));
@@ -1706,9 +1674,7 @@ impl App {
                     if hand {
                         reset = ui.button("Back to automatic").on_hover_text("Give this lead back the shape and place the part's technology gives it (double-clicking its end does the same).").clicked();
                     }
-                    if ui.button("Remove lead").on_hover_text("Cut this contour without a lead: it pierces right on the edge where it starts (Delete does the same). Right-click the edge → Lead here puts one back.").clicked() {
-                        remove = true;
-                    }
+                    remove |= ui.button("Remove lead").on_hover_text("Cut this contour without a lead: it pierces right on the edge where it starts (Delete does the same). Right-click the edge → Lead here puts one back.").clicked();
                 });
                 ui.label(small("Drag its end dots to stretch or swing it, the square where it meets the part to slide it along the edge.".into(), th().text_dim));
             });
@@ -1888,10 +1854,8 @@ impl App {
         let (text, height, kind, curve) = (self.text_draft.clone(), self.text_height, self.text_kind, self.text_curve);
         if curve.abs() < 1e-9 {
             crate::nest::PartText { text, at: p, height, angle: 0.0, curve: 0.0, kind }
-        } else if curve > 0.0 {
-            crate::nest::PartText { text, at: [p[0], p[1] - curve], height, angle: 90.0, curve, kind }
         } else {
-            crate::nest::PartText { text, at: [p[0], p[1] - curve], height, angle: 270.0, curve, kind }
+            crate::nest::PartText { text, at: [p[0], p[1] - curve], height, angle: if curve > 0.0 { 90.0 } else { 270.0 }, curve, kind }
         }
     }
 
@@ -1922,11 +1886,11 @@ impl App {
 }
 
 #[cfg(test)]
-mod curved_text_tests {
+pub(crate) mod curved_text_tests {
     use super::*;
     use crate::nest::{Part, Shape, TextKind};
 
-    fn part(shape: Shape, w: f64, h: f64) -> Part {
+    pub(crate) fn part(shape: Shape, w: f64, h: f64) -> Part {
         Part { name: "P".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
     }
 

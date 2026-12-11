@@ -1,7 +1,7 @@
 //! The Nesting module's "Verify Machining" command for the current sheet or
 //! all sheets, with the "Check safe distance" test (MECHANICS VR1–VR3, VM1–VM6).
 
-use crate::nest::{self, Part, Placed, P};
+use crate::nest::{self, dist, Part, Placed, P};
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
@@ -94,8 +94,15 @@ fn closest_on_seg(a: P, b: P, q: P) -> P {
     [a[0] + t * v[0], a[1] + t * v[1]]
 }
 
-fn dist(a: P, b: P) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+/// `best` (gap, point, point) becomes the nearest pair of points of edges
+/// a0–a1 and b0–b1 when that is nearer.
+fn nearer(best: &mut (f64, P, P), a0: P, a1: P, b0: P, b1: P) {
+    for (p, q) in [(a0, closest_on_seg(b0, b1, a0)), (a1, closest_on_seg(b0, b1, a1)), (closest_on_seg(a0, a1, b0), b0), (closest_on_seg(a0, a1, b1), b1)] {
+        let d = dist(p, q);
+        if d < best.0 {
+            *best = (d, p, q);
+        }
+    }
 }
 
 /// Closest points between two closed contours.
@@ -108,12 +115,7 @@ pub fn contour_gap(a: &[P], b: &[P]) -> (f64, P, P) {
             if nest::seg_seg_dist(a0, a1, b0, b1) < 1e-9 {
                 return (0.0, a0, b0);
             }
-            for (p, q) in [(a0, closest_on_seg(b0, b1, a0)), (a1, closest_on_seg(b0, b1, a1)), (closest_on_seg(a0, a1, b0), b0), (closest_on_seg(a0, a1, b1), b1)] {
-                let d = dist(p, q);
-                if d < best.0 {
-                    best = (d, p, q);
-                }
-            }
+            nearer(&mut best, a0, a1, b0, b1);
         }
     }
     best
@@ -218,12 +220,7 @@ fn gap_under(a: &Ring, b: &Ring, bound: f64) -> (f64, P, P) {
             if nest::seg_seg_dist(a0, a1, b0, b1) < 1e-9 {
                 return (0.0, a0, b0);
             }
-            for (p, q) in [(a0, closest_on_seg(b0, b1, a0)), (a1, closest_on_seg(b0, b1, a1)), (closest_on_seg(a0, a1, b0), b0), (closest_on_seg(a0, a1, b1), b1)] {
-                let d = dist(p, q);
-                if d < best.0 {
-                    best = (d, p, q);
-                }
-            }
+            nearer(&mut best, a0, a1, b0, b1);
         }
     }
     best
@@ -431,10 +428,7 @@ impl App {
             ui.add_enabled_ui(v.check_safe, |ui| {
                 ui.horizontal(|ui| {
                     // The original's list: "Value", then "The separation of parts".
-                    egui::ComboBox::from_id_salt("safe_kind").width(170.0).selected_text(if v.by_value { "Value" } else { "The separation of parts" }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut v.by_value, true, "Value");
-                        ui.selectable_value(&mut v.by_value, false, "The separation of parts");
-                    });
+                    crate::widgets::pick_list(ui, "safe_kind", Some(170.0), if v.by_value { "Value" } else { "The separation of parts" }, &mut v.by_value, [true, false], |&b| if b { "Value" } else { "The separation of parts" });
                 });
                 // "Minimum distance": typed for Value; for the separation of
                 // parts it shows that separation and can't be edited
@@ -452,9 +446,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.nverify.all_sheets, false, "Current sheet");
                 ui.radio_value(&mut self.nverify.all_sheets, true, "All sheets");
-                if ui.button("Verify").clicked() {
-                    rerun = true;
-                }
+                rerun |= ui.button("Verify").clicked();
             });
         });
         if let Some(k) = goto {

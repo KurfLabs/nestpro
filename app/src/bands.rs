@@ -79,18 +79,6 @@ fn merge<T: Copy + PartialOrd>(mut v: Vec<(T, T)>) -> Vec<(T, T)> {
     out
 }
 
-/// Even-odd point test over a set of edges.
-#[cfg(test)]
-fn inside(edges: &[(P, P)], p: P) -> bool {
-    let mut c = false;
-    for &(a, b) in edges {
-        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
-            c = !c;
-        }
-    }
-    c
-}
-
 /// The Y stretches the material covers anywhere in the slab `a ≤ x ≤ b`: the
 /// projection onto Y of (shape ∩ slab). It is the union of the Y extents of the
 /// edges clipped to the slab and of the cuts along the slab's two side lines
@@ -143,36 +131,6 @@ fn slab_cover(edges: &[(P, P)], ids: &[u32], a: f64, b: f64) -> Vec<(f64, f64)> 
 /// `band` is the strip width in units (B057).
 pub fn profile(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profile {
     profile_with(polys, w, h, grow, band, split_at_straight_edges)
-}
-
-/// `profile` with every straight edge tested against all the edges, one by one
-/// (the plain way; kept to check the quicker one against).
-#[cfg(test)]
-pub(crate) fn profile_reference(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profile {
-    profile_with(polys, w, h, grow, band, split_at_straight_edges_reference)
-}
-
-/// A strip boundary where a straight edge runs along Y, if both pieces stay
-/// ≥ 0.5 mm. `bx` holds the boundaries so far, sorted; `sx` is the end of the
-/// last strip.
-#[cfg(test)]
-fn split_at_straight_edges_reference(edges: &[(P, P)], bx: &mut Vec<i32>, sx: i32, grow: f64) {
-    for &(p, q) in edges {
-        if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() <= SPLIT_EDGE {
-            continue;
-        }
-        let e = (p[0] + q[0]) / 2.0;
-        let my = (p[1] + q[1]) / 2.0;
-        // Material on the left: the grown edge is at e + grow (local e + 2·grow);
-        // on the right: at e − grow (local e).
-        let s = if inside(edges, [e - 1e-3, my]) { ((e + 2.0 * grow) * UNITS).ceil() as i32 } else { (e * UNITS).floor() as i32 };
-        let i = bx.partition_point(|&x| x < s);
-        let prev = if i > 0 { bx[i - 1] } else { i32::MIN / 2 };
-        let next = bx.get(i).copied().unwrap_or(sx);
-        if s - prev >= MIN_STRIP && next - s >= MIN_STRIP {
-            bx.insert(i, s);
-        }
-    }
 }
 
 /// A strip boundary where a straight edge runs along Y, if both pieces stay
@@ -347,15 +305,6 @@ pub struct Memo {
     pairs: Vec<(u32, u32)>,
 }
 
-/// `Memo` for `Sheet::search_reference`: X → lowest Y (or no fit); a result is
-/// dropped when a part is placed over that X range.
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-pub struct MemoReference {
-    seen: usize,
-    drops: std::collections::HashMap<i32, Option<i32>>,
-}
-
 /// Hash of a strip's X for `Memo`: one multiplication, folded so both halves
 /// of the result are mixed. The map is only ever looked up by X or changed
 /// entry by entry, so its order plays no part in any result.
@@ -447,20 +396,6 @@ impl Sheet {
             for (lo, hi) in slab_cover(&edges, &ids, a, b) {
                 subtract(&mut s.iv, (lo * UNITS).floor() as i32, (hi * UNITS).ceil() as i32);
             }
-        }
-    }
-
-    /// Lowest Y (units) where `prof` fits with its first strip lined up with sheet
-    /// strip `si`, or None (the original's drop): every
-    /// part stretch must lie inside one free stretch of every sheet strip it
-    /// overlaps. Y only goes up: each stretch asks for the smallest Y ≥ the current
-    /// one where it fits; the largest of those becomes the new Y, until all agree.
-    /// Exact to 0.1 mm. (The search drops with `drop_from`.)
-    #[cfg(test)]
-    pub fn drop_at(&self, prof: &Profile, si: usize) -> Option<i32> {
-        match self.drop_from(prof, si, self.y0, &mut vec![], |_| true) {
-            Dropped::At(y) => Some(y),
-            _ => None,
         }
     }
 
@@ -557,64 +492,6 @@ impl Sheet {
             i = if i + 1 == n { 0 } else { i + 1 };
         }
         Dropped::At(y)
-    }
-
-    /// `drop_at` the plain way (kept to check the quicker one against): the
-    /// list of strip pairs is made first, then every stretch is tested against
-    /// the same Y, pass after pass, until a pass leaves Y where it was.
-    #[cfg(test)]
-    fn drop_at_reference(&self, prof: &Profile, si: usize) -> Option<i32> {
-        let px = self.strips.get(si)?.x0;
-        if px + prof.sx > self.x1 || prof.sy > self.y1 - self.y0 {
-            return None;
-        }
-        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(prof.strips.len() + 8);
-        let (mut j, mut k) = (0usize, si);
-        while j < prof.strips.len() && k < self.strips.len() {
-            let (pj, s) = (&prof.strips[j], &self.strips[k]);
-            let (a, b) = (px + pj.x0, px + pj.x1);
-            if s.x1 <= a {
-                k += 1;
-                continue;
-            }
-            if !pj.iv.is_empty() {
-                pairs.push((j, k));
-            }
-            match s.x1.cmp(&b) {
-                std::cmp::Ordering::Less => k += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    j += 1;
-                    k += 1;
-                }
-            }
-        }
-        if j < prof.strips.len() {
-            return None; // runs past the last sheet strip
-        }
-        let mut y = self.y0;
-        loop {
-            let mut ny = y;
-            for &(j, k) in &pairs {
-                let free = &self.strips[k].iv;
-                for &(lo, hi) in &prof.strips[j].iv {
-                    let len = hi - lo;
-                    let mut i = free.partition_point(|f| f.1 - hi < y);
-                    while i < free.len() && free[i].1 - free[i].0 < len {
-                        i += 1;
-                    }
-                    let f = free.get(i)?;
-                    ny = ny.max(f.0 - lo);
-                }
-            }
-            if ny == y {
-                return Some(y);
-            }
-            y = ny;
-            if y + prof.sy > self.y1 {
-                return None;
-            }
-        }
     }
 
     /// Is everything under the profile at strip `si` still untouched sheet
@@ -731,70 +608,6 @@ impl Sheet {
         best
     }
 
-    /// `search` the plain way (kept to check the quicker one against): every
-    /// strip visited is dropped to its exact height, and a drop is worked out
-    /// again from the sheet's bottom once a part was placed over it.
-    /// The best spot for a profile:
-    /// sheet strips are tried from `from_x` onward. With `full` false the first
-    /// strip where the part fits wins at once; with `full` (methods 8–11) every
-    /// strip is tried until the rest of the sheet is untouched, and a spot replaces
-    /// the best so far only when its cost is lower and either lower by at least
-    /// `tie` or its second key is lower too. `cost` must never fall as Y rises or
-    /// X grows (true of every rule in `nest::spot_cost`).
-    #[cfg(test)]
-    pub fn search_reference(&self, prof: &Profile, from_x: i32, full: bool, tie: f64, memo: &mut MemoReference, mut cost: impl FnMut(i32, i32) -> (f64, Option<f64>)) -> Option<Spot> {
-        if memo.seen > self.placed.len() {
-            memo.drops.clear();
-        } else if memo.seen < self.placed.len() {
-            let new = &self.placed[memo.seen..];
-            memo.drops.retain(|&px, _| !new.iter().any(|&(a, b)| px < b && px + prof.sx > a));
-        }
-        memo.seen = self.placed.len();
-        let start = self.strips.partition_point(|s| s.x0 < from_x);
-        let mut best: Option<Spot> = None;
-        let mut first = None;
-        for si in start..self.strips.len() {
-            let px = self.strips[si].x0;
-            if px + prof.sx > self.x1 {
-                break;
-            }
-            // Every cost rule only grows as Y rises or X moves on, so once the
-            // cost at the bottom of this strip can't beat the best, no later strip
-            // can (rebuild's exact shortcut; the original scans on).
-            if let Some(b) = &best {
-                if cost(px, self.y0).0 >= b.cost {
-                    break;
-                }
-            }
-            let dropped = match memo.drops.get(&px) {
-                Some(&r) => r,
-                None => {
-                    let r = self.drop_at_reference(prof, si);
-                    memo.drops.insert(px, r);
-                    r
-                }
-            };
-            let Some(py) = dropped else { continue };
-            let (c, k2) = cost(px, py);
-            let first = *first.get_or_insert(px);
-            let sp = Spot { px, py, first, cost: c, key2: k2 };
-            if !full {
-                return Some(sp);
-            }
-            let better = match &best {
-                None => true,
-                Some(b) => c < b.cost && (b.cost - c >= tie || matches!((k2, b.key2), (Some(x), Some(y)) if x < y)),
-            };
-            if better {
-                best = Some(Spot { first, ..sp });
-            }
-            if self.free_from(si, prof.sx) {
-                break;
-            }
-        }
-        best
-    }
-
     /// Put a profile on the sheet with its origin at (`px`, `py`)
     /// (as the original updates the sheet's strips): the sheet strips are split
     /// where the part's strips start and end, so the next part can go flush
@@ -854,6 +667,197 @@ fn subtract(free: &mut Vec<(i32, i32)>, a: i32, b: i32) {
         }
     }
     *free = out;
+}
+
+#[cfg(test)]
+pub(crate) use reference::{profile_reference, MemoReference};
+
+/// The plain ways of the quicker work above, kept to check it against (tests only).
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::*;
+
+    /// Even-odd point test over a set of edges.
+    fn inside(edges: &[(P, P)], p: P) -> bool {
+        let mut c = false;
+        for &(a, b) in edges {
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+                c = !c;
+            }
+        }
+        c
+    }
+
+    /// `profile` with every straight edge tested against all the edges, one by one
+    /// (the plain way; kept to check the quicker one against).
+    pub(crate) fn profile_reference(polys: &[Vec<P>], w: f64, h: f64, grow: f64, band: i32) -> Profile {
+        profile_with(polys, w, h, grow, band, split_at_straight_edges_reference)
+    }
+
+    /// A strip boundary where a straight edge runs along Y, if both pieces stay
+    /// ≥ 0.5 mm. `bx` holds the boundaries so far, sorted; `sx` is the end of the
+    /// last strip.
+    fn split_at_straight_edges_reference(edges: &[(P, P)], bx: &mut Vec<i32>, sx: i32, grow: f64) {
+        for &(p, q) in edges {
+            if (p[0] - q[0]).abs() > 1e-6 || (p[1] - q[1]).abs() <= SPLIT_EDGE {
+                continue;
+            }
+            let e = (p[0] + q[0]) / 2.0;
+            let my = (p[1] + q[1]) / 2.0;
+            // Material on the left: the grown edge is at e + grow (local e + 2·grow);
+            // on the right: at e − grow (local e).
+            let s = if inside(edges, [e - 1e-3, my]) { ((e + 2.0 * grow) * UNITS).ceil() as i32 } else { (e * UNITS).floor() as i32 };
+            let i = bx.partition_point(|&x| x < s);
+            let prev = if i > 0 { bx[i - 1] } else { i32::MIN / 2 };
+            let next = bx.get(i).copied().unwrap_or(sx);
+            if s - prev >= MIN_STRIP && next - s >= MIN_STRIP {
+                bx.insert(i, s);
+            }
+        }
+    }
+
+    /// `Memo` for `Sheet::search_reference`: X → lowest Y (or no fit); a result is
+    /// dropped when a part is placed over that X range.
+    #[derive(Clone, Debug, Default)]
+    pub struct MemoReference {
+        seen: usize,
+        drops: std::collections::HashMap<i32, Option<i32>>,
+    }
+
+    impl Sheet {
+        /// Lowest Y (units) where `prof` fits with its first strip lined up with sheet
+        /// strip `si`, or None (the original's drop): every
+        /// part stretch must lie inside one free stretch of every sheet strip it
+        /// overlaps. Y only goes up: each stretch asks for the smallest Y ≥ the current
+        /// one where it fits; the largest of those becomes the new Y, until all agree.
+        /// Exact to 0.1 mm. (The search drops with `drop_from`.)
+        pub fn drop_at(&self, prof: &Profile, si: usize) -> Option<i32> {
+            match self.drop_from(prof, si, self.y0, &mut vec![], |_| true) {
+                Dropped::At(y) => Some(y),
+                _ => None,
+            }
+        }
+
+        /// `drop_at` the plain way (kept to check the quicker one against): the
+        /// list of strip pairs is made first, then every stretch is tested against
+        /// the same Y, pass after pass, until a pass leaves Y where it was.
+        pub(super) fn drop_at_reference(&self, prof: &Profile, si: usize) -> Option<i32> {
+            let px = self.strips.get(si)?.x0;
+            if px + prof.sx > self.x1 || prof.sy > self.y1 - self.y0 {
+                return None;
+            }
+            let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(prof.strips.len() + 8);
+            let (mut j, mut k) = (0usize, si);
+            while j < prof.strips.len() && k < self.strips.len() {
+                let (pj, s) = (&prof.strips[j], &self.strips[k]);
+                let (a, b) = (px + pj.x0, px + pj.x1);
+                if s.x1 <= a {
+                    k += 1;
+                    continue;
+                }
+                if !pj.iv.is_empty() {
+                    pairs.push((j, k));
+                }
+                match s.x1.cmp(&b) {
+                    std::cmp::Ordering::Less => k += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => {
+                        j += 1;
+                        k += 1;
+                    }
+                }
+            }
+            if j < prof.strips.len() {
+                return None; // runs past the last sheet strip
+            }
+            let mut y = self.y0;
+            loop {
+                let mut ny = y;
+                for &(j, k) in &pairs {
+                    let free = &self.strips[k].iv;
+                    for &(lo, hi) in &prof.strips[j].iv {
+                        let len = hi - lo;
+                        let mut i = free.partition_point(|f| f.1 - hi < y);
+                        while i < free.len() && free[i].1 - free[i].0 < len {
+                            i += 1;
+                        }
+                        let f = free.get(i)?;
+                        ny = ny.max(f.0 - lo);
+                    }
+                }
+                if ny == y {
+                    return Some(y);
+                }
+                y = ny;
+                if y + prof.sy > self.y1 {
+                    return None;
+                }
+            }
+        }
+
+        /// `search` the plain way (kept to check the quicker one against): every
+        /// strip visited is dropped to its exact height, and a drop is worked out
+        /// again from the sheet's bottom once a part was placed over it.
+        /// The best spot for a profile:
+        /// sheet strips are tried from `from_x` onward. With `full` false the first
+        /// strip where the part fits wins at once; with `full` (methods 8–11) every
+        /// strip is tried until the rest of the sheet is untouched, and a spot replaces
+        /// the best so far only when its cost is lower and either lower by at least
+        /// `tie` or its second key is lower too. `cost` must never fall as Y rises or
+        /// X grows (true of every rule in `nest::spot_cost`).
+        pub fn search_reference(&self, prof: &Profile, from_x: i32, full: bool, tie: f64, memo: &mut MemoReference, mut cost: impl FnMut(i32, i32) -> (f64, Option<f64>)) -> Option<Spot> {
+            if memo.seen > self.placed.len() {
+                memo.drops.clear();
+            } else if memo.seen < self.placed.len() {
+                let new = &self.placed[memo.seen..];
+                memo.drops.retain(|&px, _| !new.iter().any(|&(a, b)| px < b && px + prof.sx > a));
+            }
+            memo.seen = self.placed.len();
+            let start = self.strips.partition_point(|s| s.x0 < from_x);
+            let mut best: Option<Spot> = None;
+            let mut first = None;
+            for si in start..self.strips.len() {
+                let px = self.strips[si].x0;
+                if px + prof.sx > self.x1 {
+                    break;
+                }
+                // Every cost rule only grows as Y rises or X moves on, so once the
+                // cost at the bottom of this strip can't beat the best, no later strip
+                // can (rebuild's exact shortcut; the original scans on).
+                if let Some(b) = &best {
+                    if cost(px, self.y0).0 >= b.cost {
+                        break;
+                    }
+                }
+                let dropped = match memo.drops.get(&px) {
+                    Some(&r) => r,
+                    None => {
+                        let r = self.drop_at_reference(prof, si);
+                        memo.drops.insert(px, r);
+                        r
+                    }
+                };
+                let Some(py) = dropped else { continue };
+                let (c, k2) = cost(px, py);
+                let first = *first.get_or_insert(px);
+                let sp = Spot { px, py, first, cost: c, key2: k2 };
+                if !full {
+                    return Some(sp);
+                }
+                let better = match &best {
+                    None => true,
+                    Some(b) => c < b.cost && (b.cost - c >= tie || matches!((k2, b.key2), (Some(x), Some(y)) if x < y)),
+                };
+                if better {
+                    best = Some(Spot { first, ..sp });
+                }
+                if self.free_from(si, prof.sx) {
+                    break;
+                }
+            }
+            best
+        }
+    }
 }
 
 #[cfg(test)]

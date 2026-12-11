@@ -7,6 +7,7 @@
 
 use crate::engine::inuse::{self, InUse, NotTaken, Renewed, Want, Watch};
 use crate::library::Library;
+use crate::shared::{in_background, take_done};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
@@ -150,46 +151,23 @@ impl App {
     /// anyway (CU7).
     pub fn release_holds_on_quit(&mut self) {
         let wait = std::time::Duration::from_secs(3);
-        if let Some(rx) = self.inuse.running.take() {
-            if let Ok(t) = rx.recv_timeout(wait) {
-                for (id, r) in t.renewed.unwrap_or_default() {
-                    if matches!(r, Renewed::Held(_)) {
-                        self.inuse.held.insert(id);
-                    }
-                }
-            }
-        }
+        // Still running after the wait: dropped, as the program ends.
+        self.finish_hold_work(wait);
         if self.inuse.held.is_empty() {
             return;
         }
         let held: Vec<u64> = std::mem::take(&mut self.inuse.held).into_iter().collect();
         let lib = self.hold_library();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(inuse::release(&lib, &held));
-        });
-        let _ = rx.recv_timeout(wait);
+        let _ = in_background(move || inuse::release(&lib, &held)).recv_timeout(wait);
     }
 
     /// S5: let go of this window's holds now, on this thread, after any hold
     /// work under way (waited for up to `wait`), before this PC stops
     /// working in this Library (a trial begins). An error leaves them held.
     pub fn release_holds_now(&mut self, wait: std::time::Duration) -> Result<(), String> {
-        if let Some(rx) = self.inuse.running.take() {
-            match rx.recv_timeout(wait) {
-                Ok(t) => {
-                    for (id, r) in t.renewed.unwrap_or_default() {
-                        if matches!(r, Renewed::Held(_)) {
-                            self.inuse.held.insert(id);
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    self.inuse.running = Some(rx);
-                    return Err("this PC's hold work in the shop is still under way".into());
-                }
-                Err(_) => {}
-            }
+        if let Some(rx) = self.finish_hold_work(wait) {
+            self.inuse.running = Some(rx);
+            return Err("this PC's hold work in the shop is still under way".into());
         }
         let held: Vec<u64> = self.inuse.held.iter().copied().collect();
         if held.is_empty() {
@@ -198,6 +176,24 @@ impl App {
         inuse::release(&self.hold_library(), &held)?;
         self.inuse.held.clear();
         Ok(())
+    }
+
+    /// Take in the hold work under way, waited for up to `wait`: the holds it
+    /// renewed or took are held here. Its receiver back when it's still running.
+    fn finish_hold_work(&mut self, wait: std::time::Duration) -> Option<std::sync::mpsc::Receiver<Tick>> {
+        let rx = self.inuse.running.take()?;
+        match rx.recv_timeout(wait) {
+            Ok(t) => {
+                for (id, r) in t.renewed.unwrap_or_default() {
+                    if matches!(r, Renewed::Held(_)) {
+                        self.inuse.held.insert(id);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Some(rx),
+            Err(_) => {}
+        }
+        None
     }
 
     /// What hold work asks for: every job in use here (CU5), whether held;
@@ -241,23 +237,17 @@ impl App {
     /// tests and screenshots. `look`: the timer, which renews and looks at
     /// every hold even when nothing changed here.
     fn start_hold_work(&mut self, look: bool) {
-        if self.inuse.inline {
-            if let Some((lib, release, wants)) = self.hold_job(look) {
-                let t = hold_work(&lib, &release, &wants);
-                self.apply_renewal(t);
-            }
-            return;
-        }
-        if self.inuse.running.is_some() {
+        if !self.inuse.inline && self.inuse.running.is_some() {
             self.inuse.again = true;
             return;
         }
         let Some((lib, release, wants)) = self.hold_job(look) else { return };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(hold_work(&lib, &release, &wants));
-        });
-        self.inuse.running = Some(rx);
+        if self.inuse.inline {
+            let t = hold_work(&lib, &release, &wants);
+            self.apply_renewal(t);
+        } else {
+            self.inuse.running = Some(in_background(move || hold_work(&lib, &release, &wants)));
+        }
     }
 
     /// Renew now, in this thread (what the timer does in the background).
@@ -275,34 +265,20 @@ impl App {
         if self.inuse.synced != Some((self.job_lib_id, self.jobs.len(), self.cfg.in_use_warn)) {
             self.sync_holds();
         }
-        if let Some(rx) = &self.inuse.running {
-            match rx.try_recv() {
-                Ok(t) => {
-                    self.inuse.running = None;
-                    self.apply_renewal(t);
-                    if std::mem::take(&mut self.inuse.again) {
-                        self.start_hold_work(false);
-                    }
+        if self.inuse.running.is_some() {
+            if let Some(Ok(t)) = take_done(&mut self.inuse.running) {
+                self.apply_renewal(t);
+                if std::mem::take(&mut self.inuse.again) {
+                    self.start_hold_work(false);
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.inuse.running = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         } else if self.clock.now() >= self.inuse.next {
             self.inuse.next = self.clock.now() + inuse::RENEW_EVERY.as_secs();
             self.start_hold_work(true);
         }
         // A look at the holds for the lists (CU10).
-        if let Some(rx) = &self.inuse.looking {
-            match rx.try_recv() {
-                Ok(r) => {
-                    self.inuse.looking = None;
-                    if let Ok(o) = r {
-                        self.inuse.others = o;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.inuse.looking = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
+        if let Some(Ok(Ok(o))) = take_done(&mut self.inuse.looking) {
+            self.inuse.others = o;
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
@@ -385,11 +361,7 @@ impl App {
         if self.inuse.looking.is_some() {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(inuse::look(&lib));
-        });
-        self.inuse.looking = Some(rx);
+        self.inuse.looking = Some(in_background(move || inuse::look(&lib)));
     }
 
     /// "In use by Sam on PROG-2 since 09:14" for library job `id`, when
@@ -684,11 +656,7 @@ impl App {
     /// Take over's warning; taken: this window had DEMO-7 and Sam took it
     /// over.
     pub fn demo_in_use(&mut self, what: &str) {
-        let dir = self.library_dir();
-        if self.cfg.library_dir.is_empty() || dir == crate::library::default_dir() || crate::library::holds_library(&dir) {
-            self.status = "--in-use needs --library-dir= set to a new, empty folder".into();
-            return;
-        }
+        let Some(dir) = self.demo_library_dir("--in-use") else { return };
         // Hold work here and now, so what's shown is what was set up.
         self.inuse.inline = true;
         let at_0914 = 1_794_215_640;
@@ -701,12 +669,7 @@ impl App {
             let theirs = Library::open(&dir, &sam, &clock)?;
             let mut ids = vec![];
             for name in ["DEMO-7", "DEMO-8", "DEMO-9"] {
-                let mut j = self.current_jobfile();
-                j.name = name.into();
-                j.week = "Acme".into();
-                j.library = None;
-                j.held.clear();
-                ids.push(theirs.save_job(&j, crate::library::SaveTo::New)?.id);
+                ids.push(theirs.save_job(&self.demo_job(name), crate::library::SaveTo::New)?.id);
             }
             let demo7 = ids[0];
             if what == "taken" {
@@ -798,6 +761,13 @@ mod inuseui_tests {
         Library::open(dir, &Who::new("kim", "PROG-3"), &Clock::at(NOV_9_0914)).unwrap().save_job(&j, SaveTo::New).unwrap().id
     }
 
+    /// A Library of its own (`tag`) holding job DEMO-7, and a clock at 09:14.
+    fn with_demo7(tag: &str) -> (crate::testdir::TestDir, u64, Clock) {
+        let dir = new_library(tag);
+        let id = saved(&dir, "DEMO-7");
+        (dir, id, Clock::at(NOV_9_0914))
+    }
+
     fn holder(dir: &Path, id: u64) -> Option<String> {
         std::fs::read(inuse::path(dir, id)).ok().and_then(|b| serde_json::from_slice::<inuse::Hold>(&b).ok()).map(|h| h.by.label())
     }
@@ -821,9 +791,7 @@ mod inuseui_tests {
     /// two switches does as CU3 says.
     #[test]
     fn a_job_open_on_one_pc_is_in_use_on_the_other_as_its_switches_say() {
-        let dir = new_library("switches");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("switches");
         let mut pc1 = window(&dir, "Sam", "PROG-2", &clock, true, true);
         pc1.open_library_job(id);
         assert_eq!(pc1.job_name, "DEMO-7");
@@ -866,16 +834,13 @@ mod inuseui_tests {
         pc1.cfg.in_use_warn = false;
         pc1.sync_holds();
         assert_eq!(holder(&dir, id), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU7: PC 1 stops renewing (a crash); about 2 minutes later PC 2 opens
     /// the job freely and holds it. While PC 1 renews, it never does.
     #[test]
     fn a_pc_that_stops_renewing_lets_go_after_about_two_minutes() {
-        let dir = new_library("expiry");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("expiry");
         let mut pc1 = window(&dir, "Sam", "PROG-2", &clock, true, true);
         let mut pc2 = window(&dir, "sam", "PROG-1", &clock, true, true);
         pc1.open_library_job(id);
@@ -895,7 +860,6 @@ mod inuseui_tests {
         pc1.renew_holds();
         assert!(pc1.inuse.told.is_some() && pc1.inuse.lost.contains_key(&id));
         assert_eq!(pc1.job_name, "DEMO-7");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU9: Take over (after its warning) moves the hold; PC 1 is told at its
@@ -903,9 +867,7 @@ mod inuseui_tests {
     /// over the job, and saves them as a copy. The job stays PC 2's.
     #[test]
     fn take_over_moves_the_hold_and_the_loser_saves_its_changes_as_a_copy() {
-        let dir = new_library("take_over");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("take_over");
         let mut pc1 = window(&dir, "Sam", "PROG-2", &clock, true, true);
         pc1.open_library_job(id);
         pc1.parts[0].qty = 40;
@@ -939,7 +901,6 @@ mod inuseui_tests {
         assert_eq!(holder(&dir, id).as_deref(), Some("sam on PROG-1"));
         assert_eq!(holder(&dir, pc1.job_lib_id.unwrap()).as_deref(), Some("Sam on PROG-2"));
         assert_eq!(std::fs::read(Library::at(&dir, &pc1.who, &clock).path(Kind::Job, id)).unwrap(), record);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU3, CU8: PC 2 opens DEMO-7 while PC 1 holds it, with Open anyway,
@@ -951,9 +912,7 @@ mod inuseui_tests {
     fn a_job_opened_anyway_or_with_warn_off_saves_as_usual_and_the_holder_is_asked() {
         use crate::libui::SaveQuestion;
         for warn_off in [false, true] {
-            let dir = new_library(if warn_off { "save_warn_off" } else { "save_anyway" });
-            let id = saved(&dir, "DEMO-7");
-            let clock = Clock::at(NOV_9_0914);
+            let (dir, id, clock) = with_demo7(if warn_off { "save_warn_off" } else { "save_anyway" });
             let lib = Library::at(&dir, &Who::new("kim", "PROG-3"), &clock);
             let mut pc1 = window(&dir, "Sam", "PROG-2", &clock, true, true);
             pc1.open_library_job(id);
@@ -986,7 +945,6 @@ mod inuseui_tests {
             assert_eq!((pc1.job_name.as_str(), pc1.parts[0].qty), ("DEMO-7 (1)", 40), "{}", pc1.status);
             assert_eq!(lib.load_job(pc1.job_lib_id.unwrap()).unwrap().parts[0].qty, 40);
             assert_eq!(lib.load_job(id).unwrap().parts[0].qty, 25);
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -997,9 +955,7 @@ mod inuseui_tests {
     #[test]
     fn two_pcs_opening_one_job_at_once_ask_the_one_that_loses() {
         for allow in [true, false] {
-            let dir = new_library(if allow { "race_allow" } else { "race_no_allow" });
-            let id = saved(&dir, "DEMO-7");
-            let clock = Clock::at(NOV_9_0914);
+            let (dir, id, clock) = with_demo7(if allow { "race_allow" } else { "race_no_allow" });
             let mut pc2 = window(&dir, "sam", "PROG-1", &clock, true, allow);
             pc2.lib_refresh();
             {
@@ -1020,7 +976,6 @@ mod inuseui_tests {
             pc2.open_anyway();
             assert_eq!(open_names(&pc2).contains(&"DEMO-7".to_string()), allow, "allow {allow}");
             assert_eq!(holder(&dir, id).as_deref(), Some("Sam on PROG-2"));
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -1030,9 +985,7 @@ mod inuseui_tests {
     /// for it, then lets go of what it held.
     #[test]
     fn a_renewal_that_lands_after_warn_is_switched_off_or_on_quitting_lets_go() {
-        let dir = new_library("late_renewal");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("late_renewal");
         let mut pc = window(&dir, "Sam", "PROG-2", &clock, true, true);
         pc.open_library_job(id);
         let asked = vec![inuse::Want { job: id, name: "DEMO-7".into(), held: true }];
@@ -1054,7 +1007,6 @@ mod inuseui_tests {
         pc.inuse.running = Some(rx);
         pc.release_holds_on_quit();
         assert_eq!(holder(&dir, id), None, "a hold the renewal took was left on quitting");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// S5 (CU5, CU6): letting go of a job on switching away from it is done
@@ -1063,9 +1015,8 @@ mod inuseui_tests {
     /// the lock is free.
     #[test]
     fn switching_jobs_never_waits_for_the_librarys_write_lock() {
-        let dir = new_library("switch_waits");
-        let (a, b) = (saved(&dir, "DEMO-7"), saved(&dir, "DEMO-8"));
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, a, clock) = with_demo7("switch_waits");
+        let b = saved(&dir, "DEMO-8");
         let mut pc = window(&dir, "Sam", "PROG-2", &clock, true, true);
         pc.inuse.inline = false;
         pc.open_library_job(a);
@@ -1114,7 +1065,6 @@ mod inuseui_tests {
         held_by_other.join().unwrap();
         settle(&mut pc);
         assert_eq!((holder(&dir, a).as_deref(), holder(&dir, b)), (Some("Sam on PROG-2"), None));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// S6 (CU9): the question after a refused save isn't modal. Answered
@@ -1124,9 +1074,8 @@ mod inuseui_tests {
     #[test]
     fn take_over_after_a_refused_save_saves_the_job_it_is_about() {
         use crate::library::Kind;
-        let dir = new_library("save_answer");
-        let (a, b) = (saved(&dir, "DEMO-7"), saved(&dir, "DEMO-8"));
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, a, clock) = with_demo7("save_answer");
+        let b = saved(&dir, "DEMO-8");
         let lib = Library::at(&dir, &Who::new("kim", "PROG-3"), &clock);
         let mut pc = window(&dir, "sam", "PROG-1", &clock, true, true);
         pc.open_library_job(a);
@@ -1152,7 +1101,6 @@ mod inuseui_tests {
         pc.inuse.ask = Some(super::Ask { what: super::Opening::Save, u: inuse::InUse { job: 999, name: "DEMO-9".into(), ..Default::default() }, warning: true });
         pc.take_over_job();
         assert!(pc.status.contains("DEMO-9 isn't open here any more"), "{}", pc.status);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU10, LB14: with auto-refresh on, a look that reads the lists again
@@ -1160,9 +1108,7 @@ mod inuseui_tests {
     /// in-use note without Refresh.
     #[test]
     fn the_auto_refresh_shows_a_job_another_pc_opened() {
-        let dir = new_library("refresh_note");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("refresh_note");
         let mut pc2 = window(&dir, "sam", "PROG-1", &clock, true, true);
         pc2.cfg.refresh_minutes = 1;
         pc2.lib_refresh();
@@ -1175,16 +1121,14 @@ mod inuseui_tests {
         pc2.refresh_tick(false);
         assert!(pc2.libui.entries.iter().any(|e| e.name == "DEMO-8"), "the lists weren't read again");
         assert_eq!(pc2.in_use_note(id).as_deref(), Some("In use by Sam on PROG-2 since 09:14"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU5: the job in front is held; switching to another lets go of it
     /// unless it has unsaved changes; closing it, and quitting, let go too.
     #[test]
     fn a_job_with_unsaved_changes_stays_in_use_after_switching_away_and_one_without_doesnt() {
-        let dir = new_library("switching");
-        let (a, b) = (saved(&dir, "DEMO-7"), saved(&dir, "DEMO-8"));
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, a, clock) = with_demo7("switching");
+        let b = saved(&dir, "DEMO-8");
         let mut pc = window(&dir, "Sam", "PROG-2", &clock, true, true);
         pc.open_library_job(a);
         pc.open_library_job(b);
@@ -1212,7 +1156,6 @@ mod inuseui_tests {
         assert_eq!(holder(&dir, a), None, "{}", pc.status);
         pc.release_holds_on_quit();
         assert!(std::fs::read_dir(dir.join(inuse::FOLDER)).map_or(0, |d| d.count()) == 0, "a hold was left on quitting");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CU11: PC 1 has DEMO-7 open, filed three folders down. On PC 2,
@@ -1224,9 +1167,7 @@ mod inuseui_tests {
     fn deleting_renaming_or_moving_a_job_in_use_or_its_folders_is_refused_with_who_and_since_when() {
         use crate::folders::TOP;
         use crate::libui::LibItem;
-        let dir = new_library("refusals");
-        let id = saved(&dir, "DEMO-7");
-        let clock = Clock::at(NOV_9_0914);
+        let (dir, id, clock) = with_demo7("refusals");
         let mut pc2 = window(&dir, "sam", "PROG-1", &clock, true, true);
         pc2.lib_refresh();
         let folder = |a: &mut App, parent: u64, name: &str| {
@@ -1235,7 +1176,7 @@ mod inuseui_tests {
             f
         };
         // Saved from its Open jobs folder Acme, DEMO-7 is filed in Acme (JX15).
-        let acme = pc2.libui.tree.find("Acme").unwrap();
+        let acme = pc2.libui.jobs.tree.find("Acme").unwrap();
         let nov = folder(&mut pc2, acme, "2026-11");
         let week = folder(&mut pc2, nov, "Week 46");
         pc2.lib_cut(Kind::Job, LibItem::Job(id));
@@ -1280,7 +1221,6 @@ mod inuseui_tests {
         pc2.close_job(k);
         assert!(pc2.delete_from_library(Kind::Job, id), "{}", pc2.status);
         assert_eq!(holder(&dir, id), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LB11, LB13, CU6: the Library can't be reached while a job is held:
@@ -1312,6 +1252,5 @@ mod inuseui_tests {
         pc.renew_holds();
         assert!(pc.status.contains("reached again"), "{}", pc.status);
         assert!(pc.inuse.held.contains(&id) && pc.inuse.lost.is_empty());
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

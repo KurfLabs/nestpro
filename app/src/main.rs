@@ -87,8 +87,17 @@ mod qualities;
 mod measureui;
 mod partview;
 mod techui;
+#[cfg(test)]
 mod testdir;
+// Other builds ask for the test run's folder only under `if cfg!(test)`.
+#[cfg(not(test))]
+mod testdir {
+    pub fn run_dir() -> &'static std::path::Path {
+        unreachable!()
+    }
+}
 mod theme;
+mod widgets;
 mod turnbar;
 mod tubeui;
 mod ui_parts;
@@ -102,9 +111,11 @@ use nest::{NestResult, Part, Placed, Shape, SheetSpec, P};
 use std::path::PathBuf;
 use theme::th;
 use ui_parts::*;
+use widgets::grid_row;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum Tab {
+    #[default]
     Home,
     Sheet,
     Technology,
@@ -116,18 +127,20 @@ pub enum Tab {
     Utilities,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum BottomTab {
     PartsList,
+    #[default]
     PartsView,
 }
 
 /// The screens: the jobs manager (what the original program is), the
 /// nesting screen it hands sheets to, one part opened on its own, and a tube
 /// part in 3D.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum Screen {
     Jobs,
+    #[default]
     Nesting,
     /// One part opened on its own to apply technology (the original opens it in
     /// its Drawing module, rule O6).
@@ -138,8 +151,9 @@ pub enum Screen {
 
 /// APP-37, ADR 0009: the ways of working on the same jobs. Each has its own
 /// screen tabs; the jobs, the Library and the work orders are shared.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Workspace {
+    #[default]
     Cutting2D,
     Tube,
 }
@@ -163,8 +177,9 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub enum SheetTab {
+    #[default]
     View,
     List,
 }
@@ -172,9 +187,10 @@ pub enum SheetTab {
 /// Which parts open together with the chosen one (original PIEZADIB.SYS modes,
 /// rule O3): the selection only, every part of the job, parts on
 /// the same machine, or parts with the same machine, material and thickness.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum OpenScope {
     Selected,
+    #[default]
     All,
     SameMachine,
     SameTechnology,
@@ -231,7 +247,7 @@ pub enum TechChoice {
 }
 
 /// One work order: its products and the sheets they were nested onto.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Job {
     pub week: String,
     pub name: String,
@@ -278,6 +294,13 @@ pub struct Job {
     /// The job's tube parts (TUB-3), worked on in the Tube cutting
     /// workspace; kept here, the same in every workspace.
     pub tube_parts: Vec<engine::tube::TubePart>,
+}
+
+impl Job {
+    /// A job of these products and nested sheets, not saved anywhere yet.
+    pub fn new(week: String, name: String, parts: Vec<Part>, spec: SheetSpec, result: NestResult) -> Job {
+        Job { week, name, parts, spec, result, ..Default::default() }
+    }
 }
 
 /// The machine program of the shown sheet as the program panel shows it.
@@ -342,6 +365,7 @@ struct SheetCheck {
     issues: Vec<v44::Issue>,
 }
 
+#[derive(Default)]
 pub struct App {
     pub job_name: String,
     pub parts: Vec<Part>,
@@ -695,21 +719,7 @@ fn demo_parts() -> Vec<Part> {
         }
         part
     })
-    .chain(dxf::read(dxf::SAMPLE_DXF).ok().and_then(|d| dxf::build(&d, &dxf::sample_roles()).ok()).map(|(g, _)| Part {
-        name: "Plate-R60 (DXF)".into(),
-        shape: Shape::Custom,
-        w: g.w,
-        h: g.h,
-        qty: 3,
-        rotate: true,
-        color: 9,
-        tech: None,
-        texts: g.texts.clone(),
-        group: String::new(),
-        erp: vec![],
-        custom: Some(std::sync::Arc::new(g)),
-        rots: Default::default(),
-    }))
+    .chain(dxf::read(dxf::SAMPLE_DXF).ok().and_then(|d| dxf::build(&d, &dxf::sample_roles()).ok()).map(|(g, _)| Part::from_geo("Plate-R60 (DXF)".into(), g, 3, 9)))
     .collect()
 }
 
@@ -743,30 +753,8 @@ fn nest_demo_orders(orders: &[(&'static str, &'static str, Vec<Part>, SheetSpec)
 /// A few sample work orders grouped by week, each already nested: the open
 /// job first, then `orders` with their nests `results`.
 fn demo_jobs(first: &App, orders: Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)>, results: Vec<NestResult>) -> Vec<Job> {
-    let mk = |week: &str, name: &str, parts: Vec<Part>, spec: SheetSpec, result: NestResult| Job { week: week.into(), name: name.into(), parts, spec, result, stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] };
-    let mut jobs = vec![Job {
-        week: "W09_10".into(),
-        name: first.job_name.clone(),
-        parts: first.parts.clone(),
-        spec: first.spec.clone(),
-        result: first.result.clone(),
-        stale: false,
-        lib_id: None,
-        lib_read: Default::default(),
-        cut_lines: vec![],
-        manual_cuts: vec![],
-        cam_changed: None,
-        file: None,
-        saved: None,
-        lib_folder: None,
-        material_names: vec![],
-        held: Default::default(),
-        erp: None,
-        review: None,
-        read_only: None,
-        tube_parts: vec![],
-    }];
-    jobs.extend(orders.into_iter().zip(results).map(|((week, name, parts, spec), result)| mk(week, name, parts, spec, result)));
+    let mut jobs = vec![Job::new("W09_10".into(), first.job_name.clone(), first.parts.clone(), first.spec.clone(), first.result.clone())];
+    jobs.extend(orders.into_iter().zip(results).map(|((week, name, parts, spec), result)| Job::new(week.into(), name.into(), parts, spec, result)));
     jobs
 }
 
@@ -776,177 +764,25 @@ impl App {
             job_name: "Sample job 1-3.0000".into(),
             parts: demo_parts(),
             sel_part: Some(1),
-            spec: SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] },
-            result: NestResult::default(),
-            plans: vec![],
-            program: ProgramText::default(),
-            plan_memos: vec![],
-            sheet_checks: vec![],
-            plans_behind: false,
-            part_plans: Default::default(),
-            sheet_sim_ops: Default::default(),
-            stale: false,
-            cur_sheet: 0,
-            sel_placed: None,
-            sel_more: vec![],
-            drag: None,
-            turn_drag: None,
-            turn_text: String::new(),
+            spec: engine::default_spec(),
             turn_custom: turnbar::CUSTOM_STEP_DEFAULT,
-            turn_focus: false,
-            window_sel: None,
-            step_popup: false,
-            panning: false,
             zoom: 1.0,
-            pan: Vec2::ZERO,
-            tab: Tab::Home,
-            bottom: BottomTab::PartsView,
             collision: true,
-            overlaps: vec![],
-            last_export: None,
-            export_also_lines: vec![],
-            focus_placed: None,
-            problem_cursor: 0,
-            carry: None,
-            show_path: false,
-            show_numbers: false,
-            show_grid: false,
-            show_program: false,
-            dock: dock::Dock::default(),
-            show_times: false,
-            status: String::new(),
-            cursor_mm: None,
-            hover_name: None,
             shot,
-            frames: 0,
-            drag_test_on: false,
-            drag_test: dock::DragTest::default(),
             color_seq: 9,
-            undo: vec![],
-            redo: vec![],
             last_edit: -10.0,
-            search: String::new(),
-            toasts: vec![],
-            last_status: String::new(),
-            anim_pending: false,
-            anim_start: 0.0,
-            screen: Screen::Nesting,
-            workspace: Workspace::Cutting2D,
-            tube: Default::default(),
-            sheet_tab: SheetTab::View,
-            jobs: vec![],
-            cur_job: 0,
-            job_search: String::new(),
-            show_labor_ticket: false,
-            jobs_pick_sheet: false,
-            pending: None,
-            quit_ask: None,
-            quit_confirmed: false,
-            quit_wait: None,
-            lib_dir_edit: None,
-            lib_new_ask: None,
-            firstrun: None,
-            wizard: None,
             warn_tech: true,
-            tech_answer_all: None,
-            tech_all_box: false,
-            lead_choice: nest::LeadType::Machine,
-            lead_menu_demo: None,
             lead_pos: 1,
-            lead_scope: nest::LeadScope::All,
-            tech_all: false,
-            tech_nest_all: None,
-            demo_open_menu: false,
-            scroll_to_part: None,
-            result_card: None,
-            auto_joints: nest::AutoJoints::default(),
-            show_joint_sizes: false,
-            joint_tab: 0,
-            show_cut_ranges: false,
             group_nest: crate::ct1::active().group_parts,
-            job_folders: vec![],
-            tree_edit: None,
-            confirm_delete_job: None,
-            empty_sheet_kept: None,
-            cycles_dlg: None,
-            open_set: vec![],
-            open_idx: 0,
-            open_scope: OpenScope::All,
             part_zoom: 1.0,
-            part_pan: Vec2::ZERO,
-            part_view_hist: vec![],
-            part_ext_lock: None,
-            lead_same: false,
-            lead_offer: None,
-            sel_lead: None,
-            lead_card_demo: false,
-            lead_card_at: None,
-            part_view_last: 0.0,
-            follow_system: false,
-            options_open: false,
-            job_path: None,
-            job_link: None,
             disk_poll: -10.0,
-            libui: Default::default(),
-            importui: Default::default(),
-            stockui: Default::default(),
-            job_lib_id: None,
-            lib_read: Default::default(),
-            inuse: Default::default(),
             who: shared::Who::this_pc(),
-            clock: shared::Clock::pc(),
-            autorefresh: Default::default(),
-            feedback: Default::default(),
-            sheet_list_ui: Default::default(),
-            dv: drawing::DrawView::default(),
-            cut_panel: Default::default(),
-            order_pick: Default::default(),
-            ssim: None,
             cfg: settings::AppSettings::load(),
-            cfg_saved: settings::AppSettings::default(),
-            setui: Default::default(),
-            rollout: Default::default(),
-            handoff: &updates::HANDOFF,
-            applied_machine: None,
-            post: post::PostConfig::default(),
-            dbb: Default::default(),
-            blm: blm::BlmSettings::for_machine(""),
             nverify: v44::NestVerify { check_safe: true, value: 5.0, ..Default::default() },
-            dropsui: Default::default(),
-            sel_elems: vec![],
-            elem_part: None,
-            box_start: None,
-            sel_elem_info: vec![],
-            sel_pick: None,
-            sel_texts: vec![],
             text_draft: "#REF".into(),
             text_height: 8.0,
-            text_kind: nest::TextKind::Special,
-            placing_text: false,
-            text_curve: 0.0,
-            manual_cuts: vec![],
-            cam_changed: None,
-            held: Default::default(),
-            semi_mode: Default::default(),
-            naming: None,
-            remnant_names: None,
-            manual_mode: false,
-            manual_reverse: false,
-            manual_sweep: None,
-            manual_box: None,
-            radial: None,
-            text_editor: None,
-            ghost: None,
-            cut_lines: vec![],
-            cut_tool: None,
-            cut_draft: vec![],
-            sel_cut: None,
-            cut_drag: None,
             round_edge: true,
-            erp_job: None,
-            review: None,
-            job_material_names: vec![],
-            erp: Default::default(),
+            ..Default::default()
         };
         // --library-dir=<folder> (screenshots, scripts): the Library this run
         // works on, set before anything reads one, so the configured Library
@@ -1045,6 +881,16 @@ impl App {
             return;
         }
         self.store_job();
+        self.load_job(i, plan);
+        self.status = format!("Opened job {}.", self.job_name);
+        // The job in front is in use; the one left keeps its hold only with
+        // unsaved changes (CU5).
+        self.sync_holds();
+    }
+
+    /// Job `i` in the window in place of the last one, which isn't stored
+    /// first (`open_job_then` stores it; `plan` as there).
+    pub(crate) fn load_job(&mut self, i: usize, plan: bool) {
         let j = self.jobs[i].clone();
         self.cur_job = i;
         self.job_name = j.name;
@@ -1059,7 +905,8 @@ impl App {
         self.manual_cuts = j.manual_cuts;
         self.cam_changed = j.cam_changed;
         self.held = j.held;
-        // The job's own file (not the previous job's).
+        // The job's own file and work order, not the last (closed or
+        // deleted) job's, or Save would write this job over that one's file.
         self.job_path = j.file.as_ref().map(|l| l.path.clone());
         self.job_link = j.file;
         self.erp_job = j.erp;
@@ -1086,10 +933,6 @@ impl App {
         } else {
             self.prune_sheets();
         }
-        self.status = format!("Opened job {}.", self.job_name);
-        // The job in front is in use; the one left keeps its hold only with
-        // unsaved changes (CU5).
-        self.sync_holds();
     }
 
     /// Open a nesting from machine programs (.zip / .XML / .SPF, see
@@ -1111,28 +954,7 @@ impl App {
         let notes = pj.notes.clone();
         let cuts = pj.cuts.clone();
         self.store_job();
-        self.jobs.push(Job {
-            week: "Opened programs".into(),
-            name: name.clone(),
-            parts: pj.parts,
-            spec: spec.clone(),
-            result: nest::NestResult { sheets: pj.sheets, formats: pj.formats, method: "opened from machine program".into(), tried: 0 },
-            stale: false,
-            lib_id: None,
-            lib_read: Default::default(),
-            cut_lines: vec![],
-            manual_cuts: vec![],
-            cam_changed: None,
-            held: Default::default(),
-            file: None,
-            saved: None,
-            lib_folder: None,
-            material_names: vec![],
-            erp: None,
-            review: None,
-            read_only: None,
-            tube_parts: vec![],
-        });
+        self.jobs.push(Job::new("Opened programs".into(), name.clone(), pj.parts, spec.clone(), nest::NestResult { sheets: pj.sheets, formats: pj.formats, method: "opened from machine program".into(), tried: 0 }));
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         // Cut-offs come back as remnant lines (edge to edge) or free cuts.
@@ -1218,40 +1040,21 @@ impl App {
         } else {
             self.stock_on_save()
         };
-        self.store_job();
         let (mut formats, mut held) = (self.result.formats.clone(), self.held.clone());
         if library_job {
             engine::stockflow::forget_booking(&mut formats, &mut held);
         }
-        let week = self.jobs.get(self.cur_job).map_or(String::new(), |j| j.week.clone());
         let j = jobfile::JobFile {
             // As the file records it once saved (UP5), so the file watcher
             // takes the file as this save's.
             program_version: Some(updates::VERSION.to_string()),
-            format: jobfile::FORMAT.into(),
-            version: jobfile::VERSION,
-            name: self.job_name.clone(),
-            week,
-            parts: self.parts.clone(),
-            spec: self.spec.clone(),
-            sheets: self.result.sheets.clone(),
             formats,
             held,
-            cut_lines: self.cut_lines.clone(),
-            method: self.result.method.clone(),
-            manual_cuts: self.manual_cuts.clone(),
-            stale: self.stale,
             // The window books the stock on every save (stock_on_save), a
             // Library job's only when saved to the Library.
             booked: !library_job,
-            erp: self.erp_job.clone(),
-            review: self.review.clone(),
-            saved: None,
             library: None,
-            // The library parts it read, and at which revision (LB7).
-            library_parts: self.lib_read.parts.clone(),
-            material_name: engine::material::read_name(self.spec.material, &self.job_material_names),
-            tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
+            ..self.current_jobfile()
         };
         let saved = jobfile::save_under(path, &j, &versions, lock.as_ref());
         drop(lock);
@@ -1315,7 +1118,7 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: j.held.clone(), erp: None, review: None, file: None, saved: None, lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, lib_folder: None, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone() });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), ..Default::default() });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
@@ -1384,9 +1187,7 @@ impl App {
                         n => format!(" It left {n} questions:"),
                     };
                     ui.label(RichText::new(format!("{} was prepared by an agent and waits for your review.{asked}", self.job_name)).strong().color(th().accent_fg));
-                    if ui.button("Mark as reviewed").on_hover_text("You checked every part's cuts and marks against its print. Until you press this, no agent writes this job's programs to a folder, books its sheets or saves it to the Library; you can do all of that yourself as always.").clicked() {
-                        reviewed = true;
-                    }
+                    reviewed |= ui.button("Mark as reviewed").on_hover_text("You checked every part's cuts and marks against its print. Until you press this, no agent writes this job's programs to a folder, books its sheets or saves it to the Library; you can do all of that yourself as always.").clicked();
                 });
                 for (k, q) in r.questions.iter().enumerate().take(8) {
                     let on = if q.contours.is_empty() { String::new() } else { format!(", contour {}", q.contours.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")) };
@@ -1446,7 +1247,7 @@ impl App {
         }
         for e in self.libui.entries.iter().filter(|e| e.kind == library::Kind::Job) {
             // Its folder as the Library's folder tree shows it (JX10).
-            let folder = self.libui.tree.path(self.libui.tree.folder_of(e.id));
+            let folder = self.libui.jobs.tree.path(self.libui.jobs.tree.folder_of(e.id));
             let what = format!("{} · {} sheet(s){}", self.mat_thk(e.material, e.thickness), e.count_b, if folder.is_empty() { String::new() } else { format!(" · {folder}") });
             rows.push((e.updated, e.name.clone(), what, Src::Lib(e.id), true));
         }
@@ -1559,7 +1360,7 @@ impl App {
             return;
         };
         self.store_job();
-        self.jobs.push(Job { week, name, parts: vec![], spec: engine::with_prefs(&self.spec, &self.cfg), result: NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] });
+        self.jobs.push(Job::new(week, name, vec![], engine::with_prefs(&self.spec, &self.cfg), NestResult::default()));
         let i = self.jobs.len() - 1;
         self.open_job(i);
         self.status = format!("Created job {} — add products, then nest.", self.job_name);
@@ -1612,14 +1413,7 @@ impl App {
     /// picked and with its cut technology panel open, so its layers are set
     /// before it comes in (IM12).
     pub fn import_drawings(&mut self, paths: Vec<PathBuf>) {
-        // Lantek import files (xsd\Importers: <Import><Product …>) go to the XML importer.
-        let (xml, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
-        for x in &xml {
-            self.import_xml(x);
-        }
-        if paths.is_empty() {
-            return;
-        }
+        let Some(paths) = self.import_xml_files(paths, |p| p) else { return };
         let mut added = 0;
         let mut notes: Vec<String> = vec![];
         let mut first = true;
@@ -1664,13 +1458,7 @@ impl App {
     /// now with the layer roles it starts with. A drawing set in the preview
     /// whose file changed since comes in as it starts, and the notes say so.
     pub fn import_chosen(&mut self, files: Vec<(PathBuf, importui::Chosen)>) {
-        let (xml, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
-        for (x, _) in &xml {
-            self.import_xml(x);
-        }
-        if files.is_empty() {
-            return;
-        }
+        let Some(files) = self.import_xml_files(files, |(p, _)| p) else { return };
         let mut added = 0;
         let mut notes: Vec<String> = vec![];
         let mut first = true;
@@ -1694,6 +1482,16 @@ impl App {
             added += self.add_drawing(&reads, &choices, &mut notes, &mut first);
         }
         self.finish_import(added, notes);
+    }
+
+    /// Lantek import files (xsd\Importers: <Import><Product …>) go to the XML
+    /// importer, in order; the other files come back, or None when there are none.
+    fn import_xml_files<T>(&mut self, files: Vec<T>, path: fn(&T) -> &PathBuf) -> Option<Vec<T>> {
+        let (xml, rest): (Vec<T>, Vec<T>) = files.into_iter().partition(|f| path(f).extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+        for x in &xml {
+            self.import_xml(path(x));
+        }
+        (!rest.is_empty()).then_some(rest)
     }
 
     /// Make each part of one drawing file with the layers and contours chosen
@@ -1880,35 +1678,21 @@ impl App {
                             more = String::new();
                         }
                         egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Sheets").color(th().text_dim));
                             // SR1, SR21: one program per nesting, the sheets cut counted with their cycles.
-                            ui.add(egui::Label::new(RichText::new(format!("all {} of {}", engine::sheets_text(&self.result.formats, n), self.job_name)).strong()).wrap());
-                            ui.end_row();
+                            grid_row(ui, RichText::new("Sheets").color(th().text_dim), |ui| ui.add(egui::Label::new(RichText::new(format!("all {} of {}", engine::sheets_text(&self.result.formats, n), self.job_name)).strong()).wrap()));
                             // The machine can be changed here, without leaving the review;
                             // its program format comes with it (MK1).
-                            ui.label(RichText::new("Machine").color(th().text_dim));
-                            if self.machine_combo(ui, 200.0) {
+                            if grid_row(ui, RichText::new("Machine").color(th().text_dim), |ui| self.machine_combo(ui, 200.0)) {
                                 self.refresh();
                             }
                             // EXP4: the other machines' rows follow the machine picked.
-                            if self.cfg.active_machine != review_machine {
-                                rebuild = true;
-                            }
+                            rebuild |= self.cfg.active_machine != review_machine;
                             // Machines changed in Settings would leave the rows behind:
                             // the review closes; Export CNC shows it again.
-                            if self.setui.open {
-                                close = true;
-                            }
-                            ui.end_row();
-                            ui.label(RichText::new("Post").color(th().text_dim));
-                            ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—".to_string(), |m| m.post_name()));
-                            ui.end_row();
-                            ui.label(RichText::new("Files").color(th().text_dim));
-                            ui.label(format!("{shown}{more}, and a parts report (.csv)"));
-                            ui.end_row();
-                            ui.label(RichText::new("Folder").color(th().text_dim));
-                            ui.label(RichText::new(dir.display().to_string()).monospace().size(12.0));
-                            ui.end_row();
+                            close |= self.setui.open;
+                            grid_row(ui, RichText::new("Post").color(th().text_dim), |ui| ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—".to_string(), |m| m.post_name())));
+                            grid_row(ui, RichText::new("Files").color(th().text_dim), |ui| ui.label(format!("{shown}{more}, and a parts report (.csv)")));
+                            grid_row(ui, RichText::new("Folder").color(th().text_dim), |ui| ui.label(RichText::new(dir.display().to_string()).monospace().size(12.0)));
                         });
                         // EXP4: the same sheets for other machines, each into its own folder.
                         if !also.is_empty() {
@@ -1922,20 +1706,13 @@ impl App {
                                 if r.changed() {
                                     flip = Some((i, on));
                                 }
-                                match &row.ready {
-                                    Ok(()) => {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(24.0);
-                                            ui.label(RichText::new(row.dir.display().to_string()).monospace().size(11.5).color(th().text_dim));
-                                        });
-                                    }
-                                    Err(why) => {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(24.0);
-                                            ui.add(egui::Label::new(RichText::new(format!("Can't take this nest: {why}.")).size(11.5).color(th().text_dim)).wrap());
-                                        });
-                                    }
-                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    match &row.ready {
+                                        Ok(()) => ui.label(RichText::new(row.dir.display().to_string()).monospace().size(11.5).color(th().text_dim)),
+                                        Err(why) => ui.add(egui::Label::new(RichText::new(format!("Can't take this nest: {why}.")).size(11.5).color(th().text_dim)).wrap()),
+                                    };
+                                });
                             }
                         }
                         ui.add_space(4.0);
@@ -1982,16 +1759,13 @@ impl App {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if problems.is_empty() {
-                                let old = std::fs::read_dir(&dir).map_or(0, |rd| rd.flatten().filter(|e| e.path().is_file()).count());
                                 let label = match (old > 0, ticked.len()) {
                                     (_, t) if t > 0 => format!("Export {n} program(s) for {} machines", t + 1),
                                     (true, _) => format!("Replace and export {n} program(s)"),
                                     (false, _) => format!("Export {n} program(s)"),
                                 };
                                 let primary = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(th().accent);
-                                if ui.add(primary).clicked() && self.export_from_review(&problems, &checks, &ticked) {
-                                    close = true;
-                                }
+                                close |= ui.add(primary).clicked() && self.export_from_review(&problems, &checks, &ticked);
                             } else {
                                 let first = problems.first().map_or(0, |s| s.0);
                                 let primary = egui::Button::new(RichText::new(format!("Show sheet {}", first + 1)).color(Color32::WHITE).strong()).fill(th().accent);
@@ -2000,9 +1774,7 @@ impl App {
                                     self.select_sheet(first);
                                     close = true;
                                 }
-                                if ui.button("Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked) {
-                                    close = true;
-                                }
+                                close |= ui.button("Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked);
                             }
                             // EXP3: the machine's own programs folder, when it has one.
                             let own = self.cfg.machines.get(self.cfg.active_machine).is_some_and(|m| !m.programs_dir.trim().is_empty());
@@ -2015,9 +1787,7 @@ impl App {
                                 }
                                 close = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
+                            close |= ui.button("Cancel").clicked();
                         });
                     }
                     Pending::TechPartEdit { idx, draft } => {
@@ -2044,9 +1814,7 @@ impl App {
                                 self.apply_tech_choice(idx, draft.clone(), TechChoice::EditPart);
                                 close = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
+                            close |= ui.button("Cancel").clicked();
                         });
                     }
                     Pending::NestedSpecChange { new_spec } => {
@@ -2067,9 +1835,7 @@ impl App {
                                 self.apply_spec_change(new_spec.clone(), true);
                                 close = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
+                            close |= ui.button("Cancel").clicked();
                         });
                     }
                     Pending::JobFileChanged { .. } => {}
@@ -2166,10 +1932,7 @@ impl App {
         if let Some(j) = self.jobs.get_mut(self.cur_job) {
             j.tube_parts = s.tube_parts;
         }
-        self.sel_cut = None;
-        self.sel_placed = None;
-        self.drag = None;
-        self.turn_drag = None;
+        self.drop_sheet_picks();
         // A part on the pointer may be one the restored job doesn't have.
         self.ghost = None;
         if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
@@ -2179,9 +1942,7 @@ impl App {
         // before; they go, but Cut several keeps its base while it is still
         // on a line (BE1).
         let base = self.dv.modify_picks.first().copied().filter(|_| self.dv.modify == Some(crate::drawing::Modify::CutSeveral));
-        self.dv.modify_picks.clear();
-        self.dv.modify_marks.clear();
-        self.dv.modify_note = None;
+        self.dv.forget_modify_clicks();
         self.refresh();
         if let (Some(b), Some(i)) = (base, self.shown_part()) {
             if crate::engine::breakelems::element_at(&self.parts[i], b, 1e-6, &[]).is_some() {
@@ -2550,11 +2311,8 @@ impl App {
             }
         }
         self.mark_cam_changed();
-        self.sel_cut = None;
+        self.drop_sheet_picks();
         self.cur_sheet = 0;
-        self.sel_placed = None;
-        self.drag = None;
-        self.turn_drag = None;
         self.stale = false;
         self.refresh();
         let need: u32 = self.parts.iter().map(|p| p.qty).sum();
@@ -2613,10 +2371,7 @@ impl App {
                     m.clear();
                 }
                 self.ssim = None;
-                self.sel_cut = None;
-                self.sel_placed = None;
-                self.drag = None;
-                self.turn_drag = None;
+                self.drop_sheet_picks();
                 if self.cfg.stock.lines_after_nesting {
                     self.auto_lines_sheet(ci);
                 }
@@ -2748,16 +2503,6 @@ impl App {
         self.program.get()
     }
 
-    /// Tests: every kept plan is the plan made afresh from the job as it is.
-    #[cfg(test)]
-    fn assert_plans_fresh(&self) {
-        let fresh = engine::plans(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
-        assert_eq!(fresh.len(), self.plans.len());
-        for (k, (a, b)) in self.plans.iter().zip(&fresh).enumerate() {
-            assert_eq!(plan_print(self, k, a), plan_print(self, k, b), "sheet {}'s kept plan is the plan made afresh", k + 1);
-        }
-    }
-
     /// Verify machining's findings on each of the sheets `ks` (with the
     /// safe distance `safe` checked, when given), right after a `refresh`
     /// (so the plans are the job's as it is). A sheet checked before
@@ -2821,11 +2566,17 @@ impl App {
     fn clear_sheets(&mut self) {
         self.result = NestResult::default();
         self.cut_lines.clear();
+        self.drop_sheet_picks();
+        self.refresh();
+    }
+
+    /// What was picked or held on the sheets goes: the cut line, the placed
+    /// part, and a move or turn under way.
+    fn drop_sheet_picks(&mut self) {
         self.sel_cut = None;
         self.sel_placed = None;
         self.drag = None;
         self.turn_drag = None;
-        self.refresh();
     }
 
     pub fn new_job(&mut self) {
@@ -2964,12 +2715,6 @@ impl App {
         self.result.sheets.iter().enumerate().map(|(k, s)| s.iter().map(|p| area(p.part)).sum::<f64>() * self.runs(k) as f64).sum()
     }
 
-    /// Tests: `parts_area_cut` working out each copy's area on its own.
-    #[cfg(test)]
-    fn parts_area_cut_each_copy(&self) -> f64 {
-        self.result.sheets.iter().enumerate().map(|(k, s)| s.iter().map(|p| self.parts[p.part].net_area()).sum::<f64>() * self.runs(k) as f64).sum()
-    }
-
     /// The machine time of the whole job: each sheet's as often as it is cut.
     pub fn job_seconds(&self) -> f64 {
         self.plans.iter().enumerate().map(|(k, p)| p.seconds * self.runs(k) as f64).sum()
@@ -3055,14 +2800,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         // Horizontal navy-to-blue gradient background.
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(rect.left_top(), th().canvas_a);
-        mesh.colored_vertex(rect.right_top(), th().canvas_b);
-        mesh.colored_vertex(rect.right_bottom(), th().canvas_b);
-        mesh.colored_vertex(rect.left_bottom(), th().canvas_a);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(EShape::mesh(mesh));
+        crate::theme::paint_gradient(&painter, rect, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
 
         let view = rect;
         let cspec = self.cur_spec();
@@ -3219,9 +2957,7 @@ impl App {
                 }
                 // Parts drop onto the sheet one after another after a nest.
                 let t = (((now - self.anim_start) - i as f64 * stagger) / 0.25).clamp(0.0, 1.0) as f32;
-                if t < 1.0 {
-                    animating = true;
-                }
+                animating |= t < 1.0;
                 if t <= 0.0 {
                     continue;
                 }
@@ -3507,15 +3243,8 @@ impl App {
             let r = egui::Area::new(egui::Id::unique("result_card")).order(egui::Order::Foreground).fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0)).show(ui.ctx(), |ui| {
                 egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     ui.set_max_width(360.0);
-                    ui.horizontal(|ui| {
-                        let (mark, col) = if card.warn { ("⚠", th().warn_fg) } else { ("✔", th().ok_fg) };
-                        ui.label(RichText::new(format!("{mark} {}", card.title)).strong().color(col));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Close").clicked() {
-                                close = true;
-                            }
-                        });
-                    });
+                    let (mark, col) = if card.warn { ("⚠", th().warn_fg) } else { ("✔", th().ok_fg) };
+                    close = card_title(ui, RichText::new(format!("{mark} {}", card.title)).strong().color(col));
                     for l in &card.lines {
                         ui.label(RichText::new(l).size(12.0).color(th().text_dim));
                     }
@@ -3564,15 +3293,8 @@ impl App {
             egui::Area::new(egui::Id::unique("last_export")).order(egui::Order::Foreground).fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0 + tech_card_h)).show(ui.ctx(), |ui| {
                 egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     ui.set_max_width(330.0);
-                    ui.horizontal(|ui| {
-                        let (ok_col, title) = if warning.is_some() { (th().warn_fg, "Programs written — with a warning") } else { (th().ok_fg, "Programs written") };
-                        ui.label(RichText::new(format!("✔ {title}")).strong().color(ok_col));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Close").clicked() {
-                                close = true;
-                            }
-                        });
-                    });
+                    let (ok_col, title) = if warning.is_some() { (th().warn_fg, "Programs written — with a warning") } else { (th().ok_fg, "Programs written") };
+                    close = card_title(ui, RichText::new(format!("✔ {title}")).strong().color(ok_col));
                     // What they're for: the material, thickness and gas (GS16).
                     ui.label(RichText::new(&what).strong()).on_hover_text("The programs are cut in this material and thickness, with this gas. A gas marked \"the machine's\" is the machine's gas from Settings → Machines: this job has no gas of its own.");
                     let shown: Vec<&String> = files.iter().take(4).collect();
@@ -3989,6 +3711,12 @@ fn library_dir_arg() -> Option<String> {
     std::env::args().find_map(|a| a.strip_prefix("--library-dir=").map(str::to_string))
 }
 
+/// Points given on the command line as "x,y;x,y;…" (screenshots), in order;
+/// a pair that doesn't read as two numbers is left out.
+fn xy_list(s: &str) -> Vec<P> {
+    s.split(';').filter_map(|q| q.split_once(',')).filter_map(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?])).collect()
+}
+
 impl App {
     fn times_window(&mut self, ctx: &egui::Context) {
         if self.show_times {
@@ -4061,39 +3789,9 @@ fn main() -> eframe::Result {
     let first_run = shot.is_none() && library_dir_arg().is_none() && startup::first_run(&settings::AppSettings::file(), &library::default_dir());
     let want_dark = args.iter().any(|a| a == "--dark");
     let want_light = args.iter().any(|a| a == "--light");
-    let want_jobs = args.iter().any(|a| a == "--jobs");
-    let want_tech = args.iter().any(|a| a == "--tech");
     let want_part = args.iter().any(|a| a == "--part");
-    let want_float = args.iter().any(|a| a == "--float-panel");
-    let want_radial = args.iter().any(|a| a == "--radial");
-    let want_manual = args.iter().any(|a| a == "--manual");
-    // --manual-sweep="x,y;x,y;…": a sweep across sheet 1's parts along that path, sheet mm (screenshots).
-    let manual_sweep = args.iter().find_map(|a| a.strip_prefix("--manual-sweep=").map(|s| s.to_string()));
-    let want_ghost = args.iter().any(|a| a == "--ghost");
-    let want_ghost_ring = args.iter().any(|a| a == "--ghost-ring");
-    let want_cutoff = args.iter().any(|a| a == "--cutoff");
-    let want_part_pan = args.iter().any(|a| a == "--part-pan");
-    // --machine=laser|plasma|oxyfuel|waterjet|laserpunch|punch (screenshots).
-    let want_sim = args.iter().any(|a| a == "--sim");
-    let want_times = args.iter().any(|a| a == "--times");
-    // --cycles: the Sheet cycles window on the current sheet (screenshots).
-    let want_cycles = args.iter().any(|a| a == "--cycles");
-    let want_db = args.iter().any(|a| a == "--db");
-    let want_post = args.iter().any(|a| a == "--post");
-    let want_dbb = args.iter().any(|a| a == "--dbbrowse");
-    let want_lib = args.iter().any(|a| a == "--library");
-    let job_save = args.iter().find_map(|a| a.strip_prefix("--save-job=").map(PathBuf::from));
-    let job_open = args.iter().find_map(|a| a.strip_prefix("--open-job=").map(PathBuf::from));
-    let open_nest = args.iter().find_map(|a| a.strip_prefix("--open-nest=").map(PathBuf::from));
-    // Another program hands parts over the way it would to Expert: a Lantek
-    // import XML (DXF Import / Parts Import schema).
-    let import_xml = args.iter().find_map(|a| a.strip_prefix("--import-xml=").map(PathBuf::from));
-    let want_verify = args.iter().any(|a| a == "--verify");
-    let machine_arg = args.iter().find_map(|a| a.strip_prefix("--machine=").map(|s| s.to_lowercase()));
     // --part-tab=machining|view|simulation|notes|utilities|technology (screenshots).
     let part_tab = args.iter().find_map(|a| a.strip_prefix("--part-tab=").map(|s| s.to_string()));
-    let want_edit_text = args.iter().any(|a| a == "--edit-text");
-    let want_drag_test = args.iter().any(|a| a == "--drag-test");
     let (icon, _icon_file) = iconfile::window_icon();
     // Like the original's start-up (rules SU3, SU4): the first
     // plain word may name a file to open, and the window opens maximized
@@ -4117,6 +3815,9 @@ fn main() -> eframe::Result {
         "Sheet Nesting",
         options,
         Box::new(move |cc| {
+            // The command line's --name=value and --name switches.
+            let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
+            let flag = |name: &str| std::env::args().any(|a| a == name);
             // Start in the mode asked for on the command line, otherwise follow
             // the computer's own light/dark setting (light if unknown).
             let dark = if want_dark {
@@ -4139,7 +3840,7 @@ fn main() -> eframe::Result {
             // Without the example jobs: one empty job (not for screenshots).
             if load_layout && !app.cfg.examples {
                 let spec = app.spec.clone();
-                app.jobs = vec![Job { week: String::new(), name: "New job".into(), parts: vec![], spec, result: nest::NestResult::default(), stale: false, lib_id: None, cut_lines: vec![], manual_cuts: vec![], cam_changed: None, held: Default::default(), erp: None, review: None, file: None, saved: None, lib_read: Default::default(), lib_folder: None, material_names: vec![], read_only: None, tube_parts: vec![] }];
+                app.jobs = vec![Job::new(String::new(), "New job".into(), vec![], spec, nest::NestResult::default())];
                 app.cur_job = 0;
                 app.job_name = "New job".into();
                 app.parts.clear();
@@ -4158,7 +3859,7 @@ fn main() -> eframe::Result {
             // SH17: a new PC starts in the set-up; SH20: one left unfinished
             // goes on where it was.
             if first_run {
-                app.wizard = Some(setupui::Wizard::new());
+                app.wizard = Some(setupui::Wizard::default());
                 app.cfg.setup_open = true;
             } else if load_layout && app.cfg.setup_open && library_dir_arg().is_none() {
                 app.wizard = Some(app.resume_setup());
@@ -4171,10 +3872,12 @@ fn main() -> eframe::Result {
             if let Some(what) = std::env::args().find_map(|a| if a == "--first-run" { Some(String::new()) } else { a.strip_prefix("--first-run=").map(str::to_string) }) {
                 app.demo_first_run(&what);
             }
-            // SH4: this PC records itself in its shop when the program opens.
-            // Never in a screenshot run, which works on made-up PCs.
+            // SH4: this PC records itself in its shop when the program opens,
+            // in the background (a share can be slow to answer); a failure is
+            // kept and shown on Settings → Shop. Never in a screenshot run,
+            // which works on made-up PCs.
             if !app.shot_mode_now() {
-                app.record_in_shop();
+                app.add_this_pc(false);
                 // BK2: the day's backup, if no PC has taken it yet today.
                 app.start_backup(crate::backup::Why::Daily);
             }
@@ -4199,9 +3902,7 @@ fn main() -> eframe::Result {
                     _ => app.follow_system = true,
                 }
             }
-            if std::env::args().any(|a| a == "--options") {
-                app.options_open = true;
-            }
+            app.options_open |= std::env::args().any(|a| a == "--options");
             // FB7: the crash this PC remembers from last time; screenshots
             // never read this PC's own (--crash-note shows a made-up one).
             if app.shot.is_none() {
@@ -4327,27 +4028,29 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--export") {
                 app.export();
             }
-            if want_verify {
+            if flag("--verify") {
                 app.tab = Tab::Machining;
                 app.nverify.all_sheets = true;
                 app.verify_nest();
             }
-            if let Some(p) = &job_save {
-                app.save_job_to(p);
+            if let Some(p) = arg("--save-job=").map(PathBuf::from) {
+                app.save_job_to(&p);
             }
-            if let Some(p) = &job_open {
-                app.open_job_file(p);
+            if let Some(p) = arg("--open-job=").map(PathBuf::from) {
+                app.open_job_file(&p);
                 // With --part, the opened job's first part in the Drawing module.
                 if want_part {
                     app.open_part(0);
                 }
             }
-            if let Some(p) = &import_xml {
-                app.import_xml(p);
+            // Another program hands parts over the way it would to Expert: a Lantek
+            // import XML (DXF Import / Parts Import schema).
+            if let Some(p) = arg("--import-xml=").map(PathBuf::from) {
+                app.import_xml(&p);
                 app.screen = Screen::Jobs;
             }
-            if let Some(p) = &open_nest {
-                app.open_nesting_file(p);
+            if let Some(p) = arg("--open-nest=").map(PathBuf::from) {
+                app.open_nesting_file(&p);
             }
             // A file named on the command line (double-click), opened once the
             // window is up, as the original does with a ".NXP" (SU3).
@@ -4444,7 +4147,7 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--lib-save-job") {
                 app.save_job_to_library();
             }
-            if want_lib {
+            if flag("--library") {
                 app.screen = Screen::Jobs;
                 app.libui.open = true;
                 // --library-products: on its products tab.
@@ -4623,25 +4326,24 @@ fn main() -> eframe::Result {
                 // With --settings=erp the page is what is shown.
                 app.erp.open = !std::env::args().any(|a| a == "--settings=erp");
             }
-            if want_dbb {
+            if flag("--dbbrowse") {
                 app.open_db_browser();
             }
-            if want_post {
+            if flag("--post") {
                 app.tab = Tab::Machining;
                 app.open_settings(settings_ui::Section::Machines);
                 app.show_program = true;
             }
-            if want_times {
-                app.show_times = true;
-            }
-            if want_cycles {
+            app.show_times |= flag("--times");
+            // --cycles: the Sheet cycles window on the current sheet (screenshots).
+            if flag("--cycles") {
                 app.open_cycles(app.cur_sheet);
             }
-            if want_db {
+            if flag("--db") {
                 app.screen = Screen::Jobs;
-                app.open_db_window();
+                app.open_settings(settings_ui::Section::Connections);
             }
-            if want_sim {
+            if flag("--sim") {
                 // Halfway through the first sheet's program, Simulation tab open.
                 app.tab = Tab::Simulation;
                 let mut s = sheetsim::SheetSim::default();
@@ -4652,27 +4354,28 @@ fn main() -> eframe::Result {
                 }
                 app.ssim = Some(s);
             }
-            if let Some(mk) = &machine_arg {
+            // --machine=laser|plasma|oxyfuel|waterjet|laserpunch|punch (screenshots).
+            if let Some(mk) = arg("--machine=").map(|s| s.to_lowercase()) {
                 if let Some(k) = machine::MachineKind::ALL.into_iter().find(|k| k.label().to_lowercase().replace(['-', ' '], "").starts_with(mk.as_str())) {
                     app.spec.machine = k;
                     app.dv.std_shapes = true;
                     app.refresh();
                 }
             }
-            if want_part_pan {
+            if flag("--part-pan") {
                 // Zoomed in and moved, as after scrolling and middle-dragging.
                 app.part_zoom = 2.4;
                 app.part_pan = Vec2::new(-260.0, 140.0);
             }
-            app.drag_test_on = want_drag_test;
-            if want_edit_text {
+            app.drag_test_on = flag("--drag-test");
+            if flag("--edit-text") {
                 if let Some(i) = app.shown_part() {
                     if app.parts[i].texts.len() > 1 {
                         app.edit_text_at(egui::Pos2::new(1150.0, 860.0), i, 1);
                     }
                 }
             }
-            if want_manual && !app.result.sheets.is_empty() {
+            if flag("--manual") && !app.result.sheets.is_empty() {
                 // Pick contours is on the Machining tab, with Undo pick and Clear.
                 app.tab = Tab::Machining;
                 app.manual_mode = true;
@@ -4683,13 +4386,13 @@ fn main() -> eframe::Result {
                 }
                 app.manual_reverse = false;
             }
-            if let (Some(path), false) = (&manual_sweep, app.result.sheets.is_empty()) {
+            // --manual-sweep="x,y;x,y;…": a sweep across sheet 1's parts along that path, sheet mm (screenshots).
+            if let (Some(path), false) = (arg("--manual-sweep="), app.result.sheets.is_empty()) {
                 app.tab = Tab::Machining;
                 app.manual_mode = true;
-                let pts: Vec<nest::P> = path.split(';').filter_map(|t| t.split_once(',').and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?]))).collect();
-                app.manual_sweep_along(&pts);
+                app.manual_sweep_along(&xy_list(&path));
             }
-            if want_ghost {
+            if flag("--ghost") {
                 // A part picked in the Parts View, hovering near a free spot.
                 if let Some(i) = app.parts.iter().position(|p| p.name == "Square") {
                     app.start_ghost(i, false);
@@ -4698,7 +4401,7 @@ fn main() -> eframe::Result {
                     }
                 }
             }
-            if want_ghost_ring {
+            if flag("--ghost-ring") {
                 // A ring hovering by the pocket between two nested rings.
                 if let Some(i) = app.parts.iter().position(|p| p.shape == Shape::Disc) {
                     // Lift the last ring off the sheet so there's a gap to drop it back into.
@@ -4707,7 +4410,7 @@ fn main() -> eframe::Result {
                     app.start_ghost(i, false);
                     let rings: Vec<(P, f64)> = app.result.sheets.first().map_or(vec![], |s| s.iter().filter_map(|o| nest::placed_circle(&app.parts, o)).collect());
                     let (lc, r) = nest::part_circle(&app.parts[i]).unwrap_or(([0.0, 0.0], 0.0));
-                    let (fw, fh) = ghost::footprint(&app.parts[i], 0);
+                    let (fw, fh) = engine::footprint(&app.parts[i], 0);
                     let mut spot = None;
                     'find: for a in 0..rings.len() {
                         for b in a + 1..rings.len() {
@@ -4726,7 +4429,7 @@ fn main() -> eframe::Result {
                     }
                 }
             }
-            if want_cutoff {
+            if flag("--cutoff") {
                 // A stepped remnant line hugging the parts, a free cut path, and
                 // the straight-line tool half-drawn.
                 app.tab = Tab::Sheet;
@@ -4754,14 +4457,14 @@ fn main() -> eframe::Result {
             // being dragged from the first corner to the second, sheet mm, with
             // the parts it takes selected (HM7, SW1).
             if let Some(w) = args.iter().find_map(|a| a.strip_prefix("--window=")) {
-                let c: Vec<P> = w.split(';').filter_map(|q| q.split_once(',')).filter_map(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?])).collect();
+                let c = xy_list(w);
                 if let (2, Some(sheet)) = (c.len(), app.result.sheets.first()) {
                     let sel = engine::arrange::window_select(&app.parts, sheet, &engine::selection::Window::dragged(c[0], c[1]));
                     app.set_selection(sel);
                     app.window_sel = Some((c[0], c[1], false));
                 }
             }
-            if want_radial {
+            if flag("--radial") {
                 // The Part view's ring, or on the sheet the part ring with a
                 // selection (--select=…) and the sheet ring without.
                 let ring = if app.screen == Screen::Part {
@@ -4773,22 +4476,20 @@ fn main() -> eframe::Result {
                 };
                 app.radial = Some(radial::Radial::new(egui::Pos2::new(1060.0, 640.0), ring));
             }
-            if want_float {
+            if flag("--float-panel") {
                 // Show a floating, a collapsed and a docked-right pane.
                 let ws = app.screen;
                 let first = dock::PaneId::for_screen(ws)[1];
                 app.dock.apply_drop(ws, first, dock::Drop::Float(Pos2::new(1200.0, 300.0)));
                 app.dock.toggle_auto_hide(dock::PaneId::for_screen(ws)[0]);
             }
-            if want_tech {
+            if flag("--tech") {
                 app.tab = Tab::Technology;
                 app.show_path = true;
                 app.zoom = 3.0;
             }
             // --path (screenshots): the sheet's cut path, at the zoom it opens with.
-            if std::env::args().any(|a| a == "--path") {
-                app.show_path = true;
-            }
+            app.show_path |= std::env::args().any(|a| a == "--path");
             // --about-qualities (screenshots): "About cut qualities" starts open (CQ8).
             if std::env::args().any(|a| a == "--about-qualities") {
                 cutpanel::ABOUT_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4925,7 +4626,7 @@ fn main() -> eframe::Result {
             if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--material-find=").map(str::to_string)) {
                 crate::matpick::type_for_shot(&cc.egui_ctx, "shelf", &v);
             }
-            if want_jobs {
+            if flag("--jobs") {
                 app.screen = Screen::Jobs;
             }
             // --export-review / --part-check (screenshots): the Export CNC
@@ -5012,16 +4713,6 @@ fn main() -> eframe::Result {
             // --order-card=<manual|automatic|parts|all-marks|all-cut|quality>
             // an item's hover card.
             if let Some(i) = app.shown_part().filter(|_| app.screen == Screen::Part) {
-                let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
-                let flag = |name: &str| std::env::args().any(|a| a == name);
-                let pts = |s: &str| -> Vec<[f64; 2]> {
-                    s.split(';')
-                        .filter_map(|q| {
-                            let (x, y) = q.split_once(',')?;
-                            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
-                        })
-                        .collect()
-                };
                 if part_tab.as_deref() == Some("machining") {
                     app.tab = Tab::Machining;
                 }
@@ -5029,13 +4720,13 @@ fn main() -> eframe::Result {
                 if flag("--order-pick") || click.is_some() || sweep.is_some() || boxed.is_some() {
                     app.order_pick_start();
                 }
-                for q in click.as_deref().map(pts).unwrap_or_default() {
+                for q in click.as_deref().map(xy_list).unwrap_or_default() {
                     app.order_click(i, q, 1.0);
                 }
-                if let Some(q) = boxed.as_deref().map(pts).filter(|q| q.len() == 2) {
+                if let Some(q) = boxed.as_deref().map(xy_list).filter(|q| q.len() == 2) {
                     app.order_box(i, &crate::engine::selection::Window::dragged(q[0], q[1]));
                 }
-                let sweeps: Vec<Vec<[f64; 2]>> = sweep.as_deref().map_or(vec![], |s| s.split('|').map(pts).collect());
+                let sweeps: Vec<Vec<[f64; 2]>> = sweep.as_deref().map_or(vec![], |s| s.split('|').map(xy_list).collect());
                 for (k, q) in sweeps.iter().enumerate() {
                     let Some((first, rest)) = q.split_first() else { continue };
                     app.order_sweep_start(i, *first, 1.0);
@@ -5059,7 +4750,6 @@ fn main() -> eframe::Result {
             // --lead-remove=<contour> its card's Remove lead. Each shows the
             // Technology ribbon.
             {
-                let arg = |k: &str| std::env::args().find_map(|a| a.strip_prefix(k).map(str::to_string));
                 if let Some(i) = arg("--part-name=").and_then(|n| app.parts.iter().position(|p| p.name == n)) {
                     app.open_part(i);
                     app.sel_part = Some(i);
@@ -5093,11 +4783,8 @@ fn main() -> eframe::Result {
                     if let Some(w) = arg("--modify-width=").and_then(|v| v.parse::<f64>().ok()) {
                         app.dv.bridge_width = w;
                     }
-                    let clicks = arg("--modify-click=").unwrap_or_default();
-                    for xy in clicks.split(';').filter(|t| !t.trim().is_empty()) {
-                        if let Some((x, y)) = xy.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?))) {
-                            app.modify_click([x, y], 1.0);
-                        }
+                    for q in xy_list(&arg("--modify-click=").unwrap_or_default()) {
+                        app.modify_click(q, 1.0);
                     }
                     // --modify-hover=x,y: the pointer is taken to be there, for
                     // the preview of the next click (BE15).
@@ -5191,6 +4878,16 @@ fn main() -> eframe::Result {
     res
 }
 
+/// A card's title row on the drawing, with ✖ Close at its right: true when
+/// Close was clicked.
+fn card_title(ui: &mut egui::Ui, title: RichText) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.small_button("✖").on_hover_text("Close").clicked()).inner
+    })
+    .inner
+}
+
 /// A short "what just happened" card on the drawing, with the next steps.
 #[derive(Clone, Debug)]
 pub struct ResultCard {
@@ -5268,43 +4965,58 @@ impl PartDraw {
     }
 }
 
-/// Tests: everything a sheet's plan gives the window, its program and its
-/// checks, written out with every number to the bit, so two plans can be
-/// told the same or not.
-#[cfg(test)]
-fn plan_print(a: &App, k: usize, p: &cnc::SheetPlan) -> String {
-    let spec = a.sheet_spec(k);
-    let cuts = a.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
-    let text = engine::program(k + 1, &a.parts, &a.result.sheets[k], &spec, p, cuts, &[], &post::PostConfig::default(), 0.0, nest::runs_at(&a.result.formats, k));
-    let contours: Vec<String> = p
-        .contours
-        .iter()
-        .map(|c| {
-            format!(
-                "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {} {} {}",
-                c.lead_in, c.lead_path, c.lead_out, c.lead_out_path, c.loops, c.points, c.inner, c.part_no, c.joints, c.joint_leads, c.manual, c.feed.to_bits(), c.overlap.to_bits(), c.closing, c.quality, c.time, c.pierces, c.contour, c.lead_rec, c.lead_hand
-            )
-        })
-        .collect();
-    format!(
-        "{text}\n{}\n{:?}\n{:?}\n{:?}\n{} {} {} {} {} {:?}\n{:?}",
-        contours.join("\n"),
-        p.kerf_issues,
-        p.paths,
-        p.path_before,
-        p.mark_len.to_bits(),
-        p.cut_len.to_bits(),
-        p.rapid_len.to_bits(),
-        p.pierces,
-        p.seconds.to_bits(),
-        p.times,
-        p.timing
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl App {
+        /// Tests: every kept plan is the plan made afresh from the job as it is.
+        pub(super) fn assert_plans_fresh(&self) {
+            let fresh = engine::plans(&self.parts, &self.result.sheets, &self.result.formats, &self.spec, &self.manual_cuts);
+            assert_eq!(fresh.len(), self.plans.len());
+            for (k, (a, b)) in self.plans.iter().zip(&fresh).enumerate() {
+                assert_eq!(plan_print(self, k, a), plan_print(self, k, b), "sheet {}'s kept plan is the plan made afresh", k + 1);
+            }
+        }
+
+        /// Tests: `parts_area_cut` working out each copy's area on its own.
+        pub(super) fn parts_area_cut_each_copy(&self) -> f64 {
+            self.result.sheets.iter().enumerate().map(|(k, s)| s.iter().map(|p| self.parts[p.part].net_area()).sum::<f64>() * self.runs(k) as f64).sum()
+        }
+    }
+
+    /// Tests: everything a sheet's plan gives the window, its program and its
+    /// checks, written out with every number to the bit, so two plans can be
+    /// told the same or not.
+    pub(super) fn plan_print(a: &App, k: usize, p: &cnc::SheetPlan) -> String {
+        let spec = a.sheet_spec(k);
+        let cuts = a.cut_lines.get(k).map_or(&[][..], |v| v.as_slice());
+        let text = engine::program(k + 1, &a.parts, &a.result.sheets[k], &spec, p, cuts, &[], &post::PostConfig::default(), 0.0, nest::runs_at(&a.result.formats, k));
+        let contours: Vec<String> = p
+            .contours
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {} {} {}",
+                    c.lead_in, c.lead_path, c.lead_out, c.lead_out_path, c.loops, c.points, c.inner, c.part_no, c.joints, c.joint_leads, c.manual, c.feed.to_bits(), c.overlap.to_bits(), c.closing, c.quality, c.time, c.pierces, c.contour, c.lead_rec, c.lead_hand
+                )
+            })
+            .collect();
+        format!(
+            "{text}\n{}\n{:?}\n{:?}\n{:?}\n{} {} {} {} {} {:?}\n{:?}",
+            contours.join("\n"),
+            p.kerf_issues,
+            p.paths,
+            p.path_before,
+            p.mark_len.to_bits(),
+            p.cut_len.to_bits(),
+            p.rapid_len.to_bits(),
+            p.pierces,
+            p.seconds.to_bits(),
+            p.times,
+            p.timing
+        )
+    }
 
     fn no_clashes(a: &App) {
         for s in &a.result.sheets {
@@ -5595,7 +5307,7 @@ mod job_tests {
         a.run_nesting();
         assert!(a.result.formats.iter().any(|f| f.stock_ref == "DEMO-S1"), "not nested from stock");
         let dest = dir.join("DEMO-001.snjob");
-        jobfile::save_on(&dest, &jobfile::JobFile::new_job("DEMO-001", engine::default_spec()), &shared::Versions::this(&newer), &lib).unwrap();
+        jobfile::save_under(&dest, &jobfile::JobFile::new_job("DEMO-001", engine::default_spec()), &shared::Versions::this(&newer), jobfile::save_lock(&lib).unwrap().as_ref()).unwrap();
         let (stock_before, dest_before) = (std::fs::read(stock::Stock::file(&lib)).unwrap(), std::fs::read(&dest).unwrap());
         a.save_job_to(&dest);
         assert!(a.status.contains("read-only on this PC"), "{}", a.status);
@@ -5613,7 +5325,7 @@ mod job_tests {
         let src = dir.join("DEMO-001.snjob");
         let mut j = jobfile::JobFile::new_job("DEMO-001", engine::default_spec());
         j.parts.push(engine::shape_part(Shape::Rectangle, 1, 0));
-        jobfile::save_on(&src, &j, &shared::Versions::this(&newer), &lib).unwrap();
+        jobfile::save_under(&src, &j, &shared::Versions::this(&newer), jobfile::save_lock(&lib).unwrap().as_ref()).unwrap();
         let mut a = App::new(None);
         a.cfg.library_dir = lib.display().to_string();
         a.open_job_file(&src);
@@ -5775,7 +5487,7 @@ mod job_tests {
         v[shop::SHOP_VERSION] = serde_json::json!(newer);
         std::fs::write(&f, v.to_string()).unwrap();
         let src = dir.join("DEMO-001.snjob");
-        jobfile::save_on(&src, &jobfile::JobFile::new_job("DEMO-001", engine::default_spec()), &shared::Versions::this(&newer), &lib).unwrap();
+        jobfile::save_under(&src, &jobfile::JobFile::new_job("DEMO-001", engine::default_spec()), &shared::Versions::this(&newer), jobfile::save_lock(&lib).unwrap().as_ref()).unwrap();
         let bytes = std::fs::read(&src).unwrap();
         let mut a = App::new(None);
         a.cfg.library_dir = lib.display().to_string();
@@ -5942,7 +5654,7 @@ mod job_tests {
         assert!(crate::shop::records(&lib).unwrap().iter().any(|p| p.pc == "PC-B"));
         let pcs = lib.join(crate::shop::PCS);
         if read_only(&pcs) {
-            a.record_in_shop();
+            a.add_this_pc(false);
             wait_added(&mut a);
             assert!(a.setui.shop_unrecorded.as_deref().is_some_and(|e| e.contains("PC-B couldn't be added")), "{:?}", a.setui.shop_unrecorded);
         }
@@ -6508,7 +6220,7 @@ mod screenshot_settings_tests {
     /// Every sheet's kept plan written out, and the plans made afresh.
     fn kept_and_fresh(a: &App) -> (Vec<String>, Vec<String>) {
         let fresh = engine::plans(&a.parts, &a.result.sheets, &a.result.formats, &a.spec, &a.manual_cuts);
-        (a.plans.iter().enumerate().map(|(k, p)| plan_print(a, k, p)).collect(), fresh.iter().enumerate().map(|(k, p)| plan_print(a, k, p)).collect())
+        (a.plans.iter().enumerate().map(|(k, p)| tests::plan_print(a, k, p)).collect(), fresh.iter().enumerate().map(|(k, p)| tests::plan_print(a, k, p)).collect())
     }
 
     fn same_as_fresh(a: &App, what: &str) {

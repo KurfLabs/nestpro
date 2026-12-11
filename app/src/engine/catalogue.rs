@@ -148,7 +148,7 @@ pub fn from_standard(number: u32) -> Result<Material, String> {
     Ok(Material { name: e.name.to_string(), ..blank_on(e.number) })
 }
 
-fn blank_on(standard: u32) -> Material {
+pub(crate) fn blank_on(standard: u32) -> Material {
     Material { id: 0, name: String::new(), other_names: vec![], standard, density: None, program_name: None, program_code: None, machine_ref: None }
 }
 

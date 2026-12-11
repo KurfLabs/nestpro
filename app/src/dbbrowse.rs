@@ -56,11 +56,7 @@ impl App {
             Want::Folders => "Reading the Job Explorer folders…".into(),
             Want::JobDetail(j, _) => format!("Reading job {j}…"),
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(dbquery::run_conn(&db, &pw, &sql));
-        });
-        self.dbb.pending = Some((want, rx));
+        self.dbb.pending = Some((want, crate::shared::in_background(move || dbquery::run_conn(&db, &pw, &sql))));
     }
 
     /// Can the active connection sign in without asking (Windows account or
@@ -183,25 +179,7 @@ impl App {
                         }
                     }
                 });
-                let t = &self.dbb.job_data;
-                egui::ScrollArea::both().id_salt("db_job_rows").max_height(520.0).show(ui, |ui| {
-                    egui::Grid::new("db_job_detail").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                        for c in &t.cols {
-                            ui.label(RichText::new(c).strong().size(11.5));
-                        }
-                        ui.end_row();
-                        for r in &t.rows {
-                            for v in r {
-                                let shown = dbquery::cell(v);
-                                let l = ui.label(RichText::new(&shown).size(11.5).monospace());
-                                if shown.len() != v.len() {
-                                    l.on_hover_text(v);
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
+                table_grid(ui, "db_job_rows", "db_job_detail", &self.dbb.job_data);
             });
         });
     }
@@ -290,9 +268,7 @@ impl App {
                 if !cur.windows && cur.password_enc.is_empty() {
                     ui.add(egui::TextEdit::singleline(&mut self.dbb.password).password(true).hint_text("password").desired_width(120.0)).on_hover_text("Kept in memory only — use Settings → Connections → Remember to save it encrypted");
                 }
-                if ui.button("⚙ Connection…").clicked() {
-                    settings = true;
-                }
+                settings |= ui.button("⚙ Connection…").clicked();
                 let busy = self.dbb.pending.is_some();
                 if ui.add_enabled(!busy, egui::Button::new(if self.dbb.jobs.rows.is_empty() { "Open database" } else { "Reload" })).clicked() {
                     if self.dbb.page == 0 {
@@ -312,9 +288,7 @@ impl App {
                 for (k, name) in ["Jobs", "All tables"].iter().enumerate() {
                     if ui.selectable_label(self.dbb.page == k, RichText::new(*name).strong()).clicked() {
                         self.dbb.page = k;
-                        if k == 1 && self.dbb.tables.is_empty() {
-                            reload = true;
-                        }
+                        reload |= k == 1 && self.dbb.tables.is_empty();
                     }
                 }
             });
@@ -370,25 +344,7 @@ impl App {
                     } else {
                         ui.label(RichText::new("Pick a table to see its first rows.").color(th().text_dim));
                     }
-                    let t = &self.dbb.data;
-                    egui::ScrollArea::both().id_salt("db_rows").max_height(520.0).show(ui, |ui| {
-                        egui::Grid::new("db_grid_rows").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                            for c in &t.cols {
-                                ui.label(RichText::new(c).strong().size(11.5));
-                            }
-                            ui.end_row();
-                            for r in &t.rows {
-                                for v in r {
-                                    let shown = dbquery::cell(v);
-                                    let l = ui.label(RichText::new(&shown).size(11.5).monospace());
-                                    if shown.len() != v.len() {
-                                        l.on_hover_text(v);
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
+                    table_grid(ui, "db_rows", "db_grid_rows", &self.dbb.data);
                 });
             });
         });
@@ -424,4 +380,24 @@ impl App {
             self.dbb.open = false;
         }
     }
+}
+
+/// A query's rows under bold column heads; a cell cut short shows its whole
+/// value on hover.
+fn table_grid(ui: &mut egui::Ui, scroll_id: &str, grid_id: &str, t: &Table) {
+    egui::ScrollArea::both().id_salt(scroll_id).max_height(520.0).show(ui, |ui| {
+        egui::Grid::new(grid_id).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+            crate::widgets::grid_head(ui, &t.cols, |c| RichText::new(c).strong().size(11.5));
+            for r in &t.rows {
+                for v in r {
+                    let shown = dbquery::cell(v);
+                    let l = ui.label(RichText::new(&shown).size(11.5).monospace());
+                    if shown.len() != v.len() {
+                        l.on_hover_text(v);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    });
 }
