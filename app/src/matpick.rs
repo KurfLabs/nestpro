@@ -50,18 +50,27 @@ pub fn none_match(ui: &mut egui::Ui, text: &str) {
 /// One material row: swatch, name, the other name it was found by, and how
 /// many sheets of it are in stock at the job's thickness. True when clicked.
 fn row(ui: &mut egui::Ui, c: &Choice, on: bool, in_stock: Option<i32>, width: f32) -> bool {
-    let h = 22.0;
+    let h = 26.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), egui::Sense::click());
     let vis = ui.style().interact_selectable(&resp, on);
-    if on || resp.hovered() {
-        ui.painter().rect_filled(rect, 3.0, vis.weak_bg_fill);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, &c.name));
+    if on || resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, 5.0, if on { th().accent_soft } else { th().hover });
     }
-    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), Vec2::new(14.0, 14.0));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 5.0, egui::Stroke::new(1.0, th().accent_fg), egui::StrokeKind::Inside);
+    }
+    if on {
+        let tick = egui::Rect::from_center_size(rect.right_center() - egui::vec2(12.0, 0.0), Vec2::splat(16.0));
+        crate::controls::Mark::Check.paint(ui.painter(), tick, th().accent_fg, th().accent_fg);
+    }
+    let sw = egui::Rect::from_center_size(rect.left_center() + egui::vec2(14.0, 0.0), Vec2::splat(17.0));
     crate::stockpics::paint_swatch(ui.painter(), sw, c.id);
     // The count is drawn first and keeps its place; the name and the other
     // name are cut short of it (the full text shows on hover).
-    let count = in_stock.map(|n| ui.painter().text(egui::pos2(rect.right() - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("{n} in stock"), egui::FontId::proportional(11.5), th().ok_fg));
-    let text_right = count.map_or(rect.right() - 6.0, |r| r.left() - 8.0);
+    let end = rect.right() - 26.0;
+    let count = in_stock.map(|n| ui.painter().text(egui::pos2(end, rect.center().y), egui::Align2::RIGHT_CENTER, format!("{n} in stock"), egui::FontId::proportional(11.5), th().ok_fg));
+    let text_right = count.map_or(end, |r| r.left() - 8.0);
     let p = ui.painter().with_clip_rect(rect.with_max_x(text_right));
     let font = egui::FontId::proportional(13.0);
     let name = p.text(egui::pos2(sw.right() + 7.0, rect.center().y), egui::Align2::LEFT_CENTER, &c.name, font, vis.text_color());

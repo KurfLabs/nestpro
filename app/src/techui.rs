@@ -219,9 +219,8 @@ impl App {
                 self.run_tech(TechRerun::StandardLeads);
             }
             if in_part
-                && ribbon_button(ui, Icon::OnElement, "On element", false, picked)
-                    .on_hover_text("Click a line or arc on the part first, then this: the cut starts in the middle of it.")
-                    .on_disabled_hover_text("Click a line or arc on the part first, then this: the cut starts in the middle of it.")
+                && ribbon_button(ui, Icon::PlaceLead, "Place\nlead-in", false, picked)
+                    .on_hover_ui(|ui| edge_example(ui, Icon::PlaceLead))
                     .clicked()
             {
                 self.lead_on_element();
@@ -251,10 +250,7 @@ impl App {
                 });
             });
             ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Position").size(11.0).color(th().text_dim)).on_hover_text("Where on each contour Auto lead-ins starts the cut.");
-                self.position_pad(ui);
-            });
+            self.position_pad(ui);
         });
 
         let every = self.unit().len(self.machine_tech().joint_every, 0);
@@ -269,9 +265,8 @@ impl App {
                 self.edit_tech("Micro-joints removed", |t, h| TechEdit::DeleteJoints.apply(t, h));
             }
             if in_part
-                && ribbon_button(ui, Icon::OnElement, "On element", false, picked)
-                    .on_hover_text("Click lines or arcs on the part first (Shift for more), then this: a micro-joint goes in the middle of each.")
-                    .on_disabled_hover_text("Click lines or arcs on the part first (Shift for more), then this: a micro-joint goes in the middle of each.")
+                && ribbon_button(ui, Icon::PlaceJoint, "Place\nmicro-joint", false, picked)
+                    .on_hover_ui(|ui| edge_example(ui, Icon::PlaceJoint))
                     .clicked()
             {
                 self.joint_on_elements();
@@ -346,7 +341,7 @@ impl App {
                     crate::units::drag_len_in(ui, &mut self.text_height, self.cfg.nesting.units, 2.0, 100.0);
                     ui.label(RichText::new("Arc").size(11.0).color(th().text_dim));
                     ui.add(egui::DragValue::new(&mut self.text_curve).range(-2000.0..=2000.0).speed(0.5).suffix(" r"))
-                        .on_hover_text("Bend the text round an arc of this radius (mm): 0 = straight, more than 0 = over the top of a circle, less than 0 = round the bottom. Or click a line, arc or circle and press On element.");
+                        .on_hover_text("Bend the text round an arc of this radius (mm): 0 = straight, more than 0 = over the top of a circle, less than 0 = round the bottom. Or click a line, arc or circle and press Text on edge.");
                 });
             });
             let in_part = self.screen == crate::Screen::Part;
@@ -358,8 +353,15 @@ impl App {
             } else {
                 "Add the text along the bottom of the part."
             };
-            let label = if on_elem { "On element" } else if in_part { "Place" } else { "Add" };
-            if ribbon_button(ui, Icon::Text, label, self.placing_text, has && !self.text_draft.trim().is_empty())
+            let enabled = has && !self.text_draft.trim().is_empty();
+            let place = if on_elem {
+                ribbon_button(ui, Icon::TextOnEdge, "Text on\nedge", false, enabled)
+            } else if in_part {
+                ribbon_button(ui, Icon::Text, "Place\ntext", self.placing_text, enabled)
+            } else {
+                ribbon_button(ui, Icon::Text, "Add\ntext", false, enabled)
+            };
+            if place
                 .on_hover_text(if in_part { tip.to_string() } else { format!("{tip}\n\n{scope}") })
                 .clicked()
             {
@@ -383,26 +385,60 @@ impl App {
         }
     }
 
-    /// 3 × 3 keypad for the lead position (7 8 9 / 4 5 6 / 1 2 3).
+    /// UX5: the middle choice uses the origin in the active coordinate system (AL4, AL14).
     fn position_pad(&mut self, ui: &mut egui::Ui) {
-        let cell = 15.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(cell * 3.0 + 4.0), Sense::hover());
+        use crate::controls::Mark;
+        let t = th();
+        let (pad, _) = ui.allocate_exact_size(Vec2::splat(66.0), Sense::hover());
         let p = ui.painter();
-        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, th().border), egui::StrokeKind::Inside);
-        for row in 0..3 {
-            for col in 0..3 {
-                let pos = (2 - row) as u8 * 3 + col as u8 + 1;
-                let cr = Rect::from_min_size(r.min + Vec2::new(2.0 + col as f32 * cell, 2.0 + row as f32 * cell), Vec2::splat(cell));
-                let resp = ui.interact(cr, ui.scope_id().with(("pos", pos)), Sense::click());
-                let on = self.lead_pos == pos;
-                let fill = if on { th().accent } else if resp.hovered() { th().hover } else { Color32::TRANSPARENT };
-                ui.painter().rect_filled(cr.shrink(1.5), CornerRadius::same(3), fill);
-                ui.painter().circle_filled(cr.center(), 2.0, if on { Color32::WHITE } else { th().text_dim });
-                if resp.on_hover_text(position_words(pos)).clicked() {
-                    self.lead_pos = pos;
-                }
+        p.rect(pad.shrink(11.0), 3, t.field, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Middle);
+        let cells = [7_u8, 8, 9, 4, 5, 6, 1, 2, 3].map(|pos| {
+            let xy = Vec2::new(((pos - 1) % 3) as f32, ((9 - pos) / 3) as f32);
+            let r = Rect::from_min_size(pad.min + xy * 22.0, Vec2::splat(22.0));
+            let resp = ui.interact(r, ui.scope_id().with(("pos", pos)), Sense::click());
+            if resp.clicked() { self.lead_pos = pos; }
+            (pos, r, resp)
+        });
+        for (pos, r, resp) in cells {
+            let on = self.lead_pos == pos;
+            let ink = if on { Color32::WHITE } else { t.text_dim };
+            if on || resp.hovered() || resp.has_focus() {
+                p.rect(r.shrink(1.0), 5, if on { t.accent } else { t.accent_soft }, Stroke::new(1.0, t.accent_fg), egui::StrokeKind::Inside);
             }
+            if pos == 5 {
+                Mark::Origin.paint(p, r.shrink(3.0), ink, ink);
+            } else {
+                p.circle(r.center(), 3.8, ink, Stroke::new(1.0, if on { t.accent } else { t.panel }));
+            }
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, position_words(pos)));
+            resp.on_hover_text(position_words(pos));
         }
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(84.0, 66.0), Sense::hover());
+        let p = ui.painter();
+        let at = |x, y| r.min + Vec2::new(x, y);
+        p.text(at(42.0, 6.0), egui::Align2::CENTER_CENTER, "Start near", egui::FontId::proportional(11.5), t.text_dim);
+        p.text(at(42.0, 20.0), egui::Align2::CENTER_CENTER, position_name(self.lead_pos), egui::FontId::proportional(12.5), t.accent_fg);
+        p.rect_filled(Rect::from_min_max(at(2.0, 29.0), r.max), 5, t.canvas_b);
+        let plate = Rect::from_min_max(at(22.0, 35.0), at(70.0, 56.0));
+        p.rect(plate, 1, Color32::from_rgb(50, 62, 84), Stroke::new(1.0, crate::theme::DARK.text_dim), egui::StrokeKind::Middle);
+        for x in [32.0, 60.0] {
+            p.circle(at(x, 45.5), 3.3, t.canvas_b, Stroke::new(1.0, crate::theme::DARK.text_dim));
+        }
+        let origin = at(10.0, 61.0);
+        let col = crate::theme::DARK.accent_fg;
+        p.add(egui::Shape::line(vec![at(10.0, 49.0), origin, at(22.0, 61.0)], Stroke::new(1.0, col)));
+        if self.lead_pos == 5 {
+            p.line_segment([origin, plate.left_bottom()], Stroke::new(1.5, col));
+            p.circle_filled(origin, 2.0, col);
+        }
+        // A schematic of the preference, not a promise about the final
+        // pierce. Machine tables and available edges still govern it.
+        if (1..=9).contains(&self.lead_pos) {
+            let [x, y] = crate::leads::zone_point([0.0, 0.0, 1.0, 1.0], self.lead_pos.into(), crate::cnc::LEAD_ZONE5_POINT);
+            let dot = plate.left_bottom() + Vec2::new(x as f32 * plate.width(), -y as f32 * plate.height());
+            p.circle(dot, 3.5, t.accent, Stroke::new(1.4, Color32::WHITE));
+        }
+        resp.on_hover_text("Preferred start for Auto lead-ins. The machine settings and usable edges determine the final position.");
     }
 
     /// The Micro-joints window: a *Joint* tab (type and sizes, set on a
@@ -759,9 +795,9 @@ impl App {
                         ui.checkbox(&mut row.on, format!("Row {}", k + 1));
                         crate::units::drag_len_in(ui, &mut row.min_r, self.cfg.nesting.units, 0.0, 99999.0);
                         crate::units::drag_len_in(ui, &mut row.max_r, self.cfg.nesting.units, 0.0, 99999.0);
-                        egui::ComboBox::from_id_salt(("cut_q", k)).width(150.0).selected_text(quality_text(ui, &mt.qualities, row.quality)).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("cut_q", k)).width(150.0).selected_text(quality_text(&mt.qualities, row.quality)).show_ui(ui, |ui| {
                             for q in offered_qualities(&mt.qualities) {
-                                ui.selectable_value(&mut row.quality, q, quality_text(ui, &mt.qualities, q)).on_hover_ui(|ui| quality_card(ui, ex, &mt.qualities, q));
+                                ui.selectable_value(&mut row.quality, q, quality_text(&mt.qualities, q)).on_hover_ui(|ui| quality_card(ui, ex, &mt.qualities, q));
                             }
                         });
                         ui.end_row();
@@ -793,7 +829,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let count = if n > 1 { format!("{n} × ") } else { String::new() };
                             ui.label(RichText::new(format!("{count}{what} →")).size(11.5).color(th().text_dim));
-                            ui.label(RichText::new("●").size(11.5).color(quality_colour(&mt.qualities, q)));
+                            quality_dot(ui, &mt.qualities, q);
                             ui.label(RichText::new(mt.qualities.label(q)).size(11.5).color(if by_row { th().text_strong } else { th().text }))
                                 .on_hover_ui(|ui| quality_card(ui, ex, &mt.qualities, q));
                             ui.label(RichText::new(format!("({why})")).size(11.5).color(th().text_dim));
@@ -884,14 +920,21 @@ pub fn quality_colour(names: &crate::qualities::CutQualities, q: crate::nest::Cu
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// A cut quality as the pickers show it: a dot in its colour (CQ5), then the
-/// machine's name for it (CQ4).
-pub fn quality_text(ui: &egui::Ui, names: &crate::qualities::CutQualities, q: crate::nest::CutQuality) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let (font, valign) = (egui::FontSelection::Default, egui::Align::Center);
-    RichText::new("● ").color(quality_colour(names, q)).append_to(&mut job, ui.style(), font.clone(), valign);
-    RichText::new(names.label(q)).append_to(&mut job, ui.style(), font, valign);
-    job
+/// CQ4, CQ5: a bordered swatch remains visible even for a white or
+/// black quality on a matching theme.
+fn draw_quality(p: &egui::Painter, rect: Rect, colour: Color32) {
+    p.circle(rect.center(), 5.0, colour, Stroke::new(1.0, th().control_edge));
+}
+
+pub fn quality_dot(ui: &mut egui::Ui, names: &crate::qualities::CutQualities, q: crate::nest::CutQuality) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+    draw_quality(ui.painter(), r, quality_colour(names, q));
+}
+
+pub fn quality_text(names: &crate::qualities::CutQualities, q: crate::nest::CutQuality) -> (egui::Atom<'static>, String) {
+    let colour = quality_colour(names, q);
+    let mark = egui::Atom::paint(Vec2::splat(13.0), move |ui, a| draw_quality(ui.painter(), a.rect, colour));
+    (mark, names.label(q))
 }
 
 /// The qualities a picker lists: every one the machine doesn't hide (CQ4). A
@@ -901,7 +944,38 @@ pub fn offered_qualities(names: &crate::qualities::CutQualities) -> Vec<crate::n
 }
 
 #[cfg(test)]
-mod quality_picker_tests {
+mod picker_tests {
+    use eframe::egui;
+
+    #[test]
+    fn every_position_click_shows_its_name_and_keeps_the_keypad_number() {
+        let mut app = crate::App::new(None);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut crate::App, events| {
+            time += 0.1;
+            let input = egui::RawInput { events, time: Some(time), ..Default::default() };
+            let mut origin = egui::Pos2::ZERO;
+            let mut out = ctx.run_ui(input, |ui| {
+                origin = ui.next_widget_position();
+                app.position_pad(ui);
+            });
+            out.textures_delta.clear();
+            (origin, out)
+        };
+        let (origin, _) = frame(&mut app, vec![]);
+        for (i, n) in [7, 8, 9, 4, 5, 6, 1, 2, 3].into_iter().enumerate() {
+            let pos = origin + egui::vec2((i % 3) as f32, (i / 3) as f32) * 22.0 + egui::Vec2::splat(11.0);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&mut app, vec![button(true)]);
+            let (_, out) = frame(&mut app, vec![button(false)]);
+            assert_eq!(app.lead_pos, n);
+            assert!(crate::ui_parts::shown_text(&out).contains(super::position_name(n)));
+        }
+        assert_eq!(super::position_name(5), "Origin");
+    }
+
     use crate::nest::CutQuality;
 
     #[test]
@@ -931,6 +1005,45 @@ impl App {
     }
 }
 
+/// UX4: a magnified edge distinguishes the entry path from a tab.
+fn edge_example(ui: &mut egui::Ui, icon: Icon) {
+    let lead = icon == Icon::PlaceLead;
+    ui.set_width(230.0);
+    ui.strong(if lead { "Place lead-in" } else { "Place micro-joint" });
+    let (r, _) = ui.allocate_exact_size(Vec2::new(230.0, 60.0), Sense::hover());
+    let p = ui.painter();
+    let at = |x, y| r.center() + Vec2::new(x, y);
+    let ink = crate::theme::DARK.text_strong;
+    let accent = crate::theme::DARK.accent_fg;
+    p.rect_filled(r, 5, crate::theme::DARK.canvas_b);
+    p.rect_filled(Rect::from_min_max(at(-100.0, 4.0), at(100.0, 24.0)), 2, Color32::from_rgb(50, 62, 84));
+    for d in [-1.0, 1.0] {
+        p.line_segment([at(d * 100.0, 4.0), at(d * if lead { 0.0 } else { 10.0 }, 4.0)], Stroke::new(2.0, ink));
+    }
+    if lead {
+        p.circle_filled(at(-45.0, -17.0), 4.0, accent);
+        p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            [at(-45.0, -17.0), at(-9.0, -17.0), at(-25.0, 4.0), at(0.0, 4.0)], false, Color32::TRANSPARENT, Stroke::new(3.0, accent),
+        ));
+        p.line_segment([at(0.0, 4.0), at(38.0, 4.0)], Stroke::new(3.0, accent));
+        p.add(egui::Shape::line(vec![at(31.0, -3.0), at(38.0, 4.0), at(31.0, 11.0)], Stroke::new(3.0, accent)));
+        ui.label("Select a line, arc or circle. The cut starts on the first selected edge.");
+    } else {
+        p.rect_filled(Rect::from_min_max(at(-10.0, -8.0), at(10.0, 20.0)), 1, accent);
+        p.text(at(0.0, -18.0), egui::Align2::CENTER_CENTER, "Uncut tab", egui::FontId::proportional(12.0), ink);
+        ui.label("Select one or more edges with Shift. A tab holds the part at the middle of each edge.");
+    }
+}
+
+fn position_name(pos: u8) -> &'static str {
+    match pos {
+        1 => "Bottom left", 2 => "Bottom edge", 3 => "Bottom right",
+        4 => "Left edge", 5 => "Origin", 6 => "Right edge",
+        7 => "Top left", 8 => "Top edge", 9 => "Top right",
+        _ => "Machine",
+    }
+}
+
 /// A Position cell's tooltip: where Auto lead-ins starts each cut.
 fn position_words(pos: u8) -> &'static str {
     match pos {
@@ -938,7 +1051,7 @@ fn position_words(pos: u8) -> &'static str {
         8 => "Start each cut near the middle of the top",
         9 => "Start each cut near the top-right corner",
         4 => "Start each cut near the middle of the left side",
-        5 => "Start each cut nearest the drawing's zero point",
+        5 => "Favor the drawing origin on a loose part. On a sheet, use the sheet origin for the first copy cut. Later copies repeat that start.",
         6 => "Start each cut near the middle of the right side",
         1 => "Start each cut near the bottom-left corner",
         2 => "Start each cut near the middle of the bottom",

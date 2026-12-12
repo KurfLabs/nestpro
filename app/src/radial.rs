@@ -81,11 +81,11 @@ impl Act {
     fn info(self) -> (&'static str, &'static str, Icon) {
         match self {
             Act::LeadAuto => ("Automatic lead-ins", "Auto leads", Icon::LeadIn),
-            Act::LeadOnElement => ("Put a lead-in exactly where you right-clicked (every piece of this part type gets it)", "Lead here", Icon::OnElement),
+            Act::LeadOnElement => ("Put a lead-in exactly where you right-clicked (every piece of this part type gets it)", "Lead here", Icon::PlaceLead),
             Act::JointsAuto => ("Automatic micro-joints", "Auto joints", Icon::Joint),
-            Act::JointOnElement => ("Place a micro-joint on this element (every piece of this part type gets it)", "Joint here", Icon::Joint),
+            Act::JointOnElement => ("Place a micro-joint on this element (every piece of this part type gets it)", "Joint here", Icon::PlaceJoint),
             Act::PlaceText => ("Place text", "Add text", Icon::Text),
-            Act::TextOnElement => ("Text on element", "Text here", Icon::Text),
+            Act::TextOnElement => ("Text on element", "Text here", Icon::TextOnEdge),
             Act::Loops => ("Automatic loops", "Auto loops", Icon::Loop),
             // The next allowed turn is counter-clockwise, the way back clockwise.
             Act::Turn => ("Turn to the next allowed angle", "Turn", Icon::RotateLeft),
@@ -332,9 +332,21 @@ impl App {
                 painter.line_segment([c, p], Stroke::new(2.0, with_alpha(th.accent, 180)));
             }
             if let Some(k) = hover {
-                let tip = Rect::from_center_size(c + Vec2::new(0.0, OUTER * scale + 16.0), Vec2::new(230.0, 22.0));
+                let label = slots[k].label();
+                let galley = painter.layout(label.to_string(), FontId::proportional(12.0), Color32::WHITE, 290.0);
+                let size = galley.size() + Vec2::new(20.0, 10.0);
+                let mut at = c + Vec2::new(-size.x / 2.0, OUTER * scale + 5.0);
+                let screen = ctx.content_rect().shrink(4.0);
+                if at.y + size.y > screen.bottom() {
+                    at.y = c.y - OUTER * scale - size.y - 5.0;
+                }
+                let tip = Rect::from_min_size(at.min(screen.max - size).max(screen.min), size);
+                // The hint can extend beyond the ring's hit area, especially
+                // when the action also explains which pieces it affects.
+                let mut painter = painter.clone();
+                painter.set_clip_rect(screen);
                 painter.rect_filled(tip, CornerRadius::same(6), th.overlay);
-                painter.text(tip.center(), Align2::CENTER_CENTER, slots[k].label(), FontId::proportional(12.0), Color32::WHITE);
+                painter.galley(tip.min + Vec2::new(10.0, 5.0), galley, Color32::WHITE);
             }
         });
         ctx.request_repaint();
@@ -379,6 +391,15 @@ mod tests {
     const FIT_SLOT: usize = 7;
     /// Down-left in every ring that has it.
     const UNDO_SLOT: usize = 5;
+
+    #[test]
+    fn manual_commands_show_the_effect_on_the_selected_edge() {
+        assert!(Act::LeadOnElement.icon() == Icon::PlaceLead);
+        assert!(Act::JointOnElement.icon() == Icon::PlaceJoint);
+        assert!(Act::TextOnElement.icon() == Icon::TextOnEdge);
+        assert!(Act::JointOnElement.icon() != Act::JointsAuto.icon());
+        assert!(Act::TextOnElement.icon() != Act::PlaceText.icon());
+    }
 
     #[test]
     fn directions_map_to_the_eight_slots() {

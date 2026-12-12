@@ -10,6 +10,13 @@ Priority: ★★★ needed for real daily laser work · ★★ valuable · ★ n
 The item-by-item to-do list (with IDs, estimates to check, and what agents can't reach yet)
 is **`FEATURES.md`** at the top of the repo; keep both in step.
 
+## Controls across the workspaces
+
+**Have** — Painted direction and view controls, part settings and placement counts,
+live box selection, distinct lead and micro-joint commands, and a labelled lead
+position diagram (MECHANICS UX1–UX6). Compact windows keep the screen tabs clear. Settings navigation scrolls separately,
+selection spans product and stock rows, and sheet playback sits below the drawing.
+
 ## Jobs manager (Home / Manage / Utilities / View)
 
 | Original | Rebuild | Pri |

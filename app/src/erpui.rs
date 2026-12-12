@@ -634,7 +634,7 @@ impl App {
             if self.erp.tab == ErpTab::WorkOrders {
                 ui.checkbox(&mut self.erp.show_finished, "Finished too");
             }
-            refresh |= ui.add_enabled(self.erp.load.is_none(), egui::Button::new("⟳ Refresh")).clicked();
+            refresh |= ui.add_enabled_ui(self.erp.load.is_none(), |ui| action_button(ui, "Refresh", Icon::Refresh).clicked()).inner;
             if ui.button("Settings…").on_hover_text("Settings → ERP / MES: token, work stations, units").clicked() {
                 self.open_settings(crate::settings_ui::Section::Integrations);
             }

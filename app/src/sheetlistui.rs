@@ -122,8 +122,10 @@ fn line_use(name: &str, qty: Option<u32>, used: Option<usize>) -> (String, Strin
 /// then what it is; a step that leads nowhere in the warning colour.
 fn plan_chip(ui: &mut egui::Ui, n: usize, text: &str, click: bool, warn: bool) -> egui::Response {
     let fg = if warn { th().warn_fg } else { th().text };
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), fg);
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 22.0), if click { Sense::click() } else { Sense::hover() });
+    // Wrap long stock warnings within the sidebar, even on the first line.
+    let width = (ui.max_rect().width() - 34.0).max(32.0);
+    let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), fg, width);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, (g.size().y + 6.0).max(22.0)), if click { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let open = click && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
@@ -182,9 +184,15 @@ fn line_menu(ui: &mut egui::Ui, i: usize, n: usize, l: &ListSheet, u: crate::uni
         act = Some(Act::Qty(if as_needed { None } else { Some(q) }));
     }
     ui.separator();
-    menu_pick(ui.add_enabled(i > 0, egui::Button::new("⬆  Move up")).clicked(), ui, &mut act, || Act::Move(i - 1));
-    menu_pick(ui.add_enabled(i + 1 < n, egui::Button::new("⬇  Move down")).clicked(), ui, &mut act, || Act::Move(i + 1));
-    menu_pick(ui.button(RichText::new("🗑  Remove from the list").color(th().warn_fg)).clicked(), ui, &mut act, || Act::Remove);
+    use crate::engine::arrange::Dir;
+    use crate::ui_parts::{Icon, action_button};
+    ui.add_enabled_ui(i > 0, |ui| {
+        menu_pick(action_button(ui, "Move up", Icon::Arrow(Dir::Up)).clicked(), ui, &mut act, || Act::Move(i - 1));
+    });
+    ui.add_enabled_ui(i + 1 < n, |ui| {
+        menu_pick(action_button(ui, "Move down", Icon::Arrow(Dir::Down)).clicked(), ui, &mut act, || Act::Move(i + 1));
+    });
+    menu_pick(action_button(ui, "Remove from the list", Icon::Remove).clicked(), ui, &mut act, || Act::Remove);
     act
 }
 
@@ -693,7 +701,7 @@ impl App {
                                     grid_row(ui, "Length X", |ui| crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0));
                                     grid_row(ui, "Width Y", |ui| ui.horizontal(|ui| {
                                         crate::units::drag_len_in(ui, &mut s.h, u, 1.0, 20000.0);
-                                        if ui.small_button("⇄").on_hover_text("Swap length and width").clicked() {
+                                        if crate::controls::mark_button(ui, "Swap length and width", crate::controls::Mark::Swap, true, 24.0).on_hover_text("Swap length and width").clicked() {
                                             std::mem::swap(&mut s.w, &mut s.h);
                                         }
                                     }));

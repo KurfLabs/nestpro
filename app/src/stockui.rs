@@ -414,10 +414,13 @@ impl App {
                                 start_new(su, shelf, mat, thk);
                             }
                             ui.add_space(6.0);
-                            for (cards, name, tip) in [(true, "▦ Cards", "Each item as a picture, all to the same scale"), (false, "☰ List", "The table, one row per item")] {
-                                if ui.selectable_label(su.cards == cards, name).on_hover_text(tip).clicked() {
-                                    su.cards = cards;
-                                }
+                            use crate::controls::{Mark, view_button};
+                            // Right-to-left layout places List before Tiles on screen.
+                            if view_button(ui, "Tiles", Mark::Tiles, su.cards).on_hover_text("Each sheet and remnant at the same scale").clicked() {
+                                su.cards = true;
+                            }
+                            if view_button(ui, "List", Mark::List, !su.cards).on_hover_text("The table, one row per item").clicked() {
+                                su.cards = false;
                             }
                             ui.add_space(6.0);
                             ui.add(egui::TextEdit::singleline(&mut su.find).hint_text("🔍 Find reference").desired_width(130.0));
@@ -435,7 +438,7 @@ impl App {
                         (u, h) if u == h => format!("{u}"),
                         (u, h) => format!("{u} (saved {h})"),
                     };
-                    egui::ScrollArea::vertical().id_salt("stock_list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::new([!su.cards, true]).id_salt(("stock_list", su.cards)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                         if su.cards {
                             let scale = stockpics::common_scale(&rows, egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
                             ui.horizontal_wrapped(|ui| {
@@ -475,7 +478,9 @@ impl App {
                                     (row % 2 == 1).then_some(style.visuals.faint_bg_color)
                                 }
                             });
-                            grid.show(ui, |ui| {
+                            let width_id = ui.scope_id().with("stock_grid_width");
+                            let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
+                            let table = grid.show(ui, |ui| {
                                 let (len_h, wid_h, thk_h, area_h) = (format!("Length {}", u.suffix()), format!("Width {}", u.suffix()), format!("Thk {}", u.suffix()), format!("Area {}", u.area_suffix()));
                                 let mut heads = vec!["", "Reference", "Kind"];
                                 if show_mat {
@@ -488,7 +493,10 @@ impl App {
                                 grid_head(ui, heads, |h| RichText::new(h).strong().size(12.0));
                                 let cell = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).sense(egui::Sense::click()).selectable(false));
                                 for it in &rows {
-                                    let mut r = stockpics::item_scaled(ui, it, THUMB, scale);
+                                    // Handle gaps under the cells. The lock checkbox gets its own clicks.
+                                    let across = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, THUMB.y)).expand2(egui::vec2(0.0, 3.0));
+                                    let mut r = ui.interact(across, ui.scope_id().with(("stock_row", &it.reference)), egui::Sense::click());
+                                    r |= stockpics::item_scaled(ui, it, THUMB, scale);
                                     r |= cell(ui, RichText::new(&it.reference).strong());
                                     let kind_col = if it.kind.is_remnant() { stockpics::remnant_edge() } else { th().text };
                                     r |= cell(ui, RichText::new(it.kind.label()).color(kind_col));
@@ -506,15 +514,9 @@ impl App {
                                     // the last ones (SV9), above the row's own hint.
                                     let who = if q.hovered() { it.changed_note(&clock) } else { String::new() };
                                     r |= q;
-                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
-                                    if r.clicked() {
-                                        picked = Some(it.reference.clone());
-                                    }
-                                    if r.double_clicked() {
-                                        use_now = Some(it.reference.clone());
-                                    }
-                                    ui.label(RichText::new(job_txt(&it.reference)).color(th().accent)).on_hover_text("Sheets of this item the open job uses. Stock changes when the job is saved.");
-                                    ui.label(format!("{}", it.priority));
+                                    r |= cell(ui, RichText::new(job_txt(&it.reference)).color(th().accent))
+                                        .on_hover_text("Sheets of this item the open job uses. Stock changes when the job is saved.");
+                                    r |= cell(ui, RichText::new(format!("{}", it.priority)));
                                     let mut locked = it.locked;
                                     if ui.checkbox(&mut locked, "").on_hover_text("Locked sheets are never used by automatic nesting. Ctrl + click: lock or unlock all listed").changed() {
                                         let r = it.reference.clone();
@@ -532,12 +534,20 @@ impl App {
                                             })
                                         }));
                                     }
-                                    ui.label(if it.origin.is_empty() { it.from_job.clone() } else { format!("{} {}", it.origin, it.from_job) });
-                                    ui.label(it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / "));
-                                    ui.label(RichText::new(&it.created).size(11.0).color(th().text_dim));
+                                    r |= cell(ui, RichText::new(if it.origin.is_empty() { it.from_job.clone() } else { format!("{} {}", it.origin, it.from_job) }));
+                                    r |= cell(ui, RichText::new(it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / ")));
+                                    r |= cell(ui, RichText::new(&it.created).size(11.0).color(th().text_dim));
+                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
+                                    if r.clicked() {
+                                        picked = Some(it.reference.clone());
+                                    }
+                                    if r.double_clicked() {
+                                        use_now = Some(it.reference.clone());
+                                    }
                                     ui.end_row();
                                 }
                             });
+                            ui.data_mut(|d| d.insert_temp(width_id, table.response.rect.width()));
                         }
                         if rows.is_empty() {
                             // Empty: say so and offer the next step right here.
@@ -1083,10 +1093,11 @@ fn start_new(su: &mut StockUi, shelf: Shelf, job_m: usize, job_t: f64) {
 }
 
 /// One clickable row of the shelf: a swatch (or none, indented), a name,
-/// a note and a count on the right.
-fn shelf_row(ui: &mut egui::Ui, on: bool, swatch: Option<&dyn Fn(&egui::Painter, egui::Rect)>, name: &str, note: &str, n: usize) -> egui::Response {
+/// an indicator for the current job and a count on the right.
+fn shelf_row(ui: &mut egui::Ui, on: bool, swatch: Option<&dyn Fn(&egui::Painter, egui::Rect)>, name: &str, job: bool, n: usize) -> egui::Response {
     let h = if swatch.is_some() { 28.0 } else { 22.0 };
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
     let p = ui.painter();
     if on {
         p.rect_filled(rect, 4.0, th().accent_soft);
@@ -1103,13 +1114,18 @@ fn shelf_row(ui: &mut egui::Ui, on: bool, swatch: Option<&dyn Fn(&egui::Painter,
     }
     let font = egui::FontId::proportional(if swatch.is_some() { 13.5 } else { 12.5 });
     let col = if n == 0 && swatch.is_none() { th().text_dim } else if on { th().text_strong } else { th().text };
-    // A long name is cut short of the count (MA23: grades have long names).
-    let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(rect.right() - 28.0, rect.bottom()));
+    // The job marker and the stock count have reserved space even for
+    // grades with long names. The selection can be on a different grade.
+    let mut end = rect.right() - 29.0;
+    if job {
+        let c = egui::pos2(end - 16.0, rect.center().y);
+        p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(32.0, 17.0)), 4, th().ok_bg);
+        p.text(c, egui::Align2::CENTER_CENTER, "Job", egui::FontId::proportional(11.0), th().ok_fg);
+        end -= 38.0;
+    }
+    let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(end, rect.bottom()));
     let g = p.with_clip_rect(clip).text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, name, font, col);
     let r = if g.right() > clip.right() { r.on_hover_text(name) } else { r };
-    if !note.is_empty() {
-        p.text(egui::pos2(g.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(11.0), th().ok_fg);
-    }
     p.text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), egui::FontId::proportional(11.5), if n == 0 { th().text_dim } else { th().text });
     r
 }
@@ -1122,7 +1138,7 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
     let shown = |f: &dyn Fn(&Item) -> bool| su.stock.items.iter().filter(|i| su.crit.admits(i) && f(i)).count();
     let mut pick: Option<Shelf> = None;
     let all: &dyn Fn(&egui::Painter, egui::Rect) = &|p, r| stockpics::paint_all_swatch(p, r);
-    if shelf_row(ui, shelf == Shelf::All, Some(all), "All materials", "", shown(&|_| true)).on_hover_text("Every sheet and remnant in stock").clicked() {
+    if shelf_row(ui, shelf == Shelf::All, Some(all), "All materials", false, shown(&|_| true)).on_hover_text("Every sheet and remnant in stock").clicked() {
         pick = Some(Shelf::All);
     }
     // MA23: the materials grouped by kind, filtered by what is typed above
@@ -1133,16 +1149,15 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
     if groups.is_empty() {
         crate::matpick::none_match(ui, &text);
     }
-    egui::ScrollArea::vertical().id_salt("shelf_materials").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("shelf_materials").max_height((ui.ctx().content_rect().height() - 510.0).clamp(120.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
         for g in &groups {
             crate::matpick::group_heading(ui, g);
             for c in &g.choices {
                 let m = c.id;
                 let open = matches!(shelf, Shelf::Material(x) | Shelf::Thickness(x, _) if x == m);
                 let sw: &dyn Fn(&egui::Painter, egui::Rect) = &move |p, r| stockpics::paint_swatch(p, r, m);
-                let note = if m == job_m { "● job" } else { "" };
                 let name = c.matched.as_ref().map_or_else(|| nearest_name(m), |o| format!("{} · {o}", nearest_name(m)));
-                if shelf_row(ui, shelf == Shelf::Material(m), Some(sw), &name, note, shown(&|i| i.material == m)).on_hover_text("Every thickness of this material; pick one below it").clicked() {
+                if shelf_row(ui, shelf == Shelf::Material(m), Some(sw), &name, m == job_m, shown(&|i| i.material == m)).on_hover_text("Every thickness of this material; pick one below it").clicked() {
                     pick = Some(Shelf::Material(m));
                 }
                 if open {
@@ -1151,7 +1166,7 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
                         let on = matches!(shelf, Shelf::Thickness(x, y) if x == m && (y - t).abs() <= stock::TOL);
                         let job = m == job_m && (t - job_t).abs() <= stock::TOL;
                         let tip = if n == 0 { "Nothing of this thickness shows: none in stock, or hidden by the filters below" } else { "Show this thickness" };
-                        if shelf_row(ui, on, None, &u.thickness(t), if job { "● job" } else { "" }, n).on_hover_text(tip).clicked() {
+                        if shelf_row(ui, on, None, &u.thickness(t), job, n).on_hover_text(tip).clicked() {
                             pick = Some(Shelf::Thickness(m, t));
                         }
                     }

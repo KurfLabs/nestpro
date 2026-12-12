@@ -336,7 +336,7 @@ pub struct PartTech {
     /// (rule P2), with the lead on the corner's bisector.
     pub corner_start: bool,
     /// Where on the contour box the lead goes, 1–9 like a keypad (1 = bottom left,
-    /// 5 = centre, 9 = top right). Original position code; 5 = a given point.
+    /// 5 = nearest the drawing origin, 9 = top right).
     pub position: u8,
     /// Small loops at sharp outer corners so the corner stays crisp.
     pub loops: bool,

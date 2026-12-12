@@ -4,6 +4,7 @@
 //! part), turning and mirroring the selection. The rules are in
 //! `engine::arrange`; MECHANICS.md "Moving parts by hand" (HM1–HM12).
 
+use crate::controls::{Mark, mark_button};
 use crate::engine::arrange::{self, Dir};
 use crate::engine::pattern::{self, Over};
 use crate::engine::selection::{Take, Window};
@@ -166,7 +167,7 @@ impl App {
         self.refresh();
         let close = arrange::too_close(&self.parts, &self.result.sheets[si], &sel, &self.spec);
         let room = arrange::rooms(&self.parts, &self.result.sheets[si], &sel, &self.spec, &f, 1e5, true);
-        let r = |d: Dir| format!("{} {}", d.arrow(), self.len_txt(room[d as usize]));
+        let r = |d: Dir| format!("{} {}", d.name(), self.len_txt(room[d as usize]));
         let moved = format!("Moved {} {} {}", self.sel_label(&sel), self.len_txt(t), dir.name());
         self.status = if close.is_empty() {
             format!(
@@ -400,12 +401,7 @@ impl App {
                 // Where the button came up, which says the direction (SW1).
                 let b = resp.interact_pointer_pos().map(to_w).unwrap_or(b);
                 let win = Window::dragged(a, b);
-                let mut v = arrange::window_select(&self.parts, &self.result.sheets[si], &win);
-                if add {
-                    let mut cur = self.selection();
-                    cur.retain(|i| !v.contains(i));
-                    v.splice(0..0, cur);
-                }
+                let v = self.box_selection(&win, add);
                 let n = v.len();
                 self.set_selection(v);
                 self.status = match (n, win.take) {
@@ -911,9 +907,15 @@ impl App {
         self.refresh();
     }
 
+    pub(crate) fn box_selection(&self, win: &Window, add: bool) -> Vec<usize> {
+        let Some(sheet) = self.result.sheets.get(self.cur_sheet) else { return vec![] };
+        let keep = if add { self.selection() } else { vec![] };
+        arrange::box_selection(&self.parts, sheet, win, keep)
+    }
+
     /// Drawn over the sheet: the selection window and the gap halos of the
     /// parts being dragged (HM7, HM11).
-    pub fn arrange_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
+    pub fn arrange_canvas(&self, painter: &egui::Painter, map: &crate::view::Map, preview: Option<&[usize]>) {
         if let Some(d) = &self.drag {
             let col = if d.valid { th().accent } else { Color32::from_rgb(248, 80, 90) };
             let stroke = Stroke::new(1.0, col.gamma_multiply(0.8));
@@ -922,8 +924,22 @@ impl App {
                 moved.dashed(painter, ring, true, stroke, 5.0, 4.0);
             }
         }
-        if let Some((a, b, _)) = self.window_sel {
-            crate::ui_parts::paint_select_window(painter, Rect::from_two_pos(map.pt(a), map.pt(b)), Take::of_drag(a[0], b[0]));
+        if let (Some((a, b, _)), Some(picks), Some(sheet)) = (self.window_sel, preview, self.result.sheets.get(self.cur_sheet)) {
+            let r = Rect::from_two_pos(map.pt(a), map.pt(b));
+            let take = Take::of_drag(a[0], b[0]);
+            crate::ui_parts::paint_select_window(painter, r, take);
+            for &i in picks {
+                let pl = &sheet[i];
+                let bounds = Rect::from_two_pos(map.pt([pl.x, pl.y]), map.pt([pl.x + pl.w, pl.y + pl.h]));
+                let visible = painter.clip_rect().intersect(bounds);
+                if visible.is_positive() {
+                    let diameter = (visible.width().min(visible.height()) - 4.0).clamp(8.0, 14.0);
+                    let inset = (diameter * 0.5 + 2.0).min(visible.width().min(visible.height()) * 0.5);
+                    let c = visible.right_top() + Vec2::new(-inset, inset);
+                    painter.circle(c, diameter * 0.5, th().canvas_a, Stroke::new(1.0, Color32::WHITE));
+                    Mark::Check.paint(painter, Rect::from_center_size(c, Vec2::splat(diameter)), Color32::WHITE, Color32::WHITE);
+                }
+            }
         }
     }
 
@@ -1036,6 +1052,7 @@ impl App {
                 ui.label(egui::RichText::new("Step").size(11.5).color(th().text_dim))
                     .on_hover_text("The movement value: Alt + arrow keys move the selected parts this far (Ctrl+R)");
                 let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, u, 1000.0);
+                ui.label(egui::RichText::new("Alt + arrow").size(11.0).color(th().text_dim));
                 if r.changed() {
                     self.cfg.nesting.step = self.cfg.nesting.step.max(0.001);
                 }
@@ -1047,13 +1064,20 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Slide").size(11.5).color(th().text_dim))
                     .on_hover_text("Slide the selected parts until they meet the next part at the part gap, or the margin");
+                ui.spacing_mut().item_spacing.x = 3.0;
                 let now = ui.input(|i| i.time);
-                for d in [Dir::Left, Dir::Down, Dir::Up, Dir::Right] {
-                    let tip = format!("Ctrl + {} — slide {} to the next part (at the part gap) or the margin.\nAlt + {} moves exactly by the step.", d.arrow(), d.name(), d.arrow());
-                    if ui.add_enabled(has, egui::Button::new(d.arrow()).min_size(Vec2::new(22.0, 20.0))).on_hover_text(tip).clicked() {
-                        self.nudge(d, true, now);
+                let mut slide_button = |ui: &mut egui::Ui, label: &str, dir: Dir| {
+                    let r = mark_button(ui, label, Mark::Slide(dir), has, 28.0);
+                    let name = dir.name();
+                    if r.on_hover_text(format!("Slide {name} to the next part gap or sheet margin (Ctrl + {name}).\nAlt + {name} nudges by the step."))
+                        .on_disabled_hover_text("Select a part on the sheet to slide it.").clicked() {
+                        self.nudge(dir, true, now);
                     }
-                }
+                };
+                slide_button(ui, "Slide left", Dir::Left);
+                slide_button(ui, "Slide down", Dir::Down);
+                slide_button(ui, "Slide up", Dir::Up);
+                slide_button(ui, "Slide right", Dir::Right);
             });
         });
     }

@@ -993,10 +993,10 @@ impl App {
     fn import_toolbar(&mut self, ui: &mut egui::Ui, act: &mut Act) {
         let iu = &mut self.importui;
         ui.horizontal(|ui| {
-            if ui.add_enabled(iu.dir.parent().is_some(), egui::Button::new("⬆")).on_hover_text("Up one folder (Backspace)").clicked() {
+            if crate::controls::mark_button(ui, "Up one folder", crate::controls::Mark::Arrow(crate::engine::arrange::Dir::Up), iu.dir.parent().is_some(), 26.0).on_hover_text("Up one folder (Backspace)").clicked() {
                 iu.up();
             }
-            if ui.button("⟳").on_hover_text("Read the folder again").clicked() {
+            if crate::controls::mark_button(ui, "Refresh drawings", crate::controls::Mark::Refresh, true, 26.0).on_hover_text("Read the folder again").clicked() {
                 iu.refresh();
             }
             let search_w = 190.0;
@@ -1308,11 +1308,11 @@ impl App {
         let iu = &mut self.importui;
         if let Some(n) = parts_nav {
             ui.horizontal(|ui| {
-                if ui.add_enabled(iu.part_ix > 0, egui::Button::new("◀").small()).clicked() {
+                if crate::controls::mark_button(ui, "Previous part", crate::controls::Mark::Chevron(crate::engine::arrange::Dir::Left), iu.part_ix > 0, 24.0).on_hover_text("Previous part").clicked() {
                     iu.part_ix -= 1;
                 }
                 ui.label(RichText::new(format!("Part {} of {n}", iu.part_ix.min(n - 1) + 1)).color(th().text));
-                if ui.add_enabled(iu.part_ix + 1 < n, egui::Button::new("▶").small()).clicked() {
+                if crate::controls::mark_button(ui, "Next part", crate::controls::Mark::Chevron(crate::engine::arrange::Dir::Right), iu.part_ix + 1 < n, 24.0).on_hover_text("Next part").clicked() {
                     iu.part_ix += 1;
                 }
             });

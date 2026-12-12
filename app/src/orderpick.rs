@@ -212,8 +212,8 @@ fn number_tag(painter: &egui::Painter, at: Pos2, n: usize, by_hand: bool) {
 pub fn legend(painter: &egui::Painter, at: Pos2, dim: Color32) -> f32 {
     let font = FontId::proportional(11.5);
     painter.extend(egui::Shape::dashed_line(&[at, at + Vec2::new(18.0, 0.0)], Stroke::new(1.4, AUTO), 4.0, 3.0));
-    painter.text(at + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "rapid", font.clone(), dim);
-    let x = at.x + 104.0;
+    let label = painter.text(at + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "rapid", font.clone(), dim);
+    let x = label.right() + 18.0;
     number_tag(painter, Pos2::new(x + 9.0, at.y), 1, true);
     painter.text(Pos2::new(x + 24.0, at.y), egui::Align2::LEFT_CENTER, "order set by hand", font, dim);
     x + 150.0
@@ -282,7 +282,7 @@ pub fn quality_list(ui: &mut egui::Ui, m: &ContoursMenu) -> Option<CutQuality> {
     ui.set_min_width(220.0);
     ui.label(egui::RichText::new("Add the contours cut at").size(11.5).color(th().text_dim));
     for &(q, n) in &m.qualities {
-        let text = crate::techui::quality_text(ui, &m.names, q);
+        let text = crate::techui::quality_text(&m.names, q);
         let count = if n == 1 { "1 contour".to_string() } else { format!("{n} contours") };
         let b = egui::Button::new(text).right_text(egui::RichText::new(count).size(11.5).color(th().text_dim)).frame(false).min_size(Vec2::new(210.0, 22.0));
         if ui.add(b).on_hover_text(format!("Add every contour cut at {} not yet in the cut order", m.names.label(q))).clicked() {
