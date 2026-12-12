@@ -8364,6 +8364,21 @@
   "source": "BE13"
  },
  {
+  "name": "import: widest outline gap closed with a straight line, when it is the outline's only gap",
+  "group": "import",
+  "value": 3.0,
+  "unit": "mm",
+  "source": "IM14",
+  "estimated": true
+ },
+ {
+  "name": "import: close an outline's one wide gap",
+  "group": "import",
+  "value": "when the contour it makes is bigger than any closed one; the notes give the gap's width and where its middle is on the part",
+  "source": "IM14",
+  "estimated": true
+ },
+ {
   "name": "Esc or right-click with a tool in hand",
   "group": "break elements",
   "value": "takes back the clicks so far; with none, puts the tool down",

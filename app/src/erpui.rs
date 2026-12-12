@@ -203,7 +203,7 @@ impl App {
             let this = &*self;
             crate::engine::workorder::make_jobs(&im, &integ, &self.cfg, &self.spec, self.color_seq, &|step, material| this.erp_job_for_step(step, material).is_some())
         };
-        let (week, expected, mut notes, mapped) = (made.week, made.expected, made.notes, made.machine);
+        let (week, expected, mut notes, mapped, check) = (made.week, made.expected, made.notes, made.machine, made.check);
         // The jobs already open on the step keep their place; the new ones
         // follow the jobs there are.
         let open_at: Vec<Option<usize>> = made.have.iter().map(|(m, k)| if k.is_some() { None } else { step.as_ref().and_then(|s| self.erp_job_for_step(s, &m.id)) }).collect();
@@ -268,6 +268,11 @@ impl App {
         } else {
             let (n, qty): (usize, u32) = (self.parts.len(), self.parts.iter().map(|p| p.qty).sum());
             self.erp.msg = format!("Made job {}{from}: {n} part kind(s), {qty} parts, {} {} mm.{machine_note} Set the sheet size, then Nest all.", self.job_name, crate::engine::material::name_or(self.spec.material, ""), self.spec.thickness);
+        }
+        // IM14: a drawing whose outline was closed across a gap is named here,
+        // not only in the details.
+        if !check.is_empty() {
+            self.erp.msg.push_str(&format!(" Check {} against the drawing: its outline was open and was closed with a straight line (where: see the details).", check.join(", ")));
         }
         self.erp.msg_ok = true;
         self.erp.notes = notes;
@@ -1192,7 +1197,7 @@ mod tests {
     fn an_erp_drawing_says_what_its_import_left_out() {
         // IMP-3: the same import notes as every other import route (DW5).
         let dxf = plate_mm("0\nINSERT\n8\n0\n2\nDEMO-BOLTS\n10\n10\n20\n10\n");
-        let (_, notes) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
+        let (_, notes, _) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!(notes.iter().any(|n| n.starts_with("DEMO-001: ignored") && n.contains("block")), "{notes:?}");
     }
 
@@ -1200,7 +1205,7 @@ mod tests {
     fn an_erp_drawings_bend_layer_gives_bend_lines() {
         // IMP-4: lines on a BEND layer stay Bend lines, never marked.
         let dxf = plate_mm("0\nLINE\n8\nBEND\n10\n50\n20\n0\n11\n50\n21\n50\n");
-        let (p, notes) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
+        let (p, notes, _) = part_from(&demo_part(), &dxf, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!(notes.iter().any(|n| n.contains("Bend line")), "{notes:?}");
         let g = p.custom.as_ref().unwrap();
         assert!(g.contours.iter().all(|c| c.state != crate::dxf::ContourState::Mark), "the bend line is marked");
@@ -1281,6 +1286,28 @@ mod tests {
             ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
             ("/api/work-orders", 500, String::new()),
         ])
+    }
+
+    /// IM14: a pulled drawing whose outline is open in one place by
+    /// 0.05 in (1.27 mm) comes in whole, and the import's message names the
+    /// part to check; the details say where the gap is.
+    #[test]
+    fn a_pulled_drawing_open_in_one_place_comes_in_whole_and_is_named() {
+        use crate::integrations::fulcrum::tests::MANIFEST;
+        let open = PLATE_IN.replace("10\n4\n20\n2\n11\n0\n21\n2\n", "10\n3.95\n20\n2\n11\n0\n21\n2\n");
+        assert_ne!(open, PLATE_IN);
+        let (url, _) = crate::integrations::mock::mock(vec![
+            ("/api/nesting/nestable-jobs/list", 200, groups_with_wo(false)),
+            ("/api/nesting/work-package-manifest", 200, MANIFEST.into()),
+            ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbb/download", 200, open),
+        ]);
+        let (mut a, ctx) = loaded(url);
+        import_jo1(&mut a, &ctx);
+        assert!(a.erp.msg_ok, "{} {:?}", a.erp.msg, a.erp.notes);
+        let p = &a.parts[0];
+        assert!((p.w - 101.6).abs() < 1e-6 && (p.h - 50.8).abs() < 1e-6, "{} × {}", p.w, p.h);
+        assert!(a.erp.msg.contains(&format!("Check {} against the drawing", p.name)), "{}", a.erp.msg);
+        assert!(a.erp.notes.iter().any(|n| n.contains("the outline was open by 1.27 mm at 101.0, 50.8 mm")), "{:?}", a.erp.notes);
     }
 
     #[test]
@@ -1570,19 +1597,19 @@ mod tests {
         let dxf = PLATE_IN;
         let d = |job: &str, qty: u32| erp::Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: job.into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into(), order: Default::default() };
         let ip = ImportPart { name: "PLT-1".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d("j1", 3), d("j2", 4)], material: None };
-        let (p, notes) = part_from(&ip, dxf, Units::Millimeter, &Default::default(), 0).unwrap();
+        let (p, notes, _) = part_from(&ip, dxf, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!((p.w - 101.6).abs() < 1e-6 && (p.h - 50.8).abs() < 1e-6, "{} × {}", p.w, p.h);
         assert_eq!((p.qty, p.erp.len(), p.name.as_str()), (7, 2, "PLT-1"));
         assert!(notes.iter().any(|n| n.contains("DIM")), "{notes:?}");
         // Without a unit in the file, the setting decides.
         let bare = dxf.replace("9\n$INSUNITS\n70\n1\n", "");
-        let (q, _) = part_from(&ip, &bare, Units::Inch, &Default::default(), 0).unwrap();
+        let (q, _, _) = part_from(&ip, &bare, Units::Inch, &Default::default(), 0).unwrap();
         assert!((q.w - 101.6).abs() < 1e-6);
-        let (q, _) = part_from(&ip, &bare, Units::Millimeter, &Default::default(), 0).unwrap();
+        let (q, _, _) = part_from(&ip, &bare, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!((q.w - 4.0).abs() < 1e-6);
         // A 1 inch hole in a file without a unit stays round at the inch setting.
         let holed = bare.replace("0\nENDSEC\n0\nEOF", "0\nCIRCLE\n8\n0\n10\n2\n20\n1\n40\n0.5\n0\nENDSEC\n0\nEOF");
-        let (q, _) = part_from(&ip, &holed, Units::Inch, &Default::default(), 0).unwrap();
+        let (q, _, _) = part_from(&ip, &holed, Units::Inch, &Default::default(), 0).unwrap();
         let h = &q.custom.as_ref().unwrap().holes[0];
         assert!(h.len() > 20, "a 1 inch hole in {} pieces", h.len());
     }
