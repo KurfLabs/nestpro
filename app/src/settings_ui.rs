@@ -48,22 +48,21 @@ impl Section {
         ("INFO", &[Section::About]),
     ];
     /// The title, hint and icon of its navigation entry.
-    fn info(self) -> (&'static str, &'static str, &'static str) {
+    fn info(self) -> (&'static str, &'static str, Icon) {
         match self {
-            Section::Shop => ("Shop", "This shop and its PCs", "🏭"),
-            Section::General => ("General", "Warnings and commands", "🔧"),
-            Section::Appearance => ("Appearance", "Light, dark or Windows", "🌓"),
-            Section::Shortcuts => ("Shortcuts", "Keys and mouse", "⌨"),
-            Section::Connections => ("Connections", "Databases to open", "🗄"),
-            Section::Machines => ("Machines & output", "How programs are written", "⚙"),
-            Section::Posts => ("Posts", "Which posts are on", "📄"),
-            Section::Nesting => ("Nesting", "Units, part gap, moving parts", "▣"),
-            Section::Materials => ("Materials", "The shop's material list", "🔩"),
-            Section::Folders => ("Folders", "Imports and exports", "📁"),
-            Section::Integrations => ("ERP / MES", "Fulcrum and other systems", "🔗"),
-            // The icon is in both bundled emoji fonts (a robot isn't).
-            Section::Agents => ("Agents", "Connect Claude and others", "🔌"),
-            Section::About => ("About", "Version and files", "ℹ"),
+            Section::Shop => ("Shop", "This shop and its PCs", Icon::Shop),
+            Section::General => ("General", "Warnings and commands", Icon::Preferences),
+            Section::Appearance => ("Appearance", "Light, dark or Windows", Icon::Appearance),
+            Section::Shortcuts => ("Shortcuts", "Keys and mouse", Icon::Keyboard),
+            Section::Connections => ("Connections", "Databases to open", Icon::Database),
+            Section::Machines => ("Machines & output", "How programs are written", Icon::CutTech),
+            Section::Posts => ("Posts", "Which posts are on", Icon::Program),
+            Section::Nesting => ("Nesting", "Units, part gap, moving parts", Icon::NestAll),
+            Section::Materials => ("Materials", "The shop's material list", Icon::Stock),
+            Section::Folders => ("Folders", "Imports and exports", Icon::Folder),
+            Section::Integrations => ("ERP / MES", "Fulcrum and other systems", Icon::WorkOrders),
+            Section::Agents => ("Agents", "Connect Claude and others", Icon::Plug),
+            Section::About => ("About", "Version and files", Icon::Info),
         }
     }
 }
@@ -476,7 +475,7 @@ pub(crate) fn tile(ui: &mut egui::Ui, selected: bool, active: bool, title: &str,
         let c = r.right_top() + egui::vec2(-14.0, 14.0);
         ui.painter().circle_filled(c, 4.5, t.ok_fg);
     }
-    resp.on_hover_text(format!("{title}\n{sub}{}", if active { "\n● in use" } else { "" })).clicked()
+    resp.on_hover_text(format!("{title}\n{sub}{}", if active { "\nIn use" } else { "" })).clicked()
 }
 
 /// A group's heading on a Settings page ("IN USE").
@@ -664,13 +663,15 @@ impl App {
                             let sel = self.setui.section == s;
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(196.0, 46.0), egui::Sense::click());
                             let t = th();
-                            if sel || resp.hovered() {
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, title));
+                            if sel || resp.hovered() || resp.has_focus() {
                                 ui.painter().rect_filled(r, CornerRadius::same(9), if sel { t.accent_soft } else { t.hover });
                             }
                             if sel {
                                 ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 28.0)), CornerRadius::same(2), t.accent);
                             }
-                            ui.painter().text(r.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(18.0), if sel { t.accent_fg } else { t.text_dim });
+                            let ir = egui::Rect::from_center_size(r.left_center() + egui::vec2(22.0, 0.0), egui::Vec2::splat(24.0));
+                            draw_icon_with(ui.painter(), ir, icon, if sel { t.accent_fg } else { t.text }, t.accent_fg, false);
                             ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
                             // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
                             let (hint, cut) = elide(ui, full_hint, egui::FontId::proportional(11.0), r.width() - 50.0);
@@ -833,12 +834,34 @@ impl App {
         card(ui, "Theme", "Also on the sun / moon switch at the top right.", |ui| {
             ui.horizontal(|ui| {
                 let cur = if self.follow_system { 2 } else if crate::theme::is_dark() { 1 } else { 0 };
-                for (k, (icon, name, sub)) in [("☀", "Light", "Bright workshop screens"), ("🌙", "Dark", "Easy on the eyes"), ("◐", "Follow Windows", "Matches the system")].into_iter().enumerate() {
+                let width = ((ui.available_width() - 42.0) / 3.0).clamp(160.0, 190.0);
+                for (k, (name, sub)) in [("Light", "Bright workshop screens"), ("Dark", "Easy on the eyes"), ("Follow Windows", "Matches the system")].into_iter().enumerate() {
                     let t = th();
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(190.0, 84.0), egui::Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(width, 84.0), egui::Sense::click());
                     let sel = cur == k;
-                    ui.painter().rect(r, CornerRadius::same(10), if sel { t.accent_soft } else if resp.hovered() { t.hover } else { t.card }, Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { t.accent } else { t.border }), egui::StrokeKind::Inside);
-                    ui.painter().text(r.left_top() + egui::vec2(14.0, 12.0), egui::Align2::LEFT_TOP, icon, egui::FontId::proportional(22.0), if sel { t.accent_fg } else { t.text_dim });
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, name));
+                    let edge = if sel || resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+                    ui.painter().rect(r, 10, if sel { t.accent_soft } else if resp.hovered() { t.hover } else { t.card }, edge, egui::StrokeKind::Inside);
+                    // Show the real theme colours, both halves for Follow Windows.
+                    let preview = egui::Rect::from_min_size(r.min + egui::vec2(14.0, 10.0), egui::vec2(68.0, 26.0));
+                    for (side, theme) in [crate::theme::LIGHT, crate::theme::DARK].iter().enumerate() {
+                        if k != 2 && side != k { continue; }
+                        let mut clip = preview;
+                        if k == 2 {
+                            if side == 0 { clip.max.x = preview.center().x; } else { clip.min.x = preview.center().x; }
+                        }
+                        let p = ui.painter_at(clip);
+                        p.rect(preview, 4, theme.panel, Stroke::new(1.0, theme.control_edge), egui::StrokeKind::Inside);
+                        let at = |x, y| preview.min + egui::vec2(x, y);
+                        p.rect_filled(egui::Rect::from_min_max(at(5.0, 5.0), at(22.0, 10.0)), 2, theme.accent);
+                        p.rect_filled(egui::Rect::from_min_max(at(25.0, 5.0), at(41.0, 10.0)), 2, theme.border);
+                        p.rect_filled(egui::Rect::from_min_max(at(5.0, 14.0), at(63.0, 22.0)), 2, theme.canvas_b);
+                    }
+                    if sel {
+                        let c = r.right_top() + egui::vec2(-19.0, 19.0);
+                        ui.painter().circle_filled(c, 9.0, t.accent);
+                        crate::controls::Mark::Check.paint(ui.painter(), egui::Rect::from_center_size(c, egui::Vec2::splat(15.0)), egui::Color32::WHITE, egui::Color32::WHITE);
+                    }
                     ui.painter().text(r.left_top() + egui::vec2(14.0, 42.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(14.0), if sel { t.accent_fg } else { t.text_strong });
                     ui.painter().text(r.left_top() + egui::vec2(14.0, 61.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.0), t.text_dim);
                     if resp.clicked() {
@@ -1022,7 +1045,7 @@ impl App {
                 self.import_lantek_ui();
             }
         });
-        ui.label(RichText::new("Any SQL Server database — Lantek Expert's or another. The one marked ● opens in Browse database.").size(11.5).color(th().text_dim));
+        ui.label(RichText::new("Any SQL Server database — Lantek Expert's or another. The one with a green dot opens in Browse database.").size(11.5).color(th().text_dim));
         ui.add_space(8.0);
         if self.cfg.connections.is_empty() {
             card(ui, "No connections yet", "Add one, or import the database a Lantek Expert install uses.", |_| {});
@@ -1090,7 +1113,7 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let active = self.cfg.active_conn == k;
-                use_it |= ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this connection" })).clicked();
+                use_it |= ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use this connection" })).clicked();
                 test |= ui.add_enabled(self.setui.pending.is_none(), egui::Button::new("Test server")).on_hover_text("Checks the server answers (no sign-in)").clicked();
                 browse |= ui.button("Open database…").on_hover_text("Sign in and browse jobs and tables").clicked();
                 ui.add_space(24.0);
@@ -1140,7 +1163,7 @@ impl App {
                 self.import_lantek_ui();
             }
         });
-        ui.label(RichText::new("Your shop's machines: what each one does and its post. Pick the machine a job is cut on from the Sheet tab; the one marked ● is in use.").size(11.5).color(th().text_dim));
+        ui.label(RichText::new("Your shop's machines: what each one does and its post. Pick the machine a job is cut on from the Sheet tab; the one with a green dot is in use.").size(11.5).color(th().text_dim));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for k in 0..self.cfg.machines.len() {
@@ -1237,7 +1260,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.add_space(154.0);
-                use_now |= ui.add_enabled(!active, egui::Button::new(if active { "● In use" } else { "Use this machine" })).on_hover_text("Cut the open job on this machine (the same as picking it on the Sheet tab)").clicked();
+                use_now |= ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use this machine" })).on_hover_text("Cut the open job on this machine (the same as picking it on the Sheet tab)").clicked();
                 delete |= can_delete && ui.button(RichText::new("Delete").color(th().warn_fg)).clicked();
             });
         });
@@ -1458,7 +1481,10 @@ impl App {
                 ui.end_row();
                 for q in crate::nest::CutQuality::all() {
                     let i = q.number() - 1;
-                    hrow(ui, RichText::new("●").color(crate::techui::quality_colour(&file, q)), |ui| ui.label(format!("{}", q.number())));
+                    ui.horizontal(|ui| {
+                        crate::techui::quality_dot(ui, &file, q);
+                        ui.label(q.number().to_string());
+                    });
                     let hint = match file.file_name(q) {
                         Some(n) => format!("{n} (machine file)"),
                         None if lc5 && q.number() == crate::blm::QUALITY_MARK => "e.g. Etching".to_string(),
@@ -1513,17 +1539,17 @@ impl App {
                         ui.add_sized([84.0, 20.0], crate::units::len_drag_word(&mut r.t_to, unit, 0.0, 999.0, "any", |v| v <= 0.0, 0.0));
                         ui.add_sized([84.0, 20.0], crate::units::len_drag(&mut r.r_from, unit, 0.0, 99999.0));
                         ui.add_sized([84.0, 20.0], crate::units::len_drag_word(&mut r.r_to, unit, 0.0, 99999.0, "any", |v| v <= 0.0, 0.0));
-                        egui::ComboBox::from_id_salt(("size_quality", k, i)).width(150.0).selected_text(crate::techui::quality_text(ui, &names, r.quality)).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("size_quality", k, i)).width(150.0).selected_text(crate::techui::quality_text(&names, r.quality)).show_ui(ui, |ui| {
                             for q in crate::techui::offered_qualities(&names) {
                                 let tip = names.note(q).unwrap_or("").to_string();
-                                let resp = ui.selectable_value(&mut r.quality, q, crate::techui::quality_text(ui, &names, q));
+                                let resp = ui.selectable_value(&mut r.quality, q, crate::techui::quality_text(&names, q));
                                 if !tip.is_empty() {
                                     resp.on_hover_text(tip);
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            if i > 0 && ui.small_button("↑").on_hover_text("Move this row up: the first row that fits wins").clicked() {
+                            if i > 0 && crate::controls::mark_button(ui, "Move row up", crate::controls::Mark::Arrow(crate::engine::arrange::Dir::Up), true, 24.0).on_hover_text("Move this row up: the first row that fits wins").clicked() {
                                 up = Some(i);
                             }
                             if ui.small_button("✖").on_hover_text("Delete this row").clicked() {
@@ -3433,7 +3459,7 @@ impl App {
                             _ => "default",
                         };
                         ui.label(RichText::new(from).size(11.5).color(th().text_dim));
-                        if p.unit_from == "set" && ui.small_button("↺").on_hover_text("Use the post library's unit (else mm)").clicked() {
+                        if p.unit_from == "set" && crate::controls::mark_button(ui, "Reset unit", crate::controls::Mark::Reset, true, 23.0).on_hover_text("Use the post library's unit (else mm)").clicked() {
                             pick = Some(None);
                         }
                         if let Some(u) = pick {
@@ -3559,7 +3585,7 @@ fn switch_row(ui: &mut egui::Ui, m: &mut crate::bystar::MachinePost, p: &crate::
             ui.label(RichText::new("machine's CAM").size(11.0).color(th().accent_fg).strong()).on_hover_text("Writes what the machine maker's own CAM writes. Off: the original's post form.");
         }
         ui.label(RichText::new(d.key).monospace().size(11.0).color(th().text_dim));
-        if p.from.get(d.key) == Some(&"set") && ui.small_button("↺").on_hover_text(format!("Back to the post file's value (else the default, {})", if d.default.is_empty() { "empty" } else { d.default })).clicked() {
+        if p.from.get(d.key) == Some(&"set") && crate::controls::mark_button(ui, "Reset to post value", crate::controls::Mark::Reset, true, 23.0).on_hover_text(format!("Back to the post file's value (else the default, {})", if d.default.is_empty() { "empty" } else { d.default })).clicked() {
             m.set.remove(d.key);
         }
     });

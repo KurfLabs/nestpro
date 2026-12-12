@@ -398,7 +398,7 @@ pub static OPS: &[Op] = &[
     // --- technology ---
     Op { name: "leads", group: "Technology", kind: Kind::Write, help: "Lead-ins: auto (placed by contour class — round, rectangular or other part or hole: round ones at the keypad position's angle, rectangles at its corner or nearest side, other shapes at the nearest valid corner, else the middle of the nearest long-enough line), machine (lengths and position from the machine's CT1), or delete. on=holes or on=outline does auto or delete on those cuts alone: the other side keeps the leads it has (part-info's tech shows hole_leads / outline_leads).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, machine or delete", choices: &["auto", "machine", "delete"] }, PARTS,
-        c("type", LEADS, "auto: lead type (default machine = the machine's lead tables per contour class and quality; line = inclined)"), a("position", Ty::Int, "auto: keypad position 1-9 (1 bottom-left, 9 top-right; default 1)"),
+        c("type", LEADS, "auto: lead type (default machine = the machine's lead tables per contour class and quality; line = inclined)"), a("position", Ty::Int, "auto: keypad position 1-9 (1 bottom-left, 5 nearest drawing origin, 9 top-right; default 1)"),
         Arg { name: "on", ty: Ty::Str, required: false, help: "auto / delete: which cuts — all (default), holes (inside contours) or outline (the outside contour)", choices: &["all", "holes", "outline"] },
     ] },
     Op { name: "lead-at", group: "Technology", kind: Kind::Write, help: "Start a contour on one element of a part (see part-info for element numbers): by the third of a line nearest `at`, else at its middle.", args: &[PART, r("element", Ty::Int, "Element number from part-info"), a("at", Ty::Points, "Pick point \"x,y\" in part mm (optional)")] },
@@ -435,7 +435,7 @@ pub static OPS: &[Op] = &[
         a("ranges", Ty::Str, "ranges: up to 3 \"from-to:quality\" by equivalent radius in mm, quality 1-12, e.g. \"0-5:1,5-20:2\" (empty = off)"),
     ] },
     Op { name: "tech-set", group: "Technology", kind: Kind::Write, help: "Set technology values on parts directly (the technology settings windows).", args: &[
-        PARTS, a("lead_in", Ty::Num, "Lead-in length, mm"), a("lead_out", Ty::Num, "Lead-out length, mm"), c("lead_type", LEADS, "Lead shape"), a("position", Ty::Int, "Keypad position 1-9"),
+        PARTS, a("lead_in", Ty::Num, "Lead-in length, mm"), a("lead_out", Ty::Num, "Lead-out length, mm"), c("lead_type", LEADS, "Lead shape"), a("position", Ty::Int, "Keypad position 1-9 (5 nearest drawing origin)"),
         a("corner_start", Ty::Bool, "Start at the nearest valid corner"), a("overlap", Ty::Num, "Cut past the start before the lead-out, mm"),
         a("micro_joints", Ty::Int, "Joints per outside contour"), a("joint_width", Ty::Num, "Joint gap, mm"), c("joint_type", JOINTS, "Joint type"),
         a("joint_lead", Ty::Num, "Joint lead length, mm"), a("joint_angle", Ty::Num, "Joint lead angle, degrees"), a("joint_every", Ty::Num, "Automatic joints: one per this many mm of each contour, holes too (0 = use micro_joints)"),
@@ -1310,7 +1310,7 @@ fn catalog() -> Value {
         "text_fields": nest::TEXT_PARAMS.iter().map(|(k, v)| json!({"field": k, "is": v})).collect::<Vec<_>>(),
         "layer_roles": ["cut", "mark", "ignore"],
         "contour_states": CONTOUR_STATES,
-        "keypad_positions": "1 bottom-left, 2 bottom, 3 bottom-right, 4 left, 5 centre, 6 right, 7 top-left, 8 top, 9 top-right",
+        "keypad_positions": "1 bottom-left, 2 bottom, 3 bottom-right, 4 left, 5 nearest drawing origin, 6 right, 7 top-left, 8 top, 9 top-right",
         "numbering": "parts, sheets, placed items (#) and elements are numbered from 1; materials from 0",
     })
 }
@@ -4808,8 +4808,29 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("ERP / MES/Send\nnest", "todo: [AGT-7] send the nesting back to the ERP/MES (Fulcrum); the window does it (erpui.rs)"),
     ("main.rs/Mark as reviewed", "gui: ending the review of a job an agent prepared is a programmer's choice in the window (AG10); an agent asks for it (work-order mode=status says how)"),
     // --- Nesting screen: Home ---
+    ("main.rs/Open folder", "gui: open the output directory in the file manager"),
+    ("dbbrowse.rs/Connection…", "gui: edit the local database connection"),
+    ("ui_parts.rs/Save part to library", "library"),
+    ("ui_parts.rs/Delete part", "remove-part"),
+    ("stockui.rs/List", "view: stock in a table"),
+    ("stockui.rs/Tiles", "view: compare sheet and remnant shapes"),
+    ("sheetlistui.rs/Move up", "sheet-list"),
+    ("sheetlistui.rs/Move down", "sheet-list"),
+    ("importui.rs/Up one folder", "view: go to the parent folder"),
+    ("main.rs/List", "view: parts in a table"),
+    ("main.rs/Tiles", "view: part thumbnails"),
+    ("jobs.rs/List", "view: sheets in a table"),
+    ("jobs.rs/Tiles", "view: sheet thumbnails"),
+    ("arrange_ui.rs/Slide left", "slide"),
+    ("arrange_ui.rs/Slide down", "slide"),
+    ("arrange_ui.rs/Slide up", "slide"),
+    ("arrange_ui.rs/Slide right", "slide"),
     ("Job/New job", "new"),
-    ("Job/Open job ▾", "gui: name the job file in each call"),
+    ("erpui.rs/Refresh", "view: reload work orders from the configured integration"),
+    ("importui.rs/Refresh drawings", "view: read the folder again"),
+    ("importui.rs/Previous part", "view: show the previous part in the import preview"),
+    ("importui.rs/Next part", "view: show the next part in the import preview"),
+    ("Job/Open job", "gui: name the job file in each call"),
     ("Job/Save job", "gui: every change is saved to the job file"),
     ("Sheets/Previous\nsheet", "view: sheets are named by number"),
     ("Sheets/Next\nsheet", "view: sheets are named by number"),
@@ -4843,7 +4864,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Lead-ins/Auto\nlead-ins", "leads"),
     ("Lead-ins/Delete\nlead-ins", "leads"),
     ("Lead-ins/Standard\nleads", "leads"),
-    ("Lead-ins/On element", "lead-at"),
+    ("Lead-ins/Place\nlead-in", "lead-at"),
     // LE12: which cuts Auto and Delete lead-ins act on.
     ("techui.rs/All", "leads"),
     ("techui.rs/Holes", "leads"),
@@ -4852,7 +4873,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("partview.rs/Remove lead", "lead-edit"),
     ("Micro-joints/Auto\njoints", "joints"),
     ("Micro-joints/Delete\njoints", "joints"),
-    ("Micro-joints/On element", "joint-at"),
+    ("Micro-joints/Place\nmicro-joint", "joint-at"),
     ("Micro-joints/Joint\nsettings", "tech-set"),
     ("Loops/Auto\nloops", "loops"),
     ("Loops/Delete\nloops", "loops"),
@@ -5010,7 +5031,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("rolloutui.rs/Stop trying", "gui: ends this PC's trial and points its Library back at the shop, a person's choice (UP17); shop mode=updates says whether this PC is trying a release"),
     // --- labels built at run time ("{expression}") ---
     ("ERP / MES/{&format!(\"{}\\njobs\", p.name())}", "todo: [AGT-7] bring ERP work in as a job"),
-    ("Text/{label}", "text"),
+    ("Text/Text on\nedge", "text"),
+    ("Text/Place\ntext", "text"),
+    ("Text/Add\ntext", "text"),
     // --- right-click menus and panel buttons ("file.rs/Label"; one entry covers each control with that label in the file) ---
     // APP-37: the workspace switcher; agents reach sheet parts and tube parts through their own operations.
     ("ui_parts.rs/2D cutting", "view: agents work on sheet parts with the sheet operations in any session"),
@@ -5048,10 +5071,10 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("ui_parts.rs/Remove this sheet", "sheet-delete"),
     ("ui_parts.rs/Take the parts off", "sheet-empty"),
     ("sheetlistui.rs/+ Sheet", "sheet-list"),
-    ("sheetlistui.rs/🗑  Remove from the list", "sheet-list"),
+    ("sheetlistui.rs/Remove from the list", "sheet-list"),
     ("sheetlistui.rs/Type a size instead", "view: switches the Add sheets window to its size half"),
     ("sheetlistui.rs/Done", "gui: closes the Add sheets window"),
-    ("sheetlistui.rs/⇄", "gui: swaps the typed length and width before adding (sheet-list mode=add w= h=)"),
+    ("sheetlistui.rs/Swap length and width", "gui: swaps the typed length and width before adding (sheet-list mode=add w= h=)"),
     ("sheetlistui.rs/As many as needed", "sheet-list"),
     ("sheetlistui.rs/Empty in the job, to place parts by hand", "sheet-add"),
     ("ui_parts.rs/Cycles…", "sheet-cycles"),
@@ -5065,25 +5088,26 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/Turn off", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
     // BV61: a ByStar Fiber laser's switches: key=file (unit=file) gives the post file's value back.
     ("settings_ui.rs/Use the files' values for every switch", "machine-switches"),
-    ("settings_ui.rs/↺", "machine-switches"),
+    ("settings_ui.rs/Reset unit", "machine-switches"),
+    ("settings_ui.rs/Reset to post value", "machine-switches"),
     ("settings_ui.rs/mm", "machine-switches"),
     ("settings_ui.rs/inch", "machine-switches"),
     ("settings_ui.rs/Add a machine", "todo: [MAC-127] machines are added in the app only; `posts` and `machines` list them"),
     ("settings_ui.rs/+ Add row", "todo: [TEC-37] machine settings are changed in the app only"),
     ("settings_ui.rs/in the order they are on the sheet", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports the sheet order in use (CO31)"),
-    ("settings_ui.rs/↑", "todo: [TEC-37] machine settings are changed in the app only"),
+    ("settings_ui.rs/Move row up", "todo: [TEC-37] machine settings are changed in the app only"),
     ("dock.rs/Reset panel layout", "view:"),
     // Open jobs (the window's list): an agent's job is its file.
     ("jobs.rs/Open", "gui: name the job file in each call"),
-    ("jobs.rs/➕ Add nesting (new sheet)", "sheet-add"),
-    ("jobs.rs/💾 Save to library", "library"),
+    ("jobs.rs/Add nesting (new sheet)", "sheet-add"),
+    ("jobs.rs/Save to library", "library"),
     ("jobs.rs/Copy", "gui: copy the .snjob file, then rename"),
     // A job's name, or (a week folder's) the week its jobs are in.
     ("jobs.rs/Change name", "rename"),
     ("jobs.rs/Delete…", "gui: only the window keeps a list of open jobs; delete the .snjob file"),
     ("jobs.rs/Delete", "gui: an empty week folder of the window's open jobs"),
     ("jobs.rs/Job", "new"),
-    ("jobs.rs/📁 Folder", "gui: a job's week is set with rename week="),
+    ("jobs.rs/Folder", "gui: a job's week is set with rename week="),
     ("jobs.rs/Open part", "part-info"),
     ("jobs.rs/Delete product", "remove-part"),
     ("jobs.rs/Delete products", "remove-part"),
@@ -5092,7 +5116,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("libtree.rs/Cut", "job-folders"),
     ("libtree.rs/Delete", "job-folders"),
     ("libtree.rs/Change name", "job-folders"),
-    ("libtree.rs/📁 Folder", "job-folders"),
+    ("libtree.rs/Folder", "job-folders"),
     ("libtree.rs/Refresh", "view: every call reads the Library again"),
     ("libui.rs/Add to job", "library"),
     ("libui.rs/Cut", "part-folders"),
@@ -5114,6 +5138,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Combo/Part shape", "todo: [AGT-13] change a made-up part's shape"),
     ("Combo/Part grain", "edit-part"),
     ("Combo/Part cut quality", "tech-set"),
+    ("Combo/Lead position", "leads"),
     ("Combo/Part text kind", "text"),
 ];
 
@@ -5180,6 +5205,7 @@ mod parity {
         ("ui_parts.rs", "pick_list(ui, \"shape_combo\"", "Part shape"),
         ("ui_parts.rs", "from_id_salt(\"part_grain\")", "Part grain"),
         ("ui_parts.rs", "from_id_salt(\"quality\")", "Part cut quality"),
+        ("techui.rs", "self.position_pad(ui)", "Lead position"),
         ("techui.rs", "pick_list(ui, \"text_kind\"", "Part text kind"),
     ];
 
@@ -5258,7 +5284,7 @@ mod parity {
     /// can't be found this way). The OK/Cancel kind of a dialog is left out.
     pub fn panel_controls() -> Vec<(String, String)> {
         // The set-up's own buttons and cards (setupui.rs) count too.
-        const CALLS: &[(&str, bool)] = &[(".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false), ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false)];
+        const CALLS: &[(&str, bool)] = &[("action_button(ui, ", false), ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false), (".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false), ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false)];
         const DIALOG: &[&str] = &["OK", "Cancel", "Close", "Yes", "No", "✖", "×"];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out: Vec<(String, String)> = vec![];

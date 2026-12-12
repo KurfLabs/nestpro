@@ -424,10 +424,11 @@ pub fn minis(ui: &mut egui::Ui, items: &[Mini]) -> Option<usize> {
 /// A big ribbon button that opens a menu (small caret under its label).
 pub fn dropdown(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> egui::Response {
     let r = ribbon_button(ui, icon, label, false, enabled);
-    // Under a one-line label; beside the last line of a two-line one.
-    let c = if label.contains('\n') { Pos2::new(r.rect.right() - 6.0, r.rect.bottom() - 13.0) } else { Pos2::new(r.rect.center().x, r.rect.bottom() - 7.0) };
-    let col = if enabled { th().text_dim } else { with_alpha(th().text_dim, 110) };
-    ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(3.5, -2.0), c + Vec2::new(0.0, 2.0)], col, Stroke::NONE));
+    // Leave both lines of text clear. Longer captions get their caret
+    // beside the icon, shorter ones below the caption.
+    let c = if label.contains('\n') || r.rect.width() >= 80.0 { Pos2::new(r.rect.right() - 7.0, r.rect.top() + 22.0) } else { Pos2::new(r.rect.center().x, r.rect.bottom() - 7.0) };
+    let col = if enabled { th().text_dim } else { with_alpha(th().text_dim, 140) };
+    crate::controls::Mark::Chevron(crate::engine::arrange::Dir::Down).paint(ui.painter(), Rect::from_center_size(c, Vec2::splat(15.0)), col, col);
     r
 }
 
@@ -706,7 +707,7 @@ impl App {
             if !self.dv.show_unbuilt {
                 return;
             }
-            let r = dropdown(ui, Icon::AddPart, "Shapes", true);
+            let r = dropdown(ui, Icon::Shapes, "Shapes", true);
             soon_menu(&r, "Draw", &["2D points", "Line segments", "Lines", "Continuous line/arc", "Arc segments", "Full circles", "Squares", "Rectangles", "Modified rectangles", "Polygons", "Obround slots", "Radial slots", "Ovals", "Ellipses", "Pulleys"]);
             ribbon_button(ui, Icon::Remove, "Delete\ngeometry", false, false).on_hover_text(soon("Delete Geometry"));
         });
@@ -1341,7 +1342,7 @@ impl App {
                 self.open_text_editor(at, crate::textedit::TextTarget::New { on_element: false });
             }
             let one = self.sel_texts.len() == 1;
-            if ribbon_button(ui, Icon::Copy, "Modify", false, one).on_hover_text("Edit the selected text (or double-click a text)").clicked() {
+            if ribbon_button(ui, Icon::EditText, "Modify", false, one).on_hover_text("Edit the selected text (or double-click a text)").clicked() {
                 if let (Some(i), Some(&k)) = (self.shown_part(), self.sel_texts.first()) {
                     let at = ui.ctx().content_rect().center();
                     self.edit_text_at(at, i, k);

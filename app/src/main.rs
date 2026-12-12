@@ -13,6 +13,7 @@ mod lt8calc;
 mod startup;
 mod iconfile;
 mod cli;
+mod controls;
 mod cnc;
 mod engine;
 mod filewatch;
@@ -1333,10 +1334,10 @@ impl App {
             }
         });
         ui.separator();
-        if ui_parts::menu_row(ui, "📂", "Browse for a job file…", "Ctrl + O") {
+        if ui_parts::menu_row(ui, ui_parts::Icon::Folder, "Browse for a job file…", "Ctrl + O") {
             self.open_job_dialog();
         }
-        if ui_parts::menu_row(ui, "📚", "Library…", "all saved jobs and products") {
+        if ui_parts::menu_row(ui, ui_parts::Icon::Library, "Library…", "all saved jobs and products") {
             self.libui.open = true;
             self.libui.tab = 0;
         }
@@ -3030,8 +3031,15 @@ impl App {
         map.line(&painter, &sheet_box, true, Stroke::new(1.0, th().sheet_edge));
 
         self.hover_name = None;
+        // UX3: preview the same selection that release would make, without
+        // changing the active part, undo history or keyboard target.
+        let preview = self.window_sel.map(|(a, b, add)| {
+            let mut hits = self.box_selection(&engine::selection::Window::dragged(a, b), add);
+            hits.sort_unstable();
+            hits
+        });
         if has_sheet {
-            let hover_w = resp.hover_pos().map(to_w);
+            let hover_w = resp.hover_pos().filter(|_| preview.is_none()).map(to_w);
             let sheet = &self.result.sheets[sheet_idx];
             let mt = crate::ct1::for_spec(&self.spec);
             let n = sheet.len().max(1) as f64;
@@ -3065,7 +3073,7 @@ impl App {
             for (i, pl) in sheet.iter().enumerate() {
                 let part = &self.parts[pl.part];
                 let base = part_color(part.color);
-                let selected = self.is_selected(i);
+                let selected = preview.as_ref().map_or_else(|| self.is_selected(i), |hits| hits.binary_search(&i).is_ok());
                 let hovered = hover_w.is_some_and(|w| nest::placed_contains(&self.parts, pl, w));
                 if hovered {
                     let u = self.cfg.nesting.units;
@@ -3196,7 +3204,7 @@ impl App {
             }
         }
         if has_sheet {
-            self.arrange_canvas(&painter, &map);
+            self.arrange_canvas(&painter, &map, preview.as_deref());
             self.carry_canvas(&painter, &map);
             self.turn_canvas(&painter, &map, s);
         }
@@ -3442,7 +3450,7 @@ impl App {
                         ui.label(RichText::new(line).size(12.0).color(if *ok { th().text_dim } else { th().warn_fg }));
                     }
                     ui.add_space(4.0);
-                    if ui.button("📂 Open folder").clicked() {
+                    if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
                         open_folder(&dir);
                     }
                 });
@@ -3800,13 +3808,16 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.bottom == BottomTab::PartsList, "≡ Parts List").clicked() {
+                    use crate::controls::{Mark, view_button};
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if view_button(ui, "List", Mark::List, self.bottom == BottomTab::PartsList).clicked() {
                         self.bottom = BottomTab::PartsList;
                     }
-                    if ui.selectable_label(self.bottom == BottomTab::PartsView, "▣ Parts View").clicked() {
+                    if view_button(ui, "Tiles", Mark::Tiles, self.bottom == BottomTab::PartsView).clicked() {
                         self.bottom = BottomTab::PartsView;
                     }
-                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(8.0);
                     self.parts_search_bar(ui);
                 });
             });
@@ -3936,7 +3947,7 @@ fn main() -> eframe::Result {
     let maximized = shot.is_none() && first != Some(startup::HIDE_SWITCH) && startup::show_state(first) == startup::SW_SHOWMAXIMIZED;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 880.0])
+            .with_inner_size(if shot.is_some() && args.iter().any(|a| a == "--narrow") { [900.0, 680.0] } else { [1440.0, 880.0] })
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(maximized)
             .with_title("Nesting and Machining - Sheet Nesting")
@@ -4588,12 +4599,10 @@ fn main() -> eframe::Result {
             }
             // --window="x,y;x,y" (screenshots): a selection window on sheet 1
             // being dragged from the first corner to the second, sheet mm, with
-            // the parts it takes selected (HM7, SW1).
+            // the parts it would select highlighted (HM7, SW1, UX3).
             if let Some(w) = args.iter().find_map(|a| a.strip_prefix("--window=")) {
                 let c = xy_list(w);
-                if let (2, Some(sheet)) = (c.len(), app.result.sheets.first()) {
-                    let sel = engine::arrange::window_select(&app.parts, sheet, &engine::selection::Window::dragged(c[0], c[1]));
-                    app.set_selection(sel);
+                if c.len() == 2 && !app.result.sheets.is_empty() {
                     app.window_sel = Some((c[0], c[1], false));
                 }
             }
@@ -4947,6 +4956,11 @@ fn main() -> eframe::Result {
                 // --part-pan-px=<x>,<y>: the Part view moved by that many pixels.
                 if let Some((x, y)) = arg("--part-pan-px=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?)))) {
                     app.part_view = app.part_view.rel(None, Some([x, y]));
+                }
+                if app.shot.is_some() {
+                    if let Some(pos) = arg("--lead-position=").and_then(|v| v.parse::<u8>().ok()).filter(|p| (1..=9).contains(p)) {
+                        app.lead_pos = pos;
+                    }
                 }
                 if let Some(sc) = arg("--lead-scope=") {
                     app.lead_scope = match sc.as_str() {

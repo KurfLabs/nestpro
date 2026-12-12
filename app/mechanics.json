@@ -7732,7 +7732,7 @@
  {
   "name": "grain callout",
   "group": "grain",
-  "value": "GRAIN arrow along X above the part, G badge",
+  "value": "GRAIN arrow along X above the part, grain symbol in tiles and Grain label in the part list",
   "source": "GR6"
  },
  {
@@ -10610,6 +10610,42 @@
   "group": "LT8 tube programs",
   "value": "start pLeadIn from the sampling point",
   "source": "TL179"
+ },
+ {
+  "name": "Slide directions",
+  "group": "Controls",
+  "value": "Four arrows ending at stop bars slide the selected parts left, down, up or right. Ctrl plus an arrow slides to the limit. Alt plus an arrow moves by the displayed step.",
+  "source": "UX1"
+ },
+ {
+  "name": "Part settings",
+  "group": "Controls",
+  "value": "A sliders symbol identifies a part with its own settings. Tiles show placement progress separately from grain and settings. The selected type shows its joint count or automatic spacing, with hand picks identified separately.",
+  "source": "UX2"
+ },
+ {
+  "name": "Selection preview",
+  "group": "Controls",
+  "value": "On a sheet, drag right to select parts entirely inside the box or left to include parts it touches. Highlights and checkmarks preview the selection, including parts kept with Shift or Ctrl. The box has no floating caption.",
+  "source": "UX3"
+ },
+ {
+  "name": "Edge tools",
+  "group": "Controls",
+  "value": "Place lead-in works on the first selected element. Place micro-joint leaves a tab on each selected element. The right-click ring keeps its own Lead here and Joint here commands.",
+  "source": "UX4"
+ },
+ {
+  "name": "Lead position",
+  "group": "Controls",
+  "value": "The keypad names the preferred start and marks it on a diagram. Position 5 uses the drawing origin. Auto lead-ins still follows the available geometry and machine rules.",
+  "source": "UX5"
+ },
+ {
+  "name": "Shared controls",
+  "group": "Controls",
+  "value": "List and Tiles use the same marks for parts and sheets. Painted arrows, dropdowns and menu icons work independently of the installed fonts. On narrow windows the title row holds Feedback, Options and theme controls to keep all ribbon tabs accessible. Tube features show their profile, and earlier and later cuts point up and down in list order. On a narrow tube view the timeline moves below the playback buttons to leave the cut list and inspector clear.",
+  "source": "UX6"
  }
 ]
 }

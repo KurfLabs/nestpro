@@ -447,10 +447,10 @@ impl App {
                     pick = Some(k);
                 }
                 if p.tech.is_some() {
-                    chip(ui, "T", th().accent_soft, th().accent_fg);
+                    crate::controls::settings_badge(ui).on_hover_text(cut_settings(p));
                 }
                 if p.rots.grain {
-                    chip(ui, "G", th().warn_bg, th().warn_fg).on_hover_text(format!("Grain: {}", crate::engine::grain::lock_of(p).label()));
+                    chip(ui, "Grain", th().warn_bg, th().warn_fg).on_hover_text(format!("Grain: {}", crate::engine::grain::lock_of(p).label()));
                 }
             });
         }
@@ -1217,8 +1217,8 @@ impl App {
         let mut x = lg.x;
         for (name, col) in items {
             painter.line_segment([Pos2::new(x, lg.y), Pos2::new(x + 18.0, lg.y)], Stroke::new(2.0, col));
-            painter.text(Pos2::new(x + 24.0, lg.y), Align2::LEFT_CENTER, name, FontId::proportional(11.5), dim);
-            x += 104.0;
+            let label = painter.text(Pos2::new(x + 24.0, lg.y), Align2::LEFT_CENTER, name, FontId::proportional(11.5), dim);
+            x = label.right() + if rect.width() < 800.0 { 12.0 } else { 28.0 };
         }
         if self.dv.machining && !modifying {
             crate::orderpick::legend(&painter, Pos2::new(x, lg.y), dim);
@@ -1523,7 +1523,7 @@ impl App {
     /// sheet: +, zoom %, −, Fit, then the previous view — and a hint that the
     /// drawing can be moved.
     fn part_zoom_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let items: [(&str, f32); 5] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("↶", 30.0)];
+        let items: [(&str, f32); 5] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("Previous", 30.0)];
         let total: f32 = items.iter().map(|i| i.1).sum::<f32>() + 12.0;
         let bw = 48.0;
         let bar = Rect::from_min_size(Pos2::new(rect.right() - bw - 12.0, rect.center().y - total / 2.0), Vec2::new(bw, total));
@@ -1548,23 +1548,28 @@ impl App {
                 p.rect_filled(r.shrink(1.0), CornerRadius::same(10), Color32::from_rgba_unmultiplied(255, 255, 255, (hov * 45.0) as u8));
             }
             let col = if resp.hovered() { Color32::from_rgb(199, 210, 254) } else { Color32::WHITE };
-            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(if label == "Fit" { 11.5 } else { 18.0 }), col);
+            if k == 4 {
+                crate::controls::Mark::PreviousView.paint(&p, Rect::from_center_size(r.center(), Vec2::splat(20.0)), col, col);
+            } else {
+                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(if label == "Fit" { 11.5 } else { 18.0 }), col);
+            }
             let tip = match label {
-                "↶" => "Previous view",
+                "Previous" => "Previous view",
                 "−" => "Zoom out",
                 "+" => "Zoom in",
                 _ => "Fit the part in the view",
             };
             if resp.on_hover_text(tip).clicked() {
                 match label {
-                    "↶" => self.previous_part_view(),
+                    "Previous" => self.previous_part_view(),
                     "−" => self.zoom_part(Some(false)),
                     "+" => self.zoom_part(Some(true)),
                     _ => self.zoom_part(None),
                 }
             }
         }
-        let g = p.layout_no_wrap("Scroll to zoom · middle-drag or Space + drag to move".into(), FontId::proportional(11.5), Color32::from_rgb(200, 205, 220));
+        let text = if rect.width() < 800.0 { "Scroll to zoom · Space + drag to pan" } else { "Scroll to zoom · middle-drag or Space + drag to move" };
+        let g = p.layout_no_wrap(text.into(), FontId::proportional(11.5), Color32::from_rgb(200, 205, 220));
         let hint = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - g.size().x - 20.0, rect.bottom() - 46.0), g.size() + Vec2::new(20.0, 24.0 - g.size().y));
         p.rect_filled(hint, CornerRadius::same(12), th().overlay);
         p.galley(Pos2::new(hint.left() + 10.0, hint.center().y - g.size().y / 2.0), g, Color32::WHITE);
@@ -1758,7 +1763,7 @@ impl App {
             let room = (ui.available_width() - 260.0).max(80.0);
             ui.scope(|ui| {
                 ui.set_max_width(room);
-                ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate());
+                ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate()).on_hover_text(&self.status);
             });
             let u = self.cfg.nesting.units;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

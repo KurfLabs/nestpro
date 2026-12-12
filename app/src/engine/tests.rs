@@ -1371,6 +1371,17 @@ fn stock_runs_out_and_sheets_are_picked_by_hand() {
     assert_eq!(rules["data"]["use_stock"], true, "{rules}");
 }
 
+#[test]
+fn the_middle_lead_position_means_the_drawing_origin() {
+    let (_d, _, mut s) = made_job("lead_origin", "DEMO.snjob", json!({"w": 1200, "h": 600}));
+    let cat = call(&mut s, "catalog", None, json!({}));
+    assert!(cat["data"]["keypad_positions"].as_str().unwrap().contains("5 nearest drawing origin"));
+    call(&mut s, "add-shape", None, json!({"shape":"rectangle", "w":200, "h":100, "qty":1}));
+    call(&mut s, "leads", None, json!({"mode":"auto", "position":5}));
+    let info = call(&mut s, "part-info", None, json!({"part":1}));
+    assert_eq!(info["data"]["technology"]["position"], 5);
+}
+
 /// The automatic leads, micro-joints and true-shape nesting the window uses are
 /// what the agent operations give too (one cut plan, `cnc::plan`).
 #[test]
