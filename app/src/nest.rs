@@ -2417,6 +2417,17 @@ impl SheetSpec {
 pub struct FormatSlot {
     pub format: SheetFormat,
     pub qty: Option<usize>,
+    /// A line of the job's sheet list with as many as needed (JS3), even
+    /// when `qty` holds what the stock has of it: it makes at most
+    /// `MAX_SHEETS` nestings with the other such lines.
+    pub open: bool,
+}
+
+impl FormatSlot {
+    /// Without a number, or a line with as many as needed (JS3).
+    fn as_needed(&self) -> bool {
+        self.open || self.qty.is_none()
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -3360,7 +3371,7 @@ impl<'a> Engine<'a> {
 /// Nest every requested part instance onto as few sheets as possible, the way the
 /// chosen automatic level says, on sheets of the job's size.
 pub fn nest(parts: &[Part], spec: &SheetSpec) -> NestResult {
-    nest_plan(parts, spec, &[FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None }])
+    nest_plan(parts, spec, &[FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None, open: false }])
 }
 
 /// Nest sheet by sheet onto the formats given, in that order (the order comes
@@ -3550,23 +3561,41 @@ impl<'a> Nester<'a> {
     /// not read). A `spec` with another part gap or level than the nester was
     /// made for is nested from scratch: nothing kept holds for it.
     pub fn plan(&mut self, qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
+        self.plan_most(qty, spec, plan, combo_min, equal, MAX_SHEETS)
+    }
+
+    /// `plan` for the job's sheet list (JS3): a slot that counts its sheets
+    /// gets every one of them, even past `MAX_SHEETS` nestings; the slots
+    /// with as many as needed make at most `MAX_SHEETS` nestings together,
+    /// then give way to the slots after them.
+    pub fn plan_list(&mut self, qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
+        let counted: usize = plan.iter().filter(|s| !s.as_needed()).filter_map(|s| s.qty).sum();
+        self.plan_most(qty, spec, plan, combo_min, equal, counted + MAX_SHEETS)
+    }
+
+    /// `plan` making at most `most` nestings, at most `MAX_SHEETS` of them on
+    /// slots with as many as needed.
+    fn plan_most(&mut self, qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool, most: usize) -> NestResult {
         if spec.gap.to_bits() != self.gap.to_bits() || spec.level.clamp(1, 5) != self.level {
-            return Nester::new(self.eng.parts, spec).plan(qty, spec, plan, combo_min, equal);
+            return Nester::new(self.eng.parts, spec).plan_most(qty, spec, plan, combo_min, equal, most);
         }
-        nest_plan_with(&mut self.eng, &self.methods, qty, spec, plan, combo_min, equal)
+        nest_plan_with(&mut self.eng, &self.methods, qty, spec, plan, combo_min, equal, most)
     }
 }
 
 /// `nest_plan_opt` on an engine made for `spec`'s gap and level, for `qty[i]`
 /// of part `i`.
-fn nest_plan_with(eng: &mut Engine, methods: &[Method], qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool) -> NestResult {
+#[allow(clippy::too_many_arguments)]
+fn nest_plan_with(eng: &mut Engine, methods: &[Method], qty: &[u32], spec: &SheetSpec, plan: &[FormatSlot], combo_min: Option<f64>, equal: bool, most: usize) -> NestResult {
     let mut out = NestResult { tried: methods.len(), ..Default::default() };
     let mut left: Vec<u32> = (0..eng.parts.len()).map(|i| qty.get(i).copied().unwrap_or(0)).collect();
     let mut slots: Vec<Option<usize>> = plan.iter().map(|f| f.qty).collect();
     let mut names: Vec<String> = vec![];
+    // Nestings made on slots with as many as needed: at most MAX_SHEETS.
+    let mut open = 0;
     let mut si = 0;
-    while si < plan.len() && left.iter().any(|&q| q > 0) && out.sheets.len() < MAX_SHEETS {
-        if slots[si] == Some(0) {
+    while si < plan.len() && left.iter().any(|&q| q > 0) && out.sheets.len() < most {
+        if slots[si] == Some(0) || (plan[si].as_needed() && open >= MAX_SHEETS) {
             si += 1;
             continue;
         }
@@ -3578,7 +3607,7 @@ fn nest_plan_with(eng: &mut Engine, methods: &[Method], qty: &[u32], spec: &Shee
                 // minimum wins, else the one placing the most.
                 let mut alt: Option<(usize, (Vec<Placed>, f64, usize))> = None;
                 for (k, sl) in plan.iter().enumerate() {
-                    if k == si || slots[k] == Some(0) || sl.format == plan[si].format {
+                    if k == si || slots[k] == Some(0) || (sl.as_needed() && open >= MAX_SHEETS) || sl.format == plan[si].format {
                         continue;
                     }
                     if let Some(c) = fill_sheet(eng, methods, &sl.format, spec, &left) {
@@ -3609,6 +3638,9 @@ fn nest_plan_with(eng: &mut Engine, methods: &[Method], qty: &[u32], spec: &Shee
                 let mut f = plan[pick].format.clone();
                 if let Some(q) = slots[pick].as_mut() {
                     *q -= 1;
+                }
+                if plan[pick].as_needed() {
+                    open += 1;
                 }
                 if equal {
                     let more = more_runs(&placed, &left).min(slots[pick].unwrap_or(usize::MAX));
@@ -3685,7 +3717,7 @@ pub fn nest_grouped(parts: &[Part], spec: &SheetSpec, zone_gap: f64) -> NestResu
                     let zspec = SheetSpec { w: spec.w - x0 + spec.margin, ..spec.clone() };
                     // Only the zone itself is filled: one sheet of its size
                     // (what doesn't fit is nested on whole sheets below).
-                    let r = nester.plan(&sub, &zspec, &[FormatSlot { format: SheetFormat::rect(zspec.w, zspec.h), qty: Some(1) }], None, false);
+                    let r = nester.plan(&sub, &zspec, &[FormatSlot { format: SheetFormat::rect(zspec.w, zspec.h), qty: Some(1), open: false }], None, false);
                     out.tried += r.tried;
                     if let Some(first) = r.sheets.into_iter().next() {
                         for mut p in first {
@@ -3698,7 +3730,7 @@ pub fn nest_grouped(parts: &[Part], spec: &SheetSpec, zone_gap: f64) -> NestResu
             }
         }
         if sub.iter().any(|&q| q > 0) {
-            let r = nester.plan(&sub, spec, &[FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None }], None, false);
+            let r = nester.plan(&sub, spec, &[FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None, open: false }], None, false);
             out.tried += r.tried;
             if !r.method.is_empty() {
                 methods.push(r.method.clone());
@@ -3799,7 +3831,7 @@ mod tests {
         // An L-shaped remnant: 1000 × 1000 with the top-left 600 × 600 gone.
         let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [600.0, 1000.0], [600.0, 400.0], [0.0, 400.0]], holes: vec![] };
         let rem = SheetFormat { w: 1000.0, h: 1000.0, outline: Some(l.clone()), stock_ref: "2-16".into(), remnant: true, ..Default::default() };
-        let plan = [FormatSlot { format: rem, qty: Some(1) }, FormatSlot { format: SheetFormat::rect(2000.0, 1000.0), qty: None }];
+        let plan = [FormatSlot { format: rem, qty: Some(1), open: false }, FormatSlot { format: SheetFormat::rect(2000.0, 1000.0), qty: None, open: false }];
         let res = nest_plan(&parts, &spec, &plan);
         assert_eq!(res.sheets.iter().map(|s| s.len()).sum::<usize>(), 30);
         assert_eq!(res.formats[0].stock_ref, "2-16");
@@ -3821,7 +3853,7 @@ mod tests {
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 1, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let big = SheetFormat { stock_ref: "BIG".into(), ..SheetFormat::rect(3000.0, 1500.0) };
         let small = SheetFormat { stock_ref: "SMALL".into(), ..SheetFormat::rect(1000.0, 1000.0) };
-        let plan = [FormatSlot { format: big, qty: Some(2) }, FormatSlot { format: small, qty: Some(2) }];
+        let plan = [FormatSlot { format: big, qty: Some(2), open: false }, FormatSlot { format: small, qty: Some(2), open: false }];
         let plain = nest_plan(&parts, &spec, &plan);
         assert_eq!(plain.formats.iter().map(|f| f.stock_ref.as_str()).collect::<Vec<_>>(), ["BIG"]);
         let combo = nest_plan_opt(&parts, &spec, &plan, Some(0.5), false);
@@ -3842,7 +3874,7 @@ mod tests {
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 1, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [600.0, 1000.0], [600.0, 400.0], [0.0, 400.0]], holes: vec![] };
         let rem = SheetFormat { w: 1000.0, h: 1000.0, outline: Some(l.clone()), stock_ref: "R".into(), remnant: true, ..Default::default() };
-        let plan = [FormatSlot { format: rem, qty: Some(1) }, FormatSlot { format: SheetFormat::rect(2000.0, 1000.0), qty: None }];
+        let plan = [FormatSlot { format: rem, qty: Some(1), open: false }, FormatSlot { format: SheetFormat::rect(2000.0, 1000.0), qty: None, open: false }];
         let res = nest_plan(&parts, &spec, &plan);
         assert_eq!(res.sheets.iter().map(|s| s.len()).sum::<usize>(), 25);
         assert!(res.formats[0].remnant && res.sheets[0].len() >= 4, "{:?}", res.sheets.iter().map(|s| s.len()).collect::<Vec<_>>());
@@ -4431,16 +4463,16 @@ mod same_nest_tests {
     /// The sheets to nest on: the job's size, or a remnant and stock sizes
     /// before it.
     fn formats(r: &mut Rng, sp: &SheetSpec) -> Vec<FormatSlot> {
-        let own = FormatSlot { format: SheetFormat::rect(sp.w, sp.h), qty: None };
+        let own = FormatSlot { format: SheetFormat::rect(sp.w, sp.h), qty: None, open: false };
         match r.below(4) {
             0 => {
                 // An L-shaped remnant, then a smaller stock size, two of it.
                 let (w, h) = (sp.w * 0.8, sp.h);
                 let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [w, 0.0], [w, h], [w * 0.55, h], [w * 0.55, h * 0.45], [0.0, h * 0.45]], holes: vec![] };
                 let rem = SheetFormat { w, h, outline: Some(l), stock_ref: "DEMO-REM".into(), remnant: true, ..Default::default() };
-                vec![FormatSlot { format: rem, qty: Some(1) }, FormatSlot { format: SheetFormat::rect(sp.w * 0.7, sp.h * 0.8), qty: Some(2) }, own]
+                vec![FormatSlot { format: rem, qty: Some(1), open: false }, FormatSlot { format: SheetFormat::rect(sp.w * 0.7, sp.h * 0.8), qty: Some(2), open: false }, own]
             }
-            1 => vec![FormatSlot { format: SheetFormat::rect(sp.h, sp.w * 0.6), qty: Some(1) }, own],
+            1 => vec![FormatSlot { format: SheetFormat::rect(sp.h, sp.w * 0.6), qty: Some(1), open: false }, own],
             _ => vec![own],
         }
     }

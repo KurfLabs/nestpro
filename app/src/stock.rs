@@ -510,6 +510,11 @@ pub struct StockSettings {
     /// again, as one nesting with several cycles, while the parts left fill
     /// the same layout.
     pub equal_sheets: bool,
+    /// "Use the job's sheets in the order that wastes least" (JS12, on by
+    /// default): Nest all may take the counted lines of the job's sheet list
+    /// in another order than the list's when it places as many parts on less
+    /// sheet; off, it takes them top to bottom.
+    pub best_list_order: bool,
     /// Put the automatic remnant line on every sheet after nesting
     /// ("Generate remnants after nesting", manual p. 213).
     pub lines_after_nesting: bool,
@@ -583,6 +588,7 @@ impl Default for StockSettings {
             combination_min: 0.7,
             max_seconds: 60.0,
             equal_sheets: true,
+            best_list_order: true,
         }
     }
 }

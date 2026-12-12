@@ -56,6 +56,9 @@ pub struct SheetListUi {
     h: f64,
     qty: u32,
     as_needed: bool,
+    /// Add puts that many empty sheets in the job to place parts on by hand
+    /// (JS7), not a line on the job's sheet list (JS11).
+    by_hand: bool,
     /// What the last Add said (text, it worked).
     said: Option<(String, bool)>,
 }
@@ -91,6 +94,27 @@ fn line_texts(l: &ListSheet, u: crate::units::LenUnit) -> (String, String, Color
         (l.stock_ref.clone(), u.size(l.w, l.h, 0), stockpics::remnant_edge())
     } else {
         (l.stock_ref.clone(), u.size(l.w, l.h, 0), th().text_dim)
+    }
+}
+
+/// `sheetlist::describe` in the window's units: "120 × 60 in, 86 sheets",
+/// "DROP-12 (remnant, 48 × 24 in), 2 sheets".
+fn describe_u(l: &ListSheet, u: crate::units::LenUnit) -> String {
+    let size = u.size(l.w, l.h, 0);
+    let what = if l.stock_ref.is_empty() { size } else { format!("{} ({}, {size})", l.stock_ref, if l.remnant { "remnant" } else { "stock sheet" }) };
+    format!("{what}, {}", sheetlist::qty_text(l.qty))
+}
+
+/// A sheet list line's step on the bar (JS13), and a sentence for its
+/// tooltip: "120 × 60 ×86", and with a current nesting "120 × 60 ×86 · 81
+/// used"; as many as needed: "… as needed", then "… as needed · 12 used".
+/// `used`: what the nesting takes of it, None without a current nesting.
+fn line_use(name: &str, qty: Option<u32>, used: Option<usize>) -> (String, String) {
+    match (qty, used) {
+        (Some(q), Some(n)) => (format!("{name} ×{q} · {n} used"), format!("\nThe nesting uses {n} of the {q}; {} left.", (q as usize).saturating_sub(n))),
+        (Some(q), None) => (format!("{name} ×{q}"), String::new()),
+        (None, Some(n)) if n > 0 => (format!("{name} as needed · {n} used"), format!("\nThe nesting uses {n} of it.")),
+        (None, _) => (format!("{name} as needed"), String::new()),
     }
 }
 
@@ -149,7 +173,7 @@ fn line_menu(ui: &mut egui::Ui, i: usize, n: usize, l: &ListSheet, u: crate::uni
     ui.horizontal(|ui| {
         ui.label("How many");
         ui.add_enabled_ui(!as_needed, |ui| {
-            if let Some(v) = stepper(ui, &mut q) {
+            if let Some(v) = stepper(ui, &mut q, sheetlist::MAX_QTY) {
                 act = Some(Act::Qty(Some(v)));
             }
         });
@@ -164,15 +188,17 @@ fn line_menu(ui: &mut egui::Ui, i: usize, n: usize, l: &ListSheet, u: crate::uni
     act
 }
 
-/// − [n] +, 1 to 999; Some(new value) when it changed.
-fn stepper(ui: &mut egui::Ui, q: &mut u32) -> Option<u32> {
+/// − [n] +, 1 to `top` (at most 999); Some(new value) when it changed.
+fn stepper(ui: &mut egui::Ui, q: &mut u32, top: u32) -> Option<u32> {
+    let top = top.clamp(1, sheetlist::MAX_QTY);
+    *q = (*q).clamp(1, top);
     let before = *q;
     ui.spacing_mut().item_spacing.x = 2.0;
     if ui.add_enabled(*q > 1, egui::Button::new("−").min_size(vec2(24.0, 22.0))).on_hover_text("One sheet fewer").clicked() {
         *q -= 1;
     }
-    ui.add(egui::DragValue::new(q).range(1..=sheetlist::MAX_QTY).speed(0.2));
-    if ui.add_enabled(*q < sheetlist::MAX_QTY, egui::Button::new("+").min_size(vec2(24.0, 22.0))).on_hover_text("One sheet more").clicked() {
+    ui.add(egui::DragValue::new(q).range(1..=top).speed(0.2));
+    if ui.add_enabled(*q < top, egui::Button::new("+").min_size(vec2(24.0, 22.0))).on_hover_text("One sheet more").clicked() {
         *q += 1;
     }
     (*q != before).then_some(*q)
@@ -306,6 +332,55 @@ impl App {
         Ok(m)
     }
 
+    /// Add sheets (JS11): the sheet goes on the job's sheet list with how
+    /// many of it the job has (the same sheet again adds to its line), and
+    /// Nest all nests on them first; the tree shows only nested sheets. A
+    /// stock item must still be in the stock, of the job's material and
+    /// thickness and not locked. One undo step.
+    pub fn add_job_sheet_line(&mut self, l: ListSheet) -> Result<String, String> {
+        let free = self.stock_free(&l.stock_ref)?;
+        let before = self.snapshot();
+        sheetlist::add_counted(&mut self.spec, l.clone(), free)?;
+        self.push_undo(before);
+        self.sheet_list_changed();
+        let k = self.spec.sheet_list.iter().position(|x| x.same(&l)).unwrap_or(0);
+        Ok(format!("Line {} of the job's sheet list: {}. Nest all nests on them first.", k + 1, describe_u(&self.spec.sheet_list[k], self.unit())))
+    }
+
+    /// `sheetlist::free_of` on the Library's stock: how many of stock item
+    /// `r` a line of the job's sheet list may ask for (JS11).
+    fn stock_free(&self, r: &str) -> Result<Option<i32>, String> {
+        if r.is_empty() {
+            return Ok(None);
+        }
+        let st = Stock::load(&self.library_dir()).map_err(|e| format!("The sheet stock can't be read: {e}"))?;
+        sheetlist::free_of(&self.spec, &st, &self.held, r, self.cfg.stock.allow_no_stock)
+    }
+
+    /// Right-click the job → Make the added sheets a sheet count (JS15):
+    /// the sheets added by hand go onto the job's sheet list as how many of
+    /// each sheet the job has, and leave the tree. One undo step.
+    pub fn count_added_sheets(&mut self) {
+        let before = self.snapshot();
+        let n = self.result.sheets.len();
+        self.result.formats.resize(n, crate::nest::SheetFormat::rect(self.spec.w, self.spec.h));
+        match sheetlist::count_added(&mut self.spec, &mut self.result.sheets, &mut self.result.formats, &mut self.cut_lines, &mut self.manual_cuts) {
+            Ok(m) => {
+                self.push_undo(before);
+                self.sel_placed = None;
+                self.sel_cut = None;
+                self.ssim = None;
+                // Their parts, and the list, wait for Nest all.
+                self.stale = !self.parts.is_empty();
+                self.mark_cam_changed();
+                self.cur_sheet = self.cur_sheet.min(self.result.sheets.len().saturating_sub(1));
+                self.refresh();
+                self.status = format!("{m} (Ctrl+Z puts them back.)");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     /// Right-click a sheet → Take the parts off (JS9): one undo step.
     pub fn take_parts_off_sheet(&mut self, i: usize) {
         if i >= self.result.sheets.len() {
@@ -359,7 +434,7 @@ impl App {
         if let Ok(l) = sheetlist::remove(&mut self.spec, i) {
             self.push_undo(before);
             self.sheet_list_changed();
-            self.status = format!("Took {} off the job's sheet list (Ctrl+Z puts it back).", sheetlist::describe(&l));
+            self.status = format!("Took {} off the job's sheet list (Ctrl+Z puts it back).", describe_u(&l, self.unit()));
         }
     }
 
@@ -369,7 +444,10 @@ impl App {
         if i != to && sheetlist::move_to(&mut self.spec, i, to).is_ok() {
             self.push_undo(before);
             self.sheet_list_changed();
-            self.status = format!("Line {} moved to {}: Nest all takes the list top to bottom.", i + 1, to + 1);
+            // JS12: with the best order on, the list's own order is tried
+            // first and kept unless another wastes less.
+            let how = if self.cfg.stock.best_list_order { "Nest all keeps this order unless another wastes less sheet" } else { "Nest all takes the list top to bottom" };
+            self.status = format!("Line {} moved to {}: {how}.", i + 1, to + 1);
         }
     }
 
@@ -387,20 +465,28 @@ impl App {
     pub(crate) fn nest_plan_bar(&mut self, ui: &mut egui::Ui) {
         let u = self.unit();
         let on = self.nest_on(ui.ctx());
-        let grouped = self.group_nest && crate::nest::part_groups(&self.parts).len() > 1;
+        // JS13: as the nesting was made, else as the tick says.
+        let grouped = self.zoned.unwrap_or_else(|| self.group_nest && crate::nest::part_groups(&self.parts).len() > 1);
         let empty: Vec<usize> = (0..self.result.sheets.len()).filter(|&k| self.result.sheets[k].is_empty() && self.result.format(k, &self.spec).own).collect();
+        // Each as often as it is cut (SR1).
+        let empty_runs: usize = empty.iter().map(|&k| crate::nest::runs_at(&self.result.formats, k)).sum();
         let list = self.spec.sheet_list.clone();
+        // JS13: what the nesting takes from each line, and after the list:
+        // only while the nesting is current (not with part groups in zones,
+        // which don't use the list).
+        let nested = self.result.sheets.iter().any(|s| !s.is_empty());
+        let used = (nested && !self.stale && !grouped).then(|| sheetlist::usage(&self.spec, &self.result.formats, &self.result.sheets));
         let mut act: Option<(usize, Act)> = None;
         let mut add = false;
         egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(6).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("NEST ALL WILL USE").size(10.5).color(th().text_dim))
-                    .on_hover_text("Where Nest all puts the parts that aren't on a sheet you added, in this order. Sheets you added that have parts stay as they are.");
+                    .on_hover_text("Where Nest all puts the parts that aren't on a sheet you added, in this order: the sheets this job has (each line's number is all you have of that sheet, and Nest all takes them in the order that wastes least), then the rest. Sheets you added that have parts stay as they are.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.visuals_mut().button_frame = false;
                     let b = ui.button(RichText::new("+ Sheet").size(12.0).color(th().accent_fg));
-                    add |= b.on_hover_text("Add sheets to the job: a size, stock sheet, remnant or drop. They show up empty in the tree; open one to place parts by hand, or Nest all fills them first.").clicked();
+                    add |= b.on_hover_text("Add the sheets this job has: a size, stock sheet, remnant or drop, and how many. Nest all nests on them first. To place parts by hand, tick \"Empty in the job\" in the window.").clicked();
                 });
             });
             ui.horizontal_wrapped(|ui| {
@@ -417,14 +503,19 @@ impl App {
                     if !empty.is_empty() {
                         let k = step(ui);
                         let nos: Vec<String> = empty.iter().map(|i| (i + 1).to_string()).collect();
-                        let text = if empty.len() == 1 { format!("Empty sheet {}", nos[0]) } else { format!("{} empty sheets", empty.len()) };
+                        let text = match (empty.len(), empty_runs) {
+                            (1, 1) => format!("Empty sheet {}", nos[0]),
+                            (1, r) => format!("Empty sheet {} ×{r}", nos[0]),
+                            (_, r) => format!("{r} empty sheets"),
+                        };
                         plan_chip(ui, k, &text, false, false).on_hover_text(format!("Sheet {} in the tree above: you added {}, and Nest all fills {} first.", nos.join(", "), if empty.len() == 1 { "it" } else { "them" }, if empty.len() == 1 { "it" } else { "them" }));
                     }
                     for (i, l) in list.iter().enumerate() {
                         let k = step(ui);
                         let (a, _, _) = line_texts(l, u);
-                        let text = format!("{a} {}", if l.qty.is_none() { "as needed".to_string() } else { qty_pill(l.qty) });
-                        let r = plan_chip(ui, k, &text, true, false).on_hover_text(format!("{}\nClick to change how many, move or remove it.", sheetlist::describe(l)));
+                        let n = used.as_ref().map(|u| u.lines.get(i).copied().unwrap_or(0));
+                        let (text, said) = line_use(&a, l.qty, n);
+                        let r = plan_chip(ui, k, &text, true, false).on_hover_text(format!("{}{said}\nClick to change how many, move or remove it.", describe_u(l, u)));
                         egui::Popup::menu(&r).show(|ui| {
                             if let Some(a) = line_menu(ui, i, list.len(), l, u) {
                                 act = Some((i, a));
@@ -432,8 +523,18 @@ impl App {
                         });
                     }
                 }
-                for t in on.steps(&u.dims(self.spec.w, self.spec.h, 0)) {
+                let steps = on.steps(&u.dims(self.spec.w, self.spec.h, 0));
+                let last = steps.len().saturating_sub(1);
+                for (j, t) in steps.into_iter().enumerate() {
                     let k = step(ui);
+                    // The stock is the first step when Nest all takes from
+                    // it; the last one is the job's sheet size.
+                    let n = match (used.as_ref(), on.from_stock() && j == 0, j == last) {
+                        (Some(u), true, _) => u.stock,
+                        (Some(u), false, true) => u.other,
+                        _ => 0,
+                    };
+                    let t = if n > 0 { format!("{t} · {n} used") } else { t };
                     plan_chip(ui, k, &t, false, on.warn()).on_hover_text(if grouped { "Groups nest in their own zones on the job's sheet size; the sheets you added and the sheet list aren't used." } else { "Set on the Sheet tab: Nest on" });
                 }
             });
@@ -442,10 +543,16 @@ impl App {
             Some((i, Act::Qty(q))) => {
                 let before = self.snapshot();
                 let now = ui.input(|inp| inp.time);
-                if sheetlist::set_qty(&mut self.spec, i, q).is_ok() {
-                    // Stepping or dragging the number is one undo step.
-                    self.push_undo_coalesced(before, now);
-                    self.sheet_list_changed();
+                // JS11: a stock line at most what is free of it (stock is
+                // read only when the number goes up).
+                let free = if sheetlist::more_asked(&self.spec, i, q) { self.stock_free(&list[i].stock_ref) } else { Ok(None) };
+                match free.and_then(|f| sheetlist::set_qty_counted(&mut self.spec, i, q, f)) {
+                    Ok(()) => {
+                        // Stepping or dragging the number is one undo step.
+                        self.push_undo_coalesced(before, now);
+                        self.sheet_list_changed();
+                    }
+                    Err(e) => self.status = e,
                 }
             }
             Some((i, Act::Move(to))) => self.move_sheet_list_line(i, to),
@@ -475,14 +582,18 @@ impl App {
         let (material, thickness) = (self.spec.material, self.spec.thickness);
         let drops = self.cfg.stock.drops.sizes.clone();
         let listed: Vec<ListSheet> = self.spec.sheet_list.clone();
-        let in_job: Vec<String> = self.result.formats.iter().take(self.result.sheets.len()).map(|f| f.stock_ref.clone()).collect();
+        // Each sheet's stock item, as often as it is cut (SR1).
+        let in_job: Vec<(String, u32)> = self.result.formats.iter().take(self.result.sheets.len()).map(|f| (f.stock_ref.clone(), f.runs() as u32)).collect();
         let job_size = (self.spec.w, self.spec.h);
         let s = &mut self.sheet_list_ui;
-        // What the job takes of a stock item already: its sheets, or all
-        // of it when its list line asks for as many as needed.
-        let on_list = |r: &str| match listed.iter().find(|l| l.stock_ref == r && l.qty.is_none()) {
-            Some(_) => Some(None),
-            None => Some(in_job.iter().filter(|f| *f == r).count() as u32).filter(|&n| n > 0).map(Some),
+        let allow_no_stock = self.cfg.stock.allow_no_stock;
+        // What the job takes of a stock item already: its line on the job's
+        // sheet list (its number, or all of it for as many as needed), else
+        // its sheets in the job.
+        let in_tree = |r: &str| in_job.iter().filter(|f| f.0 == r).map(|f| f.1).sum::<u32>();
+        let on_list = |r: &str| match listed.iter().find(|l| l.stock_ref == r) {
+            Some(l) => Some(l.qty),
+            None => Some(in_tree(r)).filter(|&n| n > 0).map(Some),
         };
         egui::Window::new("Add sheets").open(&mut open).collapsible(false).resizable(false).min_width(580.0).max_width(580.0).anchor(Align2::CENTER_TOP, [0.0, 110.0]).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -490,7 +601,8 @@ impl App {
             ui.horizontal(|ui| {
                 stockpics::swatch(ui, material, vec2(18.0, 18.0));
                 ui.label(RichText::new(&mat).strong().color(th().text_strong));
-                ui.label(RichText::new("· They go in the job empty: place parts on them by hand, or Nest all fills them first").color(th().text_dim));
+                let what = if s.by_hand { "· They go in the job empty: place parts on them by hand, or Nest all fills them first" } else { "· The sheets this job has: Nest all nests on them first" };
+                ui.label(RichText::new(what).color(th().text_dim));
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -621,19 +733,40 @@ impl App {
                 }
             });
             ui.separator();
-            // How many, then Add.
+            // How many, then Add. A stock item: at most what is free of it
+            // for the job (the card's "free") less what the job already asks
+            // of it (its line on the list, or its sheets in the tree when
+            // they go in empty), unless sheets with too little stock may be
+            // used.
+            let picked_item = match s.tab {
+                Tab::Stock => s.pick_ref.as_ref().and_then(|r| s.items.iter().find(|i| &i.reference == r)).cloned(),
+                Tab::Size => None,
+            };
+            let picked_line = match &picked_item {
+                Some(it) => listed.iter().find(|l| l.stock_ref == it.reference),
+                None if s.tab == Tab::Size => listed.iter().find(|l| l.same(&ListSheet::size(s.w, s.h, None))),
+                None => None,
+            };
+            let top = match &picked_item {
+                Some(it) if !allow_no_stock => {
+                    let asked = if s.by_hand { in_tree(&it.reference) } else { picked_line.and_then(|l| l.qty).unwrap_or(0) };
+                    (it.qty.max(0) as u32).saturating_sub(asked).max(1)
+                }
+                _ => sheetlist::MAX_QTY,
+            };
             ui.horizontal(|ui| {
                 ui.label(RichText::new("How many").strong().color(th().text_strong));
                 ui.add_enabled_ui(!s.as_needed, |ui| {
-                    stepper(ui, &mut s.qty);
+                    stepper(ui, &mut s.qty, top);
                 });
                 ui.add_space(6.0);
-                ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text("One empty sheet now; Nest all adds more of it as long as parts need them");
+                let tip = if s.by_hand { "One empty sheet now; Nest all adds more of it as long as parts need them" } else { "Nest all uses as many of it as the parts need" };
+                ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text(tip);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close |= ui.button("Done").clicked();
-                    let q = (!s.as_needed).then_some(s.qty.max(1));
+                    let q = (!s.as_needed).then_some(s.qty.clamp(1, top));
                     let picked = match s.tab {
-                        Tab::Stock => s.pick_ref.as_ref().and_then(|r| s.items.iter().find(|i| &i.reference == r)).map(|it| ListSheet::stock(it, q)),
+                        Tab::Stock => picked_item.as_ref().map(|it| ListSheet::stock(it, q)),
                         Tab::Size => Some(ListSheet::size(s.w, s.h, q)),
                     };
                     let text = match &picked {
@@ -646,6 +779,15 @@ impl App {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.by_hand, "Empty in the job, to place parts by hand").on_hover_text("Add puts that many empty sheets in the job's tree, pinned: drag parts onto them, or Nest all fills them first and then keeps them as they are");
+                // The sheet is on the job's sheet list already: Add adds to its line (JS1).
+                if let Some(l) = picked_line.filter(|_| !s.by_hand) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("On the job's sheet list {}: Add adds to it", qty_pill(l.qty))).size(11.5).color(th().ok_fg));
+                    });
+                }
+            });
             if let Some((m, ok)) = &s.said {
                 let (bg, fg, icon) = if *ok { (th().ok_bg, th().ok_fg, "✔") } else { (th().warn_bg, th().warn_fg, "⚠") };
                 egui::Frame::new().fill(bg).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -655,7 +797,7 @@ impl App {
             }
         });
         if let Some(l) = add {
-            let r = self.add_job_sheets(l);
+            let r = if self.sheet_list_ui.by_hand { self.add_job_sheets(l) } else { self.add_job_sheet_line(l) };
             if let Ok(m) = &r {
                 self.status = m.clone();
             }
@@ -667,5 +809,54 @@ impl App {
         if !open || close {
             self.sheet_list_ui.open = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_puts_the_count_on_the_list_and_the_tick_puts_empty_sheets() {
+        // JS11: Add sheets with a number puts one counted line on the job's
+        // sheet list (the same sheet again adds to it), nothing in the tree;
+        // JS7: with the tick, that many empty sheets to fill by hand.
+        let mut a = App::new(None);
+        let n = a.result.sheets.len();
+        let before = a.spec.sheet_list.clone();
+        a.add_job_sheet_line(ListSheet::size(3048.0, 1524.0, Some(80))).unwrap();
+        let m = a.add_job_sheet_line(ListSheet::size(3048.0, 1524.0, Some(6))).unwrap();
+        assert!(m.contains("86 sheets"), "{m}");
+        let l = a.spec.sheet_list.last().unwrap();
+        assert_eq!((a.spec.sheet_list.len(), l.qty), (before.len() + 1, Some(86)));
+        assert_eq!(a.result.sheets.len(), n, "no sheets in the tree");
+        a.undo();
+        a.undo();
+        assert_eq!(a.spec.sheet_list, before, "each Add is one undo step");
+        a.add_job_sheets(ListSheet::size(3048.0, 1524.0, Some(2))).unwrap();
+        assert_eq!(a.result.sheets.len(), n + 2);
+        assert!(a.result.formats[n..].iter().all(|f| f.own));
+        assert_eq!(a.spec.sheet_list, before);
+    }
+
+    #[test]
+    fn the_added_sheets_become_a_count_in_one_step() {
+        // JS15: right-click the job → Make the added sheets a sheet count.
+        let mut a = App::new(None);
+        a.result = Default::default();
+        a.cut_lines.clear();
+        a.manual_cuts.clear();
+        a.spec.sheet_list.clear();
+        a.add_job_sheets(ListSheet::size(3048.0, 1524.0, Some(3))).unwrap();
+        assert_eq!(a.result.sheets.len(), 3);
+        a.count_added_sheets();
+        assert!(a.status.contains("The 3 sheet(s) you added are now on the job's sheet list"), "{}", a.status);
+        assert!(a.result.sheets.is_empty());
+        assert_eq!(a.spec.sheet_list.iter().map(|l| l.qty).collect::<Vec<_>>(), vec![Some(3)]);
+        a.undo();
+        assert_eq!((a.result.sheets.len(), a.spec.sheet_list.len()), (3, 0), "one undo step");
+        a.result = Default::default();
+        a.count_added_sheets();
+        assert!(a.status.contains("no sheets added by hand"), "{}", a.status);
     }
 }

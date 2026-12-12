@@ -336,12 +336,13 @@ pub static OPS: &[Op] = &[
         a("machine_spacing", Ty::Bool, "true = take the part gap and margin from the machine file for the (new) material and thickness (see machine-tech); gap/margin given here still win"),
         c("pick", &["size", "stock"], "What nest nests on: size = only this sheet size, the stock's sheets of it first (the default when w or h is given); stock = any size in stock, in the stock's order, then this size"),
     ] },
-    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest all parts automatically (Do All). The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules).", args: &[
+    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest all parts automatically (Do All). The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules). The job's sheet list (sheet-list) comes first: a line with a number is all the job has of that sheet, the sheets added by hand of it included, and its counted lines are taken in the order that wastes least (list_order). With equal_sheets on, identical sheets (also those added by hand) come out as one sheet cut several times. The data says what the nesting took from each line of the sheet list (sheet_list: used, left), after it (stock_used, size_used, added_used), and the order it took the list in when not top to bottom (list_order, line numbers).", args: &[
         a("group", Ty::Bool, "Nest each part group in its own zone (default: the machine's CT1 setting)"), a("level", Ty::Int, "Nesting level 1-5 for this run (kept)"),
         c("stock", &["auto", "only", "off"], "auto (default): the window's Do All options (use the stock, then the job's own sheet when it runs out if that option is on); only: stock sheets only; off: every sheet the job's size"),
         a("equal_sheets", Ty::Bool, "Deal with equal sheets (default: the shop's Do All option, on unless turned off): a sheet whose layout the parts left fill again is cut several times (one nesting, its cycles) instead of nested again"),
+        c("list_order", &["best", "listed"], "best: the counted lines of the job's sheet list in the order that places the most parts on the least sheet; listed: top to bottom (default: the shop's Do All option, best unless turned off)"),
     ] },
-    Op { name: "sheet-add", group: "Nesting", kind: Kind::Write, help: "Add empty sheets to place parts on (the window's Add sheets, or Add nesting): a stock sheet or remnant by reference, a size of its own, or the job's sheet. They stay while empty, and nest fills them first and keeps them as they are once they have parts (sheet-empty takes the parts off). as_needed=true adds one and puts the sheet on the job's sheet list so nest goes on with more of it. A whole stock sheet also becomes the job's sheet, as with Add nesting: nest then nests on its size (ST18), unless pick=false (the Add sheets window).", args: &[
+    Op { name: "sheet-add", group: "Nesting", kind: Kind::Write, help: "Add empty sheets to place parts on (the window's Add sheets with \"Empty in the job, to place parts by hand\" ticked, or Add nesting; without the tick the window puts the sheets on the job's sheet list: sheet-list mode=add): a stock sheet or remnant by reference, a size of its own, or the job's sheet. They stay while empty, and nest fills them first and keeps them as they are once they have parts (sheet-empty takes the parts off). as_needed=true adds one and puts the sheet on the job's sheet list so nest goes on with more of it. A whole stock sheet also becomes the job's sheet, as with Add nesting: nest then nests on its size (ST18), unless pick=false (the Add sheets window).", args: &[
         a("ref", Ty::Str, "Stock reference (see stock mode=list)"), a("w", Ty::Num, "Or: length X, mm"), a("h", Ty::Num, "Width Y, mm"),
         a("qty", Ty::Int, "How many empty sheets (default 1, at most 999)"), a("as_needed", Ty::Bool, "One empty sheet, then as many more as nest needs (on the job's sheet list)"),
         a("pick", Ty::Bool, "false: a whole stock sheet doesn't become the job's sheet (default true)"),
@@ -351,8 +352,8 @@ pub static OPS: &[Op] = &[
         SHEET, a("ref", Ty::Str, "Stock reference"), a("w", Ty::Num, "Or: length X, mm"), a("h", Ty::Num, "Width Y, mm"), a("job_sheet", Ty::Bool, "true = back to the job's own sheet"),
     ] },
     Op { name: "sheet-delete", group: "Nesting", kind: Kind::Write, help: "Delete a nested sheet; its parts are no longer nested.", args: &[r("sheet", Ty::Int, "Sheet number, from 1")] },
-    Op { name: "sheet-list", group: "Nesting", kind: Kind::Write, help: "The job's own list of sheets to nest on (the window's Nesting Explorer → right-click the job → Add sheet size…): sizes of its own and stock sheets, remnants or drops, each with how many. nest fills them first, in the list's order, then goes on as the Do All options say (the stock, then the job's sheet size); a line with as many as needed takes everything that fits on it. Adding the same sheet again adds to its line. A stock line takes at most what the stock has plus what the job holds. Groups nested in zones don't use the list.", args: &[
-        Arg { name: "mode", ty: Ty::Str, required: false, help: "list (default), add, remove, qty, move or clear", choices: &["list", "add", "remove", "qty", "move", "clear"] },
+    Op { name: "sheet-list", group: "Nesting", kind: Kind::Write, help: "The sheets the job has to nest on, with how many of each (the window's Add sheets, from + Sheet on the Nesting Explorer's \"Nest all will use\" bar or right-click the job): sizes of its own and stock sheets, remnants or drops. nest fills them first, its counted lines in the order that wastes least (a line with as many as needed keeps its place), then goes on as the Do All options say (the stock, then the job's sheet size); a line with as many as needed takes everything that fits on it. Adding the same sheet again adds to its line; a stock line may ask for at most what the stock has plus what the job holds (unless sheets with too little stock may be used). A line's number is all the job has of that sheet: the sheets added by hand of it (sheet-add) are among it. from_added turns the sheets added by hand into counts on the list (they leave the job, their parts wait for nest). Groups nested in zones don't use the list. Each line says how many sheets the job's current nesting took from it (used) and, with a number, how many are left (left); stock_used, size_used and added_used are the sheets after the list; all null when the job has no current nesting.", args: &[
+        Arg { name: "mode", ty: Ty::Str, required: false, help: "list (default), add, remove, qty, move, clear or from_added (the sheets added by hand become counts on the list)", choices: &["list", "add", "remove", "qty", "move", "clear", "from_added"] },
         a("ref", Ty::Str, "add: a stock sheet, remnant or drop by reference (see stock mode=list)"), a("w", Ty::Num, "add: or a size of its own, length X, mm"), a("h", Ty::Num, "add: width Y, mm"),
         a("qty", Ty::Int, "add / qty: how many sheets (default 1 for add); leave out with as_needed=true"), a("as_needed", Ty::Bool, "add / qty: as many as needed instead of a number"),
         a("line", Ty::Int, "remove / qty / move: the line, from 1"), a("to", Ty::Int, "move: the place to move it to, from 1"),
@@ -1121,7 +1122,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
                 "manual_cuts": job.manual_cuts.get(k).map_or(0, |v| v.len()), "cut_lines": job.cuts(k).len(),
                 "remnant": remnant_info(&job.parts, s, &f, job.cuts(k), crate::kerf::kerf_mm(&job.spec_at(k))).map(|(w, h, a)| json!({"w": r1(w), "h": r1(h), "area_m2": (a / 1e4).round() / 100.0})),
                 "size": [r1(f.w), r1(f.h)], "stock_ref": (!f.stock_ref.is_empty()).then(|| f.stock_ref.clone()), "is_remnant": f.remnant, "area_m2": (f.area_mm2() / 1e4).round() / 100.0,
-                "remnants_stored": f.made,
+                "remnants_stored": f.made, "own": f.own,
                 // BV59: a ByStar Fiber sheet's .bvc is its nest's, known only once written (export lists it).
                 "program": if ctx.post.bystar.is_some() { Value::Null } else if ctx.blm.on { json!(format!("{}.zip", crate::blm::nest_name(&job.name, k + 1))) } else { json!(ctx.post.file_name(&job.name, k + 1)) },
             });
@@ -1168,7 +1169,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
         "warnings": warnings,
         "nest_on": nest_on_json(job, ctx),
         // JS1: the job's own sheets, nested on first.
-        "sheet_list": super::sheetlist::to_json(&job.spec),
+        "sheet_list": super::sheetlist::to_json(&job.spec, list_usage(job, default_zoned(job)).as_ref()),
         "stock": {
             "booked": job.booked,
             "held": job.held,
@@ -2121,25 +2122,49 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
             let m = if job.spec.sheet_list.is_empty() {
                 "The job's sheet list is empty: nest uses the stock and the job's sheet size as the Do All options say. Add sheets with sheet-list mode=add.".to_string()
             } else {
-                let lines: Vec<String> = job.spec.sheet_list.iter().enumerate().map(|(k, l)| format!("{}. {}", k + 1, sheetlist::describe(l))).collect();
-                format!("The job's sheet list, nested on first in this order:\n{}", lines.join("\n"))
+                let u = list_usage(job, default_zoned(job));
+                let lines: Vec<String> = job
+                    .spec
+                    .sheet_list
+                    .iter()
+                    .enumerate()
+                    .map(|(k, l)| {
+                        let n = u.as_ref().map(|u| u.lines.get(k).copied().unwrap_or(0));
+                        let used = match (l.qty, n) {
+                            (Some(q), Some(n)) => format!(" — the nesting uses {n} of {q}"),
+                            (None, Some(n)) => format!(" — the nesting uses {n}"),
+                            _ => String::new(),
+                        };
+                        format!("{}. {}{used}", k + 1, sheetlist::describe(l))
+                    })
+                    .collect();
+                format!("The job's sheet list, nested on first (counted lines in the order that wastes least):\n{}", lines.join("\n"))
             };
-            return Ok(Outcome::read(m, json!({ "sheet_list": sheetlist::to_json(&job.spec) })));
+            return Ok(Outcome::read(m, list_data(job)));
         }
         "add" => {
             let q = qty(Some(1))?;
-            let l = match (a.str("ref"), a.num("w")?, a.num("h")?) {
+            // JS11: a stock line asks for at most what is free of it.
+            let (l, free) = match (a.str("ref"), a.num("w")?, a.num("h")?) {
                 (Some(r), None, None) => {
                     let st = ctx.stock()?;
                     let it = st.get(&r).ok_or_else(|| format!("No sheet '{r}' in stock — see stock mode=list, or give w= and h= for a size of its own."))?;
                     sheetlist::check_stock_item(&job.spec, it)?;
-                    ListSheet::stock(it, q)
+                    let free = (!ctx.cfg.stock.allow_no_stock).then(|| it.qty + job.held.get(&it.reference).copied().unwrap_or(0));
+                    (ListSheet::stock(it, q), free)
                 }
-                (None, Some(w), Some(h)) => ListSheet::size(w, h, q),
+                (None, Some(w), Some(h)) => (ListSheet::size(w, h, q), None),
                 (Some(_), _, _) => return Err("give ref= or w= and h=, not both".into()),
                 _ => return Err("give ref= (a stock sheet, remnant or drop) or both w= and h= (mm)".into()),
             };
-            sheetlist::add(&mut job.spec, l)?
+            sheetlist::add_counted(&mut job.spec, l, free)?
+        }
+        "from_added" => {
+            // JS15: the sheets added by hand become counts on the list.
+            job.normalise_formats();
+            let m = sheetlist::count_added(&mut job.spec, &mut job.sheets, &mut job.formats, &mut job.cut_lines, &mut job.manual_cuts)?;
+            job.stale = !job.parts.is_empty();
+            return Ok(Outcome::msg(format!("{m} Nest again to use it.")).with_data(list_data(job)));
         }
         "remove" => {
             let l = sheetlist::remove(&mut job.spec, line()?)?;
@@ -2148,7 +2173,13 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
         "qty" => {
             let i = line()?;
             let q = qty(None).and_then(|q| if q.is_none() && !a.bool("as_needed")?.unwrap_or(false) { Err("give qty= or as_needed=true".into()) } else { Ok(q) })?;
-            sheetlist::set_qty(&mut job.spec, i, q)?;
+            // JS11: a stock line asks for at most what is free of it.
+            let free = if sheetlist::more_asked(&job.spec, i, q) {
+                sheetlist::free_of(&job.spec, &ctx.stock()?, &job.held, &job.spec.sheet_list[i].stock_ref, ctx.cfg.stock.allow_no_stock)?
+            } else {
+                None
+            };
+            sheetlist::set_qty_counted(&mut job.spec, i, q, free)?;
             format!("Line {} is now {}.", i + 1, sheetlist::describe(&job.spec.sheet_list[i]))
         }
         "move" => {
@@ -2162,10 +2193,40 @@ fn sheet_list_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, Stri
             job.spec.sheet_list.clear();
             format!("Cleared the job's sheet list ({n} line(s)); nest uses the stock and the job's sheet size again.")
         }
-        m => return Err(format!("mode is list, add, remove, qty, move or clear (not '{m}')")),
+        m => return Err(format!("mode is list, add, remove, qty, move, clear or from_added (not '{m}')")),
     };
     job.stale |= !job.sheets.is_empty();
-    Ok(Outcome::msg(format!("{msg} Nest again to use it.")).with_data(json!({ "sheet_list": sheetlist::to_json(&job.spec) })))
+    Ok(Outcome::msg(format!("{msg} Nest again to use it.")).with_data(list_data(job)))
+}
+
+/// The job's sheet list for agents, with what its nesting took from each
+/// line and after it (JS13).
+fn list_data(job: &JobFile) -> Value {
+    list_data_as(job, default_zoned(job))
+}
+
+/// `list_data` for a nesting whose part groups nest in zones (`zoned`) or not.
+fn list_data_as(job: &JobFile, zoned: bool) -> Value {
+    let u = list_usage(job, zoned);
+    let mut d = json!({ "sheet_list": super::sheetlist::to_json(&job.spec, u.as_ref()) });
+    if let (Some(o), Value::Object(r)) = (d.as_object_mut(), super::sheetlist::rest_json(u.as_ref())) {
+        o.extend(r);
+    }
+    d
+}
+
+/// What the job's nesting takes from its sheet list (JS13): None when it has
+/// none, it is out of date (the list or the parts changed since), or its
+/// part groups nest in zones of their own (`zoned`: the list isn't used then).
+fn list_usage(job: &JobFile, zoned: bool) -> Option<super::sheetlist::Usage> {
+    let nested = job.sheets.iter().any(|s| !s.is_empty());
+    (nested && !job.stale && !zoned).then(|| super::sheetlist::usage(&job.spec, &job.formats, &job.sheets))
+}
+
+/// Were the job's part groups nested in zones of their own: as its last
+/// `nest` recorded, else as nest does by default (the machine's setting)?
+fn default_zoned(job: &JobFile) -> bool {
+    job.zoned.unwrap_or_else(|| crate::ct1::active().group_parts && nest::part_groups(&job.parts).len() > 1)
 }
 
 /// How many of a sheet: qty= (1 or more; `below_one` refuses less), none
@@ -2276,7 +2337,7 @@ fn rules_json(st: &crate::stock::StockSettings) -> Value {
         // SD1: the shop's standard drop sizes (mm), set in the window.
         "standard_drops": {"on": st.drops.on, "sizes": st.drops.sizes.iter().map(|z| json!([r1(z[0]), r1(z[1])])).collect::<Vec<_>>(), "keep_odd_when_none_fits": st.drops.keep_odd},
         "best_sheet_format": st.best_format, "best_sheet_combination": st.best_combination, "combination_min_efficiency": st.combination_min,
-        "max_search_seconds": st.max_seconds, "prompt_remnant_refs": st.prompt_remnant_ref, "equal_sheets": st.equal_sheets,
+        "max_search_seconds": st.max_seconds, "prompt_remnant_refs": st.prompt_remnant_ref, "equal_sheets": st.equal_sheets, "best_list_order": st.best_list_order,
         "criteria": { "min_w": st.criteria.min_length, "max_w": st.criteria.max_length, "min_h": st.criteria.min_width, "max_h": st.criteria.max_width },
     })
 }
@@ -3262,13 +3323,19 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let mode = a.str("stock").unwrap_or_else(|| "auto".into());
             let mut st = ctx.cfg.stock.clone();
             set(&mut st.equal_sheets, a.bool("equal_sheets")?);
+            match a.str("list_order").as_deref() {
+                None => {}
+                Some("best") => st.best_list_order = true,
+                Some("listed") => st.best_list_order = false,
+                Some(o) => return Err(format!("list_order is best or listed (not '{o}')")),
+            }
             if mode == "only" {
                 st.use_stock = true;
                 st.fallback_job_size = false;
             }
             let stock = (mode != "off").then(|| stockflow::StockUse { st: &st, ..ctx.stock_use(job) });
             // JS8: the sheets added by hand stay; the rest is nested again.
-            let (r, kept) = nest_keeping(&job.parts, &job.spec, group, stock.as_ref(), st.equal_sheets, &job.sheets, &job.formats);
+            let (r, mut kept) = nest_keeping(&job.parts, &job.spec, group, stock.as_ref(), st.equal_sheets, st.best_list_order, &job.sheets, &job.formats);
             let grouped = group && nest::part_groups(&job.parts).len() > 1;
             let mut unreachable = stock.as_ref().filter(|_| !grouped).and_then(stockflow::stock_unreachable_note).unwrap_or_default();
             // JS4: a line of the job's sheet list that couldn't be used is said.
@@ -3289,6 +3356,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             job.formats = r.formats;
             job.method = r.method;
             job.stale = false;
+            job.zoned = Some(grouped);
             job.tidy();
             if ctx.cfg.stock.lines_after_nesting {
                 // "Generate remnants after nesting": the automatic remnant line on every sheet nested now.
@@ -3298,25 +3366,19 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                     }
                 }
             }
+            // SR23: identical sheets are cut as the cycles of one, their cut
+            // lines compared as they are now (not with groups in zones).
+            if st.equal_sheets && !grouped {
+                kept.fold_sheets(&mut job.sheets, &mut job.formats, &mut job.cut_lines, &mut job.manual_cuts);
+            }
             let need: u32 = job.parts.iter().map(|p| p.qty).sum();
             let placed: usize = nest::pieces_on(&job.sheets, &job.formats);
-            // SR1: every sheet counted as often as it is cut.
-            let from_stock: usize = job.formats.iter().filter(|f| !f.stock_ref.is_empty()).map(|f| f.runs()).sum();
-            // JS3: sizes of their own from the job's sheet list.
-            let own: usize = job.formats.iter().filter(|f| f.stock_ref.is_empty() && !job.spec.is_size(f.w, f.h)).map(|f| f.runs()).sum();
-            let on_job_sheet = nest::sheets_cut(&job.formats, job.sheets.len()) - from_stock - own;
+            // JS13: where the sheets came from, each as often as it is cut
+            // (SR1); groups in zones don't use the list.
+            let used = super::sheetlist::usage(&job.spec, &job.formats, &job.sheets);
+            let (from_stock, on_job_sheet) = (used.stock, used.other);
             let on = sheets_text(&job.formats, job.sheets.len());
-            let mut kinds = vec![];
-            if from_stock > 0 {
-                kinds.push(format!("{from_stock} from stock"));
-            }
-            if own > 0 {
-                kinds.push(format!("{own} of sizes from the job's sheet list"));
-            }
-            if on_job_sheet > 0 && !kinds.is_empty() {
-                kinds.push(format!("{on_job_sheet} the job's sheet size"));
-            }
-            let from = if kinds.is_empty() { String::new() } else { format!(" ({})", kinds.join(", ")) };
+            let from = if grouped { String::new() } else { super::sheetlist::from_text(&used) };
             let m = if placed as u32 == need {
                 format!("Nesting done: {placed} parts on {on}{from} — level {}, best of {} methods.", job.spec.nest_level().name, r.tried)
             } else if from_stock > 0 && on_job_sheet == 0 {
@@ -3324,8 +3386,13 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             } else {
                 format!("{placed} of {need} parts nested on {on}{from} — some are larger than the sheet.")
             };
-            let usage: Vec<Value> = job.sheets.iter().enumerate().map(|(k, s)| { let f = job.format(k); json!({"sheet": k + 1, "cycles": f.runs(), "parts": s.len(), "usage_pct": r1(sheet_usage(&job.parts, s, &job.spec, &f).0), "stock_ref": (!f.stock_ref.is_empty()).then(|| f.stock_ref.clone())}) }).collect();
-            Ok(Outcome::msg(m + &kept.note() + &unreachable).with_data(json!({ "sheets": usage, "method": job.method, "kept": kept.kept.iter().map(|k| k + 1).collect::<Vec<_>>(), "filled": kept.filled.iter().map(|k| k + 1).collect::<Vec<_>>(), "left_empty": kept.empty.iter().map(|k| k + 1).collect::<Vec<_>>() })))
+            let usage: Vec<Value> = job.sheets.iter().enumerate().map(|(k, s)| { let f = job.format(k); json!({"sheet": k + 1, "cycles": f.runs(), "parts": s.len(), "usage_pct": r1(sheet_usage(&job.parts, s, &job.spec, &f).0), "stock_ref": (!f.stock_ref.is_empty()).then(|| f.stock_ref.clone()), "own": f.own}) }).collect();
+            let mut data = json!({ "sheets": usage, "method": job.method, "kept": kept.kept.iter().map(|k| k + 1).collect::<Vec<_>>(), "filled": kept.filled.iter().map(|k| k + 1).collect::<Vec<_>>(), "left_empty": kept.empty.iter().map(|k| k + 1).collect::<Vec<_>>(), "list_order": kept.list_order.as_ref().map(|o| o.iter().map(|k| k + 1).collect::<Vec<_>>()) });
+            // JS13: what the nesting took from each line of the job's sheet list.
+            if let (Some(o), Value::Object(l)) = (data.as_object_mut(), list_data_as(job, grouped)) {
+                o.extend(l);
+            }
+            Ok(Outcome::msg(m + &kept.note() + &unreachable).with_data(data))
         }
         "sheet-list" => sheet_list_op(job, ctx, &a),
         "clear-sheets" => {
@@ -4976,17 +5043,23 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("tubeui.rs/10×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
     ("ui_parts.rs/Nest this sheet again", "renest-sheet"),
     // JS1–JS10: adding sheets, the sheet tree and the "Nest all will use" bar.
-    ("ui_parts.rs/Add sheets…", "sheet-add"),
+    // JS11: Add sheets puts the sheets the job has on its sheet list; ticked, empty sheets to fill by hand.
+    ("ui_parts.rs/Add sheets…", "sheet-list"),
     ("ui_parts.rs/Remove this sheet", "sheet-delete"),
     ("ui_parts.rs/Take the parts off", "sheet-empty"),
-    ("sheetlistui.rs/+ Sheet", "sheet-add"),
+    ("sheetlistui.rs/+ Sheet", "sheet-list"),
     ("sheetlistui.rs/🗑  Remove from the list", "sheet-list"),
     ("sheetlistui.rs/Type a size instead", "view: switches the Add sheets window to its size half"),
     ("sheetlistui.rs/Done", "gui: closes the Add sheets window"),
-    ("sheetlistui.rs/⇄", "gui: swaps the typed length and width before adding (sheet-add w= h=)"),
-    ("sheetlistui.rs/As many as needed", "sheet-add"),
+    ("sheetlistui.rs/⇄", "gui: swaps the typed length and width before adding (sheet-list mode=add w= h=)"),
+    ("sheetlistui.rs/As many as needed", "sheet-list"),
+    ("sheetlistui.rs/Empty in the job, to place parts by hand", "sheet-add"),
     ("ui_parts.rs/Cycles…", "sheet-cycles"),
     ("stockui.rs/Deal with equal sheets", "nest"),
+    // JS12: the order the job's sheet list is taken in (nest list_order=best|listed).
+    ("stockui.rs/Use the job's sheets in the order that wastes least", "nest"),
+    // JS15: the sheets added by hand become counts on the job's sheet list.
+    ("ui_parts.rs/Make the added sheets a sheet count", "sheet-list"),
     // Settings → Machines → Pick quality by size (CQ9): agents read the rows (`qualities`).
     ("settings_ui.rs/Turn on", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),
     ("settings_ui.rs/Turn off", "todo: [MAC-127] posts are turned on or off in the app only; `posts` lists them"),

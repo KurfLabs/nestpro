@@ -255,6 +255,8 @@ pub struct Job {
     pub spec: SheetSpec,
     pub result: NestResult,
     pub stale: bool,
+    /// Whether the last Nest all nested the part groups in zones (JS13).
+    pub zoned: Option<bool>,
     /// The job's record in the library when it has been saved there (or opened from it).
     pub lib_id: Option<u64>,
     /// The revision of that record, and of each library part in the job, as
@@ -395,6 +397,10 @@ pub struct App {
     /// part names stay the same.
     sheet_sim_ops: sheetsim::KeptOps,
     pub stale: bool,
+    /// Whether the nesting's last Nest all nested the part groups in zones of
+    /// their own (JS13): then the bar says no line used. Kept in the job
+    /// file; None when not known (an older job): the Group by attribute tick.
+    pub zoned: Option<bool>,
     pub cur_sheet: usize,
     pub sel_placed: Option<usize>,
     /// More selected parts on the sheet besides `sel_placed` (arrange_ui.rs).
@@ -681,6 +687,7 @@ pub struct Snapshot {
     result: NestResult,
     cur_sheet: usize,
     stale: bool,
+    zoned: Option<bool>,
     /// Each sheet's cut lines and hand-picked cut order, so undoing a nest
     /// brings back the lines that went with the old layout.
     cut_lines: Vec<Vec<cutoff::CutLine>>,
@@ -856,6 +863,7 @@ impl App {
             j.spec = self.spec.clone();
             j.result = self.result.clone();
             j.stale = self.stale;
+            j.zoned = self.zoned;
             j.lib_id = self.job_lib_id;
             j.lib_read = self.lib_read.clone();
             j.cut_lines = self.cut_lines.clone();
@@ -901,6 +909,7 @@ impl App {
         self.spec = j.spec;
         self.result = j.result;
         self.stale = j.stale;
+        self.zoned = j.zoned;
         self.job_lib_id = j.lib_id;
         self.lib_read = j.lib_read;
         // The job's own cut lines and hand-cut contours (not the previous job's).
@@ -1122,7 +1131,7 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), ..Default::default() });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, zoned: j.zoned, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), ..Default::default() });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
@@ -1883,6 +1892,7 @@ impl App {
             result: self.result.clone(),
             cur_sheet: self.cur_sheet,
             stale: self.stale,
+            zoned: self.zoned,
             cut_lines: self.cut_lines.clone(),
             manual_cuts: self.manual_cuts.clone(),
             tube_parts: self.tube_parts().to_vec(),
@@ -1928,6 +1938,7 @@ impl App {
         self.result = result;
         self.cur_sheet = s.cur_sheet;
         self.stale = s.stale;
+        self.zoned = s.zoned;
         if self.cut_lines != s.cut_lines || self.manual_cuts != s.manual_cuts {
             self.mark_cam_changed();
         }
@@ -2304,7 +2315,8 @@ impl App {
         let list_notes = engine::stockflow::list_slots(&self.spec, Some(&self.stock_use())).1;
         // JS8: the sheets added by hand stay (with parts as they are, empty
         // ones filled first); every other sheet is nested again.
-        let (r, kept) = engine::nest_keeping(&self.parts, &self.spec, self.group_nest, Some(&self.stock_use()), self.cfg.stock.equal_sheets, &self.result.sheets, &self.result.formats);
+        let st = &self.cfg.stock;
+        let (r, mut kept) = engine::nest_keeping(&self.parts, &self.spec, self.group_nest, Some(&self.stock_use()), st.equal_sheets, st.best_list_order, &self.result.sheets, &self.result.formats);
         let lost_order = (0..self.result.sheets.len()).filter(|&k| self.manual_cuts.get(k).is_some_and(|m| !m.is_empty()) && !kept.kept.iter().any(|&i| kept.from[i] == Some(k))).count();
         let lost_lines: usize = (0..self.result.sheets.len()).filter(|&k| !kept.kept.iter().any(|&i| kept.from[i] == Some(k))).map(|k| self.cut_lines.get(k).map_or(0, |c| c.len())).sum();
         self.manual_cuts = kept.carry(&self.manual_cuts);
@@ -2316,6 +2328,13 @@ impl App {
                 self.auto_lines_sheet(i);
             }
         }
+        // SR23: identical sheets are cut as the cycles of one (not with part
+        // groups in their own zones), their cut lines compared as they are now.
+        let grouped = self.group_nest && nest::part_groups(&self.parts).len() > 1;
+        self.zoned = Some(grouped);
+        if self.cfg.stock.equal_sheets && !grouped {
+            kept.fold_sheets(&mut self.result.sheets, &mut self.result.formats, &mut self.cut_lines, &mut self.manual_cuts);
+        }
         self.mark_cam_changed();
         self.drop_sheet_picks();
         self.cur_sheet = 0;
@@ -2324,7 +2343,10 @@ impl App {
         let need: u32 = self.parts.iter().map(|p| p.qty).sum();
         let placed = self.total_placed();
         self.status = if placed as u32 == need {
-            format!("Nesting done: {} parts on {} — level {}, best of {} methods.", placed, engine::sheets_text(&self.result.formats, self.result.sheets.len()), self.spec.nest_level().name, self.result.tried)
+            // JS13: where the sheets came from, each as often as it is cut
+            // (groups in zones don't use the list: not said).
+            let from = if grouped { String::new() } else { engine::sheetlist::from_text(&engine::sheetlist::usage(&self.spec, &self.result.formats, &self.result.sheets)) };
+            format!("Nesting done: {} parts on {}{from} — level {}, best of {} methods.", placed, engine::sheets_text(&self.result.formats, self.result.sheets.len()), self.spec.nest_level().name, self.result.tried)
         } else {
             format!("{} of {} parts nested — some are larger than the sheet.", placed, need)
         };
@@ -2831,11 +2853,15 @@ impl App {
     /// What the "changed since the last nest" banner says: an empty sheet
     /// added by hand first (JS9: Nest all fills it), else the old line.
     fn stale_text(&self) -> String {
-        let empty: Vec<String> = (0..self.result.sheets.len()).filter(|&k| self.result.sheets[k].is_empty() && self.result.format(k, &self.spec).own).map(|k| (k + 1).to_string()).collect();
-        match empty.len() {
-            0 => "Parts or sheet changed since the last nest".into(),
-            1 => format!("Sheet {} you added is empty — Nest all fills it first", empty[0]),
-            _ => format!("Sheets {} you added are empty — Nest all fills them first", empty.join(", ")),
+        let empty: Vec<usize> = (0..self.result.sheets.len()).filter(|&k| self.result.sheets[k].is_empty() && self.result.format(k, &self.spec).own).collect();
+        let nos: Vec<String> = empty.iter().map(|k| (k + 1).to_string()).collect();
+        // SR1: a sheet with cycles is that many sheets.
+        let runs: usize = empty.iter().map(|&k| nest::runs_at(&self.result.formats, k)).sum();
+        match (empty.len(), runs) {
+            (0, _) => "Parts or sheet changed since the last nest".into(),
+            (1, 1) => format!("Sheet {} you added is empty — Nest all fills it first", nos[0]),
+            (1, r) => format!("Sheet {} you added (×{r}) is empty — Nest all fills it first", nos[0]),
+            _ => format!("Sheets {} you added are empty — Nest all fills them first", nos.join(", ")),
         }
     }
 
@@ -4342,17 +4368,17 @@ fn main() -> eframe::Result {
                 });
                 app.stockui.sel = Some("DEMO-R1".into());
             }
-            // --sheet-list (screenshots): sheets added to the job (JS7) — a
-            // made-up remnant from --stock-demo, two of one size and one size
-            // as many as needed — then nested; --sheet-list-add: the Add
+            // --sheet-list (screenshots): the sheets the job has (JS11) — a
+            // made-up remnant from --stock-demo, a count of one size and one
+            // size as many as needed — then nested; --sheet-list-add: the Add
             // sheets window open too (JS1).
             if std::env::args().any(|a| a == "--sheet-list") {
                 app.screen = Screen::Nesting;
                 if let Some(it) = stock::Stock::load(&app.library_dir()).ok().and_then(|s| s.get("DEMO-R1").cloned()) {
-                    let _ = app.add_job_sheets(crate::nest::ListSheet::stock(&it, Some(1)));
+                    let _ = app.add_job_sheet_line(crate::nest::ListSheet::stock(&it, Some(1)));
                 }
-                let _ = app.add_job_sheets(crate::nest::ListSheet::size(1219.2, 609.6, Some(2)));
-                let _ = app.add_job_sheets(crate::nest::ListSheet::size(1524.0, 1219.2, None));
+                let _ = app.add_job_sheet_line(crate::nest::ListSheet::size(1219.2, 609.6, Some(12)));
+                let _ = app.add_job_sheet_line(crate::nest::ListSheet::size(1524.0, 1219.2, None));
                 if !app.parts.is_empty() {
                     app.run_nesting();
                 }
@@ -5588,6 +5614,30 @@ mod job_tests {
         a.new_job_in_week("W12".into());
         assert_eq!(a.read_only(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nesting_by_group_stays_one_when_the_window_saves_the_job() {
+        // JS13: the job keeps whether its last Nest all nested by group,
+        // through the window's opening, switching and saving, until the
+        // window nests it again; undo brings it back.
+        let dir = crate::testdir::TestDir::made("zoned_kept");
+        let src = dir.join("DEMO-002.snjob");
+        let j = jobfile::JobFile { zoned: Some(true), ..jobfile::JobFile::new_job("DEMO-002", engine::default_spec()) };
+        jobfile::save(&src, &j).unwrap();
+        let mut a = App::new(None);
+        a.open_job_file(&src);
+        let mine = a.cur_job;
+        a.open_job(0);
+        a.open_job(mine);
+        let out = dir.join("DEMO-002-saved.snjob");
+        a.save_job_to(&out);
+        assert_eq!(jobfile::load(&out).unwrap().zoned, Some(true));
+        a.group_nest = false;
+        a.run_nesting();
+        assert_eq!(a.current_jobfile().zoned, Some(false));
+        a.undo();
+        assert_eq!(a.zoned, Some(true));
     }
 
     #[test]

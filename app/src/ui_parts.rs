@@ -2698,6 +2698,9 @@ impl App {
         let mut pick_part = None;
         let mut renest = None;
         let mut add_size = false;
+        let mut count_added: Option<()> = None;
+        // JS15: the job has sheets added by hand to turn into a count.
+        let any_own = (0..self.result.sheets.len()).any(|k| self.result.format(k, &self.spec).own);
         let mut cycles = None;
         let mut take_off = None;
         let mut remove = None;
@@ -2763,14 +2766,19 @@ impl App {
                 });
             // JS7: right-click the job to add sheets: a size, stock sheet or drop.
             job.header_response.on_hover_text("Right-click to add sheets to this job").context_menu(|ui| {
-                if ui.button("Add sheets…").on_hover_text("Add empty sheets to the job: a size, stock sheet, remnant or drop. Place parts on them by hand, or Nest all fills them first").clicked() {
+                if ui.button("Add sheets…").on_hover_text("Add the sheets this job has: a size, stock sheet, remnant or drop, and how many. Nest all nests on them first; tick \"Empty in the job\" to place parts on them by hand").clicked() {
                     add_size = true;
                     ui.close();
                 }
+                let tip = if any_own { "The sheets you added go onto the job's sheet list as how many of each sheet the job has, and leave the tree; their parts are nested again by Nest all" } else { "The job has no sheets you added" };
+                menu_pick(ui.add_enabled_ui(any_own, |ui| ui.button("Make the added sheets a sheet count").on_hover_text(tip).clicked()).inner, ui, &mut count_added, || ());
             });
         });
         if add_size {
             self.open_sheet_list_add();
+        }
+        if count_added.is_some() {
+            self.count_added_sheets();
         }
         if let Some(i) = pick_sheet {
             self.select_sheet(i);
