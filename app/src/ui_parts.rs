@@ -1,6 +1,8 @@
 //! Look-and-feel pieces: ribbon, docked panes, explorer tree, part tiles and
 //! the status bar. All colours come from the light/dark theme in `theme.rs`.
 
+use crate::controls::Mark;
+use crate::engine::arrange::Dir;
 use crate::nest::{Part, Shape, P};
 use crate::theme::{is_dark, paint_gradient, small_column, th};
 use crate::widgets::{grid_head, grid_row, hrow, pick_list};
@@ -38,6 +40,11 @@ pub enum Icon {
     Next,
     NestAll,
     AddPart,
+    Hole,
+    Slot,
+    Rectangle,
+    FullView,
+    Unrolled,
     Rotate,
     /// Rotate drawn counter-clockwise.
     RotateLeft,
@@ -131,14 +138,23 @@ pub enum Icon {
     CutLine,
     /// A pointer and a numbered pick (pick the cut order by hand).
     PickOrder,
-    /// A line with a mark in its middle (place on the picked element).
-    OnElement,
+    /// UX4: the effect on the selected edge.
+    PlaceLead,
+    PlaceJoint,
+    TextOnEdge,
+    EditText,
     /// A part with a hole (its contours).
     Contours,
     /// A small window with a play mark (the simulation window).
     SimWindow,
     /// An "i" in a circle (status / information).
     Info,
+    Appearance,
+    Keyboard,
+    Preferences,
+    Arrow(Dir),
+    Refresh,
+    Shop,
     /// Book spines with a plus (add parts from the library).
     LibraryAdd,
     /// A magnifier over a part (check the drawing).
@@ -471,9 +487,34 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
     };
     match icon {
         Icon::New => {
-            rr(Rect::from_center_size(c, Vec2::new(18.0, 22.0)), s);
+            poly(vec![v(-8.0, -10.0), v(3.0, -10.0), v(8.0, -5.0), v(8.0, 10.0), v(-8.0, 10.0), v(-8.0, -10.0)], s);
+            poly(vec![v(3.0, -10.0), v(3.0, -5.0), v(8.0, -5.0)], s);
             p.line_segment([v(-4.0, 2.0), v(4.0, 2.0)], a);
             p.line_segment([v(0.0, -2.0), v(0.0, 6.0)], a);
+        }
+        Icon::Shop => {
+            poly(vec![v(-11.0, 9.0), v(-11.0, -10.0), v(-7.0, -10.0), v(-7.0, -1.0), v(2.0, -6.0), v(2.0, -1.0), v(11.0, -6.0), v(11.0, 9.0), v(-11.0, 9.0)], s);
+            for x in [-6.0, 0.0, 6.0] {
+                p.line_segment([v(x - 1.5, 4.0), v(x + 1.5, 4.0)], a);
+            }
+        }
+        Icon::Refresh => Mark::Refresh.paint(p, Rect::from_center_size(c, Vec2::splat(20.0)), ink, accent),
+        Icon::Arrow(dir) => Mark::Arrow(dir).paint(p, Rect::from_center_size(c, Vec2::splat(20.0)), ink, accent),
+        Icon::Preferences => Mark::Settings.paint(p, Rect::from_center_size(c, Vec2::splat(22.0)), ink, accent),
+        Icon::Appearance => {
+            p.circle_stroke(c, 9.0, s);
+            let pts = (0..=16).map(|i| {
+                let t = std::f32::consts::PI * (i as f32 / 16.0 - 0.5);
+                v(t.cos() * 7.0, t.sin() * 7.0)
+            }).collect();
+            p.add(EShape::convex_polygon(pts, accent, Stroke::NONE));
+        }
+        Icon::Keyboard => {
+            rr(Rect::from_center_size(c, Vec2::new(22.0, 15.0)), s);
+            for x in [-7.5, -2.5, 2.5, 7.5] {
+                for y in [-3.5, 0.0] { p.circle_filled(v(x, y), 1.0, ink); }
+            }
+            p.line_segment([v(-5.0, 4.0), v(5.0, 4.0)], a);
         }
         Icon::Prev | Icon::Next => {
             rr(Rect::from_center_size(c, Vec2::new(24.0, 18.0)), s);
@@ -481,38 +522,61 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             poly(vec![v(-2.5 * d, -5.0), v(2.5 * d, 0.0), v(-2.5 * d, 5.0)], a);
         }
         Icon::NestAll => {
-            // A stack of sheets packed with parts, and a spark: nest everything.
-            let front = Rect::from_center_size(c + Vec2::new(-2.5, 2.5), Vec2::new(18.0, 14.0));
-            let back = front.translate(Vec2::new(4.0, -4.0));
-            poly(vec![Pos2::new(front.left() + 4.0, front.top()), Pos2::new(back.left(), back.top()), back.right_top(), Pos2::new(back.right(), front.bottom() - 4.0)], s);
-            rr(front, s);
-            let fill = if mono { ink } else { accent };
-            for (x, y, w, h) in [(2.5, 2.5, 5.5, 9.0), (9.5, 2.5, 6.0, 4.0), (9.5, 7.5, 6.0, 4.0)] {
-                p.rect_filled(Rect::from_min_size(front.min + Vec2::new(x, y), Vec2::new(w, h)), CornerRadius::same(1), fill);
-            }
-            // The spark (automatic).
-            let sp = v(9.0, -9.0);
-            for d in [Vec2::new(0.0, 3.5), Vec2::new(3.5, 0.0)] {
-                p.line_segment([sp - d, sp + d], Stroke::new(1.6, fill));
+            // Packed sheet, with a second sheet behind it.
+            poly(vec![v(-7.0, -6.0), v(-7.0, -10.0), v(12.0, -10.0), v(12.0, 5.0), v(8.0, 5.0)], s);
+            rr(Rect::from_min_max(v(-12.0, -6.0), v(8.0, 10.0)), s);
+            for (x, y, w, h) in [(-9.0, -3.0, 6.0, 10.0), (-1.0, -3.0, 6.0, 4.0), (-1.0, 3.0, 6.0, 4.0)] {
+                p.rect_filled(Rect::from_min_size(v(x, y), Vec2::new(w, h)), 1, accent);
             }
         }
         Icon::AddPart => {
-            rr(Rect::from_min_size(v(-10.0, -4.0), Vec2::splat(14.0)), s);
-            p.line_segment([v(6.0, -9.0), v(6.0, -1.0)], a);
-            p.line_segment([v(2.0, -5.0), v(10.0, -5.0)], a);
+            // A drilled angle and a separate plus.
+            poly(vec![v(-10.0, -8.0), v(-3.0, -8.0), v(-3.0, 3.0), v(9.0, 3.0), v(9.0, 10.0), v(-10.0, 10.0), v(-10.0, -8.0)], s);
+            for (x, y) in [(-6.5, -4.0), (5.0, 6.5)] { p.circle_filled(v(x, y), 1.4, ink); }
+            p.line_segment([v(6.0, -10.0), v(6.0, -1.0)], a);
+            p.line_segment([v(1.5, -5.5), v(10.5, -5.5)], a);
+        }
+        Icon::Hole | Icon::Slot | Icon::Rectangle => {
+            // The three features offered on a tube face, at the same scale.
+            let fill = with_alpha(accent, 35);
+            if icon == Icon::Hole {
+                p.circle(c, 9.0, fill, a);
+                p.circle_filled(c, 1.7, ink);
+            } else {
+                let slot = icon == Icon::Slot;
+                let profile = Rect::from_center_size(c, Vec2::new(24.0, if slot { 11.0 } else { 16.0 }));
+                p.rect(profile, if slot { 6 } else { 2 }, fill, a, egui::StrokeKind::Middle);
+                if slot {
+                    p.line_segment([v(-6.5, 0.0), v(6.5, 0.0)], s);
+                }
+            }
+        }
+        Icon::FullView => {
+            for x in [-1.0, 1.0] {
+                for y in [-1.0, 1.0] {
+                    poly(vec![v(x * 4.0, y * 10.0), v(x * 10.0, y * 10.0), v(x * 10.0, y * 4.0)], s);
+                    p.line_segment([v(x * 3.0, y * 3.0), v(x * 8.5, y * 8.5)], a);
+                }
+            }
+        }
+        Icon::Unrolled => {
+            // The faces as strips, with a hole on top and a slot on the side.
+            rr(Rect::from_min_max(v(-11.0, -10.0), v(11.0, 10.0)), s);
+            for y in [-3.5, 3.5] {
+                p.line_segment([v(-11.0, y), v(11.0, y)], s);
+            }
+            p.circle_filled(v(-5.0, -6.5), 1.6, accent);
+            p.rect_filled(Rect::from_min_max(v(-2.0, -1.5), v(6.0, 1.5)), 2, accent);
         }
         Icon::Rotate | Icon::RotateLeft => {
-            // RotateLeft is Rotate mirrored left↔right.
-            let fx = if icon == Icon::RotateLeft { -1.0 } else { 1.0 };
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let ang = -0.4 + i as f32 / 24.0 * 4.6;
-                    c + Vec2::new(fx * ang.cos(), ang.sin()) * 8.5
-                })
-                .collect();
-            let end = *pts.last().unwrap();
+            let side = if icon == Icon::RotateLeft { -1.0 } else { 1.0 };
+            let pts = (0..=24).map(|i| {
+                let ang = 0.3 + i as f32 / 24.0 * 5.2;
+                v(side * ang.cos() * 8.5, ang.sin() * 8.5)
+            }).collect();
             poly(pts, s);
-            poly(vec![end + Vec2::new(-4.0 * fx, -1.0), end, end + Vec2::new(0.5 * fx, -4.5)], a);
+            poly(vec![v(6.0 * side, -11.0), v(6.0 * side, -6.0), v(1.0 * side, -6.0)], a);
+            p.circle_filled(c, 1.7, accent);
         }
         Icon::Grain => {
             // Three wavy lines running across, the middle one in the accent.
@@ -659,14 +723,13 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
         Icon::Joint => {
             // Contour with a small uncut bridge.
             rr(Rect::from_center_size(c, Vec2::new(20.0, 16.0)), s);
-            p.line_segment([v(-2.5, -8.0), v(2.5, -8.0)], Stroke::new(3.5, ink.gamma_multiply(0.0)));
             p.rect_filled(Rect::from_center_size(v(0.0, -8.0), Vec2::new(5.0, 4.0)), CornerRadius::ZERO, accent);
             p.rect_filled(Rect::from_center_size(v(0.0, 8.0), Vec2::new(5.0, 4.0)), CornerRadius::ZERO, accent);
         }
         Icon::Loop => {
             // Corner with a loop outside it.
-            poly(vec![v(-10.0, 8.0), v(-10.0, -4.0), v(6.0, -4.0)], s);
-            p.circle_stroke(v(-13.0, -7.0), 3.5, a);
+            poly(vec![v(-4.0, 10.0), v(-4.0, -3.0), v(10.0, -3.0)], s);
+            p.circle_stroke(v(-6.7, -5.7), 3.9, a);
         }
         Icon::CutTech => {
             // Laser head and beam.
@@ -682,11 +745,11 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             p.line_segment([v(-11.0, 10.0), v(11.0, 10.0)], a);
         }
         Icon::Import => {
-            // A drawing sheet with "DXF" and an arrow coming in.
-            rr(Rect::from_center_size(v(-2.0, 0.0), Vec2::new(18.0, 22.0)), s);
-            p.text(v(-2.0, 3.0), Align2::CENTER_CENTER, "DXF", FontId::proportional(7.5), ink);
-            p.line_segment([v(12.0, -9.0), v(12.0, -1.0)], a);
-            poly(vec![v(9.0, -4.0), v(12.0, -1.0), v(15.0, -4.0)], a);
+            // A drawing, with an arrow into the page.
+            poly(vec![v(5.0, -6.0), v(5.0, -10.0), v(-11.0, -10.0), v(-11.0, 10.0), v(5.0, 10.0), v(5.0, 6.0)], s);
+            poly(vec![v(-7.0, 6.0), v(-7.0, -6.0), v(-2.0, -6.0)], s);
+            p.line_segment([v(12.0, 0.0), v(-2.0, 0.0)], a);
+            poly(vec![v(2.5, -4.5), v(-2.0, 0.0), v(2.5, 4.5)], a);
         }
         Icon::Folder => {
             poly(vec![v(-11.0, 7.0), v(-11.0, -8.0), v(-4.0, -8.0), v(-2.0, -5.0), v(9.0, -5.0), v(9.0, -1.0)], s);
@@ -889,11 +952,33 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             p.circle_stroke(v(6.0, -5.0), 5.0, a);
             p.text(v(6.0, -5.0), Align2::CENTER_CENTER, "1", FontId::proportional(8.5), accent);
         }
-        Icon::OnElement => {
-            // A pointer clicking on one line of a part: put it on this element.
-            poly(vec![v(-11.0, 4.0), v(-11.0, -8.0), v(2.0, -8.0)], Stroke::new(1.4, ink));
-            p.line_segment([v(-11.0, -8.0), v(2.0, -8.0)], Stroke::new(3.0, with_alpha(accent, 140)));
-            poly(vec![v(-2.0, -6.0), v(-2.0, 7.0), v(1.0, 4.0), v(3.5, 10.0), v(5.5, 9.0), v(3.0, 3.0), v(7.5, 3.0), v(-2.0, -6.0)], s);
+        Icon::PlaceLead => {
+            poly(vec![v(-10.0, 9.0), v(-10.0, 1.0), v(10.0, 1.0), v(10.0, 9.0)], s);
+            p.circle_filled(v(-7.0, -8.0), 2.4, accent);
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [v(-7.0, -8.0), v(-1.0, -8.0), v(-5.0, 1.0), v(3.0, 1.0)], false, Color32::TRANSPARENT, a,
+            ));
+            p.line_segment([v(3.0, 1.0), v(9.0, 1.0)], a);
+            poly(vec![v(5.5, -2.5), v(9.0, 1.0), v(5.5, 4.5)], a);
+        }
+        Icon::PlaceJoint => {
+            p.rect_filled(Rect::from_min_max(v(-3.5, -5.0), v(3.5, 6.0)), 0, with_alpha(accent, 45));
+            for d in [-1.0, 1.0] {
+                poly(vec![v(d * 10.0, 9.0), v(d * 10.0, 0.0), v(d * 3.5, 0.0)], s);
+                p.line_segment([v(d * 3.5, -5.0), v(d * 3.5, 6.0)], a);
+                p.line_segment([v(d * 5.5, 4.5), v(d * 8.0, 7.0)], Stroke::new(1.1, ink));
+            }
+        }
+        Icon::TextOnEdge => {
+            p.line_segment([v(-6.0, -9.0), v(6.0, -9.0)], s);
+            p.line_segment([v(0.0, -9.0), v(0.0, 3.0)], s);
+            p.line_segment([v(-10.0, 8.0), v(10.0, 8.0)], a);
+            for x in [-9.0, 9.0] { p.circle_filled(v(x, 8.0), 2.1, accent); }
+        }
+        Icon::EditText => {
+            p.line_segment([v(-10.0, -8.0), v(1.0, -8.0)], s);
+            p.line_segment([v(-4.5, -8.0), v(-4.5, 6.0)], s);
+            poly(vec![v(-1.0, 9.5), v(0.0, 5.0), v(8.0, -5.0), v(11.0, -2.5), v(3.0, 7.5), v(-1.0, 9.5)], a);
         }
         Icon::Contours => {
             // An L-shaped part with a square hole: its outer and inner contours.
@@ -1078,16 +1163,34 @@ pub fn draw_icon_with(p: &egui::Painter, r: Rect, icon: Icon, ink: Color32, acce
             turn(front.center(), 3.5, 4.6, Stroke::new(1.5, if mono { ink } else { accent }));
         }
         Icon::NestSheet => {
-            // One sheet with its parts and a turning arrow: nest this sheet again.
-            let sh = Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::new(19.0, 15.0));
-            rr(sh, s);
-            let fill = if mono { ink } else { accent };
-            for (x, y, w, h) in [(2.5, 2.5, 6.0, 10.0), (10.0, 2.5, 6.5, 4.5)] {
-                p.rect_filled(Rect::from_min_size(sh.min + Vec2::new(x, y), Vec2::new(w, h)), CornerRadius::same(1), fill);
-            }
-            turn(v(7.5, 6.5), 4.0, 4.4, Stroke::new(1.5, ink));
+            // The return arrow occupies the open corner of the sheet.
+            poly(vec![v(11.0, -3.0), v(11.0, -9.0), v(-11.0, -9.0), v(-11.0, 8.0), v(-2.0, 8.0)], s);
+            p.rect_filled(Rect::from_min_max(v(-8.0, -6.0), v(-3.0, 5.0)), 1, ink);
+            p.rect_filled(Rect::from_min_max(v(-1.0, -6.0), v(7.0, -3.0)), 1, ink);
+            Mark::Refresh.paint(p, Rect::from_center_size(v(6.0, 5.5), Vec2::splat(15.0)), accent, accent);
         }
     }
+}
+
+/// Keep the picture used in the ribbon beside the same action in a menu.
+pub fn action_button(ui: &mut egui::Ui, label: &str, icon: Icon) -> egui::Response {
+    let mark = egui::Atom::paint(Vec2::splat(23.0), move |ui, a| draw_icon(ui.painter(), a.rect, icon, !ui.is_enabled()));
+    let title = if icon == Icon::Remove { RichText::new(label).color(th().warn_fg) } else { RichText::new(label) };
+    ui.button((mark, title))
+}
+
+/// Give custom-painted buttons the same keyboard cues as native controls.
+fn command_focus(ui: &egui::Ui, resp: &egui::Response, label: &str, enabled: bool) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.replace('\n', " ")));
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect, 7, Stroke::new(1.5, th().accent_fg), egui::StrokeKind::Inside);
+    }
+}
+
+fn command_label(ui: &egui::Ui, label: &str, ink: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(12.0), ink, width);
+    job.halign = egui::Align::Center;
+    ui.painter().layout_job(job)
 }
 
 /// Big ribbon button: a picture with a (possibly two-line) caption below.
@@ -1117,7 +1220,7 @@ pub(crate) fn ribbon_button_ex(ui: &mut egui::Ui, icon: Icon, label: &str, activ
     } else {
         t.text
     };
-    let galley = ui.painter().layout(label.to_string(), FontId::proportional(12.0), text_col, 70.0);
+    let galley = command_label(ui, label, text_col, 70.0);
     let w = galley.size().x.max(36.0) + 12.0;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 70.0), sense);
@@ -1154,8 +1257,9 @@ pub(crate) fn ribbon_button_ex(ui: &mut egui::Ui, icon: Icon, label: &str, activ
         let lift = if pressed { 1.0 } else { -1.0 * hover };
         draw_icon(p, ir.translate(Vec2::new(0.0, lift)), icon, !enabled);
     }
-    let gpos = Pos2::new(rect.center().x - galley.size().x / 2.0, rect.top() + 40.0);
+    let gpos = Pos2::new(rect.center().x, rect.top() + 39.0);
     p.galley(gpos, galley, text_col);
+    command_focus(ui, &resp, label, enabled);
     resp
 }
 
@@ -1179,8 +1283,9 @@ pub(crate) fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, sentence: &s
     p.galley(Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, col);
     if more {
         let a = Pos2::new(rect.right() - 10.0, rect.center().y);
-        p.add(EShape::convex_polygon(vec![a + Vec2::new(-3.0, -4.0), a + Vec2::new(2.0, 0.0), a + Vec2::new(-3.0, 4.0)], col, Stroke::NONE));
+        Mark::Chevron(Dir::Right).paint(p, Rect::from_center_size(a, Vec2::splat(15.0)), col, col);
     }
+    command_focus(ui, &resp, label, enabled);
     resp.on_hover_ui(|ui| command_card(ui, icon, label, sentence, why_not))
 }
 
@@ -1207,7 +1312,9 @@ pub(crate) fn ribbon_small(ui: &mut egui::Ui, icon: Icon, label: &str, active: b
     let t = th();
     let col = if !enabled { with_alpha(t.text_dim, 160) } else if active { t.accent_fg } else { t.text };
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), col);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 36.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
+    // Open job has a menu chevron after its label.
+    let extra = if icon == Icon::Folder { 48.0 } else { 36.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + extra, 22.0), if enabled { Sense::click() } else { Sense::hover() });
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.1);
     let p = ui.painter();
     if active {
@@ -1219,6 +1326,7 @@ pub(crate) fn ribbon_small(ui: &mut egui::Ui, icon: Icon, label: &str, active: b
     let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
     draw_icon_with(&p.clone().with_clip_rect(rect.expand(1.0)), ir, icon, ink, acc, false);
     p.galley(Pos2::new(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, col);
+    command_focus(ui, &resp, label, enabled);
     resp
 }
 
@@ -1399,7 +1507,7 @@ pub(crate) fn ribbon_group_noted(ui: &mut egui::Ui, title: &str, note: Option<&s
 /// command's) and its name with a caret — click for the group's commands.
 fn folded_group_button(ui: &mut egui::Ui, title: &str, icon: Option<Icon>) -> egui::Response {
     let t = th();
-    let galley = ui.painter().layout(title.to_string(), FontId::proportional(12.0), t.text, 90.0);
+    let galley = command_label(ui, title, t.text, 90.0);
     let w = galley.size().x.max(38.0) + 18.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 70.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -1432,12 +1540,37 @@ fn folded_group_button(ui: &mut egui::Ui, title: &str, icon: Option<Icon>) -> eg
             }
         }
     }
-    let gpos = Pos2::new(rect.center().x - galley.size().x / 2.0, rect.top() + 40.0);
-    let below = gpos.y + galley.size().y + 6.0;
+    let gpos = Pos2::new(rect.center().x, rect.top() + 39.0);
+    let cc = if galley.rows.len() > 1 {
+        Pos2::new(rect.right() - 10.0, ir.center().y)
+    } else {
+        Pos2::new(rect.center().x, gpos.y + galley.size().y + 6.0)
+    };
     p.galley(gpos, galley, t.text);
-    let cc = Pos2::new(rect.center().x, below);
-    p.add(EShape::convex_polygon(vec![cc + Vec2::new(-4.0, -2.0), cc + Vec2::new(4.0, -2.0), cc + Vec2::new(0.0, 2.5)], t.text_dim, Stroke::NONE));
+    Mark::Chevron(Dir::Down).paint(p, Rect::from_center_size(cc, Vec2::splat(16.0)), t.text_dim, t.text_dim);
+    command_focus(ui, &resp, title, true);
     resp.on_hover_text(format!("{title}: its commands (the window is too narrow to show them all)"))
+}
+
+/// UX2: the part's settings, not a count of cuts in a generated program.
+pub fn cut_settings(part: &Part) -> String {
+    let mut text = match part.tech {
+        None => "Automatic settings".to_owned(),
+        Some(t) => {
+            let mut detail = if t.joint_every > 0.0 {
+                "Custom settings · Automatic joint spacing".to_owned()
+            } else {
+                format!("Custom settings · {} micro-joint{}", t.micro_joints, if t.micro_joints == 1 { "" } else { "s" })
+            };
+            let picked = t.joint_picks.iter().flatten().count();
+            if picked > 0 { detail.push_str(&format!(" + {picked} by hand")); }
+            detail
+        }
+    };
+    if part.rots.grain {
+        text.push_str(&format!(" · Grain {}", engine::grain::lock_of(part).label()));
+    }
+    text
 }
 
 /// Title bar of a docked pane.
@@ -1489,7 +1622,7 @@ fn drop_list(ui: &mut egui::Ui, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
     let resp = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding.x = 4.0;
-            ui.add(egui::Button::new(RichText::new("▾").size(12.0)).min_size(Vec2::new(20.0, 20.0)))
+            ui.add(egui::Button::new(Mark::Chevron(Dir::Down).atom(14.0)).min_size(Vec2::new(20.0, 20.0)))
         })
         .inner
         .on_hover_text(tip);
@@ -1642,8 +1775,7 @@ pub(crate) fn library_parts_section(app: &mut App, ui: &mut egui::Ui) {
             p.text(Pos2::new(r.center().x, r.bottom() - 11.0), Align2::CENTER_CENTER, info, FontId::proportional(10.0), th().text_dim);
             if *tech {
                 let b = Rect::from_min_size(Pos2::new(r.right() - 20.0, r.top() + 4.0), Vec2::new(16.0, 16.0));
-                p.rect_filled(b, CornerRadius::same(4), th().accent);
-                p.text(b.center(), Align2::CENTER_CENTER, "T", FontId::proportional(11.0), Color32::WHITE);
+                crate::controls::settings_mark(p, b.center());
             }
             // Its folder (JX20), and who last saved it, and when (LB6).
             let folder = if folder.is_empty() { "\nAt the top of the part folders".to_string() } else { format!("\nIn part folder {folder}") };
@@ -1712,7 +1844,8 @@ impl App {
     /// Window title row with a small quick-access toolbar on the left.
     pub fn title_row(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
-        ui.horizontal(|ui| {
+        let narrow = ui.ctx().content_rect().width() < 1200.0;
+        let left = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             // File commands first, as in most desktop programs; then editing,
             // then the job's own commands.
@@ -1734,8 +1867,8 @@ impl App {
                 if hov > 0.0 {
                     ui.painter().rect_filled(r, CornerRadius::same(5), with_alpha(th().hover, (hov * 255.0) as u8));
                 }
-                let painter = ui.painter_at(r);
-                draw_icon(&painter, Rect::from_center_size(r.center(), Vec2::splat(22.0)), ic, !enabled);
+                command_focus(ui, &resp, tip, enabled);
+                draw_icon(&ui.painter_at(r.expand(2.0)), r, ic, !enabled);
                 if ic == Icon::Folder {
                     // The same recent-jobs list as Home › Open job ▾.
                     let resp = resp.on_hover_text(tip);
@@ -1758,7 +1891,12 @@ impl App {
                     }
                 }
             }
-        });
+            let left = ui.next_widget_position().x + 10.0;
+            if narrow {
+                self.window_commands(ui);
+            }
+            left
+        }).inner;
         let n = self.result.sheets.len();
         let title = if let (crate::Screen::Part, Some(i)) = (self.screen, self.shown_part()) {
             // Like the original drawing module: "Drawing - <part> (<machine> / <material> / <thickness>) - [<database>]".
@@ -1791,16 +1929,19 @@ impl App {
                 n
             )
         };
-        ui.painter().text(
-            Pos2::new(full.center().x, full.center().y),
-            Align2::CENTER_CENTER,
-            title,
-            FontId::proportional(13.0),
-            th().text_dim,
-        );
+        // Keep even long job and library names clear of both toolbars.
+        let right = full.right() - if narrow { 235.0 } else { 10.0 };
+        let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), FontId::proportional(13.0), th().text_dim);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(1.0));
+        let galley = ui.painter().layout_job(job);
+        let x = (full.center().x - galley.size().x * 0.5).min(right - galley.size().x).max(left);
+        let r = Rect::from_min_size(Pos2::new(x, full.center().y - galley.size().y * 0.5), galley.size());
+        ui.painter().galley(r.min, galley, th().text_dim);
+        ui.interact(r, ui.make_persistent_id("window_title"), Sense::hover()).on_hover_text(title);
     }
 
     pub fn ribbon_tabs(&mut self, ui: &mut egui::Ui) {
+        let narrow = ui.ctx().content_rect().width() < 1200.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(4.0);
@@ -1841,7 +1982,7 @@ impl App {
             // Segmented switch: the workspace's screens (2D: Jobs, Nesting,
             // Part; Tube: Jobs, Part 3D).
             let screens = self.workspace.screens();
-            let (track, _) = ui.allocate_exact_size(Vec2::new(72.0 * screens.len() as f32, 26.0), Sense::hover());
+            let (track, _) = ui.allocate_exact_size(Vec2::new((if narrow { 62.0 } else { 72.0 }) * screens.len() as f32, 26.0), Sense::hover());
             ui.painter().rect_filled(track, CornerRadius::same(8), th().hover);
             let seg_w = track.width() / screens.len() as f32;
             let target = screens.iter().position(|s| s.0 == self.screen).unwrap_or(0) as f32;
@@ -1852,6 +1993,10 @@ impl App {
                 let r = Rect::from_min_size(Pos2::new(track.left() + idx as f32 * seg_w, track.top()), Vec2::new(seg_w, track.height()));
                 let resp = ui.interact(r, ui.make_persistent_id(("ws", idx)), Sense::click());
                 let on = self.screen == ws;
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, label));
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(r, 6, Stroke::new(1.5, th().accent_fg), egui::StrokeKind::Inside);
+                }
                 let col = if on { Color32::WHITE } else if resp.hovered() { th().text_strong } else { th().text_dim };
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), col);
                 if resp.clicked() && !on {
@@ -1892,7 +2037,12 @@ impl App {
                 let selected = self.tab == t || tabs.len() == 1;
                 let col = if selected { th().text_strong } else { th().text_dim };
                 let galley = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(13.0), col);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 28.0, 24.0), Sense::click());
+                let gap = if narrow { 16.0 } else { 28.0 };
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + gap, 24.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(r, 6, Stroke::new(1.5, th().accent_fg), egui::StrokeKind::Inside);
+                }
                 let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && !selected, 0.12);
                 if !selected && h > 0.0 {
                     ui.painter().rect_filled(r.shrink2(Vec2::new(2.0, 2.0)), CornerRadius::same(6), with_alpha(th().hover, (h * 255.0) as u8));
@@ -1908,50 +2058,57 @@ impl App {
                     self.tab = t;
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                self.theme_switch(ui);
-                ui.add_space(8.0);
-                let resp = ui.add(egui::Button::new("Options").selected(self.options_open));
-                self.options_open ^= resp.clicked();
-                let mut go: Option<crate::settings_ui::Section> = None;
-                let mut browse = false;
-                egui::Popup::from_response(&resp)
-                    .kind(egui::PopupKind::Menu)
-                    .open_bool(&mut self.options_open)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .width(270.0)
-                    .show(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if menu_row(ui, "⚙", "All settings…", "Ctrl + ,") {
-                            go = Some(crate::settings_ui::Section::General);
+            if !narrow {
+                self.window_commands(ui);
+            }
+        });
+    }
+
+    fn window_commands(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            self.theme_switch(ui);
+            ui.add_space(8.0);
+            let resp = ui.add(egui::Button::new("Options").selected(self.options_open));
+            self.options_open ^= resp.clicked();
+            let mut go: Option<crate::settings_ui::Section> = None;
+            let mut browse = false;
+            egui::Popup::from_response(&resp)
+                .kind(egui::PopupKind::Menu)
+                .open_bool(&mut self.options_open)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(270.0)
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if menu_row(ui, Icon::Gear, "All settings…", "Ctrl + ,") {
+                        go = Some(crate::settings_ui::Section::General);
+                    }
+                    browse |= menu_row(ui, Icon::Database, "Browse database", "");
+                    // Light / dark is the switch beside this menu (and
+                    // Settings → Appearance, which also follows Windows).
+                    ui.separator();
+                    ui.label(RichText::new("Go to settings").size(12.0).color(th().text_dim));
+                    use crate::settings_ui::Section::*;
+                    for (icon, label, hint, section) in [(Icon::Preferences, "General", "warnings, commands", General), (Icon::Appearance, "Appearance", "light, dark or Windows", Appearance), (Icon::CutTech, "Machines & output", "", Machines), (Icon::Keyboard, "Shortcuts", "keys and mouse", Shortcuts), (Icon::Info, "About", "", About)] {
+                        if menu_row(ui, icon, label, hint) {
+                            go = Some(section);
                         }
-                        browse |= menu_row(ui, "🗄", "Browse database", "");
-                        // Light / dark is the switch beside this menu (and
-                        // Settings → Appearance, which also follows Windows).
-                        ui.separator();
-                        ui.label(RichText::new("Go to settings").size(12.0).color(th().text_dim));
-                        use crate::settings_ui::Section::*;
-                        for (icon, label, hint, section) in [("🔧", "General", "warnings, commands", General), ("◐", "Appearance", "light, dark or Windows", Appearance), ("⚙", "Machines & output", "", Machines), ("⌨", "Shortcuts", "keys and mouse", Shortcuts), ("ℹ", "About", "", About)] {
-                            if menu_row(ui, icon, label, hint) {
-                                go = Some(section);
-                            }
-                        }
-                    });
-                if let Some(s) = go {
-                    self.options_open = false;
-                    self.open_settings(s);
-                }
-                if browse {
-                    self.options_open = false;
-                    self.open_db_browser();
-                }
-                // FB1: Feedback on every screen, beside Options.
-                ui.add_space(4.0);
-                if ui.button("Feedback").on_hover_text("Tell us about a problem, an idea or a question").clicked() {
-                    self.open_feedback(ui.ctx());
-                }
-            });
+                    }
+                });
+            if let Some(s) = go {
+                self.options_open = false;
+                self.open_settings(s);
+            }
+            if browse {
+                self.options_open = false;
+                self.open_db_browser();
+            }
+            // FB1: Feedback on every screen, beside Options.
+            ui.add_space(4.0);
+            if ui.button("Feedback").on_hover_text("Tell us about a problem, an idea or a question").clicked() {
+                self.open_feedback(ui.ctx());
+            }
         });
     }
 
@@ -1960,6 +2117,7 @@ impl App {
         let t = th();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(58.0, 28.0), Sense::click());
         let dark = is_dark();
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, dark, "Dark mode"));
         let k = ui.ctx().animate_bool_with_time(resp.id.with("knob"), dark, 0.2);
         let hover = resp.hovered();
         let p = ui.painter();
@@ -2053,7 +2211,8 @@ impl App {
                 if ribbon_small(ui, Icon::New, "New job", false, true).on_hover_text("Start an empty job").clicked() {
                     self.new_job();
                 }
-                let r = ribbon_small(ui, Icon::Folder, "Open job ▾", false, true).on_hover_text("Recent jobs, the Library, or any job file (Ctrl + O)");
+                let r = ribbon_small(ui, Icon::Folder, "Open job", false, true).on_hover_text("Recent jobs, the Library, or any job file (Ctrl + O)");
+                Mark::Chevron(Dir::Down).paint(ui.painter(), Rect::from_center_size(r.rect.right_center() - Vec2::new(10.0, 0.0), Vec2::splat(15.0)), th().text_dim, th().text_dim);
                 egui::Popup::menu(&r).show(|ui| self.open_job_menu(ui));
                 if ribbon_small(ui, Icon::Save, "Save job", false, true).on_hover_text(save_tip(self)).clicked() {
                     self.save_job(false);
@@ -2109,8 +2268,8 @@ impl App {
                 ui.add_space(8.0);
                 // A material the list doesn't have (deleted, or from another
                 // Library) shows `?`, as every Material ▾ does (JOB-86, MA23).
-                let mat = format!("{} · {} · {}  ▾", crate::engine::material::name_or(self.spec.material, "?"), self.unit().thickness(self.spec.thickness), gas_short(&engine::job_gas(&self.spec, &self.blm)));
-                let resp = ui.add(egui::Button::new(RichText::new(mat).strong()).min_size(Vec2::new(120.0, 26.0))).on_hover_text("The job's material, thickness and gas — click to change them");
+                let mat = format!("{} · {} · {}", crate::engine::material::name_or(self.spec.material, "?"), self.unit().thickness(self.spec.thickness), gas_short(&engine::job_gas(&self.spec, &self.blm)));
+                let resp = ui.add(egui::Button::new((RichText::new(mat).strong(), Mark::Chevron(Dir::Down).atom(15.0))).min_size(Vec2::new(120.0, 26.0))).on_hover_text("The job's material, thickness and gas — click to change them");
                 // Change them in place; the rest of the sheet set-up is on the Sheet tab.
                 egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     let before = self.spec.clone();
@@ -2180,7 +2339,7 @@ impl App {
                 if ribbon_small(ui, Icon::Copy, "Copy part", false, has).on_hover_text(need("Ctrl+D — copy the selected parts to the first free spot (or Ctrl+drag them to where you want the copy)")).clicked() {
                     self.duplicate_selected();
                 }
-                if ribbon_small(ui, Icon::Rotate, "Rotate 90°", false, has).on_hover_text(need("R — turn to the next allowed quarter turn about the selection's centre. Any angle: the turn bar under the selected parts, its round handle, Ctrl+Q / Ctrl+W (by the turn step) or Ctrl+T (type an angle)")).clicked() {
+                if ribbon_small(ui, Icon::RotateLeft, "Rotate 90°", false, has).on_hover_text(need("R — turn to the next allowed quarter turn about the selection's centre. Any angle: the turn bar under the selected parts, its round handle, Ctrl+Q / Ctrl+W (by the turn step) or Ctrl+T (type an angle)")).clicked() {
                     self.rotate_selected();
                 }
                 if ribbon_small(ui, Icon::Mirror, "Mirror", false, has).on_hover_text(need("M — mirror left↔right about the selection's centre; Shift+M top↔bottom")).clicked() {
@@ -2365,7 +2524,7 @@ impl App {
                         });
                     })
                     .response
-                    .on_hover_text("Type it (0.25, 3/16, 10ga, 6mm…) or pick a common one with ▾");
+                    .on_hover_text("Type it (0.25, 3/16, 10ga, 6mm…) or choose from the list");
                     // GS15: the job's gas, beside the thickness.
                     form_field(ui, "Gas", |ui| self.gas_combo(ui, "gas", 140.0)).response.on_hover_text(self.gas_tip());
                 });
@@ -2422,7 +2581,7 @@ impl App {
                                     }
                                 })
                                 .response
-                                .on_hover_text(format!("{}\n\nThe ▾ list changes it for every job on this PC (also in Sheet stock → Options).", on.explain()));
+                                .on_hover_text(format!("{}\n\nThe dropdown changes it for every job on this PC (also in Sheet stock → Options).", on.explain()));
                             if mode != self.cfg.stock.mode() {
                                 self.cfg.stock.set_mode(mode);
                                 let _ = self.cfg.save();
@@ -2810,11 +2969,11 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            if ui.small_button("📚 Save part to library").on_hover_text("Keep this part — shape, technology and texts — in the library, ready to add to any job (to save the whole job, use Save job)").clicked() {
+            if action_button(ui, "Save part to library", Icon::LibrarySave).on_hover_text("Keep this part — shape, technology and texts — in the library, ready to add to any job (to save the whole job, use Save job)").clicked() {
                 self.save_part_to_library(i);
             }
             if self.parts[i].tech.is_some() {
-                chip(ui, "own technology", th().accent_soft, th().accent_fg);
+                crate::controls::settings_badge(ui).on_hover_text(cut_settings(&self.parts[i]));
             }
         });
         ui.add_space(2.0);
@@ -2913,14 +3072,15 @@ impl App {
                     changed = true;
                 }
                 ui.label("Cut quality").on_hover_text("The quality for this part's contours. Auto lets the machine pick. Hover a quality in the list to see what it does.");
-                let shown: egui::WidgetText = match t.quality {
-                    Some(q) => crate::techui::quality_text(ui, &names, q).into(),
-                    None => crate::techui::part_quality_label(None, &names).into(),
+                let combo = egui::ComboBox::from_id_salt("quality").width(130.0);
+                let combo = match t.quality {
+                    Some(q) => combo.selected_text(crate::techui::quality_text(&names, q)),
+                    None => combo.selected_text(crate::techui::part_quality_label(None, &names)),
                 };
-                egui::ComboBox::from_id_salt("quality").width(130.0).selected_text(shown).show_ui(ui, |ui| {
+                combo.show_ui(ui, |ui| {
                     changed |= ui.selectable_value(&mut t.quality, None, crate::techui::part_quality_label(None, &names)).on_hover_text(guide.auto_sentence(u, &names)).changed();
                     for q in crate::techui::offered_qualities(&names) {
-                        changed |= ui.selectable_value(&mut t.quality, Some(q), crate::techui::quality_text(ui, &names, q)).on_hover_ui(|ui| crate::techui::quality_card(ui, ex, &names, q)).changed();
+                        changed |= ui.selectable_value(&mut t.quality, Some(q), crate::techui::quality_text(&names, q)).on_hover_ui(|ui| crate::techui::quality_card(ui, ex, &names, q)).changed();
                     }
                 });
                 ui.end_row();
@@ -2969,7 +3129,7 @@ impl App {
         );
         let (remove, export, open) = ui
             .horizontal(|ui| {
-                let r = ui.button("🗑 Delete part").clicked();
+                let r = action_button(ui, "Delete part", Icon::Remove).clicked();
                 let e = ui.button("Export DXF").on_hover_text("Save this part as a DXF drawing (with a .txt note beside it)").clicked();
                 let o = self.screen != crate::Screen::Part
                     && ui.button("Open part").on_hover_text("Open this part on its own to apply technology").clicked();
@@ -3061,6 +3221,14 @@ impl App {
         } else {
             chip(ui, &format!("{} pending", need.saturating_sub(placed)), th().warn_bg, th().warn_fg);
         }
+        if let Some(part) = self.sel_part.and_then(|i| self.parts.get(i)) {
+            ui.separator();
+            let detail = format!("{}  ·  {}", part.name, cut_settings(part));
+            if part.tech.is_some() {
+                crate::controls::settings_badge(ui).on_hover_text(&detail);
+            }
+            ui.add(egui::Label::new(RichText::new(&detail).size(12.5)).truncate()).on_hover_text(detail);
+        }
     }
 
     fn part_tiles(&mut self, ui: &mut egui::Ui) {
@@ -3080,77 +3248,69 @@ impl App {
                     }
                     let nested = self.placed_of(i) as u32;
                     let pending = part.qty.saturating_sub(nested);
-                    let (slot, resp) = ui.allocate_exact_size(Vec2::new(86.0, 92.0), Sense::click_and_drag());
+                    let (slot, resp) = ui.allocate_exact_size(Vec2::new(116.0, 92.0), Sense::click_and_drag());
                     if self.scroll_to_part == Some(i) {
                         ui.scroll_to_rect(slot, Some(egui::Align::Center));
                     }
                     let hover = ui.ctx().animate_bool_with_time(resp.id.with("lift"), resp.hovered() || ui.rect_contains_pointer(slot), 0.12);
-                    let r = Rect::from_min_size(slot.min + Vec2::new(0.0, 4.0 - 3.0 * hover), Vec2::new(86.0, 86.0));
+                    let r = slot.shrink2(Vec2::new(0.0, 3.0));
                     let p = ui.painter();
-                    let round = CornerRadius::same(8);
-                    p.rect_filled(r.translate(Vec2::new(0.0, 2.0 + 2.0 * hover)), round, Color32::from_black_alpha((th().shadow as f32 * (0.6 + 0.8 * hover)) as u8));
-                    p.rect_filled(r, round, th().card);
-                    let head = Rect::from_min_size(r.min, Vec2::new(r.width(), 20.0));
-                    // Red when a copy of this part overlaps or sticks out on the
-                    // shown sheet; green when all are placed; orange when some wait.
-                    let bad = trouble.contains(&i);
-                    let (hbg, hfg) = if bad {
-                        (Color32::from_rgb(254, 226, 226), Color32::from_rgb(185, 28, 28))
-                    } else if pending == 0 {
-                        (th().ok_bg, th().ok_fg)
-                    } else {
-                        (th().warn_bg, th().warn_fg)
-                    };
-                    p.rect_filled(head, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, hbg);
-                    p.text(
-                        head.left_center() + Vec2::new(4.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        // Placed / needed, e.g. "4/4" with a tick, "1/4" in orange.
-                        format!("{}/{}", part.qty.saturating_sub(pending), part.qty),
-                        FontId::proportional(12.5),
-                        hfg,
-                    );
-                    if bad {
-                        p.text(head.right_center() - Vec2::new(10.0, 0.0), Align2::CENTER_CENTER, "!", FontId::proportional(14.0), hfg);
-                    } else if pending == 0 {
-                        check_mark(p, head.right_center() - Vec2::new(10.0, 0.0), 12.0);
-                    }
-                    if part.tech.is_some() {
-                        // "T" badge: the part has its own technology.
-                        let b = Rect::from_min_size(Pos2::new(r.right() - 22.0, head.bottom() + 4.0), Vec2::new(18.0, 16.0));
-                        p.rect_filled(b, CornerRadius::same(4), th().accent);
-                        p.text(b.center(), Align2::CENTER_CENTER, "T", FontId::proportional(11.0), Color32::WHITE);
-                    }
-                    if part.rots.grain {
-                        // "G" badge: the part is kept to the sheet's grain (GR6).
-                        let x = if part.tech.is_some() { r.right() - 44.0 } else { r.right() - 22.0 };
-                        let b = Rect::from_min_size(Pos2::new(x, head.bottom() + 4.0), Vec2::new(18.0, 16.0));
-                        p.rect_filled(b, CornerRadius::same(4), th().warn_fg);
-                        p.text(b.center(), Align2::CENTER_CENTER, "G", FontId::proportional(11.0), Color32::WHITE);
-                    }
-                    // The part's reference at the foot of the tile, shortened to fit.
-                    let font = FontId::proportional(10.5);
-                    let label = fit_label(&part.name, |l| p.layout_no_wrap(l.to_string(), font.clone(), th().text).size().x <= r.width() - 10.0);
-                    p.text(Pos2::new(r.center().x, r.bottom() - 8.0), Align2::CENTER_CENTER, label, font, th().text_dim);
-                    let body = Rect::from_min_max(head.left_bottom() + Vec2::new(8.0, 5.0), r.max - Vec2::new(8.0, 18.0));
-                    let (w, h) = part.bbox();
-                    part_thumb(p, part, body, 0.4, th().card);
+                    let t = th();
                     let sel = self.sel_part == Some(i);
                     let dropping = self.ghost.is_some_and(|g| g.part == i);
-                    p.rect_stroke(
-                        r,
-                        round,
-                        if sel || dropping { Stroke::new(2.0, th().accent) } else { Stroke::new(1.0, th().border) },
-                        egui::StrokeKind::Inside,
-                    );
-                    if dropping {
-                        // "Dropping" pill: this part's ghost is on the sheet.
-                        let b = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 9.0), Vec2::new(60.0, 15.0));
-                        p.rect_filled(b, CornerRadius::same(7), th().accent);
-                        p.text(b.center(), Align2::CENTER_CENTER, "Dropping", FontId::proportional(10.5), Color32::WHITE);
+                    let active = sel || dropping;
+                    let bg = if active { t.accent_soft } else { lerp_color(t.card, t.hover, hover) };
+                    let stroke = if active { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, lerp_color(t.border, t.control_edge, hover)) };
+                    p.rect(r, 7, bg, stroke, egui::StrokeKind::Inside);
+
+                    // UX2: reserve a row each for the name, drawing and count.
+                    let mut right = r.right() - 8.0;
+                    let top = r.top() + 14.0;
+                    if part.tech.is_some() {
+                        crate::controls::settings_mark(p, Pos2::new(right - 8.0, top));
+                        right -= 21.0;
                     }
-                    let name = part.name.clone();
-                    let resp = resp.on_hover_text(format!("{} — {} pcs, {} · click or drag onto the sheet to place · double-click to open", name, part.qty, self.cfg.nesting.units.size(w, h, 0)));
+                    if part.rots.grain {
+                        let b = Rect::from_center_size(Pos2::new(right - 12.0, top), Vec2::splat(24.0));
+                        draw_icon_with(p, b, Icon::Grain, t.warn_fg, t.warn_fg, true);
+                        right -= 27.0;
+                    }
+                    let font = FontId::proportional(13.0);
+                    let name = fit_label(&part.name, |l| p.layout_no_wrap(l.to_owned(), font.clone(), t.text).size().x <= right - r.left() - 8.0);
+                    p.text(Pos2::new(r.left() + 8.0, top), Align2::LEFT_CENTER, name, font, t.text_strong);
+                    let body = r.shrink2(Vec2::new(10.0, 26.0));
+                    part_thumb(p, part, body, 0.45, bg);
+
+                    let bad = trouble.contains(&i);
+                    let (fill, ink) = if bad {
+                        if t.dark { (Color32::from_rgb(70, 24, 34), Color32::from_rgb(255, 161, 170)) }
+                        else { (Color32::from_rgb(254, 226, 226), Color32::from_rgb(185, 28, 28)) }
+                    } else if dropping {
+                        (t.accent, Color32::WHITE)
+                    } else if pending > 0 {
+                        (t.warn_bg, t.warn_fg)
+                    } else {
+                        (t.ok_bg, t.ok_fg)
+                    };
+                    let center = r.center_bottom() - Vec2::new(0.0, 14.0);
+                    let counts = format!("{nested}/{}", part.qty);
+                    let status = if bad { format!("! {counts}  Check") } else if dropping { "Dropping".to_owned() }
+                        else if pending > 0 { format!("{counts}  ·  {pending} left") } else { format!("{counts} placed") };
+                    let check_space = if pending == 0 && !bad && !dropping { 28.0 } else { 6.0 };
+                    let compact = hover > 0.05 || p.layout_no_wrap(status.clone(), FontId::proportional(11.5), ink).size().x > 102.0 - check_space;
+                    let text = if compact && !dropping { if bad { format!("! {counts}") } else { counts } } else { status };
+                    let pill = Rect::from_center_size(center, Vec2::new(if hover > 0.05 { 60.0 } else { 102.0 }, 19.0));
+                    p.rect_filled(pill, 5, fill);
+                    let checked = !compact && pending == 0 && !bad && !dropping;
+                    if checked {
+                        Mark::Check.paint(p, Rect::from_center_size(center - Vec2::new(36.0, 0.0), Vec2::splat(14.0)), ink, ink);
+                    }
+                    let label = fit_label(&text, |l| p.layout_no_wrap(l.to_owned(), FontId::proportional(11.5), ink).size().x < pill.width() - 3.0);
+                    p.text(center + Vec2::new(if checked { 7.0 } else { 0.0 }, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(11.5), ink);
+                    let (w, h) = part.bbox();
+                    let warn = if bad { " · Check overlap or sheet margin" } else { "" };
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, format!("{}, {nested} of {} placed{warn}", part.name, part.qty)));
+                    let resp = resp.on_hover_text(format!("{} · {} · {nested}/{} placed{warn}\n{}\nClick or drag to place · Double-click to open", part.name, self.unit().size(w, h, 0), part.qty, cut_settings(part)));
                     if resp.clicked() {
                         pick = Some((i, false));
                     }
@@ -3167,10 +3327,12 @@ impl App {
                             let c = Pos2::new(if k == 0 { r.left() + 13.0 } else { r.right() - 13.0 }, r.bottom() - 13.0);
                             let br = Rect::from_center_size(c, Vec2::splat(20.0));
                             let bresp = ui.interact(br, ui.scope_id().with(("qty", i, k)), Sense::click());
+                            let tip = if delta < 0 { "One less" } else { "One more" };
+                            bresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{tip} {}", part.name)));
                             let fill = if bresp.hovered() { th().accent } else { with_alpha(th().accent, (a as f32 * 0.85) as u8) };
                             ui.painter().circle_filled(c, 10.0, fill);
                             ui.painter().text(c, Align2::CENTER_CENTER, label, FontId::proportional(15.0), Color32::from_rgba_unmultiplied(255, 255, 255, a));
-                            if bresp.on_hover_text(if delta < 0 { "One less" } else { "One more" }).clicked() {
+                            if bresp.on_hover_text(tip).clicked() {
                                 qty_change = Some((i, delta));
                             }
                         }
@@ -3232,8 +3394,8 @@ impl App {
                     if !needle.is_empty() && !p.name.to_lowercase().contains(&needle) && !p.shape.label().to_lowercase().contains(&needle) {
                         continue;
                     }
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, part_color(p.color));
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(46.0, 22.0), Sense::hover());
+                    part_thumb(ui.painter(), p, r.shrink(2.0), 0.45, th().panel);
                     if ui.selectable_label(self.sel_part == Some(i), &p.name).clicked() {
                         clicked = Some(i);
                     }
@@ -3361,22 +3523,29 @@ impl App {
                 ui.label(format!("{n}"));
                 ui.label(self.sheet_label(self.cur_sheet, 3));
                 ui.add_space(8.0);
-                ui.label(format!("Usage {u:.1} %"));
-                let (bar, _) = ui.allocate_exact_size(Vec2::new(70.0, 6.0), Sense::hover());
-                ui.painter().rect_filled(bar, CornerRadius::same(3), th().border);
-                let mut fill = bar;
-                fill.set_width(bar.width() * (u as f32 / 100.0).clamp(0.0, 1.0));
-                ui.painter().rect_filled(fill, CornerRadius::same(3), th().accent);
-                ui.add_space(8.0);
-                // The remnant column of the sheet list (rule 2): the usage of the
-                // part of the sheet up to where it is free, the remnant left out.
-                ui.label(format!("without remnant {rem:.1} %")).on_hover_text("Usage of the sheet up to Free X — the leftover beyond it (the remnant) not counted");
-                ui.add_space(8.0);
-                ui.label(format!("Free X {}", self.unit().len(cut_x, 0))).on_hover_text("Where the sheet is free from: everything right of this X is left over");
-                ui.add_space(12.0);
-                // The sheet's CNC program name, as the original shows it.
-                ui.label(format!("CNC: {}", self.cnc_name(self.cur_sheet + 1)));
-                ui.add_space(16.0);
+                let cnc = self.cnc_name(self.cur_sheet + 1);
+                let free = self.unit().len(cut_x, 0);
+                ui.label(format!("Usage {u:.1} %")).on_hover_text(format!("Without remnant {rem:.1} %\nFree X {free}\nCNC: {cnc}"));
+                // At small widths the usage tooltip keeps the secondary figures
+                // available while the message and live coordinates stay visible.
+                if ui.available_width() > 520.0 {
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(70.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(bar, CornerRadius::same(3), th().border);
+                    let mut fill = bar;
+                    fill.set_width(bar.width() * (u as f32 / 100.0).clamp(0.0, 1.0));
+                    ui.painter().rect_filled(fill, CornerRadius::same(3), th().accent);
+                    ui.add_space(8.0);
+                    ui.label(format!("without remnant {rem:.1} %")).on_hover_text("Usage of the sheet up to Free X, excluding the remnant");
+                    ui.add_space(8.0);
+                    ui.label(format!("Free X {free}")).on_hover_text("Everything right of this X is left over");
+                    ui.add_space(12.0);
+                }
+                let name = format!("CNC: {cnc}");
+                let label = ui.painter().layout_no_wrap(name.clone(), FontId::proportional(14.0), th().text);
+                if ui.available_width() > label.size().x + 170.0 {
+                    ui.label(name);
+                    ui.add_space(16.0);
+                }
                 if !self.status.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate()).on_hover_text(&self.status);
                 }
@@ -3429,18 +3598,19 @@ pub fn level_summary(lv: &crate::nest::NestLevel) -> String {
 }
 
 /// One row of a menu: icon, label, and a dim hint on the right.
-pub fn menu_row(ui: &mut egui::Ui, icon: &str, label: &str, hint: &str) -> bool {
+pub fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, hint: &str) -> bool {
     let t = th();
-    let w = ui.available_width().max(240.0);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::same(6), t.hover);
+    let title = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), t.text_strong);
+    let note = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(11.5), t.text_dim);
+    let w = ui.available_width().max(260.0).max(title.size().x + note.size().x + 64.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    command_focus(ui, &resp, label, true);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r.shrink(1.0), 5, t.hover);
     }
-    ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(15.0), t.accent_fg);
-    ui.painter().text(r.left_center() + Vec2::new(36.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), t.text_strong);
-    if !hint.is_empty() {
-        ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, hint, FontId::proportional(11.0), t.text_dim);
-    }
+    draw_icon(ui.painter(), Rect::from_center_size(r.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(24.0)), icon, false);
+    ui.painter().galley(r.left_center() + Vec2::new(38.0, -title.size().y / 2.0), title, t.text_strong);
+    ui.painter().galley(r.right_center() - Vec2::new(10.0 + note.size().x, note.size().y / 2.0), note, t.text_dim);
     resp.clicked()
 }
 
@@ -3477,6 +3647,23 @@ mod part_editor_tests {
     use crate::nest::Shape;
     use crate::App;
     use eframe::egui;
+
+    #[test]
+    fn selected_part_details_distinguish_counts_from_automatic_spacing() {
+        let mut a = App::new(None);
+        let p = &mut a.parts[0];
+        p.tech = None;
+        assert_eq!(super::cut_settings(p), "Automatic settings");
+        let mut t = crate::nest::PartTech { micro_joints: 6, ..Default::default() };
+        p.tech = Some(t);
+        assert_eq!(super::cut_settings(p), "Custom settings · 6 micro-joints");
+        t.joint_every = 100.0;
+        t.joint_picks[0] = Some((0, [0.0, 5.0]));
+        p.tech = Some(t);
+        let detail = super::cut_settings(p);
+        assert!(detail.contains("Automatic joint spacing") && detail.contains("1 by hand"), "{detail}");
+        assert!(!detail.contains("6 micro-joints"));
+    }
 
     #[test]
     fn looking_at_a_part_never_changes_it() {

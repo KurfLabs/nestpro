@@ -268,7 +268,7 @@ impl App {
                 if !cur.windows && cur.password_enc.is_empty() {
                     ui.add(egui::TextEdit::singleline(&mut self.dbb.password).password(true).hint_text("password").desired_width(120.0)).on_hover_text("Kept in memory only — use Settings → Connections → Remember to save it encrypted");
                 }
-                settings |= ui.button("⚙ Connection…").clicked();
+                settings |= action_button(ui, "Connection…", Icon::Plug).clicked();
                 let busy = self.dbb.pending.is_some();
                 if ui.add_enabled(!busy, egui::Button::new(if self.dbb.jobs.rows.is_empty() { "Open database" } else { "Reload" })).clicked() {
                     if self.dbb.page == 0 {

@@ -9,7 +9,6 @@
 # branch adds lines.
 cutoff.rs/Remnant options…
 cutoff.rs/Round corners
-dbbrowse.rs/⚙ Connection…
 drawing.rs/Add or change machines…
 drawing.rs/Show them greyed out in the ribbon (the original leaves out commands that aren't available)
 drawing.rs/CN compensation
@@ -26,15 +25,12 @@ erpui.rs/Sheet & plate
 erpui.rs/Finished too
 erpui.rs/Show in the Jobs ribbon
 filewatch.rs/Keep mine
-importui.rs/⟳
 importui.rs/Configure…
 importui.rs/All settings…
 importui.rs/Cut technology
 importui.rs/Show
 jobs.rs/+ Add product
 jobs.rs/Connect
-jobs.rs/▣ Sheet View
-jobs.rs/≡ Sheet list
 jobtree.rs/Close without saving
 libtree.rs/New
 libui.rs/Try again
@@ -48,9 +44,6 @@ main.rs/Export anyway
 main.rs/Change folder…
 main.rs/Edit this part (remove technology)
 main.rs/Keep nested sheets
-main.rs/📂 Open folder
-main.rs/≡ Parts List
-main.rs/▣ Parts View
 main.rs/Use this answer for the rest of this session
 partview.rs/Back to automatic
 partview.rs/All the same contours
@@ -122,12 +115,10 @@ techui.rs/None
 techui.rs/Any
 techui.rs/As Every contour
 textedit.rs/Delete text
-ui_parts.rs/🗑 Delete part
 ui_parts.rs/Export DXF
 ui_parts.rs/Open part
 ui_parts.rs/Copy
 ui_parts.rs/Stock…
-ui_parts.rs/📚 Save part to library
 ui_parts.rs/Any size in stock
 ui_parts.rs/Group by attribute
 ui_parts.rs/may be flipped

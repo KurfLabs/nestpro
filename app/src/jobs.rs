@@ -288,11 +288,13 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.sheet_tab == SheetTab::View, "▣ Sheet View").clicked() {
-                        self.sheet_tab = SheetTab::View;
-                    }
-                    if ui.selectable_label(self.sheet_tab == SheetTab::List, "≡ Sheet list").clicked() {
+                    use crate::controls::{Mark, view_button};
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if view_button(ui, "List", Mark::List, self.sheet_tab == SheetTab::List).clicked() {
                         self.sheet_tab = SheetTab::List;
+                    }
+                    if view_button(ui, "Tiles", Mark::Tiles, self.sheet_tab == SheetTab::View).clicked() {
+                        self.sheet_tab = SheetTab::View;
                     }
                 });
             });
@@ -345,7 +347,7 @@ impl App {
                 ui.separator();
             }
             ui.menu_button("New", |ui| {
-                menu_pick(ui.button("📁 Folder").clicked(), ui, act, || Act::NewFolder);
+                menu_pick(action_button(ui, "Folder", Icon::Folder).clicked(), ui, act, || Act::NewFolder);
                 menu_pick(ui.button("Job").clicked(), ui, act, || Act::NewJob(week.to_string()));
             });
             ui.separator();
@@ -509,11 +511,11 @@ impl App {
             };
             menu_pick(move_to.on_hover_text(tip).clicked(), ui, &mut act, || Act::Move(row.clone(), dest));
             if let Some(i) = index {
-                menu_pick(ui.button("➕ Add nesting (new sheet)").clicked(), ui, &mut act, || Act::AddNesting(i));
+                menu_pick(action_button(ui, "Add nesting (new sheet)", Icon::New).on_hover_text("Open the job in Nesting on a new empty sheet").clicked(), ui, &mut act, || Act::AddNesting(i));
                 if self.job_record(i).is_none() {
-                    menu_pick(ui.button("Save in WIP").on_hover_text("Keep this work in progress in the shared Library").clicked(), ui, &mut act, || Act::SaveToLib(i, Some(Stage::Wip)));
+                    menu_pick(action_button(ui, "Save in WIP", Icon::LibrarySave).on_hover_text("Keep this work in progress in the shared Library").clicked(), ui, &mut act, || Act::SaveToLib(i, Some(Stage::Wip)));
                 } else {
-                    menu_pick(ui.button("💾 Save to library").on_hover_text("Update this job without moving it").clicked(), ui, &mut act, || Act::SaveToLib(i, None));
+                    menu_pick(action_button(ui, "Save to library", Icon::LibrarySave).on_hover_text("Update this job without moving it").clicked(), ui, &mut act, || Act::SaveToLib(i, None));
                 }
                 ui.separator();
                 menu_pick(ui.button("Copy").clicked(), ui, &mut act, || Act::CopyJob(i));
@@ -652,7 +654,7 @@ impl App {
             let r = ui.add(egui::Label::new(RichText::new(label).size(11.0).strong().color(th().text_dim)).sense(Sense::click()));
             r.on_hover_text("New jobs and open files. Move to Saved to keep a job in the Library. Right-click for a new job or folder.").context_menu(|ui| {
                 ui.menu_button("New", |ui| {
-                    menu_pick(ui.button("📁 Folder").clicked(), ui, act, || Act::NewFolder);
+                    menu_pick(action_button(ui, "Folder", Icon::Folder).clicked(), ui, act, || Act::NewFolder);
                     menu_pick(ui.button("Job").clicked(), ui, act, || Act::NewJob(String::new()));
                 });
             });
@@ -994,7 +996,14 @@ impl App {
                 // The table's width last frame: each row takes clicks all across.
                 let width_id = ui.scope_id().with("product_grid_width");
                 let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
-                let grid = egui::Grid::new("product_grid").striped(true).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
+                let selected = picks.clone();
+                let grid = egui::Grid::new("product_grid").with_row_color(move |row, style| {
+                    if row > 0 && selected.binary_search(&(row - 1)).is_ok() {
+                        Some(th().accent_soft)
+                    } else {
+                        (row % 2 == 1).then_some(style.visuals.faint_bg_color)
+                    }
+                }).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
                     // Clicks pick rows, so no cell's text is picked instead.
                     ui.style_mut().interaction.selectable_labels = false;
                     crate::widgets::grid_head(ui, ["", "Reference", "Machine", "Material", "Thickness", "Quantity", "Labor ticket", "Priority", "Pending quantity", "Nested", "Technology"], |h| RichText::new(h).strong().color(th().text_dim).size(12.0));
@@ -1007,8 +1016,12 @@ impl App {
                         // The id names the product: a menu left open closes when
                         // another product moves into the row (a reload).
                         let mut row = ui.interact(across, ui.scope_id().with(("product_row", i, &p.name)), Sense::click());
-                        let (r, thumb) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::click());
-                        part_thumb(ui.painter(), p, r.shrink(2.0), 0.5, th().card);
+                        let (r, thumb) = ui.allocate_exact_size(Vec2::new(80.0, 30.0), Sense::click());
+                        let (check, picture) = r.split_left_right_at_x(r.left() + 16.0);
+                        if picked {
+                            crate::controls::Mark::Check.paint(ui.painter(), check, th().accent_fg, th().accent_fg);
+                        }
+                        part_thumb(ui.painter(), p, picture.shrink(2.0), 0.5, th().card);
                         row |= thumb;
                         row |= ui.selectable_label(picked, RichText::new(&p.name).strong());
                         row |= cell(ui, RichText::new(&machine));
@@ -1026,7 +1039,7 @@ impl App {
                         };
                         row |= cell(ui, RichText::new(format!("{}", nested[i])));
                         row |= match p.tech {
-                            Some(t) => chip(ui, &format!("Own · {} joints", t.micro_joints), th().accent_soft, th().accent_fg).interact(Sense::click()),
+                            Some(_) => chip(ui, &cut_settings(p), th().accent_soft, th().accent_fg).interact(Sense::click()),
                             None => cell(ui, RichText::new("Automatic").color(th().text_dim)),
                         };
                         ui.end_row();
@@ -1288,14 +1301,19 @@ impl App {
             ui.separator();
             let line = self.selection_line();
             if !line.is_empty() {
-                ui.label(RichText::new(line).monospace().color(th().text_strong));
+                let width = (ui.available_width() - 240.0).max(80.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(RichText::new(&line).monospace().color(th().text_strong)).truncate()).on_hover_text(line);
+                });
                 ui.separator();
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new(&self.status).color(th().text_dim));
-            let sfx = self.unit().suffix();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(sfx);
+                ui.label(self.unit().suffix());
+                ui.separator();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate()).on_hover_text(&self.status);
+                });
             });
         });
     }

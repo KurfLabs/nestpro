@@ -8,7 +8,7 @@
 //! agents' `tube-…` operations.
 
 use crate::engine::tube::{self, Camera, Cut, Doing, Face, Feature, Kind, On, Run, Section, Shape, Skin, TubePart};
-use crate::theme::{icon_button, paint_gradient, small_column, th};
+use crate::theme::{icon_button, paint_gradient, th};
 use crate::ui_parts::{with_alpha, Icon};
 use crate::widgets::{grid_row as field, pick_list};
 use crate::App;
@@ -241,6 +241,11 @@ fn card() -> egui::Frame {
         .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(50) })
 }
 
+// Reserve space for the timeline below the transport controls on a narrow canvas.
+const STACK_PLAY_BELOW: f32 = 710.0;
+const OWN_TRACK_BELOW: f32 = 510.0;
+const MIN_VIEW_WIDTH: f32 = 320.0;
+
 impl App {
     /// The open job's tube parts.
     pub fn tube_parts(&self) -> &[TubePart] {
@@ -366,17 +371,19 @@ impl App {
         }
         if !self.tube.full {
             let frame = egui::Frame::new().fill(th().panel).inner_margin(egui::Margin::same(10)).stroke(Stroke::new(1.0, th().border));
-            egui::Panel::left("tube_parts").resizable(true).default_size(270.0).min_size(220.0).frame(frame).show(ui, |ui| {
+            let max_tree = (ui.available_width() - MIN_VIEW_WIDTH - 260.0).max(220.0);
+            egui::Panel::left("tube_parts").resizable(true).default_size(270.0).size_range(220.0..=max_tree).frame(frame).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.tube_tree(ui, &run));
             });
-            egui::Panel::right("tube_inspector").resizable(true).default_size(310.0).min_size(260.0).frame(frame).show(ui, |ui| {
+            let max_inspector = (ui.available_width() - MIN_VIEW_WIDTH).max(260.0);
+            egui::Panel::right("tube_inspector").resizable(true).default_size(310.0).size_range(260.0..=max_inspector).frame(frame).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.tube_inspector(ui, &run));
             });
             if self.tube.strip {
                 egui::Panel::bottom("tube_strip")
                     .resizable(true)
                     .default_size(200.0)
-                    .min_size(110.0)
+                    .size_range(110.0..=(ui.available_height() - 310.0).max(110.0))
                     .frame(egui::Frame::new().fill(th().panel).inner_margin(egui::Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, th().border)))
                     .show(ui, |ui| self.tube_strip(ui, &run));
             }
@@ -807,14 +814,18 @@ impl App {
         }
         let v = &mut self.tube;
         // TU16: the tube turns so the head is straight above the point it
-        // cuts; with the run off it turns back square.
-        let target = state.map_or(0.0, |a| a.roll);
-        let d = wrap180(target - v.cam.roll);
-        if d.abs() > 0.05 {
-            v.cam.roll = wrap180(v.cam.roll + d * (1.0 - (-dt * 8.0).exp()));
-            moving = true;
+        // cuts, and TU21: the chuck feeds it in or out so that point stands
+        // at the head; with the run off it eases back square and in place.
+        // During the run they follow it exactly, so the head stays put.
+        let (roll, slide) = state.map_or((0.0, 0.0), |a| (a.roll, a.slide()));
+        let (d, ds) = (wrap180(roll - v.cam.roll), slide - v.cam.slide);
+        if state.is_some() || (d.abs() <= 0.05 && ds.abs() <= 0.05) {
+            (v.cam.roll, v.cam.slide) = (roll, slide);
         } else {
-            v.cam.roll = target;
+            let k = 1.0 - (-dt * 8.0).exp();
+            v.cam.roll = wrap180(v.cam.roll + d * k);
+            v.cam.slide += ds * k;
+            moving = true;
         }
         if let Some((gy, gp)) = v.goal {
             let k = 1.0 - (-dt * 9.0).exp();
@@ -847,13 +858,14 @@ impl App {
             v.zoom = 0.0;
         }
         let pic = tube::picture(&part, &v.cam);
-        // During the run, room for the head above the tube and leaning out
-        // past its ends.
-        let room = if v.run.is_some() { tube::head_room(&part, &v.cam) } else { [0.0; 3] };
-        let (w, h) = ((pic.max[0] - pic.min[0] + room[1] + room[2]).max(1.0) as f32, (pic.max[1] - pic.min[1] + room[0]).max(1.0) as f32);
+        // During the run, the machine as the tube is fed in and out under
+        // the head (TU21, TU22); with it off, the part.
+        let (lo, hi) = if v.run.is_some() { tube::machine_box(&part, run, &v.cam) } else { (pic.min, pic.max) };
+        let (w, h) = ((hi[0] - lo[0]).max(1.0) as f32, (hi[1] - lo[1]).max(1.0) as f32);
         // The room the cards leave: the name or the part card above, the
         // play bar below, in full view the inspector on the right.
-        let free = Rect::from_min_max(rect.min + Vec2::new(0.0, 56.0), rect.max - Vec2::new(if v.full { 336.0 } else { 0.0 }, 72.0));
+        let bottom = if rect.width() < OWN_TRACK_BELOW { 120.0 } else if rect.width() < STACK_PLAY_BELOW { 98.0 } else { 72.0 };
+        let free = Rect::from_min_max(rect.min + Vec2::new(0.0, 56.0), rect.max - Vec2::new(if v.full { 336.0 } else { 0.0 }, bottom));
         let origin = free.center();
         if v.zoom <= 0.0 {
             v.zoom = ((free.width() - 60.0) / w).min((free.height() - 40.0) / h).max(0.01);
@@ -871,30 +883,72 @@ impl App {
             }
         }
         // Centred on the middle of the axis, which stays put as the tube
-        // turns (and on the head's room with it).
-        let c = v.cam.project([part.length / 2.0, 0.0, 0.0]);
-        let (cx, cy) = ((c[0] + (room[2] - room[1]) / 2.0) as f32, (c[1] + room[0] / 2.0) as f32);
+        // turns; during the run on the machine's middle, which stays put
+        // as the tube turns and slides.
+        let (cx, cy) = if v.run.is_some() {
+            (((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32)
+        } else {
+            let c = v.cam.project([part.length / 2.0, 0.0, 0.0]);
+            (c[0] as f32, c[1] as f32)
+        };
         let (zoom, pan, cam) = (v.zoom, v.pan, v.cam);
         let sp = |q: [f64; 2]| origin + pan + Vec2::new((q[0] as f32 - cx) * zoom, -(q[1] as f32 - cy) * zoom);
         let sel = v.sel_feature;
-        let mut mesh = egui::Mesh::default();
-        for t in &pic.tris {
-            let c = match t.skin {
-                // A feature's cut-out opens when the run has cut it.
-                Skin::Hole if now.is_some_and(|x| !run.feature_done(t.feature, x)) => continue,
-                Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
-                Skin::Hole => HOLE,
-                Skin::Inner => shaded(INNER, t.light),
-                Skin::End => shaded(END, t.light),
-                Skin::Outer => shaded(OUTER, t.light),
-            };
-            let n = mesh.vertices.len() as u32;
-            for q in t.pts {
-                mesh.colored_vertex(sp(q), c);
+        let solid = |pic: &tube::Picture| {
+            let mut mesh = egui::Mesh::default();
+            for t in &pic.tris {
+                let c = match t.skin {
+                    // A feature's cut-out opens when the run has cut it.
+                    Skin::Hole if now.is_some_and(|x| !run.feature_done(t.feature, x)) => continue,
+                    Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
+                    Skin::Hole => HOLE,
+                    Skin::Inner => shaded(INNER, t.light),
+                    Skin::End => shaded(END, t.light),
+                    Skin::Outer => shaded(OUTER, t.light),
+                };
+                let n = mesh.vertices.len() as u32;
+                for q in t.pts {
+                    mesh.colored_vertex(sp(q), c);
+                }
+                mesh.add_triangle(n, n + 1, n + 2);
             }
-            mesh.add_triangle(n, n + 1, n + 2);
+            painter.add(egui::Shape::mesh(mesh));
+        };
+        // Solids of the head and the machine: filled as one mesh each (no
+        // seams between a round part's facets), each one's edges over it.
+        let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let faces = |list: &[tube::HeadFace]| {
+            for f in list {
+                let pts: Vec<Pos2> = f.pts.iter().map(|&q| sp(q)).collect();
+                let mut mesh = egui::Mesh::default();
+                for &p in &pts {
+                    mesh.colored_vertex(p, rgb(f.rgb));
+                }
+                for k in 1..pts.len().saturating_sub(1) as u32 {
+                    mesh.add_triangle(0, k, k + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                if let Some(e) = f.edge {
+                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, rgb(e))));
+                }
+            }
+        };
+        // TU22: during the run, the machine behind the tube, the bar on to
+        // the chuck and the part in the order the eye sees them.
+        let machine = state.map(|_| tube::machine_picture(&part, run, &cam, th().dark));
+        match &machine {
+            Some(m) => {
+                faces(&m.behind);
+                if m.bar_first {
+                    solid(&m.bar);
+                    solid(&pic);
+                } else {
+                    solid(&pic);
+                    solid(&m.bar);
+                }
+            }
+            None => solid(&pic),
         }
-        painter.add(egui::Shape::mesh(mesh));
         // The cut paths: during the run, the cuts made in grey, the one
         // being made faint under its trail, the rest in red; the picked
         // feature's last, so it is drawn over the others.
@@ -925,7 +979,11 @@ impl App {
                     painter.add(egui::Shape::line(line.iter().map(|&q| sp(q)).collect(), Stroke::new(3.0, GLOW)));
                 }
             }
-            // The head over the point it cuts.
+            // The machine in front of the tube, then the head over the
+            // point it cuts.
+            if let Some(m) = &machine {
+                faces(&m.front);
+            }
             let hp = tube::head_picture(&cam, &part.section, a.head, a.axis, th().dark);
             if matches!(a.doing, Doing::Cutting | Doing::Piercing) {
                 let p = sp(hp.point);
@@ -933,28 +991,18 @@ impl App {
                 painter.circle_filled(p, 7.0, with_alpha(BEAM, 80));
                 painter.circle_filled(p, 3.0, Color32::from_rgb(255, 236, 170));
             }
-            // Filled as one mesh (no seams between a round part's facets),
-            // each solid's edges over it.
-            let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-            for f in &hp.faces {
-                let pts: Vec<Pos2> = f.pts.iter().map(|&q| sp(q)).collect();
-                let mut mesh = egui::Mesh::default();
-                for &p in &pts {
-                    mesh.colored_vertex(p, rgb(f.rgb));
-                }
-                for k in 1..pts.len().saturating_sub(1) as u32 {
-                    mesh.add_triangle(0, k, k + 1);
-                }
-                painter.add(egui::Shape::mesh(mesh));
-                if let Some(e) = f.edge {
-                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, rgb(e))));
-                }
-            }
+            faces(&hp.faces);
         }
+        let mut last_label: Option<Rect> = None;
         for (q, text) in &pic.labels {
             let p = sp(*q);
             let g = painter.layout_no_wrap(text.clone(), FontId::proportional(12.5), Color32::WHITE);
-            let r = Rect::from_center_size(p, g.size() + Vec2::new(14.0, 6.0));
+            let mut r = Rect::from_center_size(p, g.size() + Vec2::new(14.0, 6.0));
+            if let Some(prev) = last_label.filter(|prev| prev.expand(2.0).intersects(r)) {
+                let side = if p.y < prev.center().y { -1.0 } else { 1.0 };
+                r = r.translate(Vec2::new(0.0, prev.center().y + side * (r.height() + 2.0) - p.y));
+            }
+            last_label = Some(r);
             painter.rect_filled(r, CornerRadius::same(8), th().overlay);
             painter.galley(r.min + Vec2::new(7.0, 3.0), g, Color32::WHITE);
         }
@@ -968,7 +1016,11 @@ impl App {
         self.axes(&painter, rect);
         if !self.tube.full {
             let text = format!("{}   {} {}   {} mm", part.name, part.section.shape.name(), part.section.label(), tube::fmt(part.length));
-            painter.text(rect.left_top() + Vec2::new(14.0, 12.0), Align2::LEFT_TOP, text, FontId::proportional(13.5), th().text);
+            // The side panels already identify the part when only the view buttons fit.
+            let title = painter.layout_no_wrap(text, FontId::proportional(13.5), th().text);
+            if title.size().x + 282.0 <= rect.width() {
+                painter.galley(rect.left_top() + Vec2::new(14.0, 12.0), title, th().text);
+            }
         }
         self.view_card(ui, rect);
         self.play_card(ui, rect, run, &part);
@@ -1022,8 +1074,13 @@ impl App {
         let has = !run.cuts.is_empty();
         egui::Area::new(egui::Id::unique("tube_play")).order(egui::Order::Middle).fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 12.0)).pivot(Align2::CENTER_BOTTOM).show(ui.ctx(), |ui| {
             card().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let stacked = rect.width() < STACK_PLAY_BELOW;
+                ui.set_width((rect.width() - 36.0).clamp(280.0, 750.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    if stacked {
+                        ui.spacing_mut().button_padding.x = 4.0;
+                    }
                     if icon_button(ui, Icon::SkipStart, has, 26.0).on_hover_text("To the start of the run").clicked() {
                         self.seek_run(0.0);
                     }
@@ -1065,9 +1122,15 @@ impl App {
                     if ui.selectable_label(self.tube.speed == 10.0, "10×").clicked() {
                         self.tube.speed = 10.0;
                     }
-                    ui.separator();
+                    if stacked {
+                        ui.end_row();
+                    } else {
+                        ui.separator();
+                    }
                     // How far in: drag or click to go there.
-                    let (r, sr) = ui.allocate_exact_size(Vec2::new(150.0, 22.0), if has { Sense::click_and_drag() } else { Sense::hover() });
+                    let own_row = rect.width() < OWN_TRACK_BELOW;
+                    let track_width = if own_row { ui.available_width() } else { 150.0 };
+                    let (r, sr) = ui.allocate_exact_size(Vec2::new(track_width, 22.0), if has { Sense::click_and_drag() } else { Sense::hover() });
                     let p = ui.painter();
                     let track = Rect::from_center_size(r.center(), Vec2::new(r.width(), 4.0));
                     p.rect_filled(track, CornerRadius::same(2), th().pressed);
@@ -1093,12 +1156,15 @@ impl App {
                         },
                         None => format!("{} cuts", run.cuts.len()),
                     };
-                    ui.add_space(4.0);
-                    // A fixed width, so the bar doesn't move as the text changes.
-                    let text = RichText::new(format!("{what}   {:.1} / {:.1} s", now.unwrap_or(0.0), total)).color(th().text);
-                    ui.allocate_ui_with_layout(Vec2::new(270.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_min_width(270.0);
-                        ui.add(egui::Label::new(text).truncate());
+                    if own_row {
+                        ui.end_row();
+                    } else {
+                        ui.add_space(4.0);
+                    }
+                    // Reserve one row so a long cut name never moves the controls.
+                    let text = format!("{:.1} / {:.1} s    {what}", now.unwrap_or(0.0), total);
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_size_before_wrap().x.floor(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&text).color(th().text)).truncate()).on_hover_text(&text);
                     });
                 });
             });
@@ -1116,8 +1182,11 @@ impl App {
                     if icon_button(ui, Icon::Prev, i > 0, 26.0).on_hover_text("The tube part before").clicked() {
                         self.pick_tube(i - 1);
                     }
-                    ui.label(RichText::new(&p.name).strong().color(th().text_strong));
-                    ui.label(RichText::new(format!("{} {} · {} mm", p.section.shape.name(), p.section.label(), tube::fmt(p.length))).color(th().text_dim));
+                    let details = format!("{} {} · {} mm", p.section.shape.name(), p.section.label(), tube::fmt(p.length));
+                    let width = (rect.width() - 770.0).clamp(90.0, 440.0);
+                    let title = if width < 320.0 { p.name.clone() } else { format!("{}   {details}", p.name) };
+                    ui.add_sized([width, 24.0], egui::Label::new(RichText::new(title).strong().color(th().text_strong)).truncate())
+                        .on_hover_text(format!("{}   {details}", p.name));
                     if icon_button(ui, Icon::Next, i + 1 < n, 26.0).on_hover_text("The next tube part").clicked() {
                         self.pick_tube(i + 1);
                     }
@@ -1140,9 +1209,11 @@ impl App {
     /// The part's X (along the bar), Y and Z, bottom left above the play
     /// bar, as the view and the tube turn.
     fn axes(&self, painter: &egui::Painter, rect: Rect) {
-        let o = Pos2::new(rect.left() + 46.0, rect.bottom() - 110.0);
+        let bottom = if rect.width() < STACK_PLAY_BELOW { 132.0 } else { 110.0 };
+        let o = Pos2::new(rect.left() + 46.0, rect.bottom() - bottom);
         for (dir, name, col) in [([1.0, 0.0, 0.0], "X", Color32::from_rgb(239, 68, 68)), ([0.0, 1.0, 0.0], "Y", Color32::from_rgb(34, 197, 94)), ([0.0, 0.0, 1.0], "Z", Color32::from_rgb(59, 130, 246))] {
-            let q = self.tube.cam.project(dir);
+            // Directions: as the tube turns, not as it slides.
+            let q = Camera { slide: 0.0, ..self.tube.cam }.project(dir);
             let e = o + Vec2::new(q[0] as f32, -q[1] as f32) * 28.0;
             painter.line_segment([o, e], Stroke::new(2.0, col));
             painter.text(e + (e - o).normalized() * 9.0, Align2::CENTER_CENTER, name, FontId::proportional(11.5), col);
@@ -1162,7 +1233,7 @@ impl App {
                 ui.separator();
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(&self.status).color(th().text_dim));
+            ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate()).on_hover_text(&self.status);
         });
     }
 
@@ -1213,9 +1284,9 @@ impl App {
         self.tube.sel_feature = arg("--tube-feature=").map(|k| (k as usize).saturating_sub(1));
         self.tube.run = arg("--tube-run=").map(|t| RunPlay { t, playing: false });
         if let (Some(r), Some(i)) = (self.tube.run, self.shown_tube()) {
-            // The tube already turned for the picture.
+            // The tube already turned and fed for the picture.
             if let Some(a) = tube::run(&self.tube_parts()[i]).at(&self.tube_parts()[i].section, r.t) {
-                self.tube.cam.roll = a.roll;
+                (self.tube.cam.roll, self.tube.cam.slide) = (a.roll, a.slide());
             }
         }
         self.tube.full = std::env::args().any(|a| a == "--tube-full");
@@ -1227,52 +1298,51 @@ impl App {
 
     /// The Part 3D tab's ribbon: the job, features, the cut order, the view.
     pub fn ribbon_tube(&mut self, ui: &mut egui::Ui) {
-        use crate::ui_parts::{ribbon_group, ribbon_small};
+        use crate::engine::arrange::Dir;
+        use crate::ui_parts::{ribbon_button, ribbon_group};
         self.ribbon_job_group(ui, |_| "Save the job — its sheet parts, sheets and tube parts (Ctrl + S)".into());
         let part = self.shown_tube();
         let feat = self.picked_feature();
         let n = part.map_or(0, |i| self.tube_parts()[i].features.len());
         ribbon_group(ui, "Feature", |ui| {
-            ui.horizontal(|ui| {
-                small_column(ui, |ui| {
-                    if ribbon_small(ui, Icon::AddPart, "Hole", false, part.is_some()).on_hover_text("Put a round hole on the part").clicked() {
-                        self.open_add("hole");
-                    }
-                    if ribbon_small(ui, Icon::AddPart, "Slot", false, part.is_some()).on_hover_text("Put a slot on the part").clicked() {
-                        self.open_add("slot");
-                    }
-                    if ribbon_small(ui, Icon::AddPart, "Rectangle", false, part.is_some()).on_hover_text("Put a rectangle with corner radii on the part").clicked() {
-                        self.open_add("rectangle");
-                    }
-                });
-                small_column(ui, |ui| {
-                    if ribbon_small(ui, Icon::Remove, "Remove feature", false, feat.is_some()).on_hover_text("Take the picked feature off the part").clicked() {
-                        if let Some((i, k)) = feat {
-                            self.remove_tube_feature(i, k);
-                        }
-                    }
-                });
-            });
+            if ribbon_button(ui, Icon::Hole, "Hole", false, part.is_some())
+                .on_hover_text("Put a round hole on the part").clicked() {
+                self.open_add("hole");
+            }
+            if ribbon_button(ui, Icon::Slot, "Slot", false, part.is_some())
+                .on_hover_text("Put a slot on the part").clicked() {
+                self.open_add("slot");
+            }
+            if ribbon_button(ui, Icon::Rectangle, "Rectangle", false, part.is_some())
+                .on_hover_text("Put a rectangle with corner radii on the part").clicked() {
+                self.open_add("rectangle");
+            }
+            if ribbon_button(ui, Icon::Remove, "Remove feature", false, feat.is_some())
+                .on_hover_text("Take the picked feature off the part").clicked() {
+                if let Some((i, k)) = feat {
+                    self.remove_tube_feature(i, k);
+                }
+            }
         });
         ribbon_group(ui, "Cut order", |ui| {
-            small_column(ui, |ui| {
-                if ribbon_small(ui, Icon::Prev, "Cut earlier", false, feat.is_some_and(|f| f.1 > 0)).on_hover_text("Cut the picked feature before the one above it").clicked() {
-                    if let Some((i, k)) = feat {
-                        self.move_tube_feature(i, k, k - 1);
-                    }
+            if ribbon_button(ui, Icon::Arrow(Dir::Up), "Cut earlier", false, feat.is_some_and(|f| f.1 > 0))
+                .on_hover_text("Cut the picked feature before the one above it").clicked() {
+                if let Some((i, k)) = feat {
+                    self.move_tube_feature(i, k, k - 1);
                 }
-                if ribbon_small(ui, Icon::Next, "Cut later", false, feat.is_some_and(|f| f.1 + 1 < n)).on_hover_text("Cut the picked feature after the one below it").clicked() {
-                    if let Some((i, k)) = feat {
-                        self.move_tube_feature(i, k, k + 1);
-                    }
+            }
+            if ribbon_button(ui, Icon::Arrow(Dir::Down), "Cut later", false, feat.is_some_and(|f| f.1 + 1 < n))
+                .on_hover_text("Cut the picked feature after the one below it").clicked() {
+                if let Some((i, k)) = feat {
+                    self.move_tube_feature(i, k, k + 1);
                 }
-            });
+            }
         });
         ribbon_group(ui, "Tube view", |ui| {
-            small_column(ui, |ui| {
-                self.tube.full ^= ribbon_small(ui, Icon::Panels, "Full view", self.tube.full, true).on_hover_text("The solid alone, the part and the inspector floating over it (Esc goes back)").clicked();
-                self.tube.strip ^= ribbon_small(ui, Icon::Contours, "Unrolled", self.tube.strip, true).on_hover_text("The faces laid out flat under the solid").clicked();
-            });
+            self.tube.full ^= ribbon_button(ui, Icon::FullView, "Full view", self.tube.full, true)
+                .on_hover_text("The solid alone, the part and the inspector floating over it (Esc goes back)").clicked();
+            self.tube.strip ^= ribbon_button(ui, Icon::Unrolled, "Unrolled", self.tube.strip, true)
+                .on_hover_text("The faces laid out flat under the solid").clicked();
         });
     }
 }

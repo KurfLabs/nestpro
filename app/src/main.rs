@@ -13,6 +13,7 @@ mod lt8calc;
 mod startup;
 mod iconfile;
 mod cli;
+mod controls;
 mod cnc;
 mod engine;
 mod filewatch;
@@ -1359,10 +1360,10 @@ impl App {
             }
         });
         ui.separator();
-        if ui_parts::menu_row(ui, "📂", "Browse for a job file…", "Ctrl + O") {
+        if ui_parts::menu_row(ui, ui_parts::Icon::Folder, "Browse for a job file…", "Ctrl + O") {
             self.open_job_dialog();
         }
-        if ui_parts::menu_row(ui, "📚", "Library…", "all saved jobs and products") {
+        if ui_parts::menu_row(ui, ui_parts::Icon::Library, "Library…", "all saved jobs and products") {
             self.libui.open = true;
             self.libui.tab = 0;
         }
@@ -2951,10 +2952,16 @@ impl App {
             // No animation for the automatic screenshot, so it shows the full sheet.
             self.anim_start = if self.shot.is_some() { now - 100.0 } else { now };
         }
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        // UX6: keep the simulation panel below the sheet, including when
+        // zooming or following the head. Only the drawing takes drag input.
+        let canvas = ui.available_rect_before_wrap();
+        let mut size = canvas.size();
+        if self.sheet_sim_window_visible() {
+            size.y = (size.y - partview::SIM_WINDOW_BAND_PX).max(1.0);
+        }
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        crate::theme::paint_gradient(&ui.painter_at(canvas), canvas, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
         let painter = ui.painter_at(rect);
-        // Horizontal navy-to-blue gradient background.
-        crate::theme::paint_gradient(&painter, rect, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
 
         let view = rect;
         let cspec = self.cur_spec();
@@ -3059,8 +3066,11 @@ impl App {
         map.line(&painter, &sheet_box, true, Stroke::new(1.0, th().sheet_edge));
 
         self.hover_name = None;
+        // UX3: only the checkmarks preview the drag. Keep the glow for
+        // committed picks. Release uses the same selection calculation.
+        let preview = self.window_sel.map(|(a, b, add)| self.box_selection(&engine::selection::Window::dragged(a, b), add));
         if has_sheet {
-            let hover_w = resp.hover_pos().map(to_w);
+            let hover_w = resp.hover_pos().filter(|_| preview.is_none()).map(to_w);
             let sheet = &self.result.sheets[sheet_idx];
             let mt = crate::ct1::for_spec(&self.spec);
             let n = sheet.len().max(1) as f64;
@@ -3225,7 +3235,7 @@ impl App {
             }
         }
         if has_sheet {
-            self.arrange_canvas(&painter, &map);
+            self.arrange_canvas(&painter, &map, preview.as_deref());
             self.carry_canvas(&painter, &map);
             self.turn_canvas(&painter, &map, s);
         }
@@ -3255,7 +3265,7 @@ impl App {
             self.manual_badges(&painter, &map);
         }
         if has_sheet && self.ssim.is_some() {
-            self.sheet_sim_canvas(ui, &painter, rect, &map);
+            self.sheet_sim_canvas(ui, &painter, canvas, &map);
         }
         if has_sheet {
             self.verify_canvas(&painter, &map);
@@ -3286,7 +3296,7 @@ impl App {
         self.canvas_overlays(ui, rect, now);
     }
 
-    /// Floating zoom / sheet bar, usage chip and pop-up notices on the canvas.
+    /// Floating zoom / sheet bar and pop-up notices on the canvas.
     fn canvas_overlays(&mut self, ui: &mut egui::Ui, rect: Rect, now: f64) {
         let painter = ui.painter_at(rect);
         let n = self.result.sheets.len();
@@ -3295,14 +3305,16 @@ impl App {
         let items: [(&str, f32); 7] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("‹", 30.0), ("", 22.0), ("›", 30.0)];
         let total: f32 = items.iter().map(|i| i.1).sum::<f32>() + 12.0;
         let bw = 48.0;
+        let scale = ((rect.height() - 8.0) / total).clamp(0.65, 1.0);
+        let total = total * scale;
         let bar = Rect::from_min_size(Pos2::new(rect.right() - bw - 12.0, rect.center().y - total / 2.0), Vec2::new(bw, total));
         painter.rect_filled(bar.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(14), Color32::from_black_alpha(60));
         painter.rect_filled(bar, CornerRadius::same(14), th().overlay);
         painter.rect_stroke(bar, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)), egui::StrokeKind::Inside);
-        let mut y = bar.top() + 6.0;
+        let mut y = bar.top() + 6.0 * scale;
         for (k, (label, h)) in items.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, *h));
-            y += h;
+            let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, h * scale));
+            y += h * scale;
             let text = match k {
                 1 => self.sheet_frame.map_or_else(String::new, |f| view::zoom_label(f.ratio())),
                 5 => format!("{} / {}", if n > 0 { self.cur_sheet + 1 } else { 0 }, n),
@@ -3344,28 +3356,6 @@ impl App {
             }
             let size = if matches!(k, 0 | 2 | 4 | 6) { 18.0 } else { 11.5 };
             painter.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), col);
-        }
-
-        // --- compact usage card in the left-hand margin ---
-        if n > 0 {
-            let (u, _, cut_x) = self.sheet_usage(self.cur_sheet);
-            let card = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.bottom() - 70.0), Vec2::new(104.0, 58.0));
-            painter.rect_filled(card.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(10), Color32::from_black_alpha(60));
-            painter.rect_filled(card, CornerRadius::same(10), th().overlay);
-            painter.text(card.left_top() + Vec2::new(10.0, 7.0), Align2::LEFT_TOP, "Usage", FontId::proportional(11.0), Color32::from_rgb(161, 161, 170));
-            painter.text(card.right_top() + Vec2::new(-10.0, 5.0), Align2::RIGHT_TOP, format!("{u:.1}%"), FontId::proportional(14.0), Color32::WHITE);
-            let track = Rect::from_min_size(card.left_top() + Vec2::new(10.0, 27.0), Vec2::new(card.width() - 20.0, 5.0));
-            painter.rect_filled(track, CornerRadius::same(3), Color32::from_rgba_unmultiplied(255, 255, 255, 50));
-            let mut f = track;
-            f.set_width(track.width() * (u as f32 / 100.0).clamp(0.0, 1.0));
-            painter.rect_filled(f, CornerRadius::same(3), Color32::from_rgb(129, 140, 248));
-            painter.text(
-                card.left_bottom() + Vec2::new(10.0, -8.0),
-                Align2::LEFT_BOTTOM,
-                format!("Free from X {}", self.unit().num_dp(cut_x, 0)),
-                FontId::proportional(10.5),
-                Color32::from_rgb(161, 161, 170),
-            );
         }
 
         // --- what the active tool wants next, in view (not only in the status bar) ---
@@ -3471,7 +3461,7 @@ impl App {
                         ui.label(RichText::new(line).size(12.0).color(if *ok { th().text_dim } else { th().warn_fg }));
                     }
                     ui.add_space(4.0);
-                    if ui.button("📂 Open folder").clicked() {
+                    if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
                         open_folder(&dir);
                     }
                 });
@@ -3829,13 +3819,16 @@ impl App {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.bottom == BottomTab::PartsList, "≡ Parts List").clicked() {
+                    use crate::controls::{Mark, view_button};
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if view_button(ui, "List", Mark::List, self.bottom == BottomTab::PartsList).clicked() {
                         self.bottom = BottomTab::PartsList;
                     }
-                    if ui.selectable_label(self.bottom == BottomTab::PartsView, "▣ Parts View").clicked() {
+                    if view_button(ui, "Tiles", Mark::Tiles, self.bottom == BottomTab::PartsView).clicked() {
                         self.bottom = BottomTab::PartsView;
                     }
-                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(8.0);
                     self.parts_search_bar(ui);
                 });
             });
@@ -3965,7 +3958,7 @@ fn main() -> eframe::Result {
     let maximized = shot.is_none() && first != Some(startup::HIDE_SWITCH) && startup::show_state(first) == startup::SW_SHOWMAXIMIZED;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 880.0])
+            .with_inner_size(if shot.is_some() && args.iter().any(|a| a == "--narrow") { [900.0, 680.0] } else { [1440.0, 880.0] })
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(maximized)
             .with_title("Nesting and Machining - Sheet Nesting")
@@ -4617,12 +4610,10 @@ fn main() -> eframe::Result {
             }
             // --window="x,y;x,y" (screenshots): a selection window on sheet 1
             // being dragged from the first corner to the second, sheet mm, with
-            // the parts it takes selected (HM7, SW1).
+            // the parts it would select highlighted (HM7, SW1, UX3).
             if let Some(w) = args.iter().find_map(|a| a.strip_prefix("--window=")) {
                 let c = xy_list(w);
-                if let (2, Some(sheet)) = (c.len(), app.result.sheets.first()) {
-                    let sel = engine::arrange::window_select(&app.parts, sheet, &engine::selection::Window::dragged(c[0], c[1]));
-                    app.set_selection(sel);
+                if c.len() == 2 && !app.result.sheets.is_empty() {
                     app.window_sel = Some((c[0], c[1], false));
                 }
             }
@@ -4976,6 +4967,11 @@ fn main() -> eframe::Result {
                 // --part-pan-px=<x>,<y>: the Part view moved by that many pixels.
                 if let Some((x, y)) = arg("--part-pan-px=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?)))) {
                     app.part_view = app.part_view.rel(None, Some([x, y]));
+                }
+                if app.shot.is_some() {
+                    if let Some(pos) = arg("--lead-position=").and_then(|v| v.parse::<u8>().ok()).filter(|p| (1..=9).contains(p)) {
+                        app.lead_pos = pos;
+                    }
                 }
                 if let Some(sc) = arg("--lead-scope=") {
                     app.lead_scope = match sc.as_str() {

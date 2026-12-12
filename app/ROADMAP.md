@@ -10,6 +10,13 @@ Priority: ★★★ needed for real daily laser work · ★★ valuable · ★ n
 The item-by-item to-do list (with IDs, estimates to check, and what agents can't reach yet)
 is **`FEATURES.md`** at the top of the repo; keep both in step.
 
+## Controls across the workspaces
+
+**Have** — Painted direction and view controls, part settings and placement counts,
+live box selection, distinct lead and micro-joint commands, and a labelled lead
+position diagram (MECHANICS UX1–UX6). Compact windows keep the screen tabs clear. Settings navigation scrolls separately,
+selection spans product and stock rows, and sheet playback sits below the drawing.
+
 ## Jobs manager (Home / Manage / Utilities / View)
 
 | Original | Rebuild | Pri |
@@ -127,7 +134,7 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 | Holes, slots and rectangles on faces, checked on the flat, from the ends and for overlaps | Part — no drawn shapes, text or both-wall cuts yet (TUB-6) | ★★★ |
 | Part 3D workbench: the cut list, the inspector, turn, zoom, pan, named views, face names, cut paths, Full view, the faces unrolled under the solid | Part — faces not picked on the solid, nothing drawn on the unrolled faces yet (TUB-4, TUB-5) | ★★★ |
 | Cut order by hand; a feature's place and sizes changed in place | Part — no automatic order, leads or joints (TUB-9); a part's own sizes can't change yet (TUB-27) | ★★★ |
-| The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head | Part — one speed for every part; no bar, chucks or collisions (TUB-16, TUB-30) | ★★ |
+| The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head and fed in and out by the chuck through a front chuck, the head staying put and tilting (TU21, TU22) | Part — one speed for every part; machine sizes drawn to the head's scale; no collisions (TUB-16, TUB-30, TUB-34) | ★★ |
 | Agents: `tube-add`, `tube-feature`, `tube-feature-change`, `tube-order`, `tube-end`, `tube-info` (with the run), `render tube=… view=front/back/unrolled run=…` | Part — saddles, notches, bars and the program to come (TUB-19) | ★★★ |
 | End cuts: square, mitres seen from the Top and the Side, bevels for a weld; the head tilted along them in the run, silver or graphite with the light or night view | Part — no saddles or notches yet; the angle limits are guesses (TUB-7, TUB-31) | ★★★ |
 | The BLM LT8 main program for a part from the maker's CAD file, the same line for line as the maker's post (77 of 77 shop parts, `tube-bench`) | Part — software 02.01 only; no support table or part file for the machine yet; not yet for parts made here (TUB-13, TUB-14, TUB-32, TUB-33) | ★★★ |

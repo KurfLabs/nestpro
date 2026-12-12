@@ -381,7 +381,7 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
             ui.separator();
         }
         ui.menu_button("New", |ui| {
-            menu_pick(ui.button("📁 Folder").clicked(), ui, act, || TreeAct::NewFolder(id));
+            menu_pick(crate::ui_parts::action_button(ui, "Folder", crate::ui_parts::Icon::Folder).clicked(), ui, act, || TreeAct::NewFolder(id));
         });
         menu_pick(id != TOP && ui.button("Cut").on_hover_text("Then right-click another folder (or the Library) and Paste to move it there").clicked(), ui, act, || TreeAct::Cut(LibItem::Folder(id)));
         let what = if kind == Kind::Job { "Cut a job or folder first" } else { "Cut a part or folder first" };

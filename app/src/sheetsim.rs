@@ -396,6 +396,10 @@ impl App {
         });
     }
 
+    pub(crate) fn sheet_sim_window_visible(&self) -> bool {
+        self.ssim.as_ref().is_some_and(|s| s.window) && !self.sheet_ops_total().0.is_empty()
+    }
+
     /// Draw the simulation on the sheet canvas and its window.
     pub fn sheet_sim_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, map: &crate::view::Map) {
         let Some(mut sim) = self.ssim.clone() else { return };
@@ -418,7 +422,8 @@ impl App {
         let Some((cur, head)) = paint_progress(painter, &ops, sim.t, map, kerf, 2.4) else { return };
         // Follow the head: if it leaves the middle of the view, bring it back.
         let h = map.pt(head);
-        if sim.follow && sim.running && !rect.shrink2(rect.size() * 0.2).contains(h) {
+        let view = painter.clip_rect();
+        if sim.follow && sim.running && !view.shrink2(view.size() * 0.2).contains(h) {
             if let Some(f) = self.sheet_frame.as_mut() {
                 f.view.c = head;
                 self.sheet_view = crate::view::ViewState::At(f.view);
@@ -426,7 +431,8 @@ impl App {
             ui.ctx().request_repaint();
         }
         if sim.window {
-            let w = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.bottom() - 132.0), Vec2::new(560.0f32.min(rect.width() - 24.0), 120.0));
+            let width = 560.0f32.min(rect.width() - 24.0);
+            let w = Rect::from_min_size(Pos2::new(rect.center().x - width * 0.5, rect.bottom() - 138.0), Vec2::new(width, 120.0));
             let cutter = crate::kerf::cutter_radius(&crate::ct1::for_spec(&self.cur_spec()));
             if sim_window(ui, "sim_window", w, &mut sim.t, total, &ops[cur], head, cutter) {
                 sim.running = false;

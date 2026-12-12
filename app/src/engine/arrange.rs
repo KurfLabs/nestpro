@@ -22,17 +22,13 @@ pub enum Dir {
 
 impl Dir {
     pub const ALL: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Down, Dir::Up];
-    /// Each direction's unit vector, name and arrow, in `ALL`'s order.
-    const NAMES: [(P, &'static str, &'static str); 4] = [([-1.0, 0.0], "left", "←"), ([1.0, 0.0], "right", "→"), ([0.0, -1.0], "down", "↓"), ([0.0, 1.0], "up", "↑")];
+    const NAMES: [(P, &'static str); 4] = [([-1.0, 0.0], "left"), ([1.0, 0.0], "right"), ([0.0, -1.0], "down"), ([0.0, 1.0], "up")];
     /// The unit vector.
     pub fn u(self) -> P {
         Dir::NAMES[self as usize].0
     }
     pub fn name(self) -> &'static str {
         Dir::NAMES[self as usize].1
-    }
-    pub fn arrow(self) -> &'static str {
-        Dir::NAMES[self as usize].2
     }
     pub fn parse(s: &str) -> Option<Dir> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -85,6 +81,18 @@ pub fn group_box(sheet: &[Placed], sel: &[usize]) -> [f64; 4] {
 /// dragged to the right, or every part a window dragged to the left touches.
 pub fn window_select(parts: &[Part], sheet: &[Placed], w: &Window) -> Vec<usize> {
     sheet.iter().enumerate().filter(|(_, p)| w.takes_placed(parts, p)).map(|(i, _)| i).collect()
+}
+
+/// UX3: the live box and its release have the same result. With Shift or
+/// Ctrl, keep existing picks outside the box first, as on a normal release.
+pub fn box_selection(parts: &[Part], sheet: &[Placed], w: &Window, mut keep: Vec<usize>) -> Vec<usize> {
+    let hits = window_select(parts, sheet, w);
+    if keep.is_empty() {
+        return hits;
+    }
+    keep.retain(|&i| i < sheet.len() && hits.binary_search(&i).is_err());
+    keep.extend(hits);
+    keep
 }
 
 /// Can the selection sit moved by `d`: every moved part inside the sheet (its
@@ -840,6 +848,8 @@ mod tests {
         // A small crossing box on #2's edge takes #2 alone.
         let edge = Window::new([195.0, 15.0], [205.0, 25.0], Take::Touching);
         assert_eq!(window_select(&ps, &sheet, &edge), vec![1]);
+        assert_eq!(box_selection(&ps, &sheet, &edge, vec![1, 2]), vec![2, 1]);
+        assert_eq!(box_selection(&ps, &sheet, &edge, vec![]), vec![1]);
     }
 
     /// `ok_except` and `room` as they were before the outlines were kept for
