@@ -104,6 +104,7 @@ mod ui_parts;
 mod units;
 mod updates;
 mod v44;
+mod view;
 
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Sense, Shape as EShape, Stroke, Vec2};
@@ -420,8 +421,9 @@ pub struct App {
     /// The movement value window (Ctrl+R) is open.
     pub step_popup: bool,
     panning: bool,
-    pub zoom: f32,
-    pub pan: Vec2,
+    /// The sheet view (V1–V4), and how it was drawn last frame.
+    pub sheet_view: view::ViewState,
+    pub sheet_frame: Option<view::Frame>,
     pub tab: Tab,
     pub bottom: BottomTab,
     pub collision: bool,
@@ -545,11 +547,11 @@ pub struct App {
     pub open_set: Vec<usize>,
     pub open_idx: usize,
     pub open_scope: OpenScope,
-    pub part_zoom: f32,
-    /// Part view: how far the drawing has been moved (screen px).
-    pub part_pan: Vec2,
-    /// Earlier Part views (zoom, pan) for "Previous", and when the wheel last moved.
-    pub part_view_hist: Vec<(f32, Vec2)>,
+    /// The Part view (V1–V4), and how it was drawn last frame.
+    pub part_view: view::ViewState,
+    pub part_frame: Option<view::Frame>,
+    /// Earlier Part views for "Previous" (V3), and when the wheel last moved.
+    pub part_view_hist: Vec<view::ViewState>,
     pub part_view_last: f64,
     /// Part view: the extent the view is framed on while a lead end is dragged
     /// (part index, extent), so the part doesn't move under the pointer.
@@ -776,7 +778,6 @@ impl App {
             sel_part: Some(1),
             spec: engine::default_spec(),
             turn_custom: turnbar::CUSTOM_STEP_DEFAULT,
-            zoom: 1.0,
             collision: true,
             shot,
             color_seq: 9,
@@ -784,7 +785,6 @@ impl App {
             warn_tech: true,
             lead_pos: 1,
             group_nest: crate::ct1::active().group_parts,
-            part_zoom: 1.0,
             disk_poll: -10.0,
             who: shared::Who::this_pc(),
             cfg: settings::AppSettings::load(),
@@ -946,6 +946,7 @@ impl App {
         } else {
             self.prune_sheets();
         }
+        self.fit_sheet_view_if_off();
     }
 
     /// Open a nesting from machine programs (.zip / .XML / .SPF, see
@@ -2340,6 +2341,7 @@ impl App {
         self.cur_sheet = 0;
         self.stale = false;
         self.refresh();
+        self.fit_sheet_view_if_off();
         let need: u32 = self.parts.iter().map(|p| p.qty).sum();
         let placed = self.total_placed();
         self.status = if placed as u32 == need {
@@ -2582,6 +2584,37 @@ impl App {
             self.ssim = None;
             self.sel_placed = None;
             self.refresh();
+            self.fit_sheet_view_if_off();
+        }
+    }
+
+    /// A view zoomed in on a spot off the sheet now shown (another sheet,
+    /// job or nesting) is fitted again.
+    fn fit_sheet_view_if_off(&mut self) {
+        if let view::ViewState::At(v) = self.sheet_view {
+            let s = self.cur_spec();
+            if !(0.0..=s.w).contains(&v.c[0]) || !(0.0..=s.h).contains(&v.c[1]) {
+                self.sheet_view = view::ViewState::Fit;
+            }
+        }
+    }
+
+    /// Move the sheet view by `d` screen points.
+    pub fn sheet_pan(&mut self, d: Vec2) {
+        if let (Some(f), true) = (self.sheet_frame.as_mut(), d != Vec2::ZERO) {
+            f.view.pan(d);
+            self.sheet_view = view::ViewState::At(f.view);
+        }
+    }
+
+    /// Zoom the sheet view by `f` about the screen point `at` (the view's
+    /// middle when none), V1; V2 may refuse it.
+    pub fn sheet_zoom(&mut self, at: Option<Pos2>, f: f64) {
+        if let Some(fr) = self.sheet_frame.as_mut() {
+            if let Some(v) = fr.zoomed(at, f) {
+                fr.view = v;
+                self.sheet_view = view::ViewState::At(v);
+            }
         }
     }
 
@@ -2897,36 +2930,32 @@ impl App {
         let view = rect;
         let cspec = self.cur_spec();
         let cformat = self.result.format(self.cur_sheet, &self.spec);
-        let fit = ((view.width() - 40.0) / cspec.w as f32).min((view.height() - 24.0) / cspec.h as f32).max(0.0001);
-        // Show next problem: zoom in a little and put that part in the middle.
+        let fit = view::View::fit([0.0, 0.0, cspec.w, cspec.h], view, Vec2::new(40.0, 24.0), 0.0001);
+        // Show next problem: zoom in a little (or out, to show all of it)
+        // and put that part in the middle.
         if let Some(i) = self.focus_placed.take() {
             if let Some(p) = self.result.sheets.get(self.cur_sheet).and_then(|sh| sh.get(i)) {
-                self.zoom = self.zoom.max(2.5);
-                let s = fit * self.zoom;
-                let (cx, cy) = ((p.x + p.w / 2.0) as f32, (p.y + p.h / 2.0) as f32);
-                self.pan = Vec2::new(cspec.w as f32 * s / 2.0 - cx * s, cy * s - cspec.h as f32 * s / 2.0);
+                let now = self.sheet_view.resolve(fit, view);
+                let whole = view::View::fit(p.bbox4(), view, Vec2::splat(80.0), 0.0).s;
+                let s = (fit.s * 2.5).max(now.s.min(whole));
+                self.sheet_view = view::ViewState::At(view::View { c: [p.x + p.w / 2.0, p.y + p.h / 2.0], s });
                 self.sel_placed = Some(i);
                 self.sel_more.clear();
             }
         }
-        let mut s = fit * self.zoom;
-        let origin_for = |s: f32, pan: Vec2, spec: &SheetSpec| view.center() + pan + Vec2::new(-(spec.w as f32) * s / 2.0, spec.h as f32 * s / 2.0);
-        let mut o = origin_for(s, self.pan, &cspec);
-
+        let mut v = self.sheet_view.resolve(fit, view);
         if let Some(hp) = resp.hover_pos() {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.0 {
-                let wx = (hp.x - o.x) / s;
-                let wy = (o.y - hp.y) / s;
-                self.zoom = (self.zoom * partview::wheel_factor(scroll)).clamp(0.3, 40.0);
-                s = fit * self.zoom;
-                let o2 = origin_for(s, self.pan, &cspec);
-                self.pan += hp - Pos2::new(o2.x + wx * s, o2.y - wy * s);
-                o = origin_for(s, self.pan, &cspec);
+            // Zoom about the pointer (V1), down to V2's narrowest view.
+            if scroll.abs() > 0.0 && v.zoom_about(view, hp, partview::wheel_factor(scroll), fit.s * view::MIN_ZOOM) {
+                self.sheet_view = view::ViewState::At(v);
             }
         }
-        let to_s = |p: P| Pos2::new(o.x + p[0] as f32 * s, o.y - p[1] as f32 * s);
-        let to_w = |q: Pos2| -> P { [((q.x - o.x) / s) as f64, ((o.y - q.y) / s) as f64] };
+        self.sheet_frame = Some(view::Frame { rect: view, view: v, fit });
+        let map = v.map(view);
+        let s = map.ppm() as f32;
+        let to_s = |p: P| map.pt(p);
+        let to_w = |q: Pos2| -> P { map.world(q) };
 
         self.cursor_mm = resp.hover_pos().map(to_w);
         let sheet_idx = self.cur_sheet;
@@ -2953,49 +2982,52 @@ impl App {
         if ghosting {
             // Dropping parts: clicks drop the ghost (see ghost.rs); dragging pans.
             if resp.dragged_by(egui::PointerButton::Primary) && self.ghost.is_none_or(|g| !g.dragging) {
-                self.pan += resp.drag_delta();
+                self.sheet_pan(resp.drag_delta());
             }
         } else if has_sheet {
             // Select, drag (snap and slide), Ctrl+drag copies, window, pan (arrange_ui.rs).
             self.sheet_pointer(ui, &resp, &to_w, s);
         } else if resp.dragged() {
-            self.pan += resp.drag_delta();
+            self.sheet_pan(resp.drag_delta());
         }
 
-        let srect = Rect::from_two_pos(to_s([0.0, 0.0]), to_s([cspec.w, cspec.h]));
+        // The sheet and everything on it go through `map`, cut to the canvas.
+        let boxed = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let sheet_box = boxed(0.0, 0.0, cspec.w, cspec.h);
         match cformat.outline.as_ref().filter(|o| o.outer.len() >= 3) {
             // A remnant: its box dimmed, its real shape as the sheet.
             Some(ol) => {
-                painter.rect_filled(srect, CornerRadius::ZERO, th().sheet.gamma_multiply(0.25));
+                map.convex(&painter, &sheet_box, th().sheet.gamma_multiply(0.25), Stroke::NONE);
                 for r in region::free_rects(ol) {
-                    painter.rect_filled(Rect::from_two_pos(to_s([r.x, r.y]), to_s([r.x + r.w, r.y + r.h])), CornerRadius::ZERO, th().sheet);
+                    map.convex(&painter, &boxed(r.x, r.y, r.x + r.w, r.y + r.h), th().sheet, Stroke::NONE);
                 }
                 let edge = Stroke::new(1.5, th().text_dim);
                 for ring in std::iter::once(&ol.outer).chain(ol.holes.iter()) {
-                    let mut pts: Vec<Pos2> = ring.iter().map(|&p| to_s(p)).collect();
-                    pts.extend(pts.first().copied());
-                    painter.add(EShape::line(pts, edge));
+                    map.line(&painter, ring, true, edge);
                 }
             }
             None => {
-                painter.rect_filled(srect, CornerRadius::ZERO, th().sheet);
+                map.convex(&painter, &sheet_box, th().sheet, Stroke::NONE);
             }
         }
         if self.show_grid {
-            let grid = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+            // Only the grid lines in view are drawn.
+            let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
             let step = self.unit().grid_step();
-            let mut x = step;
-            while x < cspec.w {
-                painter.line_segment([to_s([x, 0.0]), to_s([x, cspec.h])], Stroke::new(1.0, grid));
+            let win = map.window();
+            let first = |lo: f64| ((lo.max(0.0) / step).floor() * step).max(step);
+            let mut x = first(win[0]);
+            while x < cspec.w.min(win[2]) {
+                map.segment(&painter, [x, 0.0], [x, cspec.h], grid);
                 x += step;
             }
-            let mut y = step;
-            while y < cspec.h {
-                painter.line_segment([to_s([0.0, y]), to_s([cspec.w, y])], Stroke::new(1.0, grid));
+            let mut y = first(win[1]);
+            while y < cspec.h.min(win[3]) {
+                map.segment(&painter, [0.0, y], [cspec.w, y], grid);
                 y += step;
             }
         }
-        painter.rect_stroke(srect, CornerRadius::ZERO, Stroke::new(1.0, th().sheet_edge), egui::StrokeKind::Middle);
+        map.line(&painter, &sheet_box, true, Stroke::new(1.0, th().sheet_edge));
 
         self.hover_name = None;
         if has_sheet {
@@ -3027,9 +3059,9 @@ impl App {
             } else {
                 vec![]
             };
-            // Curves drawn round (DR12) may leave the box of their points.
-            let cull = !crate::engine::arcview::writes_arcs();
-            let clip = painter.clip_rect();
+            // Curves drawn round (DR12) stay within the arc fit's tolerance
+            // of their points: the box reaches that much further.
+            let reach = f64::from(PART_PAINT_REACH_PX) + if crate::engine::arcview::writes_arcs() { crate::blm::ARC_SPAN_TOL * map.ppm() } else { 0.0 };
             for (i, pl) in sheet.iter().enumerate() {
                 let part = &self.parts[pl.part];
                 let base = part_color(part.color);
@@ -3068,33 +3100,44 @@ impl App {
                 let d = draws[pl.part].get_or_insert_with(|| PartDraw::of(part, &mt));
                 // A part wholly outside the view draws nothing: its box on
                 // screen, with room for the widest stroke and glow round it.
-                let shown = !cull || !part.texts.is_empty() || d.screen_box(&|q| to_s(pl.map(q)) - Vec2::new(0.0, drop)).is_none_or(|b| b.expand(PART_PAINT_REACH_PX).intersects(clip));
+                let lifted = map.lifted(drop);
+                let pmap = lifted.then(|q| pl.map(q));
+                let shown = !part.texts.is_empty() || d.bounds.is_none_or(|b| pmap.sees(b, reach));
                 if shown {
                     if selected {
                         // Soft glow round the selected part's own profile.
-                        halos.extend(selection_halo_geo(&d.geo, pl, |q| to_s(q) - Vec2::new(0.0, drop)));
+                        halos.extend(selection_halo_geo(&d.geo, pl, &lifted));
                     }
-                    paint_part_placed_geo(&painter, part, &d.geo, pl, |q| to_s(q) - Vec2::new(0.0, drop), fill, edge, th().sheet);
+                    paint_part_placed_geo(&painter, part, &d.geo, pl, &lifted, fill, edge, th().sheet);
                     // Every contour in its cut quality's or state's colour (CS7);
                     // cut contours only once the sheet is machined (CS8).
                     let plain = (!machined).then(|| darker(base, 0.42).gamma_multiply(ease));
-                    crate::cutpanel::paint_contour_colours_of(&painter, &d.list, &d.looks, &mt, &|q| to_s(pl.map(q)) - Vec2::new(0.0, drop), 1.2, false, plain);
+                    crate::cutpanel::paint_contour_colours_of(&painter, &d.list, &d.looks, &mt, &pmap, 1.2, false, plain);
                 }
                 // Micro-joints as the cut plan places them (automatic ones too, holes
                 // included): small uncut bridges on the contours.
-                let planned: Vec<(&[P], (f64, f64))> = match (joints_of.get(i), self.plans.get(sheet_idx)) {
-                    (Some(cs), Some(plan)) => cs.iter().map(|&ci| &plan.contours[ci]).flat_map(|c| c.joints.iter().map(move |&j| (c.points.as_slice(), j))).collect(),
-                    _ => vec![],
-                };
-                for (pts, (a, b)) in planned {
-                    let half = ((b - a) / 2.0).max(3.5 / s as f64);
-                    let mid = (a + b) / 2.0;
-                    {
-                        let pa = to_s(cnc::point_at(pts, mid - half)) - Vec2::new(0.0, drop);
-                        let pb = to_s(cnc::point_at(pts, mid + half)) - Vec2::new(0.0, drop);
-                        painter.line_segment([pa, pb], Stroke::new(3.0, th().sheet));
-                        let m = pa + (pb - pa) * 0.5;
-                        painter.circle_filled(m, 2.2, Color32::from_rgb(250, 204, 21));
+                if let (Some(cs), Some(plan)) = (joints_of.get(i), self.plans.get(sheet_idx)) {
+                    let (ppm, win) = (map.ppm(), lifted.window());
+                    let place = |p: P| pl.map(p);
+                    for c in cs.iter().map(|&ci| &plan.contours[ci]).filter(|c| !c.joints.is_empty()) {
+                        // On the part's edge they show with the part; on a beam path
+                        // cut beside it (KC8), where that path is.
+                        let seen = if c.comp.system { view::bbox(&c.points).is_some_and(|b| lifted.sees(b, reach)) } else { shown };
+                        if !seen {
+                            continue;
+                        }
+                        // One curve for all the contour's joints: the drawing's (DR12).
+                        let src = d.geo.holes.get(c.contour).or((c.contour == d.geo.holes.len()).then_some(&d.geo.outline));
+                        let src = src.map(|r| crate::engine::arcview::Source { pts: r, place: &place, mirror: pl.mirror });
+                        let drawn = crate::engine::arcview::DrawnContour::new(&c.points, src, ppm);
+                        for &(a, b) in &c.joints {
+                            // At least 7 points long, so a joint shows zoomed out; the
+                            // gap follows the contour round corners and curves.
+                            let half = ((b - a) / 2.0).max(3.5 / ppm);
+                            let mid = (a + b) / 2.0;
+                            lifted.line(&painter, &drawn.stretch(mid - half, mid + half, Some(&win)), false, Stroke::new(3.0, th().sheet));
+                            painter.circle_filled(lifted.pt(drawn.point(mid)), 2.2, Color32::from_rgb(250, 204, 21));
+                        }
                     }
                 }
                 if self.show_numbers {
@@ -3115,11 +3158,11 @@ impl App {
             }
             if self.show_path && !self.moving_parts() {
                 if let Some(plan) = self.plans.get(sheet_idx) {
-                    let mut pos = to_s([0.0, 0.0]);
+                    let mut pos = [0.0, 0.0];
                     let rapid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 120, 120, 200));
                     for c in &plan.contours {
                         let li = to_s(c.lead_in);
-                        painter.extend(EShape::dashed_line(&[pos, li], rapid, 4.0, 4.0));
+                        map.dashed(&painter, &[pos, c.lead_in], false, rapid, 4.0, 4.0);
                         if let Some(pu) = &c.punch {
                             // Punched: a cross per hit (one for a standard shape, a row when nibbling).
                             let pc = Color32::from_rgb(255, 140, 60);
@@ -3128,38 +3171,34 @@ impl App {
                                 painter.line_segment([q - Vec2::new(3.0, 3.0), q + Vec2::new(3.0, 3.0)], Stroke::new(1.3, pc));
                                 painter.line_segment([q - Vec2::new(3.0, -3.0), q + Vec2::new(3.0, -3.0)], Stroke::new(1.3, pc));
                             }
-                            pos = to_s(*pu.hits.last().unwrap_or(&c.points[0]));
+                            pos = *pu.hits.last().unwrap_or(&c.points[0]);
                             continue;
                         }
-                        let st = to_s(c.points[0]);
                         // System compensation: the beam's centre path beside the edge (KC8).
                         if c.comp.system {
-                            let mut pts: Vec<Pos2> = c.points.iter().map(|&q| to_s(q)).collect();
-                            pts.push(pts[0]);
-                            painter.add(EShape::line(pts, Stroke::new(1.0, crate::partview::KERF_PATH)));
+                            map.line(&painter, &c.points, true, Stroke::new(1.0, crate::partview::KERF_PATH));
                         }
                         // Lead-in as cut: line, line + arc, arc, or from a hole's centre.
-                        let lp: Vec<Pos2> = c.lead_path.iter().map(|&q| to_s(q)).collect();
-                        painter.add(EShape::line(lp, Stroke::new(1.6, Color32::WHITE)));
+                        map.line(&painter, &c.lead_path, false, Stroke::new(1.6, Color32::WHITE));
                         painter.circle_filled(li, 2.0, Color32::WHITE);
                         // Loops at sharp corners.
                         for (vi, l) in &c.loops {
-                            let mut pts = vec![to_s(c.points[*vi])];
-                            pts.extend(l.iter().map(|&q| to_s(q)));
-                            painter.add(EShape::line(pts, Stroke::new(1.4, Color32::from_rgb(250, 204, 21))));
+                            let mut pts = vec![c.points[*vi]];
+                            pts.extend_from_slice(l);
+                            map.line(&painter, &pts, false, Stroke::new(1.4, Color32::from_rgb(250, 204, 21)));
                         }
                         if let Some(lo) = c.lead_out {
-                            painter.line_segment([st, to_s(lo)], Stroke::new(1.4, Color32::from_rgb(129, 140, 248)));
+                            map.segment(&painter, c.points[0], lo, Stroke::new(1.4, Color32::from_rgb(129, 140, 248)));
                         }
-                        pos = st;
+                        pos = c.points[0];
                     }
                 }
             }
         }
         if has_sheet {
-            self.arrange_canvas(&painter, &to_s);
-            self.carry_canvas(&painter, &to_s);
-            self.turn_canvas(&painter, &to_s, s);
+            self.arrange_canvas(&painter, &map);
+            self.carry_canvas(&painter, &map);
+            self.turn_canvas(&painter, &map, s);
         }
         // Hover card next to the pointer.
         if let (Some(info), Some(hp), None, false, None, None) = (&self.hover_name, resp.hover_pos(), &self.drag, ghosting, &self.carry, &self.turn_drag) {
@@ -3182,16 +3221,16 @@ impl App {
         // Manual cutting: badges on picked contours, and picking while the mode is on.
         if has_sheet {
             if self.manual_mode {
-                self.manual_canvas(ui, &painter, &resp, &to_s, &to_w, s);
+                self.manual_canvas(ui, &painter, &resp, &map, s);
             }
-            self.manual_badges(&painter, &to_s);
+            self.manual_badges(&painter, &map);
         }
         if has_sheet && self.ssim.is_some() {
-            self.sheet_sim_canvas(ui, &painter, rect, &to_s);
+            self.sheet_sim_canvas(ui, &painter, rect, &map);
         }
         if has_sheet {
-            self.verify_canvas(&painter, &to_s);
-            self.overlap_canvas(&painter, rect, &to_s);
+            self.verify_canvas(&painter, &map);
+            self.overlap_canvas(&painter, rect, &map);
             // The warning leads to each part in the way, one click at a time.
             let bad = self.problem_parts();
             if !bad.is_empty() {
@@ -3205,14 +3244,14 @@ impl App {
             }
         }
         if has_sheet || self.cut_tool.is_some() {
-            self.cut_canvas(ui, &painter, &resp, &to_s, &to_w, s);
+            self.cut_canvas(ui, &painter, &resp, &map, s);
         }
         if self.ghost.is_some() {
-            self.ghost_canvas(ui, &painter, rect, &resp, &to_s, &to_w, s);
+            self.ghost_canvas(ui, &painter, rect, &resp, &map, s);
         }
         // Turn the selection: step buttons, a typed angle, the step (HM17).
         if has_sheet {
-            self.turn_bar(ui, rect, &to_s);
+            self.turn_bar(ui, rect, &map);
         }
 
         self.canvas_overlays(ui, rect, now);
@@ -3236,7 +3275,7 @@ impl App {
             let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, *h));
             y += h;
             let text = match k {
-                1 => format!("{:.0}%", self.zoom * 100.0),
+                1 => self.sheet_frame.map_or_else(String::new, |f| view::zoom_label(f.ratio())),
                 5 => format!("{} / {}", if n > 0 { self.cur_sheet + 1 } else { 0 }, n),
                 _ => label.to_string(),
             };
@@ -3264,12 +3303,10 @@ impl App {
                 }
                 if resp.clicked() {
                     match k {
-                        0 => self.zoom = (self.zoom * 1.25).min(40.0),
-                        2 => self.zoom = (self.zoom / 1.25).max(0.3),
-                        3 => {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
-                        }
+                        // About the middle of the view (V1).
+                        0 => self.sheet_zoom(None, 1.25),
+                        2 => self.sheet_zoom(None, 1.0 / 1.25),
+                        3 => self.sheet_view = view::ViewState::Fit,
                         4 => self.select_sheet(self.cur_sheet - 1),
                         6 => self.select_sheet(self.cur_sheet + 1),
                         _ => {}
@@ -4114,8 +4151,8 @@ fn main() -> eframe::Result {
                 app.dv.machining = false;
             }
             // --part-zoom=<z>: the part view zoomed in (with --part-sim-at, on the head).
-            if let Some(z) = args.iter().find_map(|a| a.strip_prefix("--part-zoom=").and_then(|v| v.parse::<f32>().ok())) {
-                app.part_zoom = z.clamp(crate::partview::PART_ZOOM_MIN, crate::partview::PART_ZOOM_MAX);
+            if let Some(z) = args.iter().find_map(|a| a.strip_prefix("--part-zoom=").and_then(|v| v.parse::<f64>().ok())) {
+                app.part_view = app.part_view.rel(Some(z), None);
             }
             // The database's jobs at start-up (Settings → General).
             if load_layout && app.cfg.auto_db && app.db_ready() {
@@ -4461,8 +4498,7 @@ fn main() -> eframe::Result {
             }
             if flag("--part-pan") {
                 // Zoomed in and moved, as after scrolling and middle-dragging.
-                app.part_zoom = 2.4;
-                app.part_pan = Vec2::new(-260.0, 140.0);
+                app.part_view = view::ViewState::Rel { zoom: 2.4, pan: [-260.0, 140.0], at: None };
             }
             app.drag_test_on = flag("--drag-test");
             if flag("--edit-text") {
@@ -4583,7 +4619,15 @@ fn main() -> eframe::Result {
             if flag("--tech") {
                 app.tab = Tab::Technology;
                 app.show_path = true;
-                app.zoom = 3.0;
+                app.sheet_view = view::ViewState::Rel { zoom: 3.0, pan: [0.0, 0.0], at: None };
+            }
+            // --sheet-zoom=z (screenshots): the sheet at z times its fitted
+            // size; --sheet-at=x,y centres it on that point of the sheet (mm).
+            if let Some(z) = arg("--sheet-zoom=").and_then(|v| v.parse::<f64>().ok()) {
+                app.sheet_view = app.sheet_view.rel(Some(z), None);
+            }
+            if let Some((x, y)) = arg("--sheet-at=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?)))) {
+                app.sheet_view = app.sheet_view.centred([x, y]);
             }
             // --path (screenshots): the sheet's cut path, at the zoom it opens with.
             app.show_path |= std::env::args().any(|a| a == "--path");
@@ -4859,8 +4903,12 @@ fn main() -> eframe::Result {
                 if let Some(i) = arg("--part-name=").and_then(|n| app.parts.iter().position(|p| p.name == n)) {
                     app.open_part(i);
                     app.sel_part = Some(i);
-                    if let Some(z) = arg("--part-zoom=").and_then(|v| v.parse::<f32>().ok()) {
-                        app.part_zoom = z.clamp(crate::partview::PART_ZOOM_MIN, crate::partview::PART_ZOOM_MAX);
+                    if let Some(z) = arg("--part-zoom=").and_then(|v| v.parse::<f64>().ok()) {
+                        app.part_view = app.part_view.rel(Some(z), None);
+                    }
+                    // --part-at=x,y centres the part's view on that point (part mm).
+                    if let Some((x, y)) = arg("--part-at=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?)))) {
+                        app.part_view = app.part_view.centred([x, y]);
                     }
                 }
                 let at = |v: &str| -> Option<(usize, P)> {
@@ -4897,8 +4945,8 @@ fn main() -> eframe::Result {
                     app.dv.shot_hover = arg("--modify-hover=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some([x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?])));
                 }
                 // --part-pan-px=<x>,<y>: the Part view moved by that many pixels.
-                if let Some((x, y)) = arg("--part-pan-px=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))) {
-                    app.part_pan = Vec2::new(x, y);
+                if let Some((x, y)) = arg("--part-pan-px=").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?)))) {
+                    app.part_view = app.part_view.rel(None, Some([x, y]));
                 }
                 if let Some(sc) = arg("--lead-scope=") {
                     app.lead_scope = match sc.as_str() {
@@ -5061,13 +5109,13 @@ impl PartDraw {
         PartDraw { geo, list, looks, bounds: b }
     }
 
-    /// The box on screen round every point painted, mapped by `to_s` (the
+    /// The box on screen round every point painted, mapped by `map` (the
     /// placement and the view, which keep straight lines straight); None
-    /// when the part has no points or a corner maps to no number.
-    fn screen_box(&self, to_s: &dyn Fn(P) -> Pos2) -> Option<Rect> {
+    /// when the part has no points (tests: the cull uses `Map::sees`).
+    #[cfg(test)]
+    fn screen_box(&self, map: &view::Map) -> Option<Rect> {
         let [x0, y0, x1, y1] = self.bounds?;
-        let r = Rect::from_points(&[to_s([x0, y0]), to_s([x1, y0]), to_s([x1, y1]), to_s([x0, y1])]);
-        (r.min.is_finite() && r.max.is_finite()).then_some(r)
+        Some(Rect::from_points(&[map.pt([x0, y0]), map.pt([x1, y0]), map.pt([x1, y1]), map.pt([x0, y1])]))
     }
 }
 
@@ -6631,6 +6679,31 @@ mod frame_tests {
 
     /// Every point a part's drawing paints, wherever and however it is
     /// placed, lies in its box on screen.
+    /// V2: zoomed in as far as it goes, on a corner of a part with the cut
+    /// path and grid on, the sheet draws a frame with far less in it than
+    /// the whole sheet fitted (nothing drawn is bigger than the screen).
+    #[test]
+    fn the_sheet_at_the_deepest_zoom_draws_only_what_shows() {
+        let mut a = App::new(None);
+        if a.result.sheets.first().is_none_or(|s| s.is_empty()) {
+            a.run_nesting();
+        }
+        a.show_path = true;
+        a.show_grid = true;
+        a.anim_pending = false;
+        let ctx = egui::Context::default();
+        let fit = view::frame_vertices(&ctx, |ui| a.canvas(ui));
+        let f = a.sheet_frame.expect("the sheet was drawn");
+        let pl = a.result.sheets[a.cur_sheet][0];
+        for c in [[pl.x, pl.y], [pl.x + pl.w / 2.0, pl.y + pl.h / 2.0]] {
+            a.sheet_view = view::ViewState::At(view::View { c, s: view::View::max_s(f.rect) });
+            let deep = view::frame_vertices(&ctx, |ui| a.canvas(ui));
+            assert!(deep > 0 && deep < fit, "{deep} vertices at {c:?} at the deepest zoom, {fit} for the whole sheet");
+            // One step further in is refused (V2).
+            assert!(a.sheet_frame.expect("drawn").zoomed(None, 1.25).is_none());
+        }
+    }
+
     #[test]
     fn a_parts_box_on_screen_holds_everything_it_paints() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -6652,9 +6725,9 @@ mod frame_tests {
             let spin = if next() % 3 == 0 { nest::Spin { deg: (next() % 3600) as f64 / 10.0, dx: (next() % 100) as f64, dy: (next() % 100) as f64 } } else { Default::default() };
             let pl = Placed { part: 0, x: (next() % 3000) as f64 - 500.0, y: (next() % 1500) as f64 - 300.0, w, h, turns: (next() % 4) as u8, mirror: next() % 2 == 0, spin };
             let (s, o) = ((next() % 400) as f32 / 37.0 + 0.05, Pos2::new((next() % 2000) as f32 - 600.0, (next() % 1400) as f32));
-            let to_s = |p: P| Pos2::new(o.x + p[0] as f32 * s, o.y - p[1] as f32 * s);
-            let map = |q: P| to_s(pl.map(q));
-            let b = d.screen_box(&map).expect("a part has points").expand(0.01);
+            let pmap = view::Map::scaled(o, s, Rect::EVERYTHING).then(|q| pl.map(q));
+            let map = |q: P| pmap.pt(q);
+            let b = d.screen_box(&pmap).expect("a part has points").expand(0.01);
             let mut all: Vec<P> = d.geo.outline.iter().chain(d.geo.holes.iter().flatten()).chain(d.geo.fills.iter().flatten()).copied().collect();
             all.extend(d.list.iter().flat_map(|c| c.pts.iter().copied()));
             if let Some(c) = &part.custom {

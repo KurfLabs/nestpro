@@ -8,7 +8,7 @@ use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Shape as EShape, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2};
 
 /// Cut width (kerf) when the machine file gives no cutter radius (our
 /// fallback). The real one is `kerf::kerf_mm`: twice the machine's or its
@@ -726,7 +726,9 @@ impl App {
     }
 
     /// Draw the sheet's cut lines and remnant, and run the drawing tools.
-    pub fn cut_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, to_s: &dyn Fn(P) -> Pos2, to_w: &dyn Fn(Pos2) -> P, s: f32) {
+    pub fn cut_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, map: &crate::view::Map, s: f32) {
+        let to_s = |p: P| map.pt(p);
+        let to_w = |q: Pos2| map.world(q);
         let ctx = ui.ctx().clone();
         let tol = (LINE_PICK_PX / s.max(1e-6)) as f64;
         let snap = (EDGE_SNAP_PX / s.max(1e-6)) as f64;
@@ -736,13 +738,23 @@ impl App {
         for piece in self.remnant_pieces() {
             {
                 let r = piece.outer.clone();
-                let pts: Vec<Pos2> = r.iter().map(|&p| to_s(p)).collect();
-                // Hatch: diagonal stripes inside the remnant's box, kept to the region.
-                let bb = Rect::from_points(&pts);
+                let sp: Vec<[f64; 2]> = r.iter().map(|&p| map.screen(p)).collect();
+                // Hatch: diagonal stripes inside the remnant's box, kept to the
+                // region. The stripes keep their places on the remnant; only
+                // those crossing the canvas are drawn, so a remnant far bigger
+                // than the screen costs no more than one that fits.
+                let fold = |f: fn(f64, f64) -> f64, k: usize, from: f64| sp.iter().map(|q| q[k]).fold(from, f);
+                let (bl, bt, br, bb) = (fold(f64::min, 0, f64::MAX), fold(f64::min, 1, f64::MAX), fold(f64::max, 0, f64::MIN), fold(f64::max, 1, f64::MIN));
+                let cb = map.clip();
+                let (x0, y0, x1, y1) = (bl.max(cb[0]), bt.max(cb[1]), br.min(cb[2]), bb.min(cb[3]));
                 let step = 14.0;
-                let mut k = bb.left() - bb.height();
-                while k < bb.right() {
-                    let (a, b) = (Pos2::new(k, bb.bottom()), Pos2::new(k + bb.height(), bb.top()));
+                // Each stripe is the line x + y = k on the screen, k a whole
+                // number of steps from the remnant's top left.
+                let k0 = bl + bt;
+                let mut k = if x1 > x0 && y1 > y0 { k0 + ((x0 + y0 - k0) / step).ceil() * step } else { f64::MAX };
+                while k < x1 + y1 {
+                    let (ax, bx) = ((k - y1).max(x0), (k - y0).min(x1));
+                    let (a, b) = (Pos2::new(ax as f32, (k - ax) as f32), Pos2::new(bx as f32, (k - bx) as f32));
                     let (wa, wb) = (to_w(a), to_w(b));
                     // Keep the stripe pieces that are inside the region.
                     let n = 24;
@@ -779,8 +791,7 @@ impl App {
         // The sheet's own marks and the automatic marks on the remnants
         // (engraved before the remnant line).
         for st in self.remnant_marks_shown(ui.ctx(), self.cur_sheet) {
-            let pts: Vec<Pos2> = st.iter().map(|&p| to_s(p)).collect();
-            painter.add(EShape::line(pts, Stroke::new(1.2, Color32::from_rgb(255, 240, 200))));
+            map.line(painter, &st, false, Stroke::new(1.2, Color32::from_rgb(255, 240, 200)));
         }
         for (i, l) in self.cut_list().iter().enumerate() {
             let hovered = self.cut_tool.is_none() && hover_w.is_some_and(|w| polyline_dist(w, &l.pts) <= tol);
@@ -789,13 +800,12 @@ impl App {
                 CutKind::Remnant => Color32::from_rgb(250, 204, 21),
                 CutKind::Free => Color32::from_rgb(56, 220, 230),
             };
-            let pts: Vec<Pos2> = l.pts.iter().map(|&p| to_s(p)).collect();
             if sel || hovered {
-                painter.add(EShape::line(pts.clone(), Stroke::new(7.0, with_alpha(Color32::WHITE, if sel { 90 } else { 50 }))));
+                map.line(painter, &l.pts, false, Stroke::new(7.0, with_alpha(Color32::WHITE, if sel { 90 } else { 50 })));
             }
-            painter.add(EShape::line(pts.clone(), Stroke::new(2.4, col)));
-            if let Some(&p0) = pts.first() {
-                painter.circle_filled(p0, 3.5, col);
+            map.line(painter, &l.pts, false, Stroke::new(2.4, col));
+            if let Some(&p0) = l.pts.first() {
+                painter.circle_filled(to_s(p0), 3.5, col);
             }
         }
         // --- drawing a new line ---
@@ -848,7 +858,7 @@ impl App {
             if prev.len() >= 2 {
                 let bad = line_clash(&self.parts, self.sheet_now(), &self.cur_spec(), &prev).is_some();
                 let col = if bad { Color32::from_rgb(248, 80, 90) } else { Color32::from_rgb(56, 220, 230) };
-                painter.extend(EShape::dashed_line(&prev.iter().map(|&p| to_s(p)).collect::<Vec<_>>(), Stroke::new(2.0, col), 8.0, 5.0));
+                map.dashed(painter, &prev, false, Stroke::new(2.0, col), 8.0, 5.0);
                 let edge_to_edge = remnant_region(&prev, &self.cur_spec()).is_some();
                 if let Some(&last) = prev.last() {
                     let len: f64 = prev.windows(2).map(|w| dist(w[0], w[1])).sum();

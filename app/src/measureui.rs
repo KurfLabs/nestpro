@@ -245,7 +245,8 @@ impl Measurer {
     /// The points picked so far, the line or angle to where the next click
     /// lands, the snap marker there, and the readout in the window's unit;
     /// drawn over the part.
-    pub fn paint(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2, unit: LenUnit) {
+    pub fn paint(&self, painter: &egui::Painter, map: &crate::view::Map, unit: LenUnit) {
+        let to_s = |p: P| map.pt(p);
         if !self.on {
             return;
         }
@@ -273,11 +274,11 @@ impl Measurer {
             for (i, strong) in [(kept, true), (self.hover_feat.filter(|h| Some(*h) != kept), false)] {
                 let Some(f) = i.and_then(|i| feats.get(i)) else { continue };
                 let c = if strong { col } else { with_alpha(col, 170) };
-                painter.add(egui::Shape::line(f.pts.iter().map(|&q| to_s(q)).collect(), Stroke::new(if strong { 3.0 } else { 2.4 }, c)));
+                map.line(painter, &f.pts, false, Stroke::new(if strong { 3.0 } else { 2.4 }, c));
                 let at = if let Some((ctr, _)) = f.circle() {
                     let m = f.mid().or_else(|| f.quadrants().first().copied()).unwrap_or(f.pts[0]);
                     let (cs, ms) = (to_s(ctr), to_s(m));
-                    painter.extend(egui::Shape::dashed_line(&[cs, ms], Stroke::new(1.2, c), 5.0, 3.0));
+                    map.dashed(painter, &[ctr, m], false, Stroke::new(1.2, c), 5.0, 3.0);
                     painter.line_segment([cs - Vec2::new(6.0, 0.0), cs + Vec2::new(6.0, 0.0)], Stroke::new(1.4, c));
                     painter.line_segment([cs - Vec2::new(0.0, 6.0), cs + Vec2::new(0.0, 6.0)], Stroke::new(1.4, c));
                     ms
@@ -294,7 +295,7 @@ impl Measurer {
             all.extend(self.snap_at.map(|s| s.0));
         }
         for w in all.windows(2) {
-            painter.line_segment([to_s(w[0]), to_s(w[1])], Stroke::new(1.6, col));
+            map.segment(painter, w[0], w[1], Stroke::new(1.6, col));
         }
         for &q in &all {
             painter.circle_stroke(to_s(q), 4.0, Stroke::new(1.5, col));

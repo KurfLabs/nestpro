@@ -1497,14 +1497,14 @@ impl App {
             Ok((part, _)) => {
                 let (w, h) = (part.w.max(1e-6), part.h.max(1e-6));
                 let (o, s) = fit(rect.shrink(30.0), w, h);
-                let to_s = |q: P| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s);
-                let to_w = |q: Pos2| [((q.x - o.x) / s) as f64, ((o.y - q.y) / s) as f64];
+                let map = crate::view::Map::scaled(o, s, rect);
+                let to_w = |q: Pos2| map.world(q);
                 let col = part_color(self.color_seq);
-                paint_part(&p, part, to_s, col, Stroke::new(1.2, darker(col, 0.5)), th().card);
+                paint_part(&p, part, &map, col, Stroke::new(1.2, darker(col, 0.5)), th().card);
                 let mt = crate::ct1::for_spec(&self.spec);
                 // A drawing about to be imported is never machined: its contours show
                 // the qualities being set for it (CS7, CS8).
-                cutpanel::paint_contour_colours(&p, part, &mt, &to_s, 1.4, self.importui.panel.open, None);
+                cutpanel::paint_contour_colours(&p, part, &mt, &map, 1.4, self.importui.panel.open, None);
                 // Width under the part, height on its right.
                 let dim = Stroke::new(1.0, th().text_dim);
                 let (x0, x1, y0, y1) = (o.x, o.x + w as f32 * s, o.y - h as f32 * s, o.y);
@@ -1537,14 +1537,14 @@ impl App {
                         self.importui.meas_note.clear();
                     }
                     let half = (crate::partview::APERTURE_PX / s) as f64;
-                    self.importui.with_paint(&self.cfg, &self.spec, &mt.qualities, |t, panel| cutpanel::canvas(t, panel, ui, resp, &p, ix, &to_s, &to_w, half, &mt.qualities));
+                    self.importui.with_paint(&self.cfg, &self.spec, &mt.qualities, |t, panel| cutpanel::canvas(t, panel, ui, resp, &p, ix, &map, &to_w, half, &mt.qualities));
                 } else if self.importui.meas.on {
                     // Measuring (DR7–DR11), the same tool as on the part screen.
                     let list = crate::measureui::shown(part, self.importui.panel.open);
                     if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
                         self.importui.meas_note = st;
                     }
-                    self.importui.meas.paint(&p, &to_s, unit);
+                    self.importui.meas.paint(&p, &map, unit);
                 }
             }
             Err(_) => {
@@ -1581,12 +1581,12 @@ impl App {
                             crate::dxf::Contour::new(q, *closed, crate::dxf::ContourState::Cut)
                         })
                         .collect();
-                    let to_s = |q: P| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s);
-                    let to_w = |q: Pos2| [((q.x - o.x) / s) as f64, ((o.y - q.y) / s) as f64];
+                    let map = crate::view::Map::scaled(o, s, rect);
+                    let to_w = |q: Pos2| map.world(q);
                     if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
                         self.importui.meas_note = st;
                     }
-                    self.importui.meas.paint(&p, &to_s, unit);
+                    self.importui.meas.paint(&p, &map, unit);
                 }
             }
         }

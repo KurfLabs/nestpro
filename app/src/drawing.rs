@@ -646,8 +646,8 @@ pub const MEASURE_DECIMALS: usize = 2;
 /// cut quality's colour (CS7; Leave out ones too with `left_out`, while the
 /// cut technology panel is open), cut contours yellow until `machined`
 /// (CS8), marking texts in green, notes thin and grey.
-pub fn paint_drawing_part(painter: &egui::Painter, part: &Part, mt: &crate::ct1::MachineTech, to_s: &dyn Fn(P) -> Pos2, texts: bool, left_out: bool, machined: bool) {
-    crate::cutpanel::paint_contour_colours(painter, part, mt, to_s, 1.4, left_out, (!machined).then(|| rgb(C_CUT)));
+pub fn paint_drawing_part(painter: &egui::Painter, part: &Part, mt: &crate::ct1::MachineTech, map: &crate::view::Map, texts: bool, left_out: bool, machined: bool) {
+    crate::cutpanel::paint_contour_colours(painter, part, mt, map, 1.4, left_out, (!machined).then(|| rgb(C_CUT)));
     if !texts {
         return;
     }
@@ -657,7 +657,7 @@ pub fn paint_drawing_part(painter: &egui::Painter, part: &Part, mt: &crate::ct1:
             TextKind::Note => Stroke::new(1.0, Color32::from_gray(150)),
         };
         for line in t.strokes(&t.text) {
-            painter.add(egui::Shape::line(line.iter().map(|&p| to_s(p)).collect(), s));
+            map.line(painter, &line, false, s);
         }
     }
 }
@@ -1388,13 +1388,17 @@ impl App {
     }
 
     /// Axes, cross cursor and measuring overlay on the drawing.
-    pub fn paint_drawing_overlays(&self, painter: &egui::Painter, rect: Rect, to_s: &dyn Fn(P) -> Pos2, hover: Option<Pos2>) {
+    pub fn paint_drawing_overlays(&self, painter: &egui::Painter, rect: Rect, map: &crate::view::Map, hover: Option<Pos2>) {
         if self.dv.axes {
-            // Two full-view lines through the origin (DR1).
-            let o = to_s([0.0, 0.0]);
+            // Two full-view lines through the origin (DR1), when it is near the view.
+            let o = map.pt([0.0, 0.0]);
             let st = Stroke::new(1.0, rgb(C_AXES));
-            painter.extend(egui::Shape::dashed_line(&[Pos2::new(rect.left(), o.y), Pos2::new(rect.right(), o.y)], st, 6.0, 4.0));
-            painter.extend(egui::Shape::dashed_line(&[Pos2::new(o.x, rect.top()), Pos2::new(o.x, rect.bottom())], st, 6.0, 4.0));
+            if (rect.top()..=rect.bottom()).contains(&o.y) {
+                painter.extend(egui::Shape::dashed_line(&[Pos2::new(rect.left(), o.y), Pos2::new(rect.right(), o.y)], st, 6.0, 4.0));
+            }
+            if (rect.left()..=rect.right()).contains(&o.x) {
+                painter.extend(egui::Shape::dashed_line(&[Pos2::new(o.x, rect.top()), Pos2::new(o.x, rect.bottom())], st, 6.0, 4.0));
+            }
         }
         if let (true, Some(hp)) = (self.dv.lantek_colors, hover) {
             let st = Stroke::new(1.0, with_alpha(rgb(C_CURSOR), 150));

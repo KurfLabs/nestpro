@@ -214,6 +214,12 @@ pub fn paint_select_window(painter: &egui::Painter, r: Rect, take: crate::engine
         Take::Inside => crate::theme::DARK.accent_fg,
         Take::Touching => crate::theme::DARK.ok_fg,
     };
+    // A window started before a zoom can reach far past the canvas: only
+    // the part on show is drawn, its far edges just off screen.
+    let r = r.intersect(painter.clip_rect().expand(8.0));
+    if !r.is_positive() {
+        return;
+    }
     painter.rect_filled(r, CornerRadius::ZERO, with_alpha(col, 28));
     let ring = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     let edge = Stroke::new(1.5, col);
@@ -225,8 +231,8 @@ pub fn paint_select_window(painter: &egui::Painter, r: Rect, take: crate::engine
     }
 }
 
-/// Draw a part's geometry with a mapping from part coordinates to the screen.
-pub fn paint_part(painter: &egui::Painter, part: &Part, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
+/// Draw a part's geometry through `map` (part mm to the screen).
+pub fn paint_part(painter: &egui::Painter, part: &Part, map: &crate::view::Map, fill: Color32, edge: Stroke, hole: Color32) {
     paint_part_geo(painter, part, &part.geometry(), map, fill, edge, hole, true);
 }
 
@@ -236,18 +242,19 @@ pub(crate) fn part_thumb(p: &egui::Painter, part: &Part, r: Rect, edge_dark: f32
     let (w, h) = part.bbox();
     let s = (r.width() / w.max(1e-6) as f32).min(r.height() / h.max(1e-6) as f32);
     let o = r.center() + Vec2::new(-(w as f32) * s / 2.0, h as f32 * s / 2.0);
-    paint_part(p, part, |q| Pos2::new(o.x + q[0] as f32 * s, o.y - q[1] as f32 * s), part_color(part.color), Stroke::new(1.0, darker(part_color(part.color), edge_dark)), hole);
+    paint_part(p, part, &crate::view::Map::scaled(o, s, r), part_color(part.color), Stroke::new(1.0, darker(part_color(part.color), edge_dark)), hole);
 }
 
 /// A placed part on the sheet: its texts stay readable (see `PartText::sheet_strokes`).
-pub fn paint_part_placed(painter: &egui::Painter, part: &Part, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
-    paint_part_placed_geo(painter, part, &part.geometry(), pl, to_s, fill, edge, hole);
+/// `map` takes sheet mm to the screen.
+pub fn paint_part_placed(painter: &egui::Painter, part: &Part, pl: &crate::nest::Placed, map: &crate::view::Map, fill: Color32, edge: Stroke, hole: Color32) {
+    paint_part_placed_geo(painter, part, &part.geometry(), pl, map, fill, edge, hole);
 }
 
 /// `paint_part_placed` with the part's geometry `g` (`Part::geometry`) given.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_part_placed_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
-    paint_part_geo(painter, part, g, |q| to_s(pl.map(q)), fill, edge, hole, false);
+pub fn paint_part_placed_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, pl: &crate::nest::Placed, map: &crate::view::Map, fill: Color32, edge: Stroke, hole: Color32) {
+    paint_part_geo(painter, part, g, &map.then(|q| pl.map(q)), fill, edge, hole, false);
     for t in &part.texts {
         let st = match t.kind {
             crate::nest::TextKind::Mark => Stroke::new(1.2, darker(fill, 0.55)),
@@ -255,7 +262,7 @@ pub fn paint_part_placed_geo(painter: &egui::Painter, part: &Part, g: &crate::ne
             crate::nest::TextKind::Note => Stroke::new(0.8, with_alpha(darker(fill, 0.5), 150)),
         };
         for s in t.sheet_strokes(&t.text, pl, crate::nest::TEXT_ANGLE_STEP) {
-            painter.add(EShape::line(s.iter().map(|&p| to_s(p)).collect(), st));
+            map.line(painter, &s, false, st);
         }
     }
 }
@@ -270,70 +277,67 @@ const HALO_RINGS: [(f32, u8); 2] = [(12.0, 24), (7.0, 40)];
 /// its bounding box, which would wash over the parts beside it. Paint it under
 /// every part: each part's fill then hides the inner half of the rings, and a
 /// neighbour closer than the glow covers it rather than being lightened by it.
-/// `g` is the part's geometry (`Part::geometry`).
-pub fn selection_halo_geo(g: &crate::nest::Geo, pl: &crate::nest::Placed, to_s: impl Fn(P) -> Pos2) -> Vec<EShape> {
-    let ring: Vec<Pos2> = g.outline.iter().map(|&q| to_s(pl.map(q))).collect();
-    if ring.len() < 3 {
+/// `g` is the part's geometry (`Part::geometry`); `map` takes sheet mm to the screen.
+pub fn selection_halo_geo(g: &crate::nest::Geo, pl: &crate::nest::Placed, map: &crate::view::Map) -> Vec<EShape> {
+    if g.outline.len() < 3 {
         return vec![];
     }
-    HALO_RINGS.iter().map(|&(w, a)| EShape::closed_line(ring.clone(), Stroke::new(w, Color32::from_rgba_unmultiplied(255, 255, 255, a)))).collect()
+    let m = map.then(|q| pl.map(q));
+    HALO_RINGS.iter().flat_map(|&(w, a)| m.line_shapes(&g.outline, true, Stroke::new(w, Color32::from_rgba_unmultiplied(255, 255, 255, a)))).collect()
 }
 
 /// `paint_part` with the part's geometry `g` (`Part::geometry`) given, its
 /// texts drawn when `with_texts`.
 #[allow(clippy::too_many_arguments)]
-fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, map: impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
+fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, map: &crate::view::Map, fill: Color32, edge: Stroke, hole: Color32, with_texts: bool) {
+    let win = map.window();
+    let ppm = map.ppm();
     // Imported drawings are filled from triangles; paint them as one seamless mesh
     // (separate anti-aliased triangles leave hairline seams).
     if let (Shape::Custom, Some(c)) = (part.shape, &part.custom) {
         let mesh_of = |tris: &[Vec<P>], col: Color32| {
             let mut m = egui::Mesh::default();
-            for t in tris {
-                let base = m.vertices.len() as u32;
-                for &q in t {
-                    m.colored_vertex(map(q), col);
-                }
-                m.add_triangle(base, base + 1, base + 2);
+            for t in tris.iter().filter(|t| t.len() == 3) {
+                map.add_triangle(&mut m, [t[0], t[1], t[2]], col);
             }
             m
         };
         painter.add(EShape::mesh(mesh_of(&c.fills, fill)));
         painter.add(EShape::mesh(mesh_of(&c.hole_fills, hole)));
-        paint_round_edges(painter, g, &map, fill, edge, hole);
+        paint_round_edges(painter, g, map, fill, edge, hole);
         // CS7: No cut contours thin, Bend lines dashed, marks solid, each in
         // its state's colour, as the cut technology panel shows them; neither
         // No cut nor Bend line is machined.
-        let ppm = crate::engine::arcview::px_per_mm(&map);
         for shown in c.shown_only() {
-            let pts: Vec<Pos2> = crate::engine::arcview::display_path(&shown.pts, shown.closed, ppm).into_iter().map(&map).collect();
+            let pts = crate::engine::arcview::display_path_in(&shown.pts, shown.closed, ppm, Some(&win));
             if shown.state == crate::dxf::ContourState::BendLine {
-                painter.extend(EShape::dashed_line(&pts, Stroke::new(1.3, crate::cutpanel::BEND), 7.0, 3.0));
+                map.dashed(painter, &pts, false, Stroke::new(1.3, crate::cutpanel::BEND), 7.0, 3.0);
             } else {
-                painter.add(EShape::line(pts, Stroke::new(1.0, crate::cutpanel::NO_CUT)));
+                map.line(painter, &pts, false, Stroke::new(1.0, crate::cutpanel::NO_CUT));
             }
         }
         for m in &c.marks {
-            painter.add(EShape::line(m.iter().map(|&p| map(p)).collect(), Stroke::new(1.2, crate::cutpanel::MARK)));
+            map.line(painter, m, false, Stroke::new(1.2, crate::cutpanel::MARK));
         }
         // CS9: an open line cut through is drawn like the part's other cut edges.
         for k in crate::dxf::open_cuts(&c.contours) {
-            let pts: Vec<Pos2> = crate::engine::arcview::display_path(&c.contours[k].pts, false, ppm).into_iter().map(&map).collect();
-            painter.add(EShape::line(pts, edge));
+            let pts = crate::engine::arcview::display_path_in(&c.contours[k].pts, false, ppm, Some(&win));
+            map.line(painter, &pts, false, edge);
         }
         if with_texts {
-            paint_texts(painter, part, &map, fill);
+            paint_texts(painter, part, map, fill);
         }
         return;
     }
     for f in &g.fills {
-        painter.add(EShape::convex_polygon(f.iter().map(|&p| map(p)).collect(), fill, Stroke::NONE));
+        map.convex(painter, f, fill, Stroke::NONE);
     }
     for h in &g.holes {
-        painter.add(EShape::convex_polygon(h.iter().map(|&p| map(p)).collect(), hole, Stroke::NONE));
+        map.convex(painter, h, hole, Stroke::NONE);
     }
-    paint_round_edges(painter, g, &map, fill, edge, hole);
+    paint_round_edges(painter, g, map, fill, edge, hole);
     if with_texts {
-        paint_texts(painter, part, &map, fill);
+        paint_texts(painter, part, map, fill);
     }
 }
 
@@ -342,15 +346,16 @@ fn paint_part_geo(painter: &egui::Painter, part: &Part, g: &crate::nest::Geo, ma
 /// between each piece and its arc is painted in what lies on the arc's
 /// centre side: the part where the curve bends round the part, the
 /// background (`hole`) where it bends round empty space.
-fn paint_round_edges(painter: &egui::Painter, g: &crate::nest::Geo, map: &impl Fn(P) -> Pos2, fill: Color32, edge: Stroke, hole: Color32) {
+fn paint_round_edges(painter: &egui::Painter, g: &crate::nest::Geo, map: &crate::view::Map, fill: Color32, edge: Stroke, hole: Color32) {
     use crate::engine::arcview;
-    let ppm = arcview::px_per_mm(map);
+    let ppm = map.ppm();
+    let win = map.window();
     let round = arcview::writes_arcs() && crate::blm::ARC_SPAN_TOL * ppm >= arcview::SKIP_BELOW_PX;
     for (ring, is_hole) in g.holes.iter().map(|h| (h, true)).chain(std::iter::once((&g.outline, false))) {
         if !round || ring.len() < 4 {
             // An edge of no width or no colour draws nothing.
             if edge.width != 0.0 && edge.color != Color32::TRANSPARENT {
-                painter.add(EShape::closed_line(ring.iter().map(|&p| map(p)).collect(), edge));
+                map.line(painter, ring, true, edge);
             }
             continue;
         }
@@ -363,16 +368,16 @@ fn paint_round_edges(painter: &egui::Painter, g: &crate::nest::Geo, map: &impl F
             // Inside the outline is the part; inside a hole is empty space.
             let col = if centre_inside != is_hole { fill } else { hole };
             for q in i..j {
-                let mut sliver = vec![map(f.path[q])];
-                sliver.extend(arcview::chord_arc(f.path[q], f.path[q + 1], c, ccw, ppm).into_iter().map(map));
+                let mut sliver = vec![f.path[q]];
+                sliver.extend(arcview::chord_arc_in(f.path[q], f.path[q + 1], c, ccw, ppm, Some(&win)));
                 if sliver.len() >= 3 {
-                    painter.add(EShape::convex_polygon(sliver, col, Stroke::NONE));
+                    map.convex(painter, &sliver, col, Stroke::NONE);
                 }
             }
         }
-        let mut line: Vec<Pos2> = arcview::display_path(ring, true, ppm).into_iter().map(map).collect();
+        let mut line = arcview::display_path_in(ring, true, ppm, Some(&win));
         line.pop();
-        painter.add(EShape::closed_line(line, edge));
+        map.line(painter, &line, true, edge);
     }
 }
 
@@ -393,7 +398,7 @@ pub fn fit_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
 
 /// Texts on a part: marking and special texts as solid strokes (what the laser
 /// marks), notes as thin dashed strokes (drawn only, never machined).
-pub fn paint_texts(painter: &egui::Painter, part: &Part, map: &impl Fn(P) -> Pos2, fill: Color32) {
+pub fn paint_texts(painter: &egui::Painter, part: &Part, map: &crate::view::Map, fill: Color32) {
     for t in &part.texts {
         let (st, dashed) = match t.kind {
             crate::nest::TextKind::Mark => (Stroke::new(1.4, darker(fill, 0.55)), false),
@@ -401,11 +406,10 @@ pub fn paint_texts(painter: &egui::Painter, part: &Part, map: &impl Fn(P) -> Pos
             crate::nest::TextKind::Note => (Stroke::new(1.0, with_alpha(darker(fill, 0.5), 170)), true),
         };
         for s in t.strokes(&t.text) {
-            let pts: Vec<Pos2> = s.iter().map(|&p| map(p)).collect();
             if dashed {
-                painter.extend(EShape::dashed_line(&pts, st, 2.0, 2.0));
+                map.dashed(painter, &s, false, st, 2.0, 2.0);
             } else {
-                painter.add(EShape::line(pts, st));
+                map.line(painter, &s, false, st);
             }
         }
     }
@@ -1749,8 +1753,7 @@ impl App {
                         Icon::Redo => self.redo(),
                         Icon::Times => self.show_times = !self.show_times,
                         _ => {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
+                            self.sheet_view = crate::view::ViewState::Fit;
                         }
                     }
                 }
@@ -2672,8 +2675,7 @@ impl App {
         });
         ribbon_group(ui, "Zoom", |ui| {
             if ribbon_button(ui, Icon::Fit, "Fit\nsheet", false, true).clicked() {
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
+                self.sheet_view = crate::view::ViewState::Fit;
             }
         });
         let n = self.result.sheets.len();
@@ -3343,8 +3345,10 @@ impl App {
             let u = self.unit();
             ui.label(u.suffix()).on_hover_text("Lengths are shown in this unit — Settings → Nesting → Units");
             ui.separator();
+            // Zoomed in, the position gets the decimals the view can show.
+            let dp = self.sheet_frame.map_or(2, |f| crate::view::readout_dp(f.view.s, 2));
             let (x, y) = match self.cursor_mm {
-                Some(p) => (format!("X: {}", u.num_dp(p[0], 2)), format!("Y: {}", u.num_dp(p[1], 2))),
+                Some(p) => (format!("X: {}", u.num_dp(p[0], dp)), format!("Y: {}", u.num_dp(p[1], dp))),
                 None => ("X: —".to_string(), "Y: —".to_string()),
             };
             ui.add_sized([110.0, 16.0], egui::Label::new(y));
@@ -3539,7 +3543,7 @@ mod selection_halo_tests {
 
     /// Every ring of the glow, as screen points (1 px per mm).
     fn rings(part: &Part, pl: &Placed) -> Vec<Vec<Pos2>> {
-        let shapes = selection_halo_geo(&part.geometry(), pl, |q| Pos2::new(q[0] as f32, q[1] as f32));
+        let shapes = selection_halo_geo(&part.geometry(), pl, &crate::view::Map::identity());
         assert!(!shapes.is_empty(), "a selected part has a glow");
         shapes
             .into_iter()

@@ -13,15 +13,12 @@ use crate::theme::th;
 use crate::ui_parts::*;
 use crate::{cnc, App, OpenScope, Tab, Screen};
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape as EShape, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 
 /// Half-size of the capture square around the cursor, in screen pixels (estimate;
 /// the original's caller passes the pick aperture in, rule E1).
 pub(crate) const APERTURE_PX: f32 = 6.0;
-/// Part view zoom limits (× the fitted size).
-pub const PART_ZOOM_MIN: f32 = 0.3;
-pub const PART_ZOOM_MAX: f32 = 40.0;
 /// Free room around the drawing when it is fitted (screen px).
 pub const PART_FIT_MARGIN_PX: f32 = 64.0;
 /// Height kept free at the bottom for the Simulation Window while the part
@@ -29,9 +26,9 @@ pub const PART_FIT_MARGIN_PX: f32 = 64.0;
 pub const SIM_WINDOW_BAND_PX: f32 = 150.0;
 /// Zoom step of the - / + buttons; zooming in divides by the same factor
 /// (rule V1 uses 1.0 / f).
-pub const ZOOM_STEP: f32 = 1.25;
+pub const ZOOM_STEP: f64 = 1.25;
 /// Wheel zoom speed, per scrolled pixel (exp, so in and out undo each other).
-pub const WHEEL_ZOOM: f32 = 0.0015;
+pub const WHEEL_ZOOM: f64 = 0.0015;
 /// Views kept for "Previous", and the pause that starts a new scroll step.
 pub const PART_VIEW_HISTORY: usize = 20;
 pub const PART_VIEW_PAUSE_S: f64 = 0.4;
@@ -69,24 +66,27 @@ const LEAD_CARD_W: f32 = 290.0;
 const LEAD_PICKED: Color32 = Color32::from_rgba_premultiplied(31, 123, 129, 140);
 const LEAD_HOVER: Color32 = Color32::from_rgba_premultiplied(60, 60, 60, 60);
 
-/// Distance in screen px from `p` to the path `pts` (part mm) as drawn;
-/// none for a path of fewer than two points.
-fn path_dist_px(p: Pos2, pts: &[P], to_s: &dyn Fn(P) -> Pos2) -> f32 {
+/// Distance in screen px from `p` to the path `pts` (part mm) as drawn,
+/// worked in f64 so it holds at any zoom; none for a path of fewer than
+/// two points.
+fn path_dist_px(p: Pos2, pts: &[P], map: &crate::view::Map) -> f32 {
     if pts.len() < 2 {
         return f32::MAX;
     }
+    let p = [f64::from(p.x), f64::from(p.y)];
     pts.windows(2)
         .map(|w| {
-            let (a, b) = (to_s(w[0]), to_s(w[1]));
-            let ab = b - a;
-            let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
-            (a + ab * t - p).length()
+            let (a, b) = (map.screen(w[0]), map.screen(w[1]));
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let len2 = (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-12);
+            let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+            ((a[0] + ab[0] * t - p[0]).hypot(a[1] + ab[1] * t - p[1])) as f32
         })
         .fold(f32::MAX, f32::min)
 }
 
-pub fn wheel_factor(scroll: f32) -> f32 {
-    (scroll * WHEEL_ZOOM).exp()
+pub fn wheel_factor(scroll: f32) -> f64 {
+    (f64::from(scroll) * WHEEL_ZOOM).exp()
 }
 
 /// Extent of everything drawn for the part: its box plus its technology's leads,
@@ -144,8 +144,6 @@ pub struct PartPlan {
     plan: cnc::SheetPlan,
     /// The program as simulation steps, and their time added up.
     sim: std::cell::OnceCell<(std::rc::Rc<Vec<crate::sheetsim::Op>>, f64)>,
-    /// Each contour's micro-joints: where each gap starts and ends.
-    joints: std::cell::OnceCell<Vec<Vec<(P, P)>>>,
 }
 
 impl std::ops::Deref for PartPlan {
@@ -195,10 +193,6 @@ impl PartPlan {
         })
     }
 
-    /// Contour `k`'s micro-joints: where each gap starts and ends.
-    pub fn joint_ends(&self, k: usize) -> &[(P, P)] {
-        &self.joints.get_or_init(|| self.plan.contours.iter().map(|c| c.joints.iter().map(|&(a, b)| (cnc::point_at(&c.points, a), cnc::point_at(&c.points, b))).collect()).collect())[k]
-    }
 }
 
 impl PartPlans {
@@ -222,7 +216,6 @@ impl PartPlans {
             list,
             plan,
             sim: Default::default(),
-            joints: Default::default(),
         });
         *self.plan.borrow_mut() = Some(kept.clone());
         kept
@@ -320,8 +313,7 @@ impl App {
         self.dv.meas.pts.clear();
         self.dv.modify = None;
         self.dv.modify_picks.clear();
-        self.part_zoom = 1.0;
-        self.part_pan = Vec2::ZERO;
+        self.part_view = crate::view::ViewState::Fit;
         self.part_view_hist.clear();
         self.status = format!("Opened '{}' ({} part(s) in this drawing).", self.parts[idx].name, self.open_set.len());
     }
@@ -334,6 +326,13 @@ impl App {
         self.open_idx = ((self.open_idx as i32 + delta).rem_euclid(n)) as usize;
         self.dv.forget_modify_clicks();
         self.sel_part = Some(self.open_set[self.open_idx]);
+        // A view zoomed in on a spot off the next part is fitted again.
+        if let (crate::view::ViewState::At(v), Some(p)) = (self.part_view, self.parts.get(self.open_set[self.open_idx])) {
+            let (w, h) = p.bbox();
+            if !(0.0..=w).contains(&v.c[0]) || !(0.0..=h).contains(&v.c[1]) {
+                self.part_view = crate::view::ViewState::Fit;
+            }
+        }
     }
 
     /// Lead-in on the selected element: the contour starts at the element's middle
@@ -521,16 +520,16 @@ impl App {
         // With a Break elements tool in hand, Fit leaves room above the part
         // for the tool's note (BE1).
         let view = if self.dv.modify.is_some() { Rect::from_min_max(view.min + Vec2::new(0.0, MODIFY_BAND_PX), view.max) } else { view };
-        // The scale and centre that fit an extent in the view.
+        // The view that fits an extent (at least 1 mm across) in the view.
         let framing = |ext: [f64; 4]| {
-            let (ew, eh) = ((ext[2] - ext[0]).max(1.0) as f32, (ext[3] - ext[1]).max(1.0) as f32);
-            let fit = ((view.width() - 2.0 * margin) / ew).min((view.height() - 2.0 * margin) / eh).max(0.001);
-            (fit, Vec2::new(((ext[0] + ext[2]) / 2.0) as f32, ((ext[1] + ext[3]) / 2.0) as f32))
+            let (ew, eh) = ((ext[2] - ext[0]).max(1.0), (ext[3] - ext[1]).max(1.0));
+            let (cx, cy) = ((ext[0] + ext[2]) / 2.0, (ext[1] + ext[3]) / 2.0);
+            crate::view::View::fit([cx - ew / 2.0, cy - eh / 2.0, cx + ew / 2.0, cy + eh / 2.0], view, Vec2::splat(2.0 * margin), 0.001)
         };
         // A lead end being dragged changes the extent; the view keeps its
         // framing while the button is down, so the part stays under the
-        // pointer. On release the zoom and pan take over that framing, so
-        // nothing jumps; Fit refits as usual.
+        // pointer. On release the view keeps that framing, so nothing
+        // jumps; Fit refits as usual.
         let mut ext = live_ext;
         if let Some((li, frozen)) = self.part_ext_lock {
             if li != idx {
@@ -538,19 +537,16 @@ impl App {
             } else if ui.input(|i| i.pointer.primary_down()) {
                 ext = frozen;
             } else {
-                let ((f0, c0), (f1, c1)) = (framing(frozen), framing(live_ext));
-                let s0 = f0 * self.part_zoom;
-                let o0 = view.center() + self.part_pan + Vec2::new(-c0.x * s0, c0.y * s0);
-                self.part_zoom = s0 / f1;
-                self.part_pan = o0 - view.center() - Vec2::new(-c1.x * s0, c1.y * s0);
+                self.part_view = crate::view::ViewState::At(self.part_view.resolve(framing(frozen), view));
                 self.part_ext_lock = None;
             }
         }
-        let (fit, ctr) = framing(ext);
-        let origin = |zoom: f32, pan: Vec2| view.center() + pan + Vec2::new(-ctr.x * fit * zoom, ctr.y * fit * zoom);
+        let fit = framing(ext);
+        let mut v = self.part_view.resolve(fit, view);
         let now = ui.input(|i| i.time);
         // Scroll zooms about the pointer: the point under it stays put
-        // (rule V1: x0' = p - (p - x0)*f, and zooming in uses 1/f).
+        // (rule V1: x0' = p - (p - x0)*f, and zooming in uses 1/f), down to
+        // V2's narrowest view.
         if let Some(hp) = resp.hover_pos() {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 && rect.contains(hp) {
@@ -559,13 +555,9 @@ impl App {
                     self.push_part_view();
                 }
                 self.part_view_last = now;
-                let o0 = origin(self.part_zoom, self.part_pan);
-                let s0 = fit * self.part_zoom;
-                let wpt = Vec2::new((hp.x - o0.x) / s0, (o0.y - hp.y) / s0);
-                self.part_zoom = (self.part_zoom * wheel_factor(scroll)).clamp(PART_ZOOM_MIN, PART_ZOOM_MAX);
-                let s1 = fit * self.part_zoom;
-                let o1 = origin(self.part_zoom, self.part_pan);
-                self.part_pan += hp - Pos2::new(o1.x + wpt.x * s1, o1.y - wpt.y * s1);
+                if v.zoom_about(view, hp, wheel_factor(scroll), fit.s * crate::view::MIN_ZOOM) {
+                    self.part_view = crate::view::ViewState::At(v);
+                }
             }
         }
         // Pan: drag with the middle button, or hold Space and drag.
@@ -576,20 +568,21 @@ impl App {
         }
         let panning = resp.dragged_by(egui::PointerButton::Middle) || (space && resp.dragged_by(egui::PointerButton::Primary));
         if panning {
-            self.part_pan += resp.drag_delta();
+            v.pan(resp.drag_delta());
+            self.part_view = crate::view::ViewState::At(v);
             self.box_start = None;
         }
         if space || resp.dragged_by(egui::PointerButton::Middle) {
             ui.ctx().set_cursor_icon(if panning { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
-        let s = fit * self.part_zoom;
-        let o = origin(self.part_zoom, self.part_pan);
-        let to_s = |p: P| Pos2::new(o.x + p[0] as f32 * s, o.y - p[1] as f32 * s);
-
-        let to_w = |q: Pos2| -> P { [((q.x - o.x) / s) as f64, ((o.y - q.y) / s) as f64] };
+        self.part_frame = Some(crate::view::Frame { rect: view, view: v, fit });
+        let map = v.map_clip(view, rect);
+        let s = map.ppm() as f32;
+        let to_s = |p: P| map.pt(p);
+        let to_w = |q: Pos2| -> P { map.world(q) };
 
         self.dv.cursor = resp.hover_pos().map(to_w);
-        self.paint_drawing_overlays(&painter, rect, &to_s, resp.hover_pos());
+        self.paint_drawing_overlays(&painter, rect, &map, resp.hover_pos());
         let now_t = ui.input(|i| i.time);
         if !self.dv.machining {
             self.dv.sim = None;
@@ -606,22 +599,22 @@ impl App {
         // (CS8); until then they keep the plain contour colour.
         let machined = self.part_shows_machined();
         if lantek {
-            crate::drawing::paint_drawing_part(&painter, part, &mt, &to_s, self.dv.texts_dims, self.cut_panel.open, machined);
+            crate::drawing::paint_drawing_part(&painter, part, &mt, &map, self.dv.texts_dims, self.cut_panel.open, machined);
         } else {
             let base = part_color(part.color);
             let edge = darker(base, 0.42);
-            paint_part(&painter, part, to_s, base, Stroke::new(1.5, edge), th().canvas_a);
+            paint_part(&painter, part, &map, base, Stroke::new(1.5, edge), th().canvas_a);
             // Every contour in its state or quality colour (CS7).
-            crate::cutpanel::paint_contour_colours(&painter, part, &mt, &to_s, 1.6, self.cut_panel.open, (!machined).then_some(edge));
+            crate::cutpanel::paint_contour_colours(&painter, part, &mt, &map, 1.6, self.cut_panel.open, (!machined).then_some(edge));
         }
-        crate::grainui::paint_grain_callout(&painter, part, &to_s);
+        crate::grainui::paint_grain_callout(&painter, part, &map);
         // Painting with the cut technology panel (CS6), or picking the cut
         // order (CO11): clicks, boxes and sweeps take contours instead of
         // picking elements.
         let painting = self.cut_panel.painting() || self.order_pick.on.is_some();
         if painting && !space {
-            self.cut_panel_canvas(ui, &resp, &painter, idx, &to_s, &to_w, (APERTURE_PX / s) as f64);
-            self.order_pick_canvas(ui, &resp, &painter, rect, idx, &to_s, &to_w, (APERTURE_PX / s) as f64);
+            self.cut_panel_canvas(ui, &resp, &painter, idx, &map, &to_w, (APERTURE_PX / s) as f64);
+            self.order_pick_canvas(ui, &resp, &painter, rect, idx, &map, &to_w, (APERTURE_PX / s) as f64);
         }
         // Escape takes back a Break elements tool's clicks, or puts the tool
         // down when there are none (BE1). Another pointer tool taken up
@@ -651,7 +644,7 @@ impl App {
                 let at = to_w(hp);
                 let preview = self.text_at_click(at);
                 for s in preview.strokes(&preview.text) {
-                    painter.add(EShape::line(s.iter().map(|&q| to_s(q)).collect(), Stroke::new(1.6, th().accent)));
+                    map.line(&painter, &s, false, Stroke::new(1.6, th().accent));
                 }
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 if resp.clicked() {
@@ -684,7 +677,7 @@ impl App {
         // A lead under the pointer, nearer than the element there (LE9):
         // clicking it picks the lead, whose card changes its shape.
         let lead_under = resp.hover_pos().filter(|_| !painting && !space && !self.dv.meas.on && !self.placing_text && !modifying).and_then(|hp| {
-            let d = |pts: &[P]| path_dist_px(hp, pts, &to_s);
+            let d = |pts: &[P]| path_dist_px(hp, pts, &map);
             let elem_d = hover.and_then(|i| elems.get(i)).map_or(f32::MAX, |e| d(&e.pts));
             plan.contours
                 .iter()
@@ -730,7 +723,7 @@ impl App {
                 self.edit_text_at(hp, idx, k);
             }
         }
-        self.paint_edited_text(&painter, idx, &to_s);
+        self.paint_edited_text(&painter, idx, &map);
         let shift = ui.input(|i| i.modifiers.shift);
         if modifying {
             if let (true, false, Some(hp)) = (resp.clicked(), space, resp.hover_pos()) {
@@ -782,15 +775,13 @@ impl App {
                 paint_select_window(&painter, Rect::from_two_pos(a, b), take);
             }
             if resp.drag_stopped() && self.dv.zoom_window {
-                // Zoom Window: the box fills the view.
+                // Zoom Window: the box fills the view; a view narrower or
+                // lower than V2 allows is ignored.
                 let (wa, wb) = (to_w(a), to_w(b));
-                let (bw, bh) = ((wa[0] - wb[0]).abs().max(1e-3) as f32, (wa[1] - wb[1]).abs().max(1e-3) as f32);
-                let s2 = ((view.width() - 2.0 * margin) / bw).min((view.height() - 2.0 * margin) / bh);
-                self.push_part_view();
-                self.part_zoom = (s2 / fit).clamp(PART_ZOOM_MIN, PART_ZOOM_MAX);
-                let s2 = fit * self.part_zoom;
-                let c = Vec2::new(((wa[0] + wb[0]) / 2.0) as f32, ((wa[1] + wb[1]) / 2.0) as f32);
-                self.part_pan = Vec2::new(-(c.x - ctr.x) * s2, (c.y - ctr.y) * s2);
+                if let Some(nv) = crate::view::View::frame(view, [wa[0], wa[1], wb[0], wb[1]], Vec2::splat(2.0 * margin), fit.s * crate::view::MIN_ZOOM) {
+                    self.push_part_view();
+                    self.part_view = crate::view::ViewState::At(nv);
+                }
                 self.dv.zoom_window = false;
                 self.box_start = None;
             } else if resp.drag_stopped() {
@@ -823,11 +814,7 @@ impl App {
         }
         self.sel_elems.retain(|&i| i < elems.len());
         // A closed path through part points `pts`, back to its start.
-        let closed = |pts: &[P], st: Stroke| {
-            let mut line: Vec<Pos2> = pts.iter().map(|&q| to_s(q)).collect();
-            line.push(line[0]);
-            painter.add(EShape::line(line, st));
-        };
+        let closed = |pts: &[P], st: Stroke| map.line(&painter, pts, true, st);
         // Selected texts: outlined; Delete removes them.
         self.sel_texts.retain(|&k| k < part.texts.len());
         for &k in &self.sel_texts {
@@ -848,9 +835,9 @@ impl App {
             if sel || (hover == Some(i) && !self.dv.meas.on) {
                 // DR12: the highlight sits on the curve as it is drawn.
                 let circle = e.kind == crate::nest::ElemKind::Circle;
-                let pts: Vec<Pos2> = crate::engine::arcview::display_path(&e.pts, circle, s as f64).into_iter().map(to_s).collect();
+                let pts = crate::engine::arcview::display_path_in(&e.pts, circle, map.ppm(), Some(&map.window()));
                 let st = if sel { Stroke::new(4.0, th().accent_fg) } else { Stroke::new(3.0, Color32::from_white_alpha(170)) };
-                painter.add(EShape::line(pts, st));
+                map.line(&painter, &pts, false, st);
                 if sel {
                     painter.circle_filled(to_s(e.midpoint()), 3.5, th().accent_fg);
                 }
@@ -860,7 +847,7 @@ impl App {
         // before it is made (BE15).
         if self.dv.modify.is_some() {
             let at = self.dv.shot_hover.or(resp.hover_pos().filter(|_| !space).map(to_w));
-            self.paint_modify(ui, &painter, rect, part, at, ap, &to_s);
+            self.paint_modify(ui, &painter, rect, part, at, ap, &map);
         }
         // The pointer's tag: the lead under it, or else the element (a lead
         // under the pointer leaves no element hovered).
@@ -895,6 +882,8 @@ impl App {
         let punch_col = Color32::from_rgb(255, 140, 60);
         // While a Break elements tool is in hand the technology (leads,
         // pierces, the cut order) is hidden, so the lines being fixed show.
+        // The drawing's contours, for the joints' curves; made when one has joints.
+        let geo = std::cell::OnceCell::new();
         for (k, c) in plan.contours.iter().enumerate().filter(|_| !modifying) {
             // Standard-shape recognition label.
             if self.dv.std_shapes {
@@ -935,17 +924,27 @@ impl App {
             if c.comp.system {
                 closed(&c.points, Stroke::new(1.2, KERF_PATH));
             }
-            for (jk, &(a, _)) in c.joints.iter().enumerate() {
-                let (pa, pb) = plan.joint_ends(k)[jk];
-                let (pa, pb) = (to_s(pa), to_s(pb));
-                painter.line_segment([pa, pb], Stroke::new(4.0, bg));
-                painter.circle_filled(pa + (pb - pa) * 0.5, 3.0, jcol);
+            // One curve for all the contour's joints, made when it has one:
+            // the drawing's (the part sits at the drawing's origin).
+            let drawn = std::cell::OnceCell::new();
+            let win = map.window();
+            for (jk, &(a, b)) in c.joints.iter().enumerate() {
+                // The gap follows the contour, round a corner or a curve too.
+                // On the contour as it is drawn, round where it is (DR12).
+                let drawn = drawn.get_or_init(|| {
+                    let g = geo.get_or_init(|| part.geometry());
+                    let src = g.holes.get(c.contour).or((c.contour == g.holes.len()).then_some(&g.outline));
+                    let src = src.map(|r| crate::engine::arcview::Source { pts: r, place: &|p| p, mirror: false });
+                    crate::engine::arcview::DrawnContour::new(&c.points, src, map.ppm())
+                });
+                map.line(&painter, &drawn.stretch(a, b, Some(&win)), false, Stroke::new(4.0, bg));
+                painter.circle_filled(to_s(drawn.point((a + b) / 2.0)), 3.0, jcol);
                 // Joint leads: lead-out (blue) into the scrap, lead-in (white) back.
                 if let Some((out, back)) = c.joint_leads.get(jk) {
                     if out.len() > 1 {
-                        painter.add(EShape::line(out.iter().map(|&q| to_s(q)).collect(), Stroke::new(1.8, Color32::from_rgb(129, 140, 248))));
+                        map.line(&painter, out, false, Stroke::new(1.8, Color32::from_rgb(129, 140, 248)));
                     }
-                    painter.line_segment([to_s(back[0]), to_s(back[1])], Stroke::new(1.8, Color32::WHITE));
+                    map.segment(&painter, back[0], back[1], Stroke::new(1.8, Color32::WHITE));
                     painter.circle_filled(to_s(back[0]), 2.5, Color32::from_rgb(248, 80, 90));
                     // Drag the lead-in's free end to edit the joint leads
                     // (J8: foot stays, angle 0–90°, length to the pointer).
@@ -977,13 +976,12 @@ impl App {
             let halo = if sel_ci == Some(c.contour) { Some(Stroke::new(8.0, LEAD_PICKED)) } else if lead_under == Some(c.contour) { Some(Stroke::new(7.0, LEAD_HOVER)) } else { None };
             if let Some(st) = halo {
                 for path in [&c.lead_path, &c.lead_out_path].into_iter().filter(|p| p.len() > 1) {
-                    painter.add(EShape::line(path.iter().map(|&q| to_s(q)).collect(), st));
+                    map.line(&painter, path, false, st);
                 }
             }
-            let lp: Vec<Pos2> = c.lead_path.iter().map(|&q| to_s(q)).collect();
-            painter.add(EShape::line(lp, Stroke::new(2.0, Color32::WHITE)));
+            map.line(&painter, &c.lead_path, false, Stroke::new(2.0, Color32::WHITE));
             if c.lead_out_path.len() > 1 {
-                painter.add(EShape::line(c.lead_out_path.iter().map(|&q| to_s(q)).collect(), Stroke::new(2.0, lead_out_col)));
+                map.line(&painter, &c.lead_out_path, false, Stroke::new(2.0, lead_out_col));
             }
             // Drag a lead's free end — the lead-in's pierce, the lead-out's end —
             // to swing or stretch that one lead (LE2); double-click puts it back
@@ -1088,9 +1086,9 @@ impl App {
                 }
             }
             for (vi, l) in &c.loops {
-                let mut pts = vec![to_s(c.points[*vi])];
-                pts.extend(l.iter().map(|&q| to_s(q)));
-                painter.add(EShape::line(pts, Stroke::new(2.0, jcol)));
+                let mut pts = vec![c.points[*vi]];
+                pts.extend_from_slice(l);
+                map.line(&painter, &pts, false, Stroke::new(2.0, jcol));
             }
             if !self.dv.machining {
                 continue;
@@ -1105,19 +1103,18 @@ impl App {
         if self.dv.machining && !modifying {
             let preview = self.order_preview(idx);
             let stops = crate::orderpick::stops(preview.as_ref().unwrap_or(&self.parts[idx]), &plan);
-            crate::orderpick::paint_order(&painter, &stops, &to_s);
+            crate::orderpick::paint_order(&painter, &stops, &map);
         }
 
         // Simulation: the head follows the beam's path (pierce, lead-in,
         // contour, joints, lead-out), cuts done so far green, as on the sheet.
         if let Some(t) = self.dv.sim.filter(|_| !sim_ops.is_empty()) {
-            let kerf_px = (crate::kerf::kerf_mm(&self.spec) as f32 * s).max(2.4);
-            if let Some((cur, head)) = crate::sheetsim::paint_progress(&painter, &sim_ops, t, &to_s, kerf_px) {
+            if let Some((cur, head)) = crate::sheetsim::paint_progress(&painter, &sim_ops, t, &map, crate::kerf::kerf_mm(&self.spec), 2.4) {
                 // Keep the head in view while it runs, and bring it back after
                 // a step (when zoomed in).
                 let hp = to_s(head);
                 if (self.dv.sim_run || self.dv.sim_follow) && !view.shrink2(view.size() * 0.2).contains(hp) {
-                    self.part_pan += view.center() - hp;
+                    self.part_view = crate::view::ViewState::At(crate::view::View { c: head, ..v });
                 }
                 self.dv.sim_follow = false;
                 // The Simulation Window, above the legend.
@@ -1150,12 +1147,20 @@ impl App {
         // Dimensions.
         let dim = Color32::from_rgb(170, 178, 200);
         if self.dv.dims && self.dv.texts_dims {
-            let y = o.y + 28.0;
-            painter.line_segment([Pos2::new(o.x, y), Pos2::new(o.x + w as f32 * s, y)], Stroke::new(1.0, dim));
-            painter.text(Pos2::new(o.x + w as f32 * s / 2.0, y + 4.0), Align2::CENTER_TOP, self.cfg.nesting.units.len(w, 1), FontId::proportional(12.0), dim);
-            let x = o.x - 28.0;
-            painter.line_segment([Pos2::new(x, o.y), Pos2::new(x, o.y - h as f32 * s)], Stroke::new(1.0, dim));
-            painter.text(Pos2::new(x - 4.0, o.y - h as f32 * s / 2.0), Align2::RIGHT_CENTER, self.cfg.nesting.units.num_dp(h, 1), FontId::proportional(12.0), dim);
+            // Each dimension sits off the part's edge; zoomed in, its figure
+            // stays on the part of the line on show.
+            let along = |a: P, b: P, off: Vec2| -> Option<Pos2> {
+                let m = map.shifted(off);
+                let run = m.runs(&[a, b], false).into_iter().next()?;
+                m.segment(&painter, a, b, Stroke::new(1.0, dim));
+                Some(run[0] + (run[run.len() - 1] - run[0]) / 2.0)
+            };
+            if let Some(mid) = along([0.0, 0.0], [w, 0.0], Vec2::new(0.0, 28.0)) {
+                painter.text(mid + Vec2::new(0.0, 4.0), Align2::CENTER_TOP, self.cfg.nesting.units.len(w, 1), FontId::proportional(12.0), dim);
+            }
+            if let Some(mid) = along([0.0, 0.0], [0.0, h], Vec2::new(-28.0, 0.0)) {
+                painter.text(mid - Vec2::new(4.0, 0.0), Align2::RIGHT_CENTER, self.cfg.nesting.units.num_dp(h, 1), FontId::proportional(12.0), dim);
+            }
         }
 
         // Technology summary card.
@@ -1273,7 +1278,7 @@ impl App {
             self.lead_card(ui, rect, idx, painting, &plan, &to_s);
         }
         // Over the part and its machining.
-        self.dv.meas.paint(&painter, &to_s, self.cfg.nesting.units);
+        self.dv.meas.paint(&painter, &map, self.cfg.nesting.units);
         // A joint lead was dragged: all joints of the part take the new lead.
         if let Some((len, ang)) = joint_edit {
             // The lead's distance off the contour is what the joint record keeps (D, AM6).
@@ -1298,12 +1303,11 @@ impl App {
     /// refused, why. A note at the top of the drawing says which step this
     /// is and what the last click did.
     #[allow(clippy::too_many_arguments)]
-    fn paint_modify(&self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, part: &crate::nest::Part, at: Option<P>, ap: f64, to_s: &dyn Fn(P) -> Pos2) {
+    fn paint_modify(&self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, part: &crate::nest::Part, at: Option<P>, ap: f64, map: &crate::view::Map) {
         use crate::engine::breakelems as be;
         let Some(m) = self.dv.modify else { return };
-        let line = |pts: &[P], st: Stroke| {
-            painter.add(EShape::line(pts.iter().map(|&q| to_s(q)).collect(), st));
-        };
+        let to_s = |p: P| map.pt(p);
+        let line = |pts: &[P], st: Stroke| map.line(painter, pts, false, st);
         let ring = |q: P, r: f32, col: Color32| {
             painter.circle_stroke(to_s(q), r, Stroke::new(2.0, col));
         };
@@ -1367,7 +1371,7 @@ impl App {
                                         (true, false) => (MODIFY_GONE, "This strip is cut out"),
                                         (false, _) => (MODIFY_NEW, "This strip stays as a bridge"),
                                     };
-                                    painter.add(EShape::convex_polygon(vec![to_s(a[0]), to_s(a[1]), to_s(b[1]), to_s(b[0])], with_alpha(fill, 60), Stroke::NONE));
+                                    map.convex(painter, &[a[0], a[1], b[1], b[0]], with_alpha(fill, 60), Stroke::NONE);
                                     say = Some((say_strip.to_string(), fill));
                                 }
                             }
@@ -1378,7 +1382,7 @@ impl App {
                             for r in &pv.removed {
                                 line(r, Stroke::new(7.0, with_alpha(MODIFY_GONE, 60)));
                                 line(r, Stroke::new(4.0, th().canvas_a));
-                                painter.extend(EShape::dashed_line(&r.iter().map(|&q| to_s(q)).collect::<Vec<_>>(), Stroke::new(3.0, MODIFY_GONE), 7.0, 4.0));
+                                map.dashed(painter, r, false, Stroke::new(3.0, MODIFY_GONE), 7.0, 4.0);
                             }
                             for a in &pv.added {
                                 line(a, Stroke::new(2.5, MODIFY_NEW));
@@ -1389,7 +1393,7 @@ impl App {
                         }
                         // Right where Break has just broken, "nothing to break"
                         // isn't shown: the note keeps saying what the click did.
-                        Err(_) if m == crate::drawing::Modify::Break && self.dv.modify_marks.iter().any(|&q| (q[0] - hit.at[0]).hypot(q[1] - hit.at[1]) < 0.05) => {}
+                        Err(_) if m == crate::drawing::Modify::Break && self.dv.modify_marks.iter().any(|&q| (q[0] - hit.at[0]).hypot(q[1] - hit.at[1]) < ap.min(0.05)) => {}
                         Err(e) => {
                             // Red is for what goes; a refused click shows grey.
                             line(&hit.pts, Stroke::new(3.0, Color32::from_gray(120)));
@@ -1478,7 +1482,7 @@ impl App {
     }
 
     pub fn push_part_view(&mut self) {
-        let v = (self.part_zoom, self.part_pan);
+        let v = self.part_view;
         if self.part_view_hist.last() != Some(&v) {
             self.part_view_hist.push(v);
             if self.part_view_hist.len() > PART_VIEW_HISTORY {
@@ -1487,16 +1491,22 @@ impl App {
         }
     }
 
-    /// One zoom step in (`Some(true)`) or out, never past the limit it moves
-    /// towards, or fit (`None`); the view before is kept (V3).
+    /// One zoom step in (`Some(true)`) or out about the middle of the view
+    /// (V1), never past the limit it moves towards (V2 in, MIN_ZOOM out),
+    /// or fit (`None`); the view before is kept (V3).
     pub fn zoom_part(&mut self, step_in: Option<bool>) {
-        self.push_part_view();
         match step_in {
-            Some(true) => self.part_zoom = (self.part_zoom * ZOOM_STEP).min(PART_ZOOM_MAX),
-            Some(false) => self.part_zoom = (self.part_zoom * (1.0 / ZOOM_STEP)).max(PART_ZOOM_MIN),
+            Some(zoom_in) => {
+                let Some(f) = self.part_frame else { return };
+                if let Some(v) = f.zoomed(None, if zoom_in { ZOOM_STEP } else { 1.0 / ZOOM_STEP }) {
+                    self.push_part_view();
+                    self.part_view = crate::view::ViewState::At(v);
+                    self.part_frame = Some(crate::view::Frame { view: v, ..f });
+                }
+            }
             None => {
-                self.part_zoom = 1.0;
-                self.part_pan = Vec2::ZERO;
+                self.push_part_view();
+                self.part_view = crate::view::ViewState::Fit;
             }
         }
     }
@@ -1504,10 +1514,7 @@ impl App {
     /// Back to the view before the last change (V3: Zoom Previous pops it).
     pub fn previous_part_view(&mut self) {
         match self.part_view_hist.pop() {
-            Some((z, p)) => {
-                self.part_zoom = z;
-                self.part_pan = p;
-            }
+            Some(v) => self.part_view = v,
             None => self.status = "No previous view.".into(),
         }
     }
@@ -1529,7 +1536,7 @@ impl App {
             let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, h));
             y += h;
             if label.is_empty() {
-                p.text(r.center(), Align2::CENTER_CENTER, format!("{:.0}%", self.part_zoom * 100.0), FontId::proportional(11.5), Color32::WHITE);
+                p.text(r.center(), Align2::CENTER_CENTER, self.part_frame.map_or_else(String::new, |f| crate::view::zoom_label(f.ratio())), FontId::proportional(11.5), Color32::WHITE);
                 continue;
             }
             if k == 4 {
@@ -1757,7 +1764,8 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(u.suffix());
                 ui.add_space(14.0);
-                let (x, y) = self.dv.cursor.map_or(("—".to_string(), "—".to_string()), |c| (u.num_dp(c[0], 3), u.num_dp(c[1], 3)));
+                let dp = self.part_frame.map_or(3, |f| crate::view::readout_dp(f.view.s, 3));
+                let (x, y) = self.dv.cursor.map_or(("—".to_string(), "—".to_string()), |c| (u.num_dp(c[0], dp), u.num_dp(c[1], dp)));
                 ui.label(format!("Y: {y}"));
                 ui.add_space(30.0);
                 ui.label(format!("X: {x}"));
@@ -1911,8 +1919,8 @@ pub(crate) mod curved_text_tests {
         format!("{}\n{:?} {:?} {:?} {} {} {} {} {} {:?}\n{:?}", contours.join("\n"), p.kerf_issues, p.paths, p.path_before, p.mark_len.to_bits(), p.cut_len.to_bits(), p.rapid_len.to_bits(), p.pierces, p.seconds.to_bits(), p.times, p.timing)
     }
 
-    /// The shown part's kept plan, steps, joints and elements are what they
-    /// are when made afresh from the job as it is now.
+    /// The shown part's kept plan (joints included), steps and elements are
+    /// what they are when made afresh from the job as it is now.
     fn same_as_fresh(a: &App, what: &str) {
         let idx = a.shown_part().expect("a part shown");
         let kept = a.part_plan(idx);
@@ -1924,10 +1932,6 @@ pub(crate) mod curved_text_tests {
         assert_eq!(format!("{:?}", *kept_ops), format!("{ops:?}"), "{what}: simulation steps");
         assert_eq!(n, fresh.contours.len());
         assert_eq!(kept.sim_total().to_bits(), total.to_bits(), "{what}: simulation time");
-        for (k, c) in fresh.contours.iter().enumerate() {
-            let ends: Vec<(P, P)> = c.joints.iter().map(|&(x, y)| (cnc::point_at(&c.points, x), cnc::point_at(&c.points, y))).collect();
-            assert_eq!(format!("{:?}", kept.joint_ends(k)), format!("{ends:?}"), "{what}: joints of contour {}", k + 1);
-        }
         let elems = crate::nest::elements_of(&a.parts[idx].geometry());
         assert_eq!(format!("{:?}", *a.part_elements(idx)), format!("{elems:?}"), "{what}: elements");
     }
@@ -2080,26 +2084,47 @@ pub(crate) mod curved_text_tests {
 mod view_tests {
     use super::*;
 
+    /// V2: each demo part, zoomed in as far as it goes on one of its
+    /// contour points with machining shown, draws a frame with less in it
+    /// than the part fitted.
+    #[test]
+    fn a_part_at_the_deepest_zoom_draws_only_what_shows() {
+        let mut a = App::new(None);
+        a.dv.machining = true;
+        let ctx = egui::Context::default();
+        for i in 0..a.parts.len() {
+            a.open_part(i);
+            let fit = crate::view::frame_vertices(&ctx, |ui| a.part_canvas(ui));
+            let f = a.part_frame.expect("the part was drawn");
+            let plan = a.part_plan(i);
+            let Some(c) = plan.contours.first().map(|c| c.points[0]) else { continue };
+            a.part_view = crate::view::ViewState::At(crate::view::View { c, s: crate::view::View::max_s(f.rect) });
+            let deep = crate::view::frame_vertices(&ctx, |ui| a.part_canvas(ui));
+            assert!(deep > 0 && deep < fit, "{}: {deep} vertices at the deepest zoom, {fit} fitted", a.parts[i].name);
+        }
+    }
+
     #[test]
     fn wheel_zoom_in_and_out_undo_each_other() {
         // The original zooms in by 1/f of its zoom-out factor f.
         let z = 1.7 * wheel_factor(120.0) * wheel_factor(-120.0);
-        assert!((z - 1.7).abs() < 1e-5);
+        assert!((z - 1.7).abs() < 1e-12);
         assert!(((1.0 / ZOOM_STEP) * ZOOM_STEP - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn previous_view_steps_back() {
+        use crate::view::{View, ViewState};
         let mut a = App::new(None);
         a.push_part_view();
-        a.part_zoom = 3.0;
-        a.part_pan = Vec2::new(40.0, -10.0);
+        let there = ViewState::At(View { c: [120.0, 40.5], s: 3e6 });
+        a.part_view = there;
         a.push_part_view();
-        a.part_zoom = 5.0;
+        a.part_view = ViewState::At(View { c: [0.0, 0.0], s: 5.0 });
         a.previous_part_view();
-        assert_eq!((a.part_zoom, a.part_pan), (3.0, Vec2::new(40.0, -10.0)));
+        assert_eq!(a.part_view, there);
         a.previous_part_view();
-        assert_eq!(a.part_zoom, 1.0);
+        assert_eq!(a.part_view, ViewState::Fit);
     }
 
     #[test]

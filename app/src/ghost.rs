@@ -9,7 +9,7 @@ use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, FontId, Key, Pos2, Rect, Shape as EShape, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Key, Pos2, Rect, Stroke, Vec2};
 
 /// Ghost fill opacity (0-255).
 pub const GHOST_ALPHA: u8 = 120;
@@ -285,7 +285,8 @@ impl App {
     }
 
     /// Keys, pointer and drawing of the ghost on the sheet canvas.
-    pub fn ghost_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, resp: &egui::Response, to_s: &dyn Fn(P) -> Pos2, to_w: &dyn Fn(Pos2) -> P, s: f32) {
+    pub fn ghost_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, resp: &egui::Response, map: &crate::view::Map, s: f32) {
+        let to_w = |q: Pos2| map.world(q);
         let ctx = ui.ctx().clone();
         if !ctx.egui_wants_keyboard_input() {
             let (esc, rot, mir, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::R) || i.key_pressed(Key::Space), i.key_pressed(Key::M), i.key_pressed(Key::Enter)));
@@ -336,31 +337,32 @@ impl App {
             }
             return;
         }
-        self.paint_ghost(painter, &c, snapped, ok, to_s, pos);
+        self.paint_ghost(painter, &c, snapped, ok, map, pos);
         ctx.request_repaint();
     }
 
-    fn paint_ghost(&self, painter: &egui::Painter, c: &Placed, snapped: bool, ok: bool, to_s: &dyn Fn(P) -> Pos2, pointer: Option<Pos2>) {
+    fn paint_ghost(&self, painter: &egui::Painter, c: &Placed, snapped: bool, ok: bool, map: &crate::view::Map, pointer: Option<Pos2>) {
+        let to_s = |p: P| map.pt(p);
         let part = &self.parts[c.part];
         let tone = if ok { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(248, 80, 90) };
         // The gap the part keeps around itself, then the see-through part.
-        let r = Rect::from_two_pos(to_s([c.x, c.y]), to_s([c.x + c.w, c.y + c.h]));
-        let g = Rect::from_two_pos(to_s([c.x - self.spec.gap, c.y - self.spec.gap]), to_s([c.x + c.w + self.spec.gap, c.y + c.h + self.spec.gap]));
+        let (x0, y0, x1, y1) = (c.x, c.y, c.x + c.w, c.y + c.h);
+        let gap = self.spec.gap;
         let round = nest::part_circle(part).map(|(lc, rad)| (c.map(lc), rad));
         match round {
             // Round parts keep a round clearance: no box around them.
             Some((ctr, rad)) => {
-                let px = (to_s([ctr[0] + rad + self.spec.gap, ctr[1]]).x - to_s(ctr).x).abs();
-                painter.circle_filled(to_s(ctr), px, with_alpha(tone, 28));
+                let ring = map.circle_pts(ctr, rad + gap);
+                map.convex(painter, &ring, with_alpha(tone, 28), Stroke::NONE);
             }
             None => {
-                painter.rect_filled(g, CornerRadius::same(2), with_alpha(tone, 28));
+                map.convex(painter, &[[x0 - gap, y0 - gap], [x1 + gap, y0 - gap], [x1 + gap, y1 + gap], [x0 - gap, y1 + gap]], with_alpha(tone, 28), Stroke::NONE);
             }
         }
-        paint_part_placed(painter, part, c, to_s, with_alpha(part_color(part.color), GHOST_ALPHA), Stroke::new(2.0, tone), with_alpha(th().sheet, 150));
+        paint_part_placed(painter, part, c, map, with_alpha(part_color(part.color), GHOST_ALPHA), Stroke::new(2.0, tone), with_alpha(th().sheet, 150));
         if round.is_none() {
             let dash = Stroke::new(1.0, with_alpha(tone, 200));
-            painter.extend(EShape::dashed_line(&[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()], dash, 5.0, 4.0));
+            map.dashed(painter, &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], true, dash, 5.0, 4.0);
         }
         // Readout next to the ghost.
         let mut info = format!("X {:.0}  Y {:.0}", c.x, c.y);
@@ -373,7 +375,7 @@ impl App {
         if !ok {
             info += "  ·  no room";
         }
-        let anchor = pointer.unwrap_or(r.right_top());
+        let anchor = pointer.unwrap_or_else(|| to_s([x1, y1]).clamp(painter.clip_rect().min, painter.clip_rect().max));
         let galley = painter.layout_no_wrap(info, FontId::proportional(12.0), Color32::WHITE);
         let size = galley.size() + Vec2::new(14.0, 8.0);
         let mut at = anchor + Vec2::new(16.0, -size.y - 10.0);

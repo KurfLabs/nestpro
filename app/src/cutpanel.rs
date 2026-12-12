@@ -448,7 +448,7 @@ pub fn canvas<T: PaintTarget>(
     resp: &egui::Response,
     painter: &egui::Painter,
     part: usize,
-    to_s: &dyn Fn(P) -> egui::Pos2,
+    map: &crate::view::Map,
     to_w: &dyn Fn(egui::Pos2) -> P,
     half: f64,
     names: &CutQualities,
@@ -464,7 +464,7 @@ pub fn canvas<T: PaintTarget>(
     // The contour under the pointer, in the row's colour.
     if let Some(k) = at.and_then(|w| contour_at(&list, w, half)).filter(|_| panel.box_from.is_none()) {
         let col = row.swatch(names).unwrap_or(egui::Color32::WHITE);
-        painter.add(egui::Shape::line(list[k].path().into_iter().map(to_s).collect(), egui::Stroke::new(4.0, crate::ui_parts::with_alpha(col, 150))));
+        map.line(painter, &list[k].path(), false, egui::Stroke::new(4.0, crate::ui_parts::with_alpha(col, 150)));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let sweeping = panel.sweep.is_some();
@@ -755,7 +755,7 @@ impl App {
     /// While a row is chosen on the part's drawing screen: click, box or
     /// sweep paint part `idx` (`canvas`). `half` is the pick aperture, mm.
     #[allow(clippy::too_many_arguments)]
-    pub fn cut_panel_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, idx: usize, to_s: &dyn Fn(P) -> egui::Pos2, to_w: &dyn Fn(egui::Pos2) -> P, half: f64) {
+    pub fn cut_panel_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, idx: usize, map: &crate::view::Map, to_w: &dyn Fn(egui::Pos2) -> P, half: f64) {
         if self.cut_panel.row.is_none() {
             return;
         }
@@ -763,7 +763,7 @@ impl App {
             self.sweep_end();
         }
         let names = crate::ct1::for_spec(&self.spec).qualities;
-        self.with_panel(idx, |t, p| canvas(t, p, ui, resp, painter, idx, to_s, to_w, half, &names));
+        self.with_panel(idx, |t, p| canvas(t, p, ui, resp, painter, idx, map, to_w, half, &names));
     }
 }
 
@@ -861,7 +861,8 @@ fn row_card(ui: &mut egui::Ui, row: Row, names: &CutQualities, ex: Explain) {
         let a = r.left_center() + egui::Vec2::new(5.0, 4.0);
         let b = r.right_center() + egui::Vec2::new(-5.0, -4.0);
         match row.swatch(names) {
-            Some(c) => contour_line(p, &[a, b], look_of(row), c, 2.0, true),
+            // The swatch is drawn in screen points (y down).
+            Some(c) => contour_line(p, &crate::view::Map::scaled(egui::Pos2::ZERO, 1.0, r), &[[f64::from(a.x), -f64::from(a.y)], [f64::from(b.x), -f64::from(b.y)]], look_of(row), c, 2.0, true),
             None => paint_swatch(p, r.shrink(5.0), row, names),
         }
         ui.label(egui::RichText::new(title).strong().size(13.5).color(th().text_strong));
@@ -884,19 +885,16 @@ fn look_of(row: Row) -> Look {
     }
 }
 
-/// One contour line through screen points `pts`, drawn the way its look is
-/// (CS7): cut and mark solid, No cut thin, Bend line dashed, Leave out
-/// dashed and faint (only drawn when `left_out`). `w` is the cut line's width.
-fn contour_line(p: &egui::Painter, pts: &[egui::Pos2], look: Look, c: Color32, w: f32, left_out: bool) {
+/// One contour line through `pts` (mm, taken to the screen by `map`), drawn
+/// the way its look is (CS7): cut and mark solid, No cut thin, Bend line
+/// dashed, Leave out dashed and faint (only drawn when `left_out`). `w` is
+/// the cut line's width.
+fn contour_line(p: &egui::Painter, map: &crate::view::Map, pts: &[P], look: Look, c: Color32, w: f32, left_out: bool) {
     match look {
-        Look::Cut(_) | Look::Mark => {
-            p.add(egui::Shape::line(pts.to_vec(), egui::Stroke::new(w, c)));
-        }
-        Look::NoCut => {
-            p.add(egui::Shape::line(pts.to_vec(), egui::Stroke::new(w * 0.75, c)));
-        }
-        Look::BendLine => p.extend(egui::Shape::dashed_line(pts, egui::Stroke::new(w, c), 8.0, 4.0)),
-        Look::LeaveOut if left_out => p.extend(egui::Shape::dashed_line(pts, egui::Stroke::new(w * 0.75, c), 4.0, 4.0)),
+        Look::Cut(_) | Look::Mark => map.line(p, pts, false, egui::Stroke::new(w, c)),
+        Look::NoCut => map.line(p, pts, false, egui::Stroke::new(w * 0.75, c)),
+        Look::BendLine => map.dashed(p, pts, false, egui::Stroke::new(w, c), 8.0, 4.0),
+        Look::LeaveOut if left_out => map.dashed(p, pts, false, egui::Stroke::new(w * 0.75, c), 4.0, 4.0),
         Look::LeaveOut => {}
     }
 }
@@ -916,19 +914,20 @@ pub fn contour_colour(look: Look, names: &CutQualities, plain: Option<Color32>) 
 /// machined (CS8), the others in their state's; Leave out contours only
 /// with `left_out` (the panel is open, so they can be painted back). Drawn
 /// on the part's drawing screen and on the sheet.
-pub fn paint_contour_colours(painter: &egui::Painter, part: &crate::nest::Part, mt: &crate::ct1::MachineTech, map: &dyn Fn(P) -> egui::Pos2, w: f32, left_out: bool, plain: Option<Color32>) {
+pub fn paint_contour_colours(painter: &egui::Painter, part: &crate::nest::Part, mt: &crate::ct1::MachineTech, map: &crate::view::Map, w: f32, left_out: bool, plain: Option<Color32>) {
     paint_contour_colours_of(painter, &contours::list(part), &contours::looks(part, mt), mt, map, w, left_out, plain);
 }
 
 /// `paint_contour_colours` with the part's contours (`contours::list`) and
 /// how they show (`contours::looks` on `mt`) given.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_contour_colours_of(painter: &egui::Painter, list: &[crate::dxf::Contour], looks: &[contours::Look], mt: &crate::ct1::MachineTech, map: &dyn Fn(P) -> egui::Pos2, w: f32, left_out: bool, plain: Option<Color32>) {
-    // DR12: curves the machine cuts as arcs are drawn round.
-    let ppm = crate::engine::arcview::px_per_mm(map);
+pub fn paint_contour_colours_of(painter: &egui::Painter, list: &[crate::dxf::Contour], looks: &[contours::Look], mt: &crate::ct1::MachineTech, map: &crate::view::Map, w: f32, left_out: bool, plain: Option<Color32>) {
+    // DR12: curves the machine cuts as arcs are drawn round (as fine as
+    // that only where they show).
+    let (ppm, win) = (map.ppm(), map.window());
     for (c, &look) in list.iter().zip(looks) {
-        let pts: Vec<egui::Pos2> = crate::engine::arcview::display_path(&c.pts, c.closed, ppm).into_iter().map(map).collect();
-        contour_line(painter, &pts, look, contour_colour(look, &mt.qualities, plain), w, left_out);
+        let pts = crate::engine::arcview::display_path_in(&c.pts, c.closed, ppm, Some(&win));
+        contour_line(painter, map, &pts, look, contour_colour(look, &mt.qualities, plain), w, left_out);
     }
 }
 

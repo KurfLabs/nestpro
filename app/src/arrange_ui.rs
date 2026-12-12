@@ -11,7 +11,7 @@ use crate::nest::{self, Placed, P};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, Key, Modifiers, PointerButton, Pos2, Rect, Shape as EShape, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, Vec2};
 
 /// How far a plain arrow key moves the view, screen pixels (HM13, estimate).
 pub const PAN_STEP_PX: f32 = 80.0;
@@ -305,13 +305,11 @@ impl App {
         for (d, end) in moves {
             self.nudge(d, end, now);
         }
-        self.pan += pan;
-        if zoom != 0 {
-            // About the middle of the view, by the keyboard zoom factor.
-            let f = KEY_ZOOM.powi(zoom);
-            let z = (self.zoom * f).clamp(0.3, 40.0);
-            self.pan *= z / self.zoom;
-            self.zoom = z;
+        self.sheet_pan(pan);
+        // About the middle of the view, by the keyboard zoom factor, a
+        // press at a time (V2 may refuse the last ones).
+        for _ in 0..zoom.unsigned_abs() {
+            self.sheet_zoom(None, f64::from(KEY_ZOOM).powi(zoom.signum()));
         }
         if let Some(d) = turn.filter(|_| has) {
             self.turn_selected_by(d);
@@ -351,7 +349,7 @@ impl App {
         let hit = |app: &App, w: P| app.result.sheets[si].iter().rposition(|p| nest::placed_contains(&app.parts, p, w));
         // Middle button, or Space + left button: pan.
         if resp.dragged_by(PointerButton::Middle) || (space && resp.dragged_by(PointerButton::Primary)) {
-            self.pan += resp.drag_delta();
+            self.sheet_pan(resp.drag_delta());
         }
         if resp.drag_started_by(PointerButton::Primary) && !space {
             // Where the button went down, so a quick drag takes the part pressed on.
@@ -388,7 +386,7 @@ impl App {
                     self.cut_drag_move(to_w(pp));
                 }
             } else if self.panning {
-                self.pan += resp.drag_delta();
+                self.sheet_pan(resp.drag_delta());
             } else if let (Some(ws), Some(pp)) = (self.window_sel.as_mut(), resp.interact_pointer_pos()) {
                 ws.1 = to_w(pp);
             } else if let Some(pp) = resp.interact_pointer_pos() {
@@ -723,7 +721,7 @@ impl App {
     /// right-click cancels. A pattern waiting for an answer stays put.
     fn carry_pointer(&mut self, ui: &egui::Ui, resp: &egui::Response, to_w: &dyn Fn(Pos2) -> P, s: f32, no_snap: bool) {
         if resp.dragged_by(PointerButton::Middle) {
-            self.pan += resp.drag_delta();
+            self.sheet_pan(resp.drag_delta());
         }
         if self.carry.as_ref().and_then(|c| c.repeat.as_ref()).is_some_and(|r| r.asking) {
             // The question (`pattern_window`) takes the keys and clicks.
@@ -813,7 +811,8 @@ impl App {
     }
 
     /// The carried copies, see-through, green where they fit and red where not.
-    pub fn carry_canvas(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn carry_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
+        let to_s = |p: P| map.pt(p);
         let Some(c) = self.carry.as_ref().filter(|_| self.carry_current()) else { return };
         let tone = if c.valid { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(248, 80, 90) };
         // A pattern short of pieces with "only those left" chosen: the pieces
@@ -825,7 +824,7 @@ impl App {
                 Some(g) if !g.contains(&k) => (40, Stroke::new(1.0, tone.gamma_multiply(0.5))),
                 _ => (crate::ghost::GHOST_ALPHA, Stroke::new(2.0, tone)),
             };
-            crate::ui_parts::paint_part_placed(painter, part, &p, to_s, crate::ui_parts::with_alpha(crate::ui_parts::part_color(part.color), alpha), stroke, crate::ui_parts::with_alpha(th().sheet, 150));
+            crate::ui_parts::paint_part_placed(painter, part, &p, map, crate::ui_parts::with_alpha(crate::ui_parts::part_color(part.color), alpha), stroke, crate::ui_parts::with_alpha(th().sheet, 150));
         }
         if let (Some(r), Some((u, _))) = (c.repeat.as_ref(), self.pattern_uses()) {
             // What one copy uses and what is left, beside the pointer (HM19).
@@ -914,26 +913,23 @@ impl App {
 
     /// Drawn over the sheet: the selection window and the gap halos of the
     /// parts being dragged (HM7, HM11).
-    pub fn arrange_canvas(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn arrange_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
         if let Some(d) = &self.drag {
             let col = if d.valid { th().accent } else { Color32::from_rgb(248, 80, 90) };
             let stroke = Stroke::new(1.0, col.gamma_multiply(0.8));
+            let moved = map.then(|q| [q[0] + d.off[0], q[1] + d.off[1]]);
             for ring in &d.halo {
-                let mut pts: Vec<Pos2> = ring.iter().map(|q| to_s([q[0] + d.off[0], q[1] + d.off[1]])).collect();
-                if let Some(&f) = pts.first() {
-                    pts.push(f);
-                }
-                painter.extend(EShape::dashed_line(&pts, stroke, 5.0, 4.0));
+                moved.dashed(painter, ring, true, stroke, 5.0, 4.0);
             }
         }
         if let Some((a, b, _)) = self.window_sel {
-            crate::ui_parts::paint_select_window(painter, Rect::from_two_pos(to_s(a), to_s(b)), Take::of_drag(a[0], b[0]));
+            crate::ui_parts::paint_select_window(painter, Rect::from_two_pos(map.pt(a), map.pt(b)), Take::of_drag(a[0], b[0]));
         }
     }
 
     /// Overlapping parts outlined in red, and while collision checking is off
     /// a badge saying so with how many parts overlap (QR5, QR6).
-    pub fn overlap_canvas(&self, painter: &egui::Painter, rect: Rect, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn overlap_canvas(&self, painter: &egui::Painter, rect: Rect, map: &crate::view::Map) {
         let red = Color32::from_rgb(239, 68, 68);
         let Some(sheet) = self.result.sheets.get(self.cur_sheet) else { return };
         // While parts are being moved the list is from before the move.
@@ -944,9 +940,7 @@ impl App {
             for i in bad {
                 let (outer, holes) = nest::placed_shape(&self.parts, &sheet[i]);
                 for ring in std::iter::once(&outer).chain(holes.iter()) {
-                    let mut pts: Vec<Pos2> = ring.iter().map(|&q| to_s(q)).collect();
-                    pts.extend(pts.first().copied());
-                    painter.add(EShape::line(pts, Stroke::new(2.5, red)));
+                    map.line(painter, ring, true, Stroke::new(2.5, red));
                 }
             }
         }
