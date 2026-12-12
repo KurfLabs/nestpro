@@ -1239,6 +1239,11 @@ mod product_list_tests {
         assert_eq!(bars.len(), 3);
         l.click(&mut a, "Share square ends", Modifiers::NONE);
         assert!(a.bars_draft_changed());
+        l.click(&mut a, "Create bar program", Modifiers::NONE);
+        assert!(a.tube_review.is_none());
+        l.click(&mut a, "Create part program", Modifiers::NONE);
+        assert!(matches!(&a.tube_review, Some(crate::tubeoutput::Review::Native(r, 0)) if r.first_bar.is_none()));
+        a.tube_review = None;
         l.click(&mut a, "Use saved settings", Modifiers::NONE);
         assert!(!a.bars_draft_changed());
         l.click(&mut a, "Create bar program", Modifiers::NONE);

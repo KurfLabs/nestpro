@@ -885,8 +885,13 @@ impl App {
         }
         self.tab = Tab::Home;
         self.status.clear();
-        if w == Workspace::Tube && !matches!(self.pending, Some(Pending::JobFileChanged { .. })) {
-            self.drop_question();
+        if w == Workspace::Tube {
+            if !matches!(self.pending, Some(Pending::JobFileChanged { .. })) {
+                self.drop_question();
+            }
+            if matches!(self.libui.question, Some(libui::SaveQuestion::Part { .. })) {
+                self.libui.question = None;
+            }
         }
     }
 

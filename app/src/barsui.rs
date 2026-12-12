@@ -176,7 +176,7 @@ impl App {
                         if ui.button("Part 3D").clicked() {
                             open = Some(p.part);
                         }
-                        if ui.add_enabled_ui(!draft, |ui| ui.button("Create part program").on_hover_text("Review one copy of this part offline, in its own coordinates").clicked()).inner {
+                        if ui.button("Create part program").on_hover_text("Review one copy of this part offline, in its own coordinates").clicked() {
                             program = Some((Some(p.part), None));
                         }
                     }

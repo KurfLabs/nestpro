@@ -2133,6 +2133,8 @@ pub(crate) mod libui_tests {
         prog2.add_library_product(id);
         prog2.save_part_to_library(first);
         assert!(matches!(&prog2.libui.question, Some(SaveQuestion::Part { part, .. }) if *part == first), "{}", prog2.status);
+        prog2.switch_workspace(crate::Workspace::Tube);
+        assert!(prog2.libui.question.is_none());
         assert_eq!(library_part(&prog1, "DEMO-P1"), theirs);
     }
 
