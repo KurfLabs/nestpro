@@ -2410,6 +2410,16 @@ Open jobs folders are this window's own. The Library's job folders are a real tr
 
 
 
+## Product List: right-click menu and picking several products (the rebuild's own design)
+
+The original's own Product List menu wasn't studied (JOB-112), so these rules are the rebuild's.
+
+| # | Rule | Source |
+|---|------|--------|
+| PL1 | **Right-click a product's row** in the Jobs screen's Product List, anywhere on the row, for its menu: **Open part** (as a double-click) and **Delete product**. A right-click on a row that isn't picked picks that row alone first; on a picked row the picks stay, and the menu says how many are picked and offers **Delete products**. | Own design; estimated (JOB-112) |
+| PL2 | **Picking several products.** A click picks one row; Ctrl+click adds a row to the picks or takes it off; Shift+click picks every row from the last row clicked without Shift to this one. The status line shows how many products are picked and their pieces. The picks end when a product is selected anywhere else (a part tile, a placed copy, Open part), when the job's products change in number, after an undo or redo, when the job file is read again after an agent changed it, and in another job. | Own design; estimated |
+| PL3 | **Delete product** takes every picked product out of the job, each with all its copies on the sheets, as one change that one Ctrl+Z puts back; nothing is asked first. The sheets' hand cut orders go (their numbers would point at other parts), a sheet left with no parts is taken out (except one added by hand to fill, JS9), and the products after them move up a row. The status line says what went: the product or how many, their nested pieces, and the sheets taken out. The ribbon's Delete product does the same on the picked rows, and agents' `remove-part` takes one part or a list (`part="1,3"` or `[1,"Plate"]`). | Own design; estimated |
+
 ## Jobs in use and the Job Explorer's auto-refresh
 
 What the original does when several programmers work from one shared database: how it marks a job

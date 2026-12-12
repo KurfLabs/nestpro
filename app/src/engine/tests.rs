@@ -907,6 +907,63 @@ fn taking_parts_off_keeps_the_jobs_other_empty_sheets() {
 }
 
 #[test]
+fn several_parts_come_out_in_one_call_with_their_copies() {
+    // PL3: remove-part with a list takes every part it names out, with its
+    // copies on the sheets; the parts left keep theirs, renumbered.
+    let (_d, jp, mut s) = made_job("remove_several", "demo.snjob", json!({"w": 2000, "h": 1000, "thickness": 3}));
+    let jp = jp.to_str().unwrap();
+    for (name, w) in [("DEMO-A", 200), ("DEMO-B", 300), ("DEMO-C", 400), ("DEMO-D", 500)] {
+        call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": w, "h": 100, "qty": 2, "name": name}));
+    }
+    call(&mut s, "nest", None, json!({}));
+    // Each placed copy by its part's name and its size along X.
+    let placed = || {
+        let j = jobfile::load(Path::new(jp)).unwrap();
+        let mut v: Vec<(String, i64)> = j.sheets.iter().flatten().map(|p| (j.parts[p.part].name.clone(), p.w.max(p.h).round() as i64)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(placed().len(), 8);
+    let r = call(&mut s, "remove-part", None, json!({"part": "1,3"}));
+    assert_eq!(r["message"], "Removed 2 parts ('DEMO-A', 'DEMO-C') and their placed copies.", "{r}");
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    assert_eq!(j.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["DEMO-B", "DEMO-D"]);
+    assert_eq!(placed(), [("DEMO-B".into(), 300), ("DEMO-B".into(), 300), ("DEMO-D".into(), 500), ("DEMO-D".into(), 500)], "the copies left are still their own parts'");
+    // A name the job doesn't have takes nothing out.
+    let e = err(&mut s, "remove-part", json!({"part": [1, "DEMO-X"]}));
+    assert!(e.contains("no part is called 'DEMO-X'"), "{e}");
+    assert_eq!(jobfile::load(Path::new(jp)).unwrap().parts.len(), 2);
+    // Numbers and names mixed; the emptied sheet goes and the reply says so.
+    let r = call(&mut s, "remove-part", None, json!({"part": [1, "DEMO-D"]}));
+    let m = r["message"].as_str().unwrap();
+    assert!(m.starts_with("Removed 2 parts ('DEMO-B', 'DEMO-D') and their placed copies.") && m.contains("Sheet 1 had no parts left"), "{r}");
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    assert!(j.parts.is_empty() && j.sheets.is_empty(), "{r}");
+    // One part still says its name. A name with a comma in it, typed in
+    // another case, is that part and not a list ("demo 2" and part 5).
+    for name in ["DEMO-E", "DEMO 2", "DEMO-F", "DEMO-G", "DEMO 2,5"] {
+        call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 200, "h": 100, "name": name}));
+    }
+    let r = call(&mut s, "remove-part", None, json!({"part": "DEMO-E"}));
+    assert_eq!(r["message"], "Removed 'DEMO-E' and its placed copies.", "{r}");
+    let r = call(&mut s, "remove-part", None, json!({"part": " demo 2,5"}));
+    assert_eq!(r["message"], "Removed 'DEMO 2,5' and its placed copies.", "{r}");
+}
+
+#[test]
+fn removing_parts_keeps_the_placements_of_the_rest() {
+    // PL3: any order, repeats and numbers past the end ignored.
+    let mut parts: Vec<Part> = (0..4).map(|k| shape_part(nest::Shape::Rectangle, k + 1, k)).collect();
+    let at = |part: usize| nest::Placed { x: part as f64, ..nest::oriented(&parts[part], part, 0.0, false) };
+    let mut sheets = vec![vec![at(0), at(1), at(2)], vec![at(3), at(1)]];
+    remove_parts(&mut parts, &mut sheets, &[2, 0, 2, 9]);
+    assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Rectangle 2", "Rectangle 4"]);
+    // Each copy left: (its part now, where it stood: the part it was).
+    let left: Vec<Vec<(usize, f64)>> = sheets.iter().map(|s| s.iter().map(|p| (p.part, p.x)).collect()).collect();
+    assert_eq!(left, [vec![(0, 1.0)], vec![(1, 3.0), (0, 1.0)]], "part 2 is now 1, part 4 is now 2");
+}
+
+#[test]
 fn undoing_a_booked_sheet_renest_brings_its_remnant_back() {
     // RN4, RN6: book → re-nest (its remnant is replaced) → undo.
     let (_d, jp, mut s) = made_job_on("renest_book", "demo.snjob", stock_ctx, json!({"w": 2000, "h": 1000, "thickness": 3}));

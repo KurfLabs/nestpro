@@ -370,6 +370,9 @@ pub struct App {
     pub job_name: String,
     pub parts: Vec<Part>,
     pub sel_part: Option<usize>,
+    /// Rows picked together in the Product List with Ctrl or Shift (PL2);
+    /// `picked_products` reads them.
+    pub prod_picks: jobs::ProductPicks,
     pub spec: SheetSpec,
     pub result: NestResult,
     /// Every sheet's cutting plan, as of the last `refresh`.
@@ -917,6 +920,7 @@ impl App {
         self.cur_sheet = 0;
         self.sel_placed = None;
         self.sel_part = if self.parts.is_empty() { None } else { Some(0) };
+        self.prod_picks = Default::default();
         self.undo.clear();
         self.redo.clear();
         // A question waiting about the last job (its part, sheet settings,
@@ -1938,6 +1942,8 @@ impl App {
         if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
             self.sel_part = None;
         }
+        // Rows picked in the Product List may be other products now (PL2).
+        self.prod_picks = Default::default();
         // A Break elements tool's clicks and marks were on the drawing
         // before; they go, but Cut several keeps its base while it is still
         // on a line (BE1).
@@ -2598,18 +2604,78 @@ impl App {
     }
 
     pub fn remove_part(&mut self, idx: usize) {
+        self.remove_parts(&[idx]);
+    }
+
+    /// Take products out of the job (PL3), each with its copies on the
+    /// sheets, as one change that one Ctrl+Z puts back. The status line says
+    /// what went, sheets left with no parts too.
+    pub fn remove_parts(&mut self, idx: &[usize]) {
+        let mut gone: Vec<usize> = idx.iter().copied().filter(|&i| i < self.parts.len()).collect();
+        gone.sort_unstable();
+        gone.dedup();
+        let Some(&first) = gone.first() else { return };
+        let nested: usize = gone.iter().map(|&i| self.placed_of(i)).sum();
+        let what = match gone[..] {
+            [i] => format!("product '{}'", self.parts[i].name),
+            _ => format!("{} products", gone.len()),
+        };
         self.checkpoint();
-        engine::remove_part(&mut self.parts, &mut self.result.sheets, idx);
+        // A question about a part or sheet (its number) would land on another
+        // one now, as after an undo.
+        self.drop_question();
+        let had: Vec<bool> = self.result.sheets.iter().map(|s| !s.is_empty()).collect();
+        engine::remove_parts(&mut self.parts, &mut self.result.sheets, &gone);
         // Placements were renumbered: hand picks would land on other parts
         // (as the agents' remove-part does); the part on the pointer may be gone.
         self.manual_cuts.iter_mut().for_each(Vec::clear);
         self.ghost = None;
         // Points picked on it go, even when the part shown next looks the same (DR11).
         self.dv.meas.pts.clear();
-        self.sel_part = if self.parts.is_empty() { None } else { Some(idx.min(self.parts.len() - 1)) };
+        self.sel_part = if self.parts.is_empty() { None } else { Some(first.min(self.parts.len() - 1)) };
+        self.prod_picks = Default::default();
         self.sel_placed = None;
+        self.sel_more.clear();
+        // The sheets this left empty go; one added by hand to fill stays
+        // (JS9), and so does the shown one just added with Add nesting. The
+        // sheet shown stays the one it was, unless it went.
+        let kept = self.empty_sheet_kept.filter(|&k| k == self.cur_sheet);
+        let emptied: Vec<usize> = (0..self.result.sheets.len())
+            .filter(|&k| had.get(k).copied().unwrap_or(false) && self.result.sheets[k].is_empty() && !self.result.formats.get(k).is_some_and(|f| f.own) && Some(k) != kept)
+            .collect();
+        for &k in emptied.iter().rev() {
+            engine::remove_sheet_at(&mut self.result.sheets, &mut self.result.formats, &mut self.cut_lines, &mut self.manual_cuts, k);
+            if self.cur_sheet > k {
+                self.cur_sheet -= 1;
+            }
+            self.empty_sheet_kept = self.empty_sheet_kept.map(|e| if e > k { e - 1 } else { e });
+        }
+        if !emptied.is_empty() {
+            self.sel_cut = None;
+            self.ssim = None;
+            self.mark_cam_changed();
+        }
         self.refresh();
         self.stale = true;
+        let (its, back) = if gone.len() == 1 { ("its", "it") } else { ("their", "them") };
+        let pieces = match nested {
+            0 => String::new(),
+            1 => format!(" and {its} 1 nested piece"),
+            n => format!(" and {its} {n} nested pieces"),
+        };
+        self.status = format!("Deleted {what}{pieces}.{} Ctrl+Z puts {back} back.", engine::sheets_gone_note(&emptied));
+    }
+
+    /// The products the Product List has picked (PL2), in list order: the
+    /// rows picked with Ctrl or Shift while they are still this job's,
+    /// else the one selected product.
+    pub fn picked_products(&self) -> Vec<usize> {
+        let n = self.parts.len();
+        match self.sel_part.filter(|&i| i < n) {
+            None => vec![],
+            Some(s) if self.prod_picks.is_for(n, s) => self.prod_picks.rows.iter().copied().filter(|&k| k < n).collect(),
+            Some(s) => vec![s],
+        }
     }
 
     /// R: one part turns to its next allowed quarter turn, several turn 90°
@@ -4628,6 +4694,15 @@ fn main() -> eframe::Result {
             }
             if flag("--jobs") {
                 app.screen = Screen::Jobs;
+            }
+            // --product-menu=2,4 (screenshots): those Product List rows picked
+            // (from 1) and the last one's right-click menu open (PL1, PL2).
+            if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--product-menu=").map(str::to_string)) {
+                let rows: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).filter(|&k| (1..=app.parts.len()).contains(&k)).map(|k| k - 1).collect();
+                if let Some(&last) = rows.last() {
+                    app.prod_picks = jobs::ProductPicks::for_shot(&rows, app.parts.len());
+                    app.sel_part = Some(last);
+                }
             }
             // --export-review / --part-check (screenshots): the Export CNC
             // review, or Verify machining's result on the opened part.

@@ -6593,6 +6593,55 @@
   "source": "MECHANICS JX21; estimated"
  },
  {
+  "name": "product row right-click menu",
+  "group": "product list",
+  "value": "Open part, Delete product; Delete products when the row is one of several picked",
+  "estimated": true,
+  "source": "MECHANICS PL1"
+ },
+ {
+  "name": "right-click on a row that isn't picked",
+  "group": "product list",
+  "value": "picks that row alone first",
+  "estimated": true,
+  "source": "MECHANICS PL1"
+ },
+ {
+  "name": "pick several products",
+  "group": "product list",
+  "value": "Ctrl+click adds a row or takes it off; Shift+click picks every row from the last one clicked without Shift",
+  "estimated": true,
+  "source": "MECHANICS PL2"
+ },
+ {
+  "name": "product picks end",
+  "group": "product list",
+  "value": "a product selected elsewhere, products added or deleted, undo or redo, the job file read again, another job",
+  "estimated": true,
+  "source": "MECHANICS PL2"
+ },
+ {
+  "name": "Delete product asks first",
+  "group": "product list",
+  "value": false,
+  "estimated": true,
+  "source": "MECHANICS PL3"
+ },
+ {
+  "name": "Ctrl+Z to put back one Delete product",
+  "group": "product list",
+  "value": 1,
+  "estimated": true,
+  "source": "MECHANICS PL3"
+ },
+ {
+  "name": "a sheet a delete leaves with no parts",
+  "group": "product list",
+  "value": "taken out, except one added by hand to fill (JS9); the status line names it",
+  "estimated": true,
+  "source": "MECHANICS PL3"
+ },
+ {
   "name": "hand-moved leads per part (contours)",
   "group": "leads",
   "value": 16,

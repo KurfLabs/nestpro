@@ -688,6 +688,30 @@ pub fn remove_part(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: usize
     }
 }
 
+/// Take several parts out of the job at once (PL3), each with its placed
+/// copies; the parts left keep their placements. `idx` may be in any order;
+/// repeats and numbers past the end are ignored.
+pub fn remove_parts(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: &[usize]) {
+    let mut gone: Vec<usize> = idx.iter().copied().filter(|&i| i < parts.len()).collect();
+    gone.sort_unstable();
+    gone.dedup();
+    // From the last one back, so the numbers still to go don't move.
+    for &i in gone.iter().rev() {
+        remove_part(parts, sheets, i);
+    }
+}
+
+/// What the status line or an agent is told about sheets taken out because
+/// a change left them with no parts (sheet numbers from 0), or "".
+pub fn sheets_gone_note(gone: &[usize]) -> String {
+    let nos: Vec<String> = gone.iter().map(|k| (k + 1).to_string()).collect();
+    match nos.len() {
+        0 => String::new(),
+        1 => format!(" Sheet {} had no parts left and was taken out.", nos[0]),
+        _ => format!(" Sheets {} had no parts left and were taken out.", nos.join(", ")),
+    }
+}
+
 /// Insert a part at `idx`; placements of later parts move up one.
 pub fn insert_part(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: usize, part: Part) {
     parts.insert(idx, part);
@@ -3037,12 +3061,7 @@ impl JobFile {
         for &k in gone.iter().rev() {
             self.remove_sheet(k);
         }
-        let nos: Vec<String> = gone.iter().map(|k| (k + 1).to_string()).collect();
-        match nos.len() {
-            0 => String::new(),
-            1 => format!(" Sheet {} had no parts left and was taken out.", nos[0]),
-            _ => format!(" Sheets {} had no parts left and were taken out.", nos.join(", ")),
-        }
+        sheets_gone_note(&gone)
     }
 
     /// Which sheets hold parts now, for `drop_emptied`.

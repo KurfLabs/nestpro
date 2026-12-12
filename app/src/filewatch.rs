@@ -112,6 +112,8 @@ impl App {
         if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
             self.sel_part = None;
         }
+        // Rows picked in the Product List may be other products now (PL2).
+        self.prod_picks = Default::default();
         self.refresh();
         self.store_job();
         self.link_job_file(path, &copy);
