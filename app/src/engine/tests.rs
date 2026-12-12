@@ -1372,10 +1372,11 @@ fn stock_runs_out_and_sheets_are_picked_by_hand() {
 }
 
 #[test]
-fn the_middle_lead_position_means_the_drawing_origin() {
+fn the_middle_lead_position_uses_the_part_or_sheet_origin() {
     let (_d, _, mut s) = made_job("lead_origin", "DEMO.snjob", json!({"w": 1200, "h": 600}));
     let cat = call(&mut s, "catalog", None, json!({}));
-    assert!(cat["data"]["keypad_positions"].as_str().unwrap().contains("5 nearest drawing origin"));
+    let positions = cat["data"]["keypad_positions"].as_str().unwrap();
+    assert!(positions.contains("5 nearest origin") && positions.contains("sheet for the first copy"));
     call(&mut s, "add-shape", None, json!({"shape":"rectangle", "w":200, "h":100, "qty":1}));
     call(&mut s, "leads", None, json!({"mode":"auto", "position":5}));
     let info = call(&mut s, "part-info", None, json!({"part":1}));

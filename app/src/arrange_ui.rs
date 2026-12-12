@@ -931,10 +931,13 @@ impl App {
             for &i in picks {
                 let pl = &sheet[i];
                 let bounds = Rect::from_two_pos(map.pt([pl.x, pl.y]), map.pt([pl.x + pl.w, pl.y + pl.h]));
-                if bounds.width().min(bounds.height()) >= 20.0 && painter.clip_rect().intersects(bounds) {
-                    let c = bounds.right_top() + Vec2::new(-9.0, 9.0);
-                    painter.circle(c, 7.0, th().canvas_a, Stroke::new(1.0, Color32::WHITE));
-                    Mark::Check.paint(painter, Rect::from_center_size(c, Vec2::splat(14.0)), Color32::WHITE, Color32::WHITE);
+                let visible = painter.clip_rect().intersect(bounds);
+                if visible.is_positive() {
+                    let diameter = (visible.width().min(visible.height()) - 4.0).clamp(8.0, 14.0);
+                    let inset = (diameter * 0.5 + 2.0).min(visible.width().min(visible.height()) * 0.5);
+                    let c = visible.right_top() + Vec2::new(-inset, inset);
+                    painter.circle(c, diameter * 0.5, th().canvas_a, Stroke::new(1.0, Color32::WHITE));
+                    Mark::Check.paint(painter, Rect::from_center_size(c, Vec2::splat(diameter)), Color32::WHITE, Color32::WHITE);
                 }
             }
         }

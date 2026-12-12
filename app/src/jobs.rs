@@ -567,7 +567,14 @@ impl App {
                 // The table's width last frame: each row takes clicks all across.
                 let width_id = ui.scope_id().with("product_grid_width");
                 let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
-                let grid = egui::Grid::new("product_grid").striped(true).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
+                let selected = picks.clone();
+                let grid = egui::Grid::new("product_grid").with_row_color(move |row, style| {
+                    if row > 0 && selected.binary_search(&(row - 1)).is_ok() {
+                        Some(th().accent_soft)
+                    } else {
+                        (row % 2 == 1).then_some(style.visuals.faint_bg_color)
+                    }
+                }).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
                     // Clicks pick rows, so no cell's text is picked instead.
                     ui.style_mut().interaction.selectable_labels = false;
                     crate::widgets::grid_head(ui, ["", "Reference", "Machine", "Material", "Thickness", "Quantity", "Labor ticket", "Priority", "Pending quantity", "Nested", "Technology"], |h| RichText::new(h).strong().color(th().text_dim).size(12.0));
@@ -580,8 +587,12 @@ impl App {
                         // The id names the product: a menu left open closes when
                         // another product moves into the row (a reload).
                         let mut row = ui.interact(across, ui.scope_id().with(("product_row", i, &p.name)), Sense::click());
-                        let (r, thumb) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::click());
-                        part_thumb(ui.painter(), p, r.shrink(2.0), 0.5, th().card);
+                        let (r, thumb) = ui.allocate_exact_size(Vec2::new(80.0, 30.0), Sense::click());
+                        let (check, picture) = r.split_left_right_at_x(r.left() + 16.0);
+                        if picked {
+                            crate::controls::Mark::Check.paint(ui.painter(), check, th().accent_fg, th().accent_fg);
+                        }
+                        part_thumb(ui.painter(), p, picture.shrink(2.0), 0.5, th().card);
                         row |= thumb;
                         row |= ui.selectable_label(picked, RichText::new(&p.name).strong());
                         row |= cell(ui, RichText::new(&machine));

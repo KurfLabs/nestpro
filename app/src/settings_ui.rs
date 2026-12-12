@@ -654,38 +654,42 @@ impl App {
                     // Navigation.
                     ui.vertical(|ui| {
                         ui.set_width(200.0);
-                        for (g, items) in Section::GROUPS {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(g).size(11.0).strong().color(th().text_dim));
-                        ui.add_space(2.0);
-                        for &s in items {
-                            let (title, full_hint, icon) = s.info();
-                            let sel = self.setui.section == s;
-                            let (r, resp) = ui.allocate_exact_size(egui::vec2(196.0, 46.0), egui::Sense::click());
-                            let t = th();
-                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, title));
-                            if sel || resp.hovered() || resp.has_focus() {
-                                ui.painter().rect_filled(r, CornerRadius::same(9), if sel { t.accent_soft } else { t.hover });
-                            }
-                            if sel {
-                                ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 28.0)), CornerRadius::same(2), t.accent);
-                            }
-                            let ir = egui::Rect::from_center_size(r.left_center() + egui::vec2(22.0, 0.0), egui::Vec2::splat(24.0));
-                            draw_icon_with(ui.painter(), ir, icon, if sel { t.accent_fg } else { t.text }, t.accent_fg, false);
-                            ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
-                            // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
-                            let (hint, cut) = elide(ui, full_hint, egui::FontId::proportional(11.0), r.width() - 50.0);
-                            ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.0), t.text_dim);
-                            let resp = if cut { resp.on_hover_text(full_hint) } else { resp };
-                            if resp.clicked() {
-                                self.setui.section = s;
-                                self.setui.mat_recheck = true;
-                                self.setui.shop = None;
-                                self.setui.agents.desktop = None;
-                            }
-                            ui.add_space(2.0);
-                        }
-                        }
+                        let list_height = (ui.available_height() - 36.0).max(80.0);
+                        egui::ScrollArea::vertical().id_salt("settings_sections").max_height(list_height)
+                            .auto_shrink([false, false]).show(ui, |ui| {
+                                for (g, items) in Section::GROUPS {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(g).size(11.0).strong().color(th().text_dim));
+                                    ui.add_space(2.0);
+                                    for &s in items {
+                                        let (title, full_hint, icon) = s.info();
+                                        let sel = self.setui.section == s;
+                                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(192.0), 46.0), egui::Sense::click());
+                                        let t = th();
+                                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, title));
+                                        if sel || resp.hovered() || resp.has_focus() {
+                                            ui.painter().rect_filled(r, CornerRadius::same(9), if sel { t.accent_soft } else { t.hover });
+                                        }
+                                        if sel {
+                                            ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 28.0)), CornerRadius::same(2), t.accent);
+                                        }
+                                        let ir = egui::Rect::from_center_size(r.left_center() + egui::vec2(22.0, 0.0), egui::Vec2::splat(24.0));
+                                        draw_icon_with(ui.painter(), ir, icon, if sel { t.accent_fg } else { t.text }, t.accent_fg, false);
+                                        ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
+                                        // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
+                                        let (hint, cut) = elide(ui, full_hint, egui::FontId::proportional(11.0), r.width() - 50.0);
+                                        ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.0), t.text_dim);
+                                        let resp = if cut { resp.on_hover_text(full_hint) } else { resp };
+                                        if resp.clicked() {
+                                            self.setui.section = s;
+                                            self.setui.mat_recheck = true;
+                                            self.setui.shop = None;
+                                            self.setui.agents.desktop = None;
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+                                }
+                            });
                         ui.add_space(12.0);
                         if self.setui.section == Section::Materials {
                             // MA21: the material list is kept only by Save materials.

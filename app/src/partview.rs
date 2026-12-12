@@ -1520,8 +1520,7 @@ impl App {
     }
 
     /// Zoom pill in the Part view's right-hand margin, the same as on the
-    /// sheet: +, zoom %, −, Fit, then the previous view — and a hint that the
-    /// drawing can be moved.
+    /// sheet: +, zoom %, −, Fit, then the previous view.
     fn part_zoom_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let items: [(&str, f32); 5] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("Previous", 30.0)];
         let total: f32 = items.iter().map(|i| i.1).sum::<f32>() + 12.0;
@@ -1555,9 +1554,9 @@ impl App {
             }
             let tip = match label {
                 "Previous" => "Previous view",
-                "−" => "Zoom out",
-                "+" => "Zoom in",
-                _ => "Fit the part in the view",
+                "−" => "Zoom out (scroll down)",
+                "+" => "Zoom in (scroll up)",
+                _ => "Fit the part in the view. Pan with middle-drag or Space + drag.",
             };
             if resp.on_hover_text(tip).clicked() {
                 match label {
@@ -1568,11 +1567,6 @@ impl App {
                 }
             }
         }
-        let text = if rect.width() < 800.0 { "Scroll to zoom · Space + drag to pan" } else { "Scroll to zoom · middle-drag or Space + drag to move" };
-        let g = p.layout_no_wrap(text.into(), FontId::proportional(11.5), Color32::from_rgb(200, 205, 220));
-        let hint = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - g.size().x - 20.0, rect.bottom() - 46.0), g.size() + Vec2::new(20.0, 24.0 - g.size().y));
-        p.rect_filled(hint, CornerRadius::same(12), th().overlay);
-        p.galley(Pos2::new(hint.left() + 10.0, hint.center().y - g.size().y / 2.0), g, Color32::WHITE);
     }
 
     /// All the same contours for leads (LE8), top left of the Part view (under

@@ -438,7 +438,7 @@ impl App {
                         (u, h) if u == h => format!("{u}"),
                         (u, h) => format!("{u} (saved {h})"),
                     };
-                    egui::ScrollArea::vertical().id_salt("stock_list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::new([!su.cards, true]).id_salt(("stock_list", su.cards)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                         if su.cards {
                             let scale = stockpics::common_scale(&rows, egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
                             ui.horizontal_wrapped(|ui| {
@@ -478,7 +478,9 @@ impl App {
                                     (row % 2 == 1).then_some(style.visuals.faint_bg_color)
                                 }
                             });
-                            grid.show(ui, |ui| {
+                            let width_id = ui.scope_id().with("stock_grid_width");
+                            let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
+                            let table = grid.show(ui, |ui| {
                                 let (len_h, wid_h, thk_h, area_h) = (format!("Length {}", u.suffix()), format!("Width {}", u.suffix()), format!("Thk {}", u.suffix()), format!("Area {}", u.area_suffix()));
                                 let mut heads = vec!["", "Reference", "Kind"];
                                 if show_mat {
@@ -491,7 +493,10 @@ impl App {
                                 grid_head(ui, heads, |h| RichText::new(h).strong().size(12.0));
                                 let cell = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).sense(egui::Sense::click()).selectable(false));
                                 for it in &rows {
-                                    let mut r = stockpics::item_scaled(ui, it, THUMB, scale);
+                                    // Handle gaps under the cells. The lock checkbox gets its own clicks.
+                                    let across = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, THUMB.y)).expand2(egui::vec2(0.0, 3.0));
+                                    let mut r = ui.interact(across, ui.scope_id().with(("stock_row", &it.reference)), egui::Sense::click());
+                                    r |= stockpics::item_scaled(ui, it, THUMB, scale);
                                     r |= cell(ui, RichText::new(&it.reference).strong());
                                     let kind_col = if it.kind.is_remnant() { stockpics::remnant_edge() } else { th().text };
                                     r |= cell(ui, RichText::new(it.kind.label()).color(kind_col));
@@ -509,15 +514,9 @@ impl App {
                                     // the last ones (SV9), above the row's own hint.
                                     let who = if q.hovered() { it.changed_note(&clock) } else { String::new() };
                                     r |= q;
-                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
-                                    if r.clicked() {
-                                        picked = Some(it.reference.clone());
-                                    }
-                                    if r.double_clicked() {
-                                        use_now = Some(it.reference.clone());
-                                    }
-                                    ui.label(RichText::new(job_txt(&it.reference)).color(th().accent)).on_hover_text("Sheets of this item the open job uses. Stock changes when the job is saved.");
-                                    ui.label(format!("{}", it.priority));
+                                    r |= cell(ui, RichText::new(job_txt(&it.reference)).color(th().accent))
+                                        .on_hover_text("Sheets of this item the open job uses. Stock changes when the job is saved.");
+                                    r |= cell(ui, RichText::new(format!("{}", it.priority)));
                                     let mut locked = it.locked;
                                     if ui.checkbox(&mut locked, "").on_hover_text("Locked sheets are never used by automatic nesting. Ctrl + click: lock or unlock all listed").changed() {
                                         let r = it.reference.clone();
@@ -535,12 +534,20 @@ impl App {
                                             })
                                         }));
                                     }
-                                    ui.label(if it.origin.is_empty() { it.from_job.clone() } else { format!("{} {}", it.origin, it.from_job) });
-                                    ui.label(it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / "));
-                                    ui.label(RichText::new(&it.created).size(11.0).color(th().text_dim));
+                                    r |= cell(ui, RichText::new(if it.origin.is_empty() { it.from_job.clone() } else { format!("{} {}", it.origin, it.from_job) }));
+                                    r |= cell(ui, RichText::new(it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / ")));
+                                    r |= cell(ui, RichText::new(&it.created).size(11.0).color(th().text_dim));
+                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
+                                    if r.clicked() {
+                                        picked = Some(it.reference.clone());
+                                    }
+                                    if r.double_clicked() {
+                                        use_now = Some(it.reference.clone());
+                                    }
                                     ui.end_row();
                                 }
                             });
+                            ui.data_mut(|d| d.insert_temp(width_id, table.response.rect.width()));
                         }
                         if rows.is_empty() {
                             // Empty: say so and offer the next step right here.

@@ -385,8 +385,7 @@ impl App {
         }
     }
 
-    /// UX5: keep the keypad layout. The middle choice uses drawing zero,
-    /// not the middle of the outline (AL4).
+    /// UX5: the middle choice uses the origin in the active coordinate system (AL4, AL14).
     fn position_pad(&mut self, ui: &mut egui::Ui) {
         use crate::controls::Mark;
         let t = th();
@@ -1052,7 +1051,7 @@ fn position_words(pos: u8) -> &'static str {
         8 => "Start each cut near the middle of the top",
         9 => "Start each cut near the top-right corner",
         4 => "Start each cut near the middle of the left side",
-        5 => "Start each cut nearest the drawing's zero point",
+        5 => "Favor the drawing origin on a loose part. On a sheet, use the sheet origin for the first copy cut. Later copies repeat that start.",
         6 => "Start each cut near the middle of the right side",
         1 => "Start each cut near the bottom-left corner",
         2 => "Start each cut near the middle of the bottom",

@@ -398,7 +398,7 @@ pub static OPS: &[Op] = &[
     // --- technology ---
     Op { name: "leads", group: "Technology", kind: Kind::Write, help: "Lead-ins: auto (placed by contour class — round, rectangular or other part or hole: round ones at the keypad position's angle, rectangles at its corner or nearest side, other shapes at the nearest valid corner, else the middle of the nearest long-enough line), machine (lengths and position from the machine's CT1), or delete. on=holes or on=outline does auto or delete on those cuts alone: the other side keeps the leads it has (part-info's tech shows hole_leads / outline_leads).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, machine or delete", choices: &["auto", "machine", "delete"] }, PARTS,
-        c("type", LEADS, "auto: lead type (default machine = the machine's lead tables per contour class and quality; line = inclined)"), a("position", Ty::Int, "auto: keypad position 1-9 (1 bottom-left, 5 nearest drawing origin, 9 top-right; default 1)"),
+        c("type", LEADS, "auto: lead type (default machine = the machine's lead tables per contour class and quality; line = inclined)"), a("position", Ty::Int, "auto: keypad position 1-9 (1 bottom-left, 5 nearest origin (drawing for a loose part, sheet for the first copy cut), 9 top-right; default 1)"),
         Arg { name: "on", ty: Ty::Str, required: false, help: "auto / delete: which cuts — all (default), holes (inside contours) or outline (the outside contour)", choices: &["all", "holes", "outline"] },
     ] },
     Op { name: "lead-at", group: "Technology", kind: Kind::Write, help: "Start a contour on one element of a part (see part-info for element numbers): by the third of a line nearest `at`, else at its middle.", args: &[PART, r("element", Ty::Int, "Element number from part-info"), a("at", Ty::Points, "Pick point \"x,y\" in part mm (optional)")] },
@@ -435,7 +435,7 @@ pub static OPS: &[Op] = &[
         a("ranges", Ty::Str, "ranges: up to 3 \"from-to:quality\" by equivalent radius in mm, quality 1-12, e.g. \"0-5:1,5-20:2\" (empty = off)"),
     ] },
     Op { name: "tech-set", group: "Technology", kind: Kind::Write, help: "Set technology values on parts directly (the technology settings windows).", args: &[
-        PARTS, a("lead_in", Ty::Num, "Lead-in length, mm"), a("lead_out", Ty::Num, "Lead-out length, mm"), c("lead_type", LEADS, "Lead shape"), a("position", Ty::Int, "Keypad position 1-9 (5 nearest drawing origin)"),
+        PARTS, a("lead_in", Ty::Num, "Lead-in length, mm"), a("lead_out", Ty::Num, "Lead-out length, mm"), c("lead_type", LEADS, "Lead shape"), a("position", Ty::Int, "Keypad position 1-9 (5 nearest origin (drawing for a loose part, sheet for the first copy cut))"),
         a("corner_start", Ty::Bool, "Start at the nearest valid corner"), a("overlap", Ty::Num, "Cut past the start before the lead-out, mm"),
         a("micro_joints", Ty::Int, "Joints per outside contour"), a("joint_width", Ty::Num, "Joint gap, mm"), c("joint_type", JOINTS, "Joint type"),
         a("joint_lead", Ty::Num, "Joint lead length, mm"), a("joint_angle", Ty::Num, "Joint lead angle, degrees"), a("joint_every", Ty::Num, "Automatic joints: one per this many mm of each contour, holes too (0 = use micro_joints)"),
@@ -1310,7 +1310,7 @@ fn catalog() -> Value {
         "text_fields": nest::TEXT_PARAMS.iter().map(|(k, v)| json!({"field": k, "is": v})).collect::<Vec<_>>(),
         "layer_roles": ["cut", "mark", "ignore"],
         "contour_states": CONTOUR_STATES,
-        "keypad_positions": "1 bottom-left, 2 bottom, 3 bottom-right, 4 left, 5 nearest drawing origin, 6 right, 7 top-left, 8 top, 9 top-right",
+        "keypad_positions": "1 bottom-left, 2 bottom, 3 bottom-right, 4 left, 5 nearest origin (drawing for a loose part, sheet for the first copy cut), 6 right, 7 top-left, 8 top, 9 top-right",
         "numbering": "parts, sheets, placed items (#) and elements are numbered from 1; materials from 0",
     })
 }
