@@ -279,13 +279,13 @@ impl App {
     }
 
     /// Outline the text being edited (Part view).
-    pub fn paint_edited_text(&self, painter: &egui::Painter, part: usize, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn paint_edited_text(&self, painter: &egui::Painter, part: usize, map: &crate::view::Map) {
         let Some((p, idx)) = self.editing_text() else { return };
         if p != part {
             return;
         }
         let Some(t) = self.parts.get(p).and_then(|x| x.texts.get(idx)) else { return };
-        let pts: Vec<Pos2> = t.strokes(&t.text).iter().flatten().map(|&q| to_s(q)).collect();
+        let pts: Vec<Pos2> = t.strokes(&t.text).iter().flatten().map(|&q| map.pt(q)).collect();
         if pts.is_empty() {
             return;
         }

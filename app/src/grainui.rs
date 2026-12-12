@@ -3,7 +3,6 @@
 //! The rules themselves are in `engine::grain`.
 
 use crate::engine::grain::{self, Lock};
-use crate::nest::P;
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
@@ -72,7 +71,7 @@ impl App {
 /// The grain callout above a part kept to the grain (GR6): a double arrow
 /// along its X, the length of the part, with "GRAIN" and the angles the
 /// nester may use.
-pub fn paint_grain_callout(painter: &egui::Painter, part: &crate::nest::Part, to_s: &dyn Fn(P) -> Pos2) {
+pub fn paint_grain_callout(painter: &egui::Painter, part: &crate::nest::Part, map: &crate::view::Map) {
     let lock = grain::lock_of(part);
     if lock == Lock::Free {
         return;
@@ -81,8 +80,8 @@ pub fn paint_grain_callout(painter: &egui::Painter, part: &crate::nest::Part, to
     let col = th().warn_fg;
     let st = Stroke::new(1.6, col);
     let up = Vec2::new(0.0, -22.0);
-    let (a, b) = (to_s([0.0, h]) + up, to_s([w, h]) + up);
-    painter.line_segment([a, b], st);
+    let (a, b) = (map.pt([0.0, h]) + up, map.pt([w, h]) + up);
+    map.lifted(22.0).segment(painter, [0.0, h], [w, h], st);
     for (tip, dir) in [(a, 1.0f32), (b, -1.0)] {
         painter.line_segment([tip, tip + Vec2::new(8.0 * dir, -4.0)], st);
         painter.line_segment([tip, tip + Vec2::new(8.0 * dir, 4.0)], st);

@@ -397,7 +397,7 @@ impl App {
     }
 
     /// Draw the simulation on the sheet canvas and its window.
-    pub fn sheet_sim_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn sheet_sim_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, map: &crate::view::Map) {
         let Some(mut sim) = self.ssim.clone() else { return };
         let (ops, total) = self.sheet_ops_total();
         if ops.is_empty() {
@@ -414,13 +414,15 @@ impl App {
             ui.ctx().request_repaint();
         }
         // A cut is drawn at least as wide as the real kerf at this zoom.
-        let px_per_mm = (to_s([1.0, 0.0]).x - to_s([0.0, 0.0]).x).abs();
-        let kerf_px = (crate::kerf::kerf_mm(&self.cur_spec()) as f32 * px_per_mm).max(2.4);
-        let Some((cur, head)) = paint_progress(painter, &ops, sim.t, to_s, kerf_px) else { return };
+        let kerf = crate::kerf::kerf_mm(&self.cur_spec());
+        let Some((cur, head)) = paint_progress(painter, &ops, sim.t, map, kerf, 2.4) else { return };
         // Follow the head: if it leaves the middle of the view, bring it back.
-        let h = to_s(head);
+        let h = map.pt(head);
         if sim.follow && sim.running && !rect.shrink2(rect.size() * 0.2).contains(h) {
-            self.pan += rect.center() - h;
+            if let Some(f) = self.sheet_frame.as_mut() {
+                f.view.c = head;
+                self.sheet_view = crate::view::ViewState::At(f.view);
+            }
             ui.ctx().request_repaint();
         }
         if sim.window {
@@ -445,33 +447,37 @@ fn op_colour(kind: OpKind) -> Color32 {
     }
 }
 
+/// A kerf wider than this on the screen (points) is drawn as a band, not
+/// a stroke: a stroke's square ends and cut corners would show by then.
+const BAND_FROM_PX: f32 = 24.0;
+
 /// Draw the program done up to time `t` (the sheet's and the part's
-/// simulation): cuts green and at least `kerf_px` wide, markings light
-/// green, punch hits orange, a pierce mark where each run started (SM2);
-/// the rapid being made dashed, the last of the cut being made bright white,
-/// and the head (SM3). Returns the step being made and the head's point.
-pub fn paint_progress(painter: &egui::Painter, ops: &[Op], t: f64, to_s: &dyn Fn(P) -> Pos2, kerf_px: f32) -> Option<(usize, P)> {
+/// simulation): cuts green and at least `min_kerf_px` wide (as wide as
+/// the kerf `kerf_mm` when that is wider), markings light green, punch
+/// hits orange, a pierce mark where each run started (SM2); the rapid
+/// being made dashed, the last of the cut being made bright white, and the
+/// head (SM3). Returns the step being made and the head's point.
+pub fn paint_progress(painter: &egui::Painter, ops: &[Op], t: f64, map: &crate::view::Map, kerf_mm: f64, min_kerf_px: f32) -> Option<(usize, P)> {
     let (cur, head, f) = head_at(ops, t)?;
+    let kerf_px = (kerf_mm * map.ppm()) as f32;
     let mut pierces = vec![];
     for (i, o) in ops.iter().enumerate().take(cur + 1) {
         let pts: Vec<P> = if i == cur { path_upto(&o.path, f) } else { o.path.clone() };
-        let sp: Vec<Pos2> = pts.iter().map(|&q| to_s(q)).collect();
         match o.kind {
-            OpKind::Cut => {
-                painter.add(egui::Shape::line(sp, Stroke::new(kerf_px, op_colour(o.kind))));
-            }
-            OpKind::Mark => {
-                painter.add(egui::Shape::line(sp, Stroke::new(1.6, op_colour(o.kind))));
-            }
+            // Zoomed in, the kerf is drawn as the band the beam leaves,
+            // round at its ends and joins.
+            OpKind::Cut if kerf_px > BAND_FROM_PX => map.band(painter, &pts, kerf_mm, op_colour(o.kind)),
+            OpKind::Cut => map.line(painter, &pts, false, Stroke::new(kerf_px.max(min_kerf_px), op_colour(o.kind))),
+            OpKind::Mark => map.line(painter, &pts, false, Stroke::new(1.6, op_colour(o.kind))),
             OpKind::Punch => {
-                if let Some(&q) = sp.first() {
-                    painter.circle_filled(q, 3.0, op_colour(o.kind));
+                if let Some(&q) = pts.first() {
+                    painter.circle_filled(map.pt(q), 3.0, op_colour(o.kind));
                 }
             }
-            OpKind::Pierce => pierces.extend(sp.first().copied()),
+            OpKind::Pierce => pierces.extend(pts.first().map(|&q| map.pt(q))),
             OpKind::Rapid => {
                 if i == cur {
-                    painter.extend(egui::Shape::dashed_line(&sp, Stroke::new(1.0, Color32::from_rgb(120, 255, 160)), 4.0, 4.0));
+                    map.dashed(painter, &pts, false, Stroke::new(1.0, Color32::from_rgb(120, 255, 160)), 4.0, 4.0);
                 }
             }
         }
@@ -481,12 +487,12 @@ pub fn paint_progress(painter: &egui::Painter, ops: &[Op], t: f64, to_s: &dyn Fn
     }
     // The cut being made right now: bright, so the head is seen on it.
     if let Some(o) = ops.get(cur).filter(|o| o.kind == OpKind::Cut || o.kind == OpKind::Mark) {
-        let sp: Vec<Pos2> = path_upto(&o.path, f).iter().map(|&q| to_s(q)).collect();
-        let tail = sp.len().saturating_sub(12);
-        painter.add(egui::Shape::line(sp[tail..].to_vec(), Stroke::new(3.0, Color32::WHITE)));
+        let pts = path_upto(&o.path, f);
+        let tail = pts.len().saturating_sub(12);
+        map.line(painter, &pts[tail..], false, Stroke::new(3.0, Color32::WHITE));
     }
     // The head (SM3): a red ring with a cross at its point.
-    let h = to_s(head);
+    let h = map.pt(head);
     painter.circle_filled(h, 3.5, Color32::from_rgb(255, 230, 120));
     let red = Color32::from_rgb(255, 40, 40);
     painter.circle_stroke(h, 9.0, Stroke::new(2.0, red));

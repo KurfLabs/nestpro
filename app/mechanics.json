@@ -1525,9 +1525,22 @@
    "estimated": true
   },
   {
-   "name": "Part view zoom range, most",
+   "name": "zoom in is refused when the view would be narrower or lower than this",
    "group": "view",
-   "value": 40.0,
+   "value": 1e-06,
+   "unit": "mm",
+   "source": "MECHANICS V2 (Moving and zooming the view)"
+  },
+  {
+   "name": "zoom out stops at this part of the fitted size",
+   "group": "view",
+   "value": 0.3,
+   "estimated": true
+  },
+  {
+   "name": "most decimals of the cursor position when zoomed in",
+   "group": "view",
+   "value": 7,
    "estimated": true
   },
   {

@@ -239,11 +239,10 @@ impl App {
             Act::Redo => self.redo(),
             Act::FitView => {
                 if self.screen == Screen::Part {
-                    self.part_zoom = 1.0;
-                    self.part_pan = Vec2::ZERO;
+                    // Like the zoom bar's Fit: the view before is kept (V3).
+                    self.zoom_part(None);
                 } else {
-                    self.zoom = 1.0;
-                    self.pan = Vec2::ZERO;
+                    self.sheet_view = crate::view::ViewState::Fit;
                 }
             }
         }

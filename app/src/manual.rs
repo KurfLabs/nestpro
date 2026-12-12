@@ -126,7 +126,8 @@ impl App {
     /// On the sheet canvas while picking: highlight the contour under the pointer
     /// with its start point and direction, and pick it on a click; sweep or
     /// box whole parts with a drag (MM8, MM9).
-    pub fn manual_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, to_s: &dyn Fn(P) -> Pos2, to_w: &dyn Fn(Pos2) -> P, scale: f32) {
+    pub fn manual_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, map: &crate::view::Map, scale: f32) {
+        let to_w = |q: Pos2| map.world(q);
         // A sweep or box left over from a drag this canvas didn't see end
         // (picking was switched off meanwhile) is dropped.
         if !ui.input(|i| i.pointer.primary_down()) && !resp.drag_stopped() {
@@ -145,12 +146,11 @@ impl App {
         let Some(sheet) = self.result.sheets.get(s) else { return };
         if let Some(hp) = resp.hover_pos() {
             if let Some((i, ci, q)) = cnc::nearest_contour(&self.parts, sheet, to_w(hp), tol) {
-                let mut pts = cnc::sheet_contours(&self.parts[sheet[i].part], &sheet[i]).swap_remove(ci).0;
-                pts.push(pts[0]);
+                let pts = cnc::sheet_contours(&self.parts[sheet[i].part], &sheet[i]).swap_remove(ci).0;
                 let done = self.manual_cuts.get(s).is_some_and(|v| v.iter().any(|m| m.placed == i && m.contour == ci));
                 let col = if done { th().text_dim } else { th().accent };
-                painter.add(egui::Shape::line(pts.iter().map(|&p| to_s(p)).collect(), Stroke::new(3.0, col)));
-                painter.circle_filled(to_s(q), 5.0, Color32::from_rgb(248, 80, 90));
+                map.line(painter, &pts, true, Stroke::new(3.0, col));
+                painter.circle_filled(map.pt(q), 5.0, Color32::from_rgb(248, 80, 90));
                 ui.ctx().set_cursor_icon(if done { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::Crosshair });
             }
             if resp.clicked() {
@@ -160,7 +160,7 @@ impl App {
                 self.manual_reverse ^= shift;
             }
         }
-        self.manual_gestures(ui, painter, resp, to_s, to_w, tol);
+        self.manual_gestures(ui, painter, resp, map, tol);
     }
 
     /// Sweeps and boxes over the sheet's parts (MM8, MM9), with the cut
@@ -168,7 +168,8 @@ impl App {
     /// whole parts, one from open space draws a box. A click is left to
     /// `manual_canvas` (one contour, MM4). Space + drag and the middle
     /// button still pan, and a straight cut line under the pointer moves.
-    fn manual_gestures(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, to_s: &dyn Fn(P) -> Pos2, to_w: &dyn Fn(Pos2) -> P, half: f64) {
+    fn manual_gestures(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, map: &crate::view::Map, half: f64) {
+        let to_w = |q: Pos2| map.world(q);
         if ui.input(|i| i.key_down(egui::Key::Space)) || self.cut_drag.is_some() {
             // Panning takes over: a sweep still held goes in first, as on Esc.
             self.manual_sweep_end();
@@ -180,7 +181,7 @@ impl App {
         // Only a drag that starts needs the contours, to tell a sweep from a box.
         let list = if resp.drag_started_by(egui::PointerButton::Primary) { sheetpick::contours(&self.parts, &sheet) } else { vec![] };
         let mut box_from = self.manual_box.take();
-        let gs = cutpanel::gestures(ui, resp, painter, &list, to_w, half, self.manual_sweep.is_some(), &mut box_from);
+        let gs = cutpanel::gestures(ui, resp, painter, &list, &to_w, half, self.manual_sweep.is_some(), &mut box_from);
         self.manual_box = box_from;
         for g in gs {
             match g {
@@ -207,12 +208,8 @@ impl App {
             let picks = self.manual_cuts.get(s).map_or(0, |v| v.len());
             for (k, &i) in sweep.got.add.iter().enumerate() {
                 let Some(pl) = sheet.get(i) else { continue };
-                let mut pts: Vec<Pos2> = self.parts[pl.part].geometry().outline.iter().map(|&p| to_s(pl.map(p))).collect();
-                if let Some(&first) = pts.first() {
-                    pts.push(first);
-                }
-                painter.add(egui::Shape::line(pts, Stroke::new(3.0, th().accent)));
-                let c = to_s([pl.x + pl.w / 2.0, pl.y + pl.h / 2.0]);
+                map.then(|q| pl.map(q)).line(painter, &self.parts[pl.part].geometry().outline, true, Stroke::new(3.0, th().accent));
+                let c = map.pt([pl.x + pl.w / 2.0, pl.y + pl.h / 2.0]);
                 badge(painter, c, &format!("M{}", picks + k + 1));
             }
         }
@@ -221,7 +218,8 @@ impl App {
     /// Order badges on the picks, M1, M2… in the order they are cut (MM8):
     /// a picked contour with its direction, a part taken whole at the first
     /// of its contours it cuts.
-    pub fn manual_badges(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn manual_badges(&self, painter: &egui::Painter, map: &crate::view::Map) {
+        let to_s = |p: P| map.pt(p);
         let Some(plan) = self.plans.get(self.cur_sheet) else { return };
         let manual = self.manual_cuts.get(self.cur_sheet).map_or(&[][..], |v| v.as_slice());
         for (n, (k, arrow)) in sheetpick::badges(plan, manual).into_iter().enumerate() {
@@ -284,7 +282,7 @@ mod tests {
             let raw = RawInput { events, time: Some(t), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
                 let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-                a.manual_canvas(ui, &painter, &resp, &|p: P| Pos2::new(p[0] as f32, p[1] as f32), &|q: Pos2| [q.x as f64, q.y as f64], 1.0);
+                a.manual_canvas(ui, &painter, &resp, &crate::view::Map::identity(), 1.0);
             });
             out.textures_delta.clear();
         };

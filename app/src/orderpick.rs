@@ -182,13 +182,13 @@ pub fn stops(part: &Part, plan: &SheetPlan) -> Vec<Stop> {
 /// The cut order on the drawing (CO13): each contour's number where it
 /// starts, and dashed rapids from where one ends to where the next starts.
 /// Set by hand solid, the automatic order after them grey.
-pub fn paint_order(painter: &egui::Painter, stops: &[Stop], to_s: &dyn Fn(P) -> Pos2) {
+pub fn paint_order(painter: &egui::Painter, stops: &[Stop], map: &crate::view::Map) {
     for w in stops.windows(2) {
         let col = if w[1].by_hand { HAND } else { AUTO };
-        painter.extend(egui::Shape::dashed_line(&[to_s(w[0].end), to_s(w[1].start)], Stroke::new(1.4, col), 6.0, 4.0));
+        map.dashed(painter, &[w[0].end, w[1].start], false, Stroke::new(1.4, col), 6.0, 4.0);
     }
-    for (n, s) in stops.iter().enumerate() {
-        number_tag(painter, to_s(s.start) + Vec2::new(13.0, -13.0), n + 1, s.by_hand);
+    for (n, s) in stops.iter().enumerate().filter(|(_, s)| map.sees([s.start[0], s.start[1], s.start[0], s.start[1]], 40.0)) {
+        number_tag(painter, map.pt(s.start) + Vec2::new(13.0, -13.0), n + 1, s.by_hand);
     }
 }
 
@@ -473,7 +473,7 @@ impl App {
     /// it, a box the contours inside it in the automatic order; Esc ends.
     /// `half` is the pick aperture, mm.
     #[allow(clippy::too_many_arguments)]
-    pub fn order_pick_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, rect: Rect, idx: usize, to_s: &dyn Fn(P) -> Pos2, to_w: &dyn Fn(Pos2) -> P, half: f64) {
+    pub fn order_pick_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, rect: Rect, idx: usize, map: &crate::view::Map, to_w: &dyn Fn(Pos2) -> P, half: f64) {
         let Some(on) = self.order_pick.on else { return };
         // Picking belongs to the part it started on, and ends when another
         // pointer tool starts (painting, measuring, zoom window, a text).
@@ -492,12 +492,12 @@ impl App {
         // The contours swept so far, and the contour under the pointer.
         if let Some((_, sw)) = &self.order_pick.sweep {
             for &k in &sw.got.add {
-                painter.add(egui::Shape::line(list[k].path().into_iter().map(to_s).collect(), Stroke::new(4.0, crate::ui_parts::with_alpha(HAND, 120))));
+                map.line(painter, &list[k].path(), false, Stroke::new(4.0, crate::ui_parts::with_alpha(HAND, 120)));
             }
         }
         let at = resp.hover_pos().map(to_w);
         if let Some(k) = at.and_then(|w| cutpanel::contour_at(&list, w, half)).filter(|_| self.order_pick.box_from.is_none()) {
-            painter.add(egui::Shape::line(list[k].path().into_iter().map(to_s).collect(), Stroke::new(4.0, crate::ui_parts::with_alpha(HAND, 150))));
+            map.line(painter, &list[k].path(), false, Stroke::new(4.0, crate::ui_parts::with_alpha(HAND, 150)));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let mut box_from = self.order_pick.box_from.take();

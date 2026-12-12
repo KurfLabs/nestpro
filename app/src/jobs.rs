@@ -723,10 +723,7 @@ impl App {
                             paint_part(
                                 p,
                                 part,
-                                |q| {
-                                    let m = pl.map(q);
-                                    Pos2::new(o.x + m[0] as f32 * s, o.y - m[1] as f32 * s)
-                                },
+                                &crate::view::Map::scaled(o, s, srect).then(|q| pl.map(q)),
                                 part_color(part.color),
                                 Stroke::NONE,
                                 th().sheet,

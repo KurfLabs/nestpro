@@ -301,20 +301,23 @@ impl App {
 
     /// Drawn over the sheet: the handle above the selection and, while it is
     /// dragged, the angle the parts turn by (HM15).
-    pub fn turn_canvas(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2, s: f32) {
+    pub fn turn_canvas(&self, painter: &egui::Painter, map: &crate::view::Map, s: f32) {
+        let to_s = |p: P| map.pt(p);
         let t = th();
         if let Some(d) = &self.turn_drag {
             let col = if d.valid { t.accent } else { Color32::from_rgb(248, 80, 90) };
-            let c = to_s(d.centre);
-            let p = to_s(d.at);
-            let r = (p - c).length().max(24.0);
-            let ray = |a: f64| c + Vec2::new(a.to_radians().cos() as f32, -(a.to_radians().sin() as f32)) * r;
-            painter.extend(EShape::dashed_line(&[c, ray(d.a0)], Stroke::new(1.0, col.gamma_multiply(0.6)), 4.0, 4.0));
-            painter.line_segment([c, ray(d.a0 + d.deg)], Stroke::new(1.5, col));
-            let arc: Vec<Pos2> = (0..=32).map(|k| ray(d.a0 + d.deg * k as f64 / 32.0)).map(|q| c + (q - c) * 0.35).collect();
-            painter.add(EShape::line(arc, Stroke::new(2.0, col)));
-            painter.circle_filled(c, 3.0, col);
-            let h = ray(d.a0 + d.deg);
+            // Worked on the screen in f64 and cut to the canvas: zoomed in,
+            // the centre can be far off it.
+            let (c, p) = (map.screen(d.centre), to_s(d.at));
+            let r = (f64::from(p.x) - c[0]).hypot(f64::from(p.y) - c[1]).max(24.0);
+            let ray = |a: f64, k: f64| [c[0] + a.to_radians().cos() * r * k, c[1] - a.to_radians().sin() * r * k];
+            let sm = crate::view::Map::screen_space(painter.clip_rect());
+            sm.dashed(painter, &[c, ray(d.a0, 1.0)], false, Stroke::new(1.0, col.gamma_multiply(0.6)), 4.0, 4.0);
+            sm.segment(painter, c, ray(d.a0 + d.deg, 1.0), Stroke::new(1.5, col));
+            let arc: Vec<P> = (0..=32).map(|k| ray(d.a0 + d.deg * k as f64 / 32.0, 0.35)).collect();
+            sm.line(painter, &arc, false, Stroke::new(2.0, col));
+            painter.circle_filled(sm.pt(c), 3.0, col);
+            let h = sm.pt(ray(d.a0 + d.deg, 1.0));
             painter.circle_filled(h, HANDLE_R_PX, col);
             turn_glyph(painter, h, HANDLE_R_PX * 0.5, Color32::WHITE);
             // The angle next to the pointer.
@@ -360,7 +363,8 @@ impl App {
     /// The turn bar under the selected parts (HM17): turn left or right by the
     /// step, the angle of the part the selection follows (type one and press
     /// Enter; Ctrl+T goes there), and the step — free, 5° to 90° or your own.
-    pub fn turn_bar(&mut self, ui: &egui::Ui, canvas: Rect, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn turn_bar(&mut self, ui: &egui::Ui, canvas: Rect, map: &crate::view::Map) {
+        let to_s = |p: P| map.pt(p);
         if !self.cfg.nesting.turn_bar || !self.turn_tools_on() {
             self.turn_focus = false;
             return;

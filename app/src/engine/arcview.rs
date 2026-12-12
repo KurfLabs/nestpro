@@ -13,7 +13,7 @@
 use crate::blm::{fit_moves, Move};
 use crate::nest::P;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -244,7 +244,16 @@ fn fit(pts: &[P], closed: bool) -> Fitted {
 /// millimetre (DR12). Runs the machine cuts as arcs come back round to a
 /// quarter of a pixel, through every one of the contour's own points; the
 /// rest as stored. A closed contour ends where it starts.
+#[cfg(test)]
 pub fn display_path(pts: &[P], closed: bool, px_per_mm: f64) -> Vec<P> {
+    display_path_in(pts, closed, px_per_mm, None)
+}
+
+/// `display_path`, round only as fine as that where the contour meets
+/// `win` (mm in the contour's own frame): elsewhere arcs come as coarse
+/// chords, which stay outside `win`, so the cost follows what shows, not
+/// the zoom.
+pub fn display_path_in(pts: &[P], closed: bool, px_per_mm: f64, win: Option<&[f64; 4]>) -> Vec<P> {
     let stored = || {
         let mut v = pts.to_vec();
         if closed && v.len() > 1 && v[0] != v[v.len() - 1] {
@@ -252,7 +261,7 @@ pub fn display_path(pts: &[P], closed: bool, px_per_mm: f64) -> Vec<P> {
         }
         v
     };
-    if !writes_arcs() || pts.len() < 4 || !(px_per_mm.is_finite() && crate::blm::ARC_SPAN_TOL * px_per_mm >= SKIP_BELOW_PX) {
+    if !rounds_at(px_per_mm) || pts.len() < 4 {
         return stored();
     }
     let f = fitted(pts, closed);
@@ -265,7 +274,7 @@ pub fn display_path(pts: &[P], closed: bool, px_per_mm: f64) -> Vec<P> {
     for &(i, j, c, ccw) in &f.arcs {
         out.extend_from_slice(&f.path[k + 1..=i]);
         for q in i..j {
-            out.extend(chord_arc(f.path[q], f.path[q + 1], c, ccw, px_per_mm));
+            out.extend(chord_arc_in(f.path[q], f.path[q + 1], c, ccw, px_per_mm, win));
         }
         k = j;
     }
@@ -273,10 +282,196 @@ pub fn display_path(pts: &[P], closed: bool, px_per_mm: f64) -> Vec<P> {
     out
 }
 
+/// Whether contours are drawn round at `px_per_mm` (DR12): the machine's
+/// program writes arcs and the fit's largest gap shows.
+fn rounds_at(px_per_mm: f64) -> bool {
+    writes_arcs() && px_per_mm.is_finite() && crate::blm::ARC_SPAN_TOL * px_per_mm >= SKIP_BELOW_PX
+}
+
+/// The drawing's own contour a cut plan's contour was made from: its
+/// points in the drawing's frame (as the screen draws them), how a point is
+/// placed into the plan's frame, and whether that placing mirrors.
+#[derive(Clone, Copy)]
+pub struct Source<'s> {
+    pub pts: &'s [P],
+    pub place: &'s dyn Fn(P) -> P,
+    pub mirror: bool,
+}
+
+/// A point as a key, 0 and -0 as one.
+fn point_key(p: P) -> [u64; 2] {
+    [(p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits()]
+}
+
+fn key4(a: P, b: P) -> [u64; 4] {
+    let (a, b) = (point_key(a), point_key(b));
+    [a[0], a[1], b[0], b[1]]
+}
+
+/// A closed contour of the cut plan as the screen draws it, for marking
+/// stretches along it (a micro-joint's gap and its dot), built once a
+/// contour and frame. Distances are measured on its stored pieces from
+/// pts[0], as `cnc::point_at` measures them.
+pub struct DrawnContour<'a> {
+    pts: &'a [P],
+    /// `upto[i]`: the length from pts[0] to point i, one more for the way back.
+    upto: Vec<f64>,
+    /// For each stored piece (point i to the next), the chord of the drawn
+    /// contour it lies on.
+    chord: Vec<(P, P)>,
+    /// The chords the machine cuts as arcs, each way round, with their arc.
+    on_arc: HashMap<[u64; 4], (P, bool)>,
+    px_per_mm: f64,
+}
+
+impl<'a> DrawnContour<'a> {
+    /// `pts` drawn as `src`, the drawing's contour it was made from, is
+    /// drawn (DR12): the plan's contour is those points placed, maybe the
+    /// other way round, with points of its own on straight pieces (where a
+    /// lead or a closing joint starts), so the curve is the drawing's. A
+    /// contour that isn't those points (a beam path beside the edge, KC8,
+    /// which the screens draw as its stored pieces) stays on its pieces.
+    pub fn new(pts: &'a [P], src: Option<Source>, px_per_mm: f64) -> Self {
+        let n = pts.len();
+        let dist = |a: P, b: P| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let mut upto = Vec::with_capacity(n + 1);
+        upto.push(0.0);
+        for i in 0..n {
+            upto.push(upto[i] + dist(pts[i], pts[(i + 1) % n]));
+        }
+        let mut on_arc = HashMap::new();
+        let mut add = |a: P, b: P, c: P, ccw: bool| {
+            on_arc.insert(key4(a, b), (c, ccw));
+            on_arc.insert(key4(b, a), (c, !ccw));
+        };
+        // The plan's points that are the drawing's, when every one of the
+        // drawing's is there (nothing to match when nothing is drawn round).
+        let from = src.filter(|_| rounds_at(px_per_mm)).and_then(|s| {
+            let placed: HashSet<[u64; 2]> = s.pts.iter().map(|&p| point_key((s.place)(p))).collect();
+            let kept: Vec<usize> = (0..n).filter(|&i| placed.contains(&point_key(pts[i]))).collect();
+            let found: HashSet<[u64; 2]> = kept.iter().map(|&i| point_key(pts[i])).collect();
+            (kept.len() >= 3 && found.len() == placed.len()).then_some((s, kept))
+        });
+        let kept: Vec<usize> = match from {
+            Some((s, kept)) => {
+                if s.pts.len() >= 4 {
+                    let f = fitted(s.pts, true);
+                    for &(i, j, c, ccw) in &f.arcs {
+                        let c = (s.place)(c);
+                        for q in i..j {
+                            add((s.place)(f.path[q]), (s.place)(f.path[q + 1]), c, ccw != s.mirror);
+                        }
+                    }
+                }
+                kept
+            }
+            None => (0..n).collect(),
+        };
+        let ring: Vec<P> = kept.iter().map(|&i| pts[i]).collect();
+        let m = ring.len();
+        // Piece i lies on the chord from the last point kept at or before i
+        // to the next one kept.
+        let mut chord = Vec::with_capacity(n);
+        let mut at = m.saturating_sub(1);
+        for i in 0..n {
+            if kept.get((at + 1) % m.max(1)) == Some(&i) {
+                at = (at + 1) % m;
+            }
+            chord.push((ring[at], ring[(at + 1) % m]));
+        }
+        DrawnContour { pts, upto, chord, on_arc, px_per_mm }
+    }
+
+    /// The stored piece `d` falls on and the point there, as `point_at`
+    /// finds them.
+    fn at(&self, d: f64) -> (usize, P) {
+        let n = self.pts.len();
+        let i = self.upto[1..].partition_point(|&end| !(end >= d)).min(n - 1);
+        let (a, b) = (self.pts[i], self.pts[(i + 1) % n]);
+        let l = self.upto[i + 1] - self.upto[i];
+        let t = if l > 0.0 { ((d - self.upto[i]) / l).clamp(0.0, 1.0) } else { 0.0 };
+        (i, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+    }
+
+    /// The stretch from `d0` to `d1` mm along the contour, on the curve as
+    /// drawn: round where it is drawn round (DR12), however far in the view
+    /// is; only as fine as that where it meets `win` (see `display_path_in`).
+    pub fn stretch(&self, d0: f64, d1: f64, win: Option<&[f64; 4]>) -> Vec<P> {
+        let n = self.pts.len();
+        if n < 2 {
+            return self.pts.to_vec();
+        }
+        let ((i0, q0), (i1, q1)) = (self.at(d0), self.at(d1));
+        let i1 = i1.max(i0);
+        let next = |k: usize| self.pts[(k + 1) % n];
+        // The stretch's pieces, each with the stored piece it lies on.
+        let mut parts = vec![];
+        if i0 == i1 {
+            parts.push((q0, q1, i0));
+        } else {
+            parts.push((q0, next(i0), i0));
+            parts.extend((i0 + 1..i1).map(|k| (self.pts[k], next(k), k)));
+            parts.push((self.pts[i1], q1, i1));
+        }
+        let dist = |a: P, b: P| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let mut out = vec![];
+        for (a, b, k) in parts {
+            let (pa, pb) = self.chord[k];
+            match self.on_arc.get(&key4(pa, pb)) {
+                Some(&(c, ccw)) => {
+                    // The curve drawn between the chord's ends: its radius
+                    // goes evenly from one end's to the other's (`chord_arc_in`).
+                    // An end on (or a rounding error off) the chord's end is
+                    // that end: a sweep a hair the wrong way would be a whole turn.
+                    let round = |q: P| -> P {
+                        if dist(q, pa) <= 1e-9 {
+                            return pa;
+                        }
+                        if dist(q, pb) <= 1e-9 {
+                            return pb;
+                        }
+                        let ang = |p: P| (p[1] - c[1]).atan2(p[0] - c[0]);
+                        let wrap = |t: f64| (t + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                        let (ta, tq) = (ang(pa), ang(q));
+                        let sw = wrap(ang(pb) - ta);
+                        let t = if sw != 0.0 { (wrap(tq - ta) / sw).clamp(0.0, 1.0) } else { 0.0 };
+                        let r = dist(pa, c) + (dist(pb, c) - dist(pa, c)) * t;
+                        [c[0] + r * tq.cos(), c[1] + r * tq.sin()]
+                    };
+                    let (a, b) = (round(a), round(b));
+                    if out.is_empty() {
+                        out.push(a);
+                    }
+                    out.extend(chord_arc_in(a, b, c, ccw, self.px_per_mm, win));
+                }
+                None => {
+                    if out.is_empty() {
+                        out.push(a);
+                    }
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// The point `d` mm along the contour, on the curve as drawn.
+    pub fn point(&self, d: f64) -> P {
+        self.stretch(d, d, None)[0]
+    }
+}
+
 /// The points along the arc about `c` from `a` to `b` after `a`, `b` last,
 /// within SCREEN_SAG_PX of the curve. The radius goes evenly from a's to b's,
 /// so the curve runs through both.
+#[cfg(test)]
 pub fn chord_arc(a: P, b: P, c: P, ccw: bool, px_per_mm: f64) -> Vec<P> {
+    chord_arc_in(a, b, c, ccw, px_per_mm, None)
+}
+
+/// `chord_arc`, as fine as that only where the arc meets `win` (mm); see
+/// `display_path_in`.
+pub fn chord_arc_in(a: P, b: P, c: P, ccw: bool, px_per_mm: f64, win: Option<&[f64; 4]>) -> Vec<P> {
     let (ra, rb) = ((a[0] - c[0]).hypot(a[1] - c[1]), (b[0] - c[0]).hypot(b[1] - c[1]));
     let t0 = (a[1] - c[1]).atan2(a[0] - c[0]);
     let mut sw = (b[1] - c[1]).atan2(b[0] - c[0]) - t0;
@@ -289,22 +484,14 @@ pub fn chord_arc(a: P, b: P, c: P, ccw: bool, px_per_mm: f64) -> Vec<P> {
             sw -= std::f64::consts::TAU;
         }
     }
-    let r_px = ra.max(rb) * px_per_mm;
-    let step = if r_px > SCREEN_SAG_PX { 2.0 * (1.0 - SCREEN_SAG_PX / r_px).acos() } else { sw.abs() };
-    let n = ((sw.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 512);
-    let mut out = Vec::with_capacity(n);
-    for s in 1..n {
-        let t = s as f64 / n as f64;
-        let (r, ang) = (ra + (rb - ra) * t, t0 + sw * t);
-        out.push([c[0] + r * ang.cos(), c[1] + r * ang.sin()]);
+    let mut out = Vec::new();
+    crate::view::arc_into(&mut out, c, ra, rb, t0, sw, px_per_mm, win);
+    // The curve ends exactly on the contour's own point.
+    match out.last_mut() {
+        Some(l) => *l = b,
+        None => out.push(b),
     }
-    out.push(b);
     out
-}
-
-/// Screen pixels to the millimetre of a drawing mapped by `map`.
-pub fn px_per_mm(map: &dyn Fn(P) -> egui::Pos2) -> f64 {
-    (map([1.0, 0.0]) - map([0.0, 0.0])).length() as f64
 }
 
 /// What a part's contours are, for Smooth's message (SM22): the contours
@@ -380,6 +567,117 @@ mod tests {
         for q in shown.iter().filter(|q| !pts.contains(q)) {
             let off = [[100.0, 0.0], [0.0, 0.0]].iter().map(|c| ((q[0] - c[0]).hypot(q[1] - c[1]) - 7.62).abs()).fold(f64::MAX, f64::min);
             assert!(off < 1e-6, "{q:?} is {off} mm off the circle");
+        }
+        set_writes_arcs(false);
+    }
+
+    /// DR12: a micro-joint's gap on a slot's round end lies on the curve as
+    /// drawn, not on the stored pieces, so zoomed in it still covers the
+    /// contour; on the straight side it is the stored line.
+    #[test]
+    fn a_joint_on_a_round_end_sits_on_the_curve_drawn() {
+        set_writes_arcs(true);
+        let pts = slot();
+        let ppm = 1e5;
+        // 100 mm along the bottom, then into the right-hand end.
+        let (d0, d1) = (101.0, 103.5);
+        let own = Source { pts: &pts, place: &|p| p, mirror: false };
+        let drawn = DrawnContour::new(&pts, Some(own), ppm);
+        let gap = drawn.stretch(d0, d1, None);
+        assert!(gap.len() > 10, "drawn round: {} points", gap.len());
+        for q in &gap {
+            let off = ((q[0] - 100.0).hypot(q[1]) - 7.62).abs();
+            assert!(off < 1e-9, "{q:?} is {off} mm off the round end");
+        }
+        // Its ends are where the joint starts and ends, on the curve.
+        let ends = [crate::cnc::point_at(&pts, d0), crate::cnc::point_at(&pts, d1)];
+        for (q, e) in [gap[0], gap[gap.len() - 1]].iter().zip(ends) {
+            assert!((q[0] - e[0]).hypot(q[1] - e[1]) < crate::blm::ARC_SPAN_TOL);
+        }
+        // One point: the joint's middle, on the curve.
+        let mid = drawn.point(102.0);
+        assert!(((mid[0] - 100.0).hypot(mid[1]) - 7.62).abs() < 1e-9);
+        // On the straight bottom: the stored line itself.
+        assert_eq!(drawn.stretch(40.0, 41.0, None), vec![[40.0, -7.62], [41.0, -7.62]]);
+        // A beam path beside the edge (KC8) isn't the drawing's points: its
+        // gap stays on its own pieces, as the path is drawn.
+        let beam: Vec<P> = pts.iter().map(|p| [p[0] * 1.02, p[1] * 1.02]).collect();
+        assert!(!fitted(&beam, true).arcs.is_empty(), "its own pieces fit arcs");
+        let ring: Vec<P> = beam.iter().chain(beam.first()).copied().collect();
+        for q in DrawnContour::new(&beam, Some(own), ppm).stretch(d0, d1 + 5.0, None) {
+            assert!(dist_to_chords(q, &ring) < 1e-9, "{q:?} is off the beam path's pieces");
+        }
+        set_writes_arcs(false);
+        // A machine that cuts flats: the stored pieces.
+        let flat = DrawnContour::new(&pts, Some(Source { pts: &pts, place: &|p| p, mirror: false }), ppm).stretch(d0, d1, None);
+        assert!(flat.iter().skip(1).take(flat.len() - 2).all(|q| pts.contains(q)));
+    }
+
+    /// DR12: a gap that starts or ends right on a point of a curve is that
+    /// stretch of the curve, never a whole turn round its centre.
+    #[test]
+    fn a_gap_ending_on_a_curves_point_is_no_whole_turn() {
+        set_writes_arcs(true);
+        let r = 25.0;
+        let mut drawing = vec![[0.0, -r], [200.0, -r]];
+        drawing.extend(arc_points([200.0, 0.0], r, -FRAC_PI_2, PI).into_iter().skip(1));
+        drawing.push([0.0, r]);
+        drawing.extend(arc_points([0.0, 0.0], r, FRAC_PI_2, PI).into_iter().skip(1));
+        drawing.pop();
+        let place = |p: P| [17.0 - p[0], 3.0 + p[1]];
+        let plan: Vec<P> = drawing.iter().map(|&p| place(p)).collect();
+        let drawn = DrawnContour::new(&plan, Some(Source { pts: &drawing, place: &place, mirror: true }), 100.0);
+        let len = |q: &[P]| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>();
+        for &d in &drawn.upto {
+            for (d0, d1) in [(d, d + 1.0), (d - 1.0, d)] {
+                let l = len(&drawn.stretch(d0, d1, None));
+                assert!(l < 1.01, "{l} mm drawn for a 1 mm gap from {d0}");
+            }
+        }
+        set_writes_arcs(false);
+    }
+
+    /// DR12: a joint lies on the edge as drawn wherever the plan's contour
+    /// comes from: turned, mirrored and cut the other way round on the
+    /// sheet, with a point of its own on a straight piece, and with a
+    /// drawing point that sits on the straight line between its neighbours
+    /// (a bend of five pieces with one split in two: drawn flat, where the
+    /// five alone would be an arc).
+    #[test]
+    fn a_joint_lies_on_the_edge_drawn_however_its_contour_is_placed() {
+        set_writes_arcs(true);
+        let ppm = 1e5;
+        // A plate with a 2 mm bend at one corner in five pieces, the middle
+        // one split at its middle.
+        let bend: Vec<P> = (0..=5).map(|k| (k as f64 * 18.0 - 90.0).to_radians()).map(|t| [20.0 + 2.0 * t.cos(), 2.0 + 2.0 * t.sin()]).collect();
+        let mid = [(bend[2][0] + bend[3][0]) / 2.0, (bend[2][1] + bend[3][1]) / 2.0];
+        let plate: Vec<P> = [&[[0.0, 0.0]], &bend[..3], &[mid], &bend[3..], &[[22.0, 20.0], [0.0, 20.0]]].concat();
+        for drawing in [slot(), plate] {
+            for mirror in [false, true] {
+                let place = move |p: P| {
+                    let (s, c) = 0.7f64.sin_cos();
+                    let x = if mirror { -p[0] } else { p[0] };
+                    [300.0 + x * c - p[1] * s, 50.0 + x * s + p[1] * c]
+                };
+                let edge: Vec<P> = display_path(&drawing, true, ppm).into_iter().map(place).collect();
+                // The plan: placed, the other way round, started halfway
+                // along a piece with a point of its own.
+                let mut plan: Vec<P> = drawing.iter().map(|&p| place(p)).collect();
+                plan.reverse();
+                let n = plan.len();
+                let k = n / 3;
+                let half = [(plan[k][0] + plan[k + 1][0]) / 2.0, (plan[k][1] + plan[k + 1][1]) / 2.0];
+                let plan = crate::cnc::start_at_point(plan, half);
+                assert_eq!(plan.len(), n + 1);
+                let drawn = DrawnContour::new(&plan, Some(Source { pts: &drawing, place: &place, mirror }), ppm);
+                let per = crate::nest::perimeter(&plan);
+                for d in (0..200).map(|q| q as f64 * per / 200.0) {
+                    for q in drawn.stretch(d, d + 0.6, None) {
+                        let off = dist_to_chords(q, &edge);
+                        assert!(off < 0.5 / ppm, "mirror {mirror}: {q:?} at {d} mm is {off} mm off the edge");
+                    }
+                }
+            }
         }
         set_writes_arcs(false);
     }

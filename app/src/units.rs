@@ -44,12 +44,13 @@ impl LenUnit {
         format!("{} {}", self.num(mm), self.suffix())
     }
     /// The number alone, as precise as a mm value with `mm_dec` decimals:
-    /// inches get two decimals more (at most 4); trailing zeros dropped.
+    /// inches get two decimals more (at most 4, or `mm_dec` when that is
+    /// more); trailing zeros dropped.
     /// For sizes, positions and lengths in lists ("2000" / "78.74").
     pub fn num_dp(self, mm: f64, mm_dec: usize) -> String {
         let d = match self {
             LenUnit::Mm => mm_dec,
-            LenUnit::Inch => (mm_dec + 2).min(4),
+            LenUnit::Inch => (mm_dec + 2).min(mm_dec.max(4)),
         };
         let s = format!("{:.d$}", mm / self.factor());
         let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };

@@ -6,7 +6,7 @@ use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
 use eframe::egui;
-use egui::{Pos2, RichText, Stroke};
+use egui::{RichText, Stroke};
 
 /// How far below the required distance still counts as respected (mm).
 pub const SAFE_DIST_TOL: f64 = 0.01;
@@ -462,17 +462,15 @@ impl App {
     }
 
     /// Red marks between parts that are too close, on the shown sheet.
-    pub fn verify_canvas(&self, painter: &egui::Painter, to_s: &dyn Fn(P) -> Pos2) {
+    pub fn verify_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
         if !self.nverify.open {
             return;
         }
         let Some((_, issues)) = self.nverify.sheets.iter().find(|s| s.0 == self.cur_sheet) else { return };
         let red = egui::Color32::from_rgb(230, 50, 50);
         for (a, b) in issues.iter().filter_map(|i| i.at) {
-            let (pa, pb) = (to_s(a), to_s(b));
-            painter.line_segment([pa, pb], Stroke::new(2.5, red));
-            let c = pa + (pb - pa) * 0.5;
-            painter.circle_stroke(c, 9.0, Stroke::new(2.0, red));
+            map.segment(painter, a, b, Stroke::new(2.5, red));
+            painter.circle_stroke(map.pt([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]), 9.0, Stroke::new(2.0, red));
         }
     }
 }

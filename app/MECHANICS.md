@@ -1259,10 +1259,20 @@ How the original's drawing and nesting views zoom and pan, and how its styles pi
 
 How the rebuild uses them:
 
-- Part view: the wheel zooms about the pointer (V1) by `exp(0.0015 × scroll)`, so scrolling back
-  the same amount returns to exactly the same zoom (in = 1/out). The − / + buttons step by 1.25
-  and 1/1.25. Zoom stays between 0.3× and 40× of the fitted size (ours; the original only has
-  V2's tiny floor).
+- Part view and sheet: the wheel zooms about the pointer (V1) by `exp(0.0015 × scroll)`, so
+  scrolling back the same amount returns to exactly the same zoom (in = 1/out). The − / + buttons
+  step by 1.25 and 1/1.25. **Zooming in has only V2's limit**: a zoom that would leave less than
+  0.000001 mm across or down the canvas is refused and the view stays as it was. Zooming out stops
+  at 0.3× of the fitted size (ours). The zoom reads as a percentage of the fitted size up to
+  9999 %, then with k, M, G, T for thousands, millions and so on (12k %, 3.4M %).
+- Zoomed in, everything stays where it is and costs no more to draw: the view is kept in double
+  precision and each line, fill and dash is cut to the canvas before it is drawn, so only what
+  shows is drawn. Curves drawn round (DR12) are as fine as a quarter of a pixel where they show.
+  A micro-joint's gap is drawn along its contour, round a corner, and on a curve drawn round
+  (DR12) on the curve as drawn, not straight across.
+- The cursor position (sheet status bar, part screen) gets one more decimal for each tenfold zoom
+  past one screen point per mm, up to 7 (0.1 nm); zoomed out it keeps 2 decimals on the sheet and
+  3 on the part screen. Inches get two more, at most 4 or the mm count when that is more.
 - **Pan**: middle-drag, or hold Space and drag (left-drag stays the selection window,
   right-click the radial menu).
 - **‹ Previous view** (V3): each button zoom, Fit, pan, and each burst of scrolling (a new one
