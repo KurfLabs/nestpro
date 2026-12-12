@@ -28,15 +28,21 @@ pub struct StockUse<'a> {
 /// line left out. Without `u` (agents' `nest stock=off`) a stock line can't
 /// be read and is left out.
 pub fn list_slots(spec: &SheetSpec, u: Option<&StockUse>) -> (Vec<FormatSlot>, Vec<String>) {
+    let (slots, notes, _) = list_slots_lines(spec, u);
+    (slots, notes)
+}
+
+/// `list_slots`, with the list line (from 0) each slot is.
+pub fn list_slots_lines(spec: &SheetSpec, u: Option<&StockUse>) -> (Vec<FormatSlot>, Vec<String>, Vec<usize>) {
     if spec.sheet_list.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     }
     let none = BTreeMap::new();
     let needs_stock = spec.sheet_list.iter().any(|l| !l.stock_ref.is_empty());
     let stock = u.filter(|_| needs_stock).and_then(|u| Stock::load(&u.dir).ok());
     let st = u.map(|u| u.st.clone()).unwrap_or_default();
     let excl: Vec<String> = u.map(|u| u.exclude.clone()).unwrap_or_default();
-    super::sheetlist::slots(spec, stock.as_ref(), u.map_or(&none, |u| u.held), &st, &excl)
+    super::sheetlist::slots_lines(spec, stock.as_ref(), u.map_or(&none, |u| u.held), &st, &excl)
 }
 
 /// The sheets nesting may use, in the order it takes them (SS4–SS6, SS12):
@@ -47,20 +53,20 @@ pub fn list_slots(spec: &SheetSpec, u: Option<&StockUse>) -> (Vec<FormatSlot>, V
 /// None when stock isn't used or has nothing for this job.
 /// The job's own sheet list comes first (JS3), and the stock's order offers
 /// only what the list leaves of its items; with how many of the first slots
-/// are the job's own list.
-fn stock_plan_lead(spec: &SheetSpec, u: &StockUse, exclude: &[String]) -> Option<(Vec<FormatSlot>, usize)> {
+/// are the job's own list, and the list line each of those is.
+fn stock_plan_lead(spec: &SheetSpec, u: &StockUse, exclude: &[String]) -> Option<(Vec<FormatSlot>, usize, Vec<usize>)> {
     let st = u.st;
     if !st.use_stock {
         return None;
     }
     let stock = Stock::load(&u.dir).ok()?;
-    let list = list_slots(spec, Some(u)).0;
+    let (list, _, lines) = list_slots_lines(spec, Some(u));
     let lead = list.len();
     let items = only_picked(usable_items(&stock, spec, u, exclude), spec);
     if items.is_empty() {
         // Nothing in stock for this job: the job's sheet size only when the
         // options allow it, else no sheets (never a sheet that isn't there).
-        return (!st.fallback_job_size).then_some((list, lead));
+        return (!st.fallback_job_size).then_some((list, lead, lines));
     }
     let mut plan: Vec<FormatSlot> = items
         .iter()
@@ -72,16 +78,16 @@ fn stock_plan_lead(spec: &SheetSpec, u: &StockUse, exclude: &[String]) -> Option
                 (f.w, f.h) = o.size();
                 f.outline = Some(o);
             }
-            FormatSlot { format: f, qty: if st.allow_no_stock { None } else { Some(it.qty.max(0) as usize) } }
+            FormatSlot { format: f, qty: if st.allow_no_stock { None } else { Some(it.qty.max(0) as usize) }, open: false }
         })
         .collect();
     if st.fallback_job_size {
-        plan.push(FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None });
+        plan.push(FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None, open: false });
     }
     super::sheetlist::take_from(&mut plan, &list);
     let mut all = list;
     all.extend(plan);
-    Some((all, lead))
+    Some((all, lead, lines))
 }
 
 /// The items Nest all may take when a size was picked for the job (ST18):
@@ -300,7 +306,7 @@ impl NestOn {
             return rest;
         }
         format!(
-            "Nest all first fills the sheets on the job's own sheet list ({} line(s), in its order; Nesting Explorer → right-click the job). Then: {rest}",
+            "Nest all first fills the sheets on the job's own sheet list ({} line(s); counted lines in the order that wastes least, as the Do All options say; Nesting Explorer → + Sheet). Then: {rest}",
             self.listed
         )
     }
@@ -503,7 +509,11 @@ pub fn stock_unreachable_note(u: &StockUse) -> Option<String> {
 /// minimum efficiency is tried in the other sizes, UI22) and the best sheet
 /// format (the whole job on each stocked size in turn, UI21), within the
 /// maximum search time. None when stock isn't used or has nothing for this job.
-pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option<NestResult> {
+/// `fixed`: how many lines at the head of the job's sheet list keep their
+/// place (the empty sheets added by hand, JS8); with `best`, the counted
+/// lines after them are taken in the order that wastes least (JS12). With
+/// the order the list was taken in when it isn't the list's own.
+pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse, fixed: usize, best: bool) -> Option<(NestResult, Option<Vec<usize>>)> {
     let st = u.st;
     let start = std::time::Instant::now();
     let out_of_time = || start.elapsed().as_secs_f64() > st.max_seconds.max(1.0);
@@ -516,10 +526,14 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
     // One nester for every pass and every format tried: they all nest the
     // same parts at the same gap and level.
     let mut nester: Option<nest::Nester> = None;
+    // JS12: the order of the job's sheet list found in the first pass; the
+    // later passes (SS7) keep it.
+    let mut order: Option<Vec<usize>> = None;
+    let mut taken: Option<Vec<usize>> = None;
     for _ in 0..8 {
         // SV6: nothing left in stock once the low sheets are dropped: the
         // last nesting is kept (never thrown away for none).
-        let Some((mut plan, lead)) = stock_plan_lead(spec, u, &exclude) else { break };
+        let Some((mut plan, lead, lines)) = stock_plan_lead(spec, u, &exclude) else { break };
         for s in plan.iter_mut().skip(lead) {
             if let Some(&c) = caps.get(&s.format.stock_ref) {
                 s.qty = Some(s.qty.map_or(c, |q| q.min(c)));
@@ -531,7 +545,9 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
             break;
         }
         let nester = nester.get_or_insert_with(|| nest::Nester::new(parts, spec));
-        let (mut r, mut n_list) = nest_list_first(nester, spec, &plan, lead, combo, st.equal_sheets);
+        let walls = list_walls(spec, &lines, fixed, best);
+        let ((mut r, mut n_list), plan) = nest_list_best(nester, spec, &plan, &walls, lead, combo, st.equal_sheets, st.max_seconds, &mut order);
+        let this_order = taken_order(order.as_deref(), &lines);
         if st.best_format {
             (r, n_list) = best_format(nester, spec, &plan, lead, combo, st.equal_sheets, (r, n_list), &out_of_time);
         }
@@ -550,6 +566,7 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
             break;
         }
         res = Some(r);
+        taken = this_order;
         if low.is_empty() || out_of_time() {
             break;
         }
@@ -561,7 +578,143 @@ pub fn nest_from_stock(parts: &[Part], spec: &SheetSpec, u: &StockUse) -> Option
             }
         }
     }
-    res
+    res.map(|r| (r, taken))
+}
+
+/// The job's sheet list and then the job's sheet size, without the stock
+/// (it isn't used, or has nothing for the job): the counted lines in the
+/// order that wastes least when `best` (JS12). Returns the nesting and the
+/// order the list was taken in when it isn't the list's own (line numbers
+/// from 0).
+pub fn nest_list_then_size(parts: &[Part], spec: &SheetSpec, u: Option<&StockUse>, fixed: usize, equal: bool, best: bool) -> (NestResult, Option<Vec<usize>>) {
+    let (mut plan, _, lines) = list_slots_lines(spec, u);
+    let lead = plan.len();
+    plan.push(FormatSlot { format: SheetFormat::rect(spec.w, spec.h), qty: None, open: false });
+    let secs = u.map_or_else(|| StockSettings::default().max_seconds, |u| u.st.max_seconds);
+    let mut nester = nest::Nester::new(parts, spec);
+    let walls = list_walls(spec, &lines, fixed, best);
+    let mut order = None;
+    let ((r, _), _) = nest_list_best(&mut nester, spec, &plan, &walls, lead, None, equal, secs, &mut order);
+    (r, taken_order(order.as_deref(), &lines))
+}
+
+/// The list's order as line numbers when the search took another (JS12).
+fn taken_order(order: Option<&[usize]>, lines: &[usize]) -> Option<Vec<usize>> {
+    let o = order?;
+    (o.iter().enumerate().any(|(i, &k)| i != k)).then(|| o.iter().filter_map(|&k| lines.get(k).copied()).collect())
+}
+
+/// For each slot of the job's sheet list (`lines`: the line each slot is),
+/// does it keep its place in the JS12 search: one of the first `fixed` lines
+/// (the empty sheets added by hand, JS8), a line with as many as needed (it
+/// takes everything that fits it, and the lines after get what doesn't), a
+/// remnant or drop from stock (used first, as the list has them). Every slot
+/// keeps its place when `best` is off.
+fn list_walls(spec: &SheetSpec, lines: &[usize], fixed: usize, best: bool) -> Vec<bool> {
+    lines.iter().map(|&k| !best || k < fixed || spec.sheet_list.get(k).is_none_or(|l| l.qty.is_none() || l.remnant)).collect()
+}
+
+/// Most orders of the job's sheet list tried (JS12).
+pub const MOST_LIST_ORDERS: usize = 8;
+
+/// Share of the Do All search time the JS12 search may take.
+pub const LIST_ORDER_SHARE: f64 = 1.0 / 3.0;
+
+/// The orders of the job's sheet list to try (JS12), as slot numbers, the
+/// list's own order first. A slot that is a wall (`walls`) keeps its place;
+/// the others move only within their run between two walls. For each run
+/// with two different sheets (size and shape; another stock item of the same
+/// size is the same sheet): each of its sheets moved to the front, then the
+/// run smallest sheet first and largest first. At most `MOST_LIST_ORDERS`.
+fn list_orders(plan: &[FormatSlot], walls: &[bool], lead: usize) -> Vec<Vec<usize>> {
+    let lead = lead.min(plan.len()).min(walls.len());
+    let own: Vec<usize> = (0..lead).collect();
+    let mut out = vec![own.clone()];
+    let mut runs: Vec<std::ops::Range<usize>> = vec![];
+    let mut at = 0;
+    while at < lead {
+        let start = at;
+        while at < lead && !walls[at] {
+            at += 1;
+        }
+        if at - start >= 2 {
+            runs.push(start..at);
+        }
+        at += 1;
+    }
+    let sheet = |k: usize| (plan[k].format.w.to_bits(), plan[k].format.h.to_bits(), plan[k].format.outline.clone());
+    for run in runs {
+        if run.clone().all(|k| sheet(k) == sheet(run.start)) {
+            continue;
+        }
+        let with = |mid: Vec<usize>| -> Vec<usize> { own[..run.start].iter().copied().chain(mid).chain(own[run.end..].iter().copied()).collect() };
+        let mut tries: Vec<Vec<usize>> = vec![];
+        for k in run.clone() {
+            tries.push(with(std::iter::once(k).chain(run.clone().filter(|&j| j != k)).collect()));
+        }
+        let mut by_area: Vec<usize> = run.clone().collect();
+        by_area.sort_by(|&a, &b| plan[a].format.area_mm2().total_cmp(&plan[b].format.area_mm2()));
+        tries.push(with(by_area.clone()));
+        by_area.reverse();
+        tries.push(with(by_area));
+        for t in tries {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out.truncate(MOST_LIST_ORDERS);
+    out
+}
+
+/// How good a try of the job's sheet list's order is (JS12): more pieces
+/// placed (each sheet as often as it is cut), then less sheet area left
+/// unused on the sheets used.
+fn list_score(parts: &[Part], r: &NestResult) -> (usize, f64) {
+    let net = |s: &[Placed]| s.iter().map(|p| parts[p.part].net_area()).sum::<f64>();
+    let waste: f64 = r.sheets.iter().zip(&r.formats).map(|(s, f)| (f.area_mm2() - net(s)) * f.runs() as f64).sum();
+    (nest::pieces_on(&r.sheets, &r.formats), waste)
+}
+
+/// JS12: the job's sheet list taken in the order that wastes least. The
+/// list's own order is nested first, then each other order `list_orders`
+/// gives, in full (`nest_list_first`); another order wins only by placing
+/// more pieces, or as many with at least 1 mm² less unused, so the list's
+/// own order wins a tie. The search takes at most
+/// `LIST_ORDER_SHARE` of the Do All search time `secs`: an order isn't
+/// started when the slowest try so far wouldn't end in time. `order`: the
+/// order found before (kept across the passes of `nest_from_stock`), or None
+/// to search; set to the order taken. Returns the result, how many of its
+/// sheets are the list's, and the plan in that order.
+#[allow(clippy::too_many_arguments)]
+fn nest_list_best(nester: &mut nest::Nester, spec: &SheetSpec, plan: &[FormatSlot], walls: &[bool], lead: usize, combo: Option<f64>, equal: bool, secs: f64, order: &mut Option<Vec<usize>>) -> ((NestResult, usize), Vec<FormatSlot>) {
+    let lead = lead.min(plan.len());
+    let arrange = |o: &[usize]| -> Vec<FormatSlot> { o.iter().map(|&k| plan[k].clone()).chain(plan[lead..].iter().cloned()).collect() };
+    let orders = match order.as_ref().filter(|o| o.len() == lead) {
+        Some(o) => vec![o.clone()],
+        None => list_orders(plan, walls, lead),
+    };
+    let budget = (secs * LIST_ORDER_SHARE).max(1.0);
+    let start = std::time::Instant::now();
+    let mut slowest = 0.0f64;
+    let mut best: Option<((NestResult, usize), (usize, f64), Vec<usize>)> = None;
+    for (i, o) in orders.into_iter().enumerate() {
+        if i > 0 && start.elapsed().as_secs_f64() + slowest > budget {
+            break;
+        }
+        let t0 = std::time::Instant::now();
+        let p = arrange(&o);
+        let t = nest_list_first(nester, spec, &p, lead, combo, equal);
+        slowest = slowest.max(t0.elapsed().as_secs_f64());
+        let sc = list_score(nester.parts(), &t.0);
+        if best.as_ref().is_none_or(|b| sc.0 > b.1 .0 || (sc.0 == b.1 .0 && sc.1 < b.1 .1 - 1.0)) {
+            best = Some((t, sc, o));
+        }
+    }
+    let (r, _, o) = best.unwrap_or_else(|| ((NestResult::default(), 0), (0, 0.0), (0..lead).collect()));
+    let p = arrange(&o);
+    *order = Some(o);
+    (r, p)
 }
 
 /// The plan's first `lead` slots are the job's own sheet list (JS3): they are
@@ -575,7 +728,10 @@ fn nest_list_first(nester: &mut nest::Nester, spec: &SheetSpec, plan: &[FormatSl
     if lead == 0 {
         return (nester.plan(&qty, spec, plan, combo, equal), 0);
     }
-    let mut r = nester.plan(&qty, spec, &plan[..lead], None, equal);
+    // The list's counted lines may count more sheets than one nesting makes:
+    // each gets all it counts, the lines with as many as needed the usual
+    // most together, then the lines after them have their turn.
+    let mut r = nester.plan_list(&qty, spec, &plan[..lead], None, equal);
     let n = r.sheets.len();
     // SR1: a listed sheet cut several times takes its parts each time.
     let left: Vec<u32> = qty.iter().enumerate().map(|(i, &q)| q.saturating_sub(nest::placed_on(&r.sheets, &r.formats, i) as u32)).collect();
@@ -1278,6 +1434,34 @@ pub fn free_for_sheet(item: &Item, held: &BTreeMap<String, i32>, formats: &[Shee
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_order_search_moves_only_counted_lines_between_walls() {
+        // JS12: the sheets added by hand (the first `fixed` lines), a line
+        // with as many as needed and a remnant keep their place; the counted
+        // lines between them are tried in other orders, the list's own first.
+        let size = |w: f64, q: Option<u32>| crate::nest::ListSheet::size(w, 500.0, q);
+        let mut spec = SheetSpec { w: 3000.0, h: 1500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        spec.sheet_list = vec![size(900.0, Some(1)), size(1000.0, Some(2)), size(2000.0, Some(2)), size(1500.0, None), size(1200.0, Some(1)), crate::nest::ListSheet { remnant: true, stock_ref: "R1".into(), ..size(800.0, Some(1)) }, size(700.0, Some(3)), size(600.0, Some(3))];
+        let lines: Vec<usize> = (0..8).collect();
+        assert_eq!(list_walls(&spec, &lines, 1, true), vec![true, false, false, true, false, true, false, false]);
+        assert_eq!(list_walls(&spec, &lines, 0, false), vec![true; 8], "off: top to bottom");
+        let plan: Vec<FormatSlot> = spec.sheet_list.iter().map(|l| FormatSlot { format: SheetFormat::rect(l.w, l.h), qty: l.qty.map(|q| q as usize), open: false }).collect();
+        let o = list_orders(&plan, &list_walls(&spec, &lines, 1, true), 8);
+        assert_eq!(o[0], (0..8).collect::<Vec<_>>(), "the list's own order first");
+        assert!(o.len() > 1 && o.len() <= MOST_LIST_ORDERS);
+        for t in &o {
+            assert_eq!((t[0], t[3], t[4], t[5]), (0, 3, 4, 5), "walls and a lone line stay: {t:?}");
+            let (mut a, mut b) = (t[1..3].to_vec(), t[6..8].to_vec());
+            a.sort();
+            b.sort();
+            assert_eq!((a, b), (vec![1, 2], vec![6, 7]), "lines move only within their run: {t:?}");
+        }
+        assert!(o.contains(&vec![0, 2, 1, 3, 4, 5, 6, 7]));
+        // The same sheet twice is no other order.
+        let same = vec![plan[1].clone(), plan[1].clone()];
+        assert_eq!(list_orders(&same, &[false, false], 2).len(), 1);
+    }
 
     /// The Library in `dir`, as sam on PROG-1 changes it.
     fn as_sam(dir: &Path) -> Library {

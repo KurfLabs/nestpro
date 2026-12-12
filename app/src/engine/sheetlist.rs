@@ -5,7 +5,7 @@
 //! say (the stock, then the job's sheet size). Shared by the window and the
 //! agent operations; the list itself is `SheetSpec::sheet_list`.
 
-use crate::nest::{FormatSlot, ListSheet, SheetFormat, SheetSpec};
+use crate::nest::{FormatSlot, ListSheet, Placed, SheetFormat, SheetSpec};
 use crate::stock::{self, Stock, StockSettings};
 use std::collections::BTreeMap;
 
@@ -59,7 +59,7 @@ pub fn own_format(l: &ListSheet) -> SheetFormat {
 /// item are free for the job (None = no limit). Refused as `add` refuses, and
 /// when the stock has fewer free than asked. Returns the message and the
 /// first new sheet (from 0).
-pub fn add_sheets(spec: &mut SheetSpec, sheets: &mut Vec<Vec<crate::nest::Placed>>, formats: &mut Vec<SheetFormat>, line: ListSheet, free: Option<i32>) -> Result<(String, usize), String> {
+pub fn add_sheets(spec: &mut SheetSpec, sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, line: ListSheet, free: Option<i32>) -> Result<(String, usize), String> {
     check_line(spec, &line)?;
     let n = line.qty.map_or(1, |q| q.min(MAX_QTY)) as usize;
     if let Some(f) = free.filter(|&f| (f.max(0) as usize) < n) {
@@ -166,9 +166,11 @@ fn num(v: f64) -> String {
 /// plus what this job already holds of it (SS12), unless the options allow
 /// sheets with too little stock; left out when it is gone, locked, of another
 /// material or thickness, one of this job's own remnants (SA1), or when the
-/// stock can't be read (`stock` None).
-pub fn slots(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i32>, st: &StockSettings, exclude: &[String]) -> (Vec<FormatSlot>, Vec<String>) {
+/// stock can't be read (`stock` None). With the list line (from 0) each
+/// slot is.
+pub fn slots_lines(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i32>, st: &StockSettings, exclude: &[String]) -> (Vec<FormatSlot>, Vec<String>, Vec<usize>) {
     let mut out = vec![];
+    let mut lines = vec![];
     let mut notes = vec![];
     // JS3: lines of the same stock item share what is free of it, so an
     // added sheet and its as-many-as-needed line don't both count it (JS7).
@@ -176,7 +178,8 @@ pub fn slots(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i3
     for (k, l) in spec.sheet_list.iter().enumerate() {
         let qty = l.qty.map(|q| q as usize);
         if l.stock_ref.is_empty() {
-            out.push(FormatSlot { format: SheetFormat::rect(l.w, l.h), qty });
+            out.push(FormatSlot { format: SheetFormat::rect(l.w, l.h), qty, open: l.qty.is_none() });
+            lines.push(k);
             continue;
         }
         let r = &l.stock_ref;
@@ -220,9 +223,10 @@ pub fn slots(spec: &SheetSpec, stock: Option<&Stock>, held: &BTreeMap<String, i3
             (f.w, f.h) = o.size();
             f.outline = Some(o);
         }
-        out.push(FormatSlot { format: f, qty });
+        out.push(FormatSlot { format: f, qty, open: l.qty.is_none() });
+        lines.push(k);
     }
-    (out, notes)
+    (out, notes, lines)
 }
 
 /// The stock items the list takes, so the stock's own order (after the
@@ -240,13 +244,216 @@ pub fn take_from(plan: &mut [FormatSlot], list: &[FormatSlot]) {
     }
 }
 
-/// The list for agents (`info`, `sheet-list`).
-pub fn to_json(spec: &SheetSpec) -> serde_json::Value {
+/// How many sheets of the job's nesting each line of its sheet list gave
+/// (JS13), and the rest: sheets added by hand that are on no line, from the
+/// stock, or other (the job's sheet size, or any size not on the list).
+/// Each counted as often as it is cut (SR1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub lines: Vec<usize>,
+    pub added: usize,
+    pub stock: usize,
+    pub other: usize,
+}
+
+/// Is a sheet of format `f` one of line `l`'s: the same stock item, or a
+/// size of its own (no stock reference) within `SIZE_TOL`, the same way round?
+pub fn of_line(l: &ListSheet, f: &SheetFormat) -> bool {
+    if l.stock_ref.is_empty() {
+        f.stock_ref.is_empty() && (f.w - l.w).abs() < crate::nest::SIZE_TOL && (f.h - l.h).abs() < crate::nest::SIZE_TOL
+    } else {
+        f.stock_ref == l.stock_ref
+    }
+}
+
+/// What the job's sheets with parts take from each line of its sheet list
+/// (JS13), the sheets added by hand included (a line's number is all the job
+/// has of that sheet, JS14), in the job's order: a sheet's cycles go to the
+/// line of the same sheet while it has room (as many as needed has no
+/// limit), the rest to added (a sheet added by hand), the stock or other. The
+/// list holds each sheet once (JS1), so a sheet is one line's at most. An
+/// empty sheet isn't cut, so it uses nothing.
+pub fn usage(spec: &SheetSpec, formats: &[SheetFormat], sheets: &[Vec<Placed>]) -> Usage {
+    let mut u = Usage { lines: vec![0; spec.sheet_list.len()], ..Default::default() };
+    for (k, s) in sheets.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
+        let f = formats.get(k).cloned().unwrap_or_else(|| SheetFormat::rect(spec.w, spec.h));
+        let mut r = f.runs();
+        for (i, l) in spec.sheet_list.iter().enumerate() {
+            if r == 0 {
+                break;
+            }
+            if of_line(l, &f) {
+                let room = l.qty.map_or(usize::MAX, |q| (q as usize).saturating_sub(u.lines[i]));
+                let t = r.min(room);
+                u.lines[i] += t;
+                r -= t;
+            }
+        }
+        if f.own {
+            u.added += r;
+        } else if f.stock_ref.is_empty() {
+            u.other += r;
+        } else {
+            u.stock += r;
+        }
+    }
+    u
+}
+
+/// The sheets the job added by hand (JS7) that are on line `l` (JS14): each
+/// as often as it is cut.
+pub fn own_on_line(l: &ListSheet, formats: &[SheetFormat], n_sheets: usize) -> usize {
+    formats.iter().take(n_sheets).filter(|f| f.own && of_line(l, f)).map(|f| f.runs()).sum()
+}
+
+/// Add sheets the job has (JS11): `add`, refused for a stock item when the
+/// line would ask for more than `free` of it (what the stock has plus what
+/// the job holds; None = no limit, as when sheets with too little stock may
+/// be used). The window's Add and agents' `sheet-list mode=add`.
+pub fn add_counted(spec: &mut SheetSpec, line: ListSheet, free: Option<i32>) -> Result<String, String> {
+    if let (Some(f), Some(q)) = (free, line.qty) {
+        let on = spec.sheet_list.iter().find(|l| l.same(&line)).map(|l| l.qty);
+        if on != Some(None) {
+            check_free(&line.stock_ref, f, on.flatten().unwrap_or(0), q)?;
+        }
+    }
+    add(spec, line)
+}
+
+/// JS11: `set_qty`, refused for a stock line when it asks for more than it
+/// did and more than `free` of it (None = no limit). The bar's How many and
+/// agents' `sheet-list mode=qty`.
+pub fn set_qty_counted(spec: &mut SheetSpec, i: usize, qty: Option<u32>, free: Option<i32>) -> Result<(), String> {
+    if let (Some(f), Some(q)) = (free, qty) {
+        if more_asked(spec, i, qty) {
+            check_free(&line_at(spec, i)?.stock_ref, f, 0, q)?;
+        }
+    }
+    set_qty(spec, i, qty)
+}
+
+/// Whether `qty` asks stock line `i` for more sheets than it does now: a
+/// bigger number, as many as needed in place of a number, or a number in
+/// place of as many as needed (then checked against what is free). Only
+/// then is stock checked; fewer is always fine.
+pub fn more_asked(spec: &SheetSpec, i: usize, qty: Option<u32>) -> bool {
+    spec.sheet_list.get(i).is_some_and(|l| {
+        !l.stock_ref.is_empty()
+            && match (l.qty, qty) {
+                (Some(o), Some(q)) => q > o,
+                (None, None) => false,
+                _ => true,
+            }
+    })
+}
+
+/// How many of stock item `r` a line of the job's sheet list may ask for
+/// (JS11): what the stock has plus what the job holds (`held`); None for a
+/// size of its own, or when sheets with too little stock may be used.
+/// Refused when the item is gone or can't go on the list.
+pub fn free_of(spec: &SheetSpec, st: &Stock, held: &BTreeMap<String, i32>, r: &str, allow_no_stock: bool) -> Result<Option<i32>, String> {
+    if r.is_empty() {
+        return Ok(None);
+    }
+    let it = st.get(r).ok_or_else(|| format!("'{r}' is no longer in the sheet stock."))?;
+    check_stock_item(spec, it)?;
+    Ok((!allow_no_stock).then(|| it.qty + held.get(r).copied().unwrap_or(0)))
+}
+
+/// A stock item's line may ask for at most `free` of it (JS11): `asked`
+/// already, `more` now.
+fn check_free(r: &str, free: i32, asked: u32, more: u32) -> Result<(), String> {
+    let f = free.max(0) as u32;
+    if asked + more <= f {
+        return Ok(());
+    }
+    Err(match (f, asked) {
+        (0, _) => format!("'{r}' has none free in stock for this job."),
+        (f, 0) => format!("Only {f} of '{r}' are free in stock for this job — ask for {f} or fewer."),
+        (f, a) => format!("Only {f} of '{r}' are free in stock for this job, and its line already asks for {a} — add {} or fewer.", f.saturating_sub(a)),
+    })
+}
+
+/// The sheet a sheet added by hand is, as a line of the job's sheet list
+/// (JS15), with `n` of it.
+fn line_of(f: &SheetFormat, n: u32) -> ListSheet {
+    ListSheet { w: f.w, h: f.h, stock_ref: f.stock_ref.clone(), remnant: f.remnant, qty: Some(n), outline: f.outline.clone() }
+}
+
+/// JS15: the sheets added by hand become a count on the job's sheet list.
+/// A line's number is all the job has of its sheet, the sheets added by
+/// hand of it included (JS14): a line of their sheet is raised to as many as
+/// they are cut when it asks for fewer (as many as needed stays so), and a
+/// sheet on no line gets a line of its own (one line per sheet, JS1). They
+/// leave the job with their parts, cut lines and hand-picked cut order;
+/// Nest all nests the parts again on the list. Refused when the job has
+/// none. Returns what was done.
+pub fn count_added(spec: &mut SheetSpec, sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<crate::cutoff::CutLine>>, manual: &mut Vec<Vec<crate::cnc::ManualCut>>) -> Result<String, String> {
+    let n = sheets.len();
+    let own: Vec<usize> = (0..n).filter(|&k| formats.get(k).is_some_and(|f| f.own)).collect();
+    if own.is_empty() {
+        return Err("The job has no sheets added by hand.".into());
+    }
+    // Each sheet once, with how often the added sheets of it are cut.
+    let mut kinds: Vec<(ListSheet, u32)> = vec![];
+    for &k in &own {
+        let l = line_of(&formats[k], 1);
+        let r = formats[k].runs() as u32;
+        match kinds.iter_mut().find(|(x, _)| x.same(&l)) {
+            Some(e) => e.1 += r,
+            None => kinds.push((l, r)),
+        }
+    }
+    if let Some((l, r)) = kinds.iter().find(|(_, r)| *r > MAX_QTY) {
+        return Err(format!("{r} sheets of {} were added: a line of the job's sheet list holds at most {MAX_QTY}. Remove some first.", describe(&ListSheet { qty: None, ..l.clone() }).trim_end_matches(", as many as needed")));
+    }
+    let mut was = spec.clone();
+    let mut said = vec![];
+    for (l, r) in kinds {
+        match was.sheet_list.iter_mut().find(|x| x.same(&l)) {
+            Some(x) => x.qty = x.qty.map(|q| q.max(r)),
+            None => {
+                add(&mut was, ListSheet { qty: Some(r), ..l.clone() })?;
+            }
+        }
+        if let Some((i, x)) = was.sheet_list.iter().enumerate().find(|(_, x)| x.same(&l)) {
+            said.push(format!("line {}, {}", i + 1, describe(x)));
+        }
+    }
+    spec.sheet_list = was.sheet_list;
+    let parts: usize = own.iter().map(|&k| sheets[k].len() * formats[k].runs()).sum();
+    let sheets_n: usize = own.iter().map(|&k| formats[k].runs()).sum();
+    for &k in own.iter().rev() {
+        sheets.remove(k);
+        formats.remove(k);
+        if k < cuts.len() {
+            cuts.remove(k);
+        }
+        if k < manual.len() {
+            manual.remove(k);
+        }
+    }
+    let mut m = format!("The {sheets_n} sheet(s) you added are now on the job's sheet list: {}.", said.join("; "));
+    if parts > 0 {
+        m += &format!(" Their {parts} part(s) are no longer nested: Nest all nests them on the list.");
+    }
+    Ok(m)
+}
+
+/// The list for agents (`info`, `sheet-list`, `nest`), with what the job's
+/// nesting took from each line (`used`) and, for a line with a number, what
+/// is left of it (`left`); both null without a current nesting (`u` None:
+/// none yet, or it is out of date).
+pub fn to_json(spec: &SheetSpec, u: Option<&Usage>) -> serde_json::Value {
     serde_json::Value::Array(
         spec.sheet_list
             .iter()
             .enumerate()
             .map(|(k, l)| {
+                let used = u.map(|u| u.lines.get(k).copied().unwrap_or(0));
                 serde_json::json!({
                     "line": k + 1,
                     "w": l.w,
@@ -254,11 +461,46 @@ pub fn to_json(spec: &SheetSpec) -> serde_json::Value {
                     "ref": l.stock_ref,
                     "remnant": l.remnant,
                     "qty": l.qty,
+                    "used": used,
+                    "left": used.and_then(|n| l.qty.map(|q| (q as usize).saturating_sub(n))),
                     "text": describe(l),
                 })
             })
             .collect(),
     )
+}
+
+/// What the job's nesting took after its sheet list, for agents (JS13):
+/// from stock, on other sizes (the job's sheet size), added by hand on no
+/// line; null without a current nesting.
+pub fn rest_json(u: Option<&Usage>) -> serde_json::Value {
+    serde_json::json!({ "stock_used": u.map(|u| u.stock), "size_used": u.map(|u| u.other), "added_used": u.map(|u| u.added) })
+}
+
+/// Where a nesting's sheets came from, for Nest all's message (JS13), each
+/// as often as it is cut: " (4 from the job's sheet list, 2 from stock, 1 of
+/// the job's sheet size, 2 added by hand)"; "" when all are of the job's
+/// sheet size.
+pub fn from_text(u: &Usage) -> String {
+    let listed: usize = u.lines.iter().sum();
+    let mut kinds = vec![];
+    if listed > 0 {
+        kinds.push(format!("{listed} from the job's sheet list"));
+    }
+    if u.stock > 0 {
+        kinds.push(format!("{} from stock", u.stock));
+    }
+    if u.other > 0 && (listed > 0 || u.stock > 0 || u.added > 0) {
+        kinds.push(format!("{} of the job's sheet size", u.other));
+    }
+    if u.added > 0 {
+        kinds.push(format!("{} added by hand", u.added));
+    }
+    if kinds.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", kinds.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +529,25 @@ mod tests {
     }
 
     #[test]
+    fn a_line_asks_for_no_more_than_is_free_and_holds_at_most_999() {
+        // JS11: a stock line's number is checked against the stock only when
+        // it goes up. JS15: added sheets over what a line holds are refused
+        // before any is taken off.
+        let mut s = spec();
+        let l = ListSheet { stock_ref: "S1".into(), ..ListSheet::size(1000.0, 500.0, Some(4)) };
+        add_counted(&mut s, l, Some(5)).unwrap();
+        assert!(set_qty_counted(&mut s, 0, Some(6), Some(5)).unwrap_err().contains("ask for 5 or fewer"));
+        set_qty_counted(&mut s, 0, Some(2), Some(0)).unwrap();
+        assert!(set_qty_counted(&mut s, 0, None, Some(0)).is_ok(), "as many as needed asks for none");
+        assert!(set_qty_counted(&mut s, 0, Some(3), Some(2)).is_err());
+        let own = SheetFormat { own: true, cycles: MAX_QTY + 1, ..SheetFormat::rect(1200.0, 800.0) };
+        let (mut sheets, mut formats) = (vec![vec![]], vec![own]);
+        let e = count_added(&mut s, &mut sheets, &mut formats, &mut vec![], &mut vec![]).unwrap_err();
+        assert!(e.contains("at most 999"), "{e}");
+        assert_eq!((sheets.len(), s.sheet_list.len()), (1, 1), "nothing taken off");
+    }
+
+    #[test]
     fn a_new_job_starts_without_the_last_jobs_list() {
         // JS1: a new job is made from the open job's sheet, but not its list.
         let mut s = spec();
@@ -298,8 +559,8 @@ mod tests {
     fn the_stock_offers_only_what_the_list_leaves() {
         // JS3: a listed stock item's sheets are taken off its stock slot.
         let f = |r: &str| SheetFormat { stock_ref: r.into(), ..SheetFormat::rect(1000.0, 500.0) };
-        let mut plan = vec![FormatSlot { format: f("D1"), qty: Some(3) }, FormatSlot { format: f("D2"), qty: Some(2) }, FormatSlot { format: f(""), qty: None }];
-        take_from(&mut plan, &[FormatSlot { format: f("D1"), qty: Some(2) }, FormatSlot { format: f("D2"), qty: None }]);
+        let mut plan = vec![FormatSlot { format: f("D1"), qty: Some(3), open: false }, FormatSlot { format: f("D2"), qty: Some(2), open: false }, FormatSlot { format: f(""), qty: None, open: false }];
+        take_from(&mut plan, &[FormatSlot { format: f("D1"), qty: Some(2), open: false }, FormatSlot { format: f("D2"), qty: None, open: false }]);
         assert_eq!(plan.iter().map(|s| s.qty).collect::<Vec<_>>(), vec![Some(1), Some(0), None]);
     }
 }

@@ -894,24 +894,24 @@ pub fn numbers_in_order(s: &str, seps: &[char], hash: bool, n: usize, bad: impl 
 /// on the job's sheet size — the job's own sheet list first either way (JS3) — then every part settles against its neighbours'
 /// real contours (not on remnants: compaction assumes a rectangular sheet).
 /// `equal`: Do All's "Deal with equal sheets" (SR13), also when the stock
-/// isn't used.
-pub fn nest_all(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool) -> NestResult {
+/// isn't used. With `best`, the counted lines of the job's sheet list are
+/// taken in the order that wastes least (JS12); the first `fixed` lines keep
+/// their place (the empty sheets added by hand, JS8). With the order the
+/// list was taken in (its line numbers from 0) when it isn't the list's own.
+#[allow(clippy::too_many_arguments)]
+pub fn nest_all(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool, best: bool, fixed: usize) -> (NestResult, Option<Vec<usize>>) {
     let mt = crate::ct1::active();
     if group_nest && nest::part_groups(parts).len() > 1 {
         let mut r = nest::nest_grouped(parts, spec, if mt.group_zones { mt.zone_gap } else { 0.0 });
         r.normalise(spec);
-        return r;
+        return (r, None);
     }
     // JS3: the job's own sheet list first; without the stock, then the job's size.
-    let mut r = stock.and_then(|u| stockflow::nest_from_stock(parts, spec, u)).unwrap_or_else(|| {
-        let mut plan = stockflow::list_slots(spec, stock).0;
-        plan.push(nest::FormatSlot { format: nest::SheetFormat::rect(spec.w, spec.h), qty: None });
-        nest::nest_plan_opt(parts, spec, &plan, None, equal)
-    });
+    let (mut r, order) = stock.and_then(|u| stockflow::nest_from_stock(parts, spec, u, fixed, best)).unwrap_or_else(|| stockflow::nest_list_then_size(parts, spec, stock, fixed, equal, best));
     r.normalise(spec);
     let rect: Vec<_> = r.sheets.iter_mut().zip(&r.formats).filter(|(_, f)| f.outline.is_none()).map(|(s, f)| (s, spec.for_format(f))).collect();
     nest::compact_sheets(parts, rect);
-    r
+    (r, order)
 }
 
 /// What Nest all did with the job's sheets (JS8): for each sheet of the new
@@ -926,6 +926,9 @@ pub struct KeptSheets {
     pub filled: Vec<usize>,
     /// Empty added sheets still empty: nothing left to nest fits them.
     pub empty: Vec<usize>,
+    /// The order the job's sheet list was taken in (its line numbers from
+    /// 0), when the search took another than the list's own (JS12).
+    pub list_order: Option<Vec<usize>>,
 }
 
 impl KeptSheets {
@@ -943,19 +946,61 @@ impl KeptSheets {
         }).collect()
     }
 
+    /// SR23, at the end of Nest all (once the new sheets have their cut
+    /// lines): identical sheets folded into the cycles of one, and these
+    /// numbers with them. The window's Nest all and agents' `nest`, with
+    /// Deal with equal sheets on and no part groups in zones.
+    pub fn fold_sheets(&mut self, sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>) {
+        let map = fold_equal_sheets(sheets, formats, cuts, manual);
+        self.fold(&map);
+    }
+
+    /// The same once identical sheets were folded (SR23): `map` gives each
+    /// sheet's number after. A folded sheet is the first of its kind; one
+    /// both kept and filled counts as kept.
+    pub fn fold(&mut self, map: &[usize]) {
+        let n = map.iter().max().map_or(0, |m| m + 1);
+        let mut from = vec![None; n];
+        // The first of each kind wins: walked backwards, it is written last.
+        for (k, &j) in map.iter().enumerate().rev() {
+            from[j] = self.from.get(k).copied().flatten();
+        }
+        let remap = |v: &[usize]| {
+            let mut out: Vec<usize> = v.iter().filter_map(|&k| map.get(k).copied()).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        self.from = from;
+        self.kept = remap(&self.kept);
+        self.filled = remap(&self.filled).into_iter().filter(|k| !self.kept.contains(k)).collect();
+        self.empty = remap(&self.empty);
+    }
+
     /// " Sheets 1 and 2 (added by hand) were kept as they were; sheet 3
     /// stays empty: nothing left fits it." — or "".
     pub fn note(&self) -> String {
+        // Three numbers at most, then how many more.
         let nos = |v: &[usize]| {
-            let n: Vec<String> = v.iter().map(|k| (k + 1).to_string()).collect();
-            format!("Sheet{} {}", if n.len() == 1 { "" } else { "s" }, and_list(&n))
+            let mut n: Vec<String> = v.iter().take(3).map(|k| (k + 1).to_string()).collect();
+            if v.len() > 3 {
+                n.push(format!("{} more", v.len() - 3));
+            }
+            format!("Sheet{} {}", if v.len() == 1 { "" } else { "s" }, and_list(&n))
         };
         let mut s = String::new();
         if !self.kept.is_empty() {
-            s += &format!(" {} you added kept {} parts as {} — right-click → Take the parts off to nest on {} again.", nos(&self.kept), if self.kept.len() == 1 { "its" } else { "their" }, if self.kept.len() == 1 { "it was" } else { "they were" }, if self.kept.len() == 1 { "it" } else { "them" });
+            // Many: one step nests them all again (JS15).
+            let again = if self.kept.len() > 3 { "right-click the job → Make the added sheets a sheet count to nest them all again".to_string() } else { format!("right-click → Take the parts off to nest on {} again", if self.kept.len() == 1 { "it" } else { "them" }) };
+            s += &format!(" {} you added kept {} parts as {} — {again}.", nos(&self.kept), if self.kept.len() == 1 { "its" } else { "their" }, if self.kept.len() == 1 { "it was" } else { "they were" });
         }
         if !self.empty.is_empty() {
             s += &format!(" {} you added {} empty: nothing left to nest fits {}.", nos(&self.empty), if self.empty.len() == 1 { "stays" } else { "stay" }, if self.empty.len() == 1 { "it" } else { "them" });
+        }
+        // JS12: the job's sheet list taken in another order than its own.
+        if let Some(o) = self.list_order.as_ref().filter(|o| o.len() > 1) {
+            let n: Vec<String> = o.iter().map(|k| (k + 1).to_string()).collect();
+            s += &format!(" The job's sheet list was taken in the order {}: it leaves less sheet unused than top to bottom.", n.join(", "));
         }
         s
     }
@@ -977,17 +1022,22 @@ fn same_sheet(a: &SheetFormat, b: &SheetFormat) -> bool {
 /// parts not on them are nested as `nest_all` nests (the job's sheet list,
 /// the stock, the job's sheet size), and the sheets Nest all made before are
 /// made again. The added sheets come first, in their order, then the new
-/// ones. A stock sheet a kept sheet uses isn't offered again.
+/// ones. A stock sheet a kept sheet uses isn't offered again. With `equal`
+/// (Deal with equal sheets), the empty added sheets of the same sheet are
+/// filled as one: a layout cut as often as they allow (SR13); what isn't
+/// filled of them stays, empty. A line of the job's sheet list with a number
+/// counts the sheets added by hand of its sheet among them (JS14). `best`:
+/// the list's counted lines in the order that wastes least (JS12).
 #[allow(clippy::too_many_arguments)]
-pub fn nest_keeping(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool, sheets: &[Vec<Placed>], formats: &[SheetFormat]) -> (NestResult, KeptSheets) {
+pub fn nest_keeping(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool, best: bool, sheets: &[Vec<Placed>], formats: &[SheetFormat]) -> (NestResult, KeptSheets) {
     let fmt = |k: usize| format_at(formats, spec, k);
     let own: Vec<usize> = (0..sheets.len()).filter(|&k| fmt(k).own).collect();
     // Groups in their own zones nest on the job's sheet size only (STK-28).
     let zoned = group_nest && nest::part_groups(parts).len() > 1;
     if own.is_empty() {
-        let r = nest_all(parts, spec, group_nest, stock, equal);
+        let (r, list_order) = nest_all(parts, spec, group_nest, stock, equal, best, 0);
         let n = r.sheets.len();
-        return (r, KeptSheets::none(n));
+        return (r, KeptSheets { list_order, ..KeptSheets::none(n) });
     }
     let kept: Vec<usize> = own.iter().copied().filter(|&k| !sheets[k].is_empty()).collect();
     // What is left to nest once the kept sheets are counted (SR1: each as
@@ -998,17 +1048,31 @@ pub fn nest_keeping(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: O
     for (i, p) in left.iter_mut().enumerate() {
         p.qty = p.qty.saturating_sub(nest::placed_on(&kept_sheets, &kept_formats, i) as u32);
     }
-    // The empty added sheets go first, one sheet each, as lines of the
-    // job's sheet list (JS3 then takes them before the rest of it).
+    // The empty added sheets go first, as lines of the job's sheet list (JS3
+    // then takes them before the rest of it): with `equal`, those of the
+    // same sheet as one line of as many as they are cut; else one line each.
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for k in own.iter().copied().filter(|&k| sheets[k].is_empty()) {
+        match groups.iter_mut().find(|g| equal && same_sheet(&fmt(g[0]), &fmt(k))) {
+            Some(g) => g.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    let runs = |g: &[usize]| g.iter().map(|&k| fmt(k).runs()).sum::<usize>();
+    let fixed = groups.len();
     let mut spec2 = spec.clone();
-    spec2.sheet_list = own
+    spec2.sheet_list = groups
         .iter()
-        .filter(|&&k| sheets[k].is_empty())
-        .map(|&k| {
-            let f = fmt(k);
-            nest::ListSheet { w: f.w, h: f.h, stock_ref: f.stock_ref.clone(), remnant: f.remnant, qty: Some(1), outline: f.outline.clone() }
+        .map(|g| {
+            let f = fmt(g[0]);
+            nest::ListSheet { w: f.w, h: f.h, stock_ref: f.stock_ref.clone(), remnant: f.remnant, qty: Some(runs(g) as u32), outline: f.outline.clone() }
         })
-        .chain(spec.sheet_list.iter().cloned())
+        .chain(spec.sheet_list.iter().map(|l| {
+            // JS14: the sheets added by hand of a counted line's sheet are
+            // among its number; they are offered above, the line the rest.
+            let on = sheetlist::own_on_line(l, formats, sheets.len()) as u32;
+            nest::ListSheet { qty: l.qty.map(|q| q.saturating_sub(on)), ..l.clone() }
+        }))
         .collect();
     // A stock sheet a kept sheet is cut from isn't free for the rest.
     let mut held = stock.map(|u| u.held.clone()).unwrap_or_default();
@@ -1019,29 +1083,55 @@ pub fn nest_keeping(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: O
     }
     let stock2 = stock.map(|u| stockflow::StockUse { dir: u.dir.clone(), st: u.st, held: &held, exclude: u.exclude.clone() });
     let any_left = left.iter().any(|p| p.qty > 0);
-    let r = if any_left { nest_all(&left, &spec2, group_nest, stock2.as_ref(), equal) } else { NestResult::default() };
-    let mut new: Vec<(Vec<Placed>, SheetFormat)> = r.sheets.into_iter().zip(r.formats).collect();
+    let (r, order) = if any_left { nest_all(&left, &spec2, group_nest, stock2.as_ref(), equal, best, fixed) } else { (NestResult::default(), None) };
+    // The order is of the job's own lines, after the added sheets' lines.
+    let list_order = order.map(|o| o.into_iter().filter(|&k| k >= fixed).map(|k| k - fixed).collect());
+    let mut new: Vec<Option<(Vec<Placed>, SheetFormat)>> = r.sheets.into_iter().zip(r.formats).map(Some).collect();
     let mut out = NestResult { method: r.method, tried: r.tried, ..Default::default() };
-    let mut ks = KeptSheets::default();
+    let mut ks = KeptSheets { list_order, ..Default::default() };
+    // Per group: the cuts its filled sheets made that its sheets still cover.
+    let mut filled = vec![0usize; groups.len()];
     for &k in &own {
-        let at = out.sheets.len();
         if !sheets[k].is_empty() {
+            ks.kept.push(out.sheets.len());
             out.sheets.push(sheets[k].clone());
             out.formats.push(fmt(k));
-            ks.kept.push(at);
-        } else if let Some(i) = new.iter().position(|(_, f)| same_sheet(f, &fmt(k))).filter(|_| !zoned) {
-            let (s, f) = new.remove(i);
-            out.sheets.push(s);
-            out.formats.push(SheetFormat { own: true, ..f });
-            ks.filled.push(at);
-        } else {
-            out.sheets.push(vec![]);
-            out.formats.push(fmt(k));
-            ks.empty.push(at);
+            ks.from.push(Some(k));
+            continue;
         }
-        ks.from.push(Some(k));
+        let Some(g) = groups.iter().position(|g| g.contains(&k)) else { continue };
+        if groups[g][0] == k && !zoned {
+            // The new sheets of this sheet, in order, as often as the group
+            // has it: they are its line's (the first of the job's list).
+            let want = runs(&groups[g]);
+            for slot in new.iter_mut() {
+                if filled[g] >= want {
+                    break;
+                }
+                let Some((_, f)) = slot.as_ref() else { continue };
+                if !same_sheet(f, &fmt(k)) || filled[g] + f.runs() > want {
+                    continue;
+                }
+                let (s, f) = slot.take().unwrap_or_default();
+                filled[g] += f.runs();
+                ks.filled.push(out.sheets.len());
+                out.sheets.push(s);
+                out.formats.push(SheetFormat { own: true, ..f });
+                ks.from.push(Some(k));
+            }
+        }
+        // What the filled sheets cut of this one goes; the rest stays empty.
+        let r = fmt(k).runs();
+        let cover = filled[g].min(r);
+        filled[g] -= cover;
+        if cover < r {
+            ks.empty.push(out.sheets.len());
+            out.sheets.push(vec![]);
+            out.formats.push(SheetFormat { cycles: if r - cover > 1 { (r - cover) as u32 } else { 0 }, ..fmt(k) });
+            ks.from.push(Some(k));
+        }
     }
-    for (s, f) in new {
+    for (s, f) in new.into_iter().flatten() {
         out.sheets.push(s);
         out.formats.push(f);
         ks.from.push(None);
@@ -1083,7 +1173,7 @@ pub fn renest_sheet(parts: &[Part], spec: &SheetSpec, sheet: &[Placed], f: &Shee
         }
         r.sheets.into_iter().next().unwrap_or_default()
     } else {
-        nest::nest_plan(&only, spec, &[nest::FormatSlot { format: f.clone(), qty: Some(1) }]).sheets.into_iter().next().unwrap_or_default()
+        nest::nest_plan(&only, spec, &[nest::FormatSlot { format: f.clone(), qty: Some(1), open: false }]).sheets.into_iter().next().unwrap_or_default()
     };
     if out.len() < sheet.len() {
         return Err(format!("Only {} of the sheet's {} parts fit when nested again — the sheet was left as it was.", out.len(), sheet.len()));
@@ -2224,18 +2314,13 @@ pub fn format_at(formats: &[SheetFormat], spec: &SheetSpec, k: usize) -> SheetFo
 /// another stock size is a different sheet), each sheet as often as it is
 /// cut (SR1). Returns (first sheet index, number of identical sheets).
 pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(usize, usize)> {
-    let sig = |s: &Vec<Placed>| {
-        let mut v: Vec<(usize, i64, i64, u8, bool, i64)> = s.iter().map(|p| (p.part, (p.x * 10.0).round() as i64, (p.y * 10.0).round() as i64, p.turns, p.mirror, (p.spin.deg * 100.0).round() as i64)).collect();
-        v.sort();
-        v
-    };
     let fmt = |i: usize| {
         let f = result.format(i, spec);
         ((f.w * 10.0).round() as i64, (f.h * 10.0).round() as i64, f.stock_ref)
     };
-    let mut groups: Vec<(usize, usize, Vec<(usize, i64, i64, u8, bool, i64)>)> = vec![];
+    let mut groups: Vec<(usize, usize, Vec<LayoutKey>)> = vec![];
     for (i, s) in result.sheets.iter().enumerate() {
-        let g = sig(s);
+        let g = layout_sig(s);
         let runs = nest::runs_at(&result.formats, i);
         if let Some(e) = groups.iter_mut().find(|e| e.2 == g && fmt(e.0) == fmt(i)) {
             e.1 += runs;
@@ -2244,6 +2329,89 @@ pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(
         }
     }
     groups.into_iter().map(|(i, n, _)| (i, n)).collect()
+}
+
+/// One part's place on a sheet, as identical sheets are compared: the part,
+/// where it sits to 0.1 mm, its turns, mirror and spin to 0.01°.
+type LayoutKey = (usize, i64, i64, u8, bool, i64);
+
+/// A sheet's layout as identical sheets are compared (`sheet_groups`,
+/// `fold_equal_sheets`): its parts' places, sorted.
+fn layout_sig(s: &[Placed]) -> Vec<LayoutKey> {
+    let mut v: Vec<LayoutKey> = s.iter().map(|p| (p.part, (p.x * 10.0).round() as i64, (p.y * 10.0).round() as i64, p.turns, p.mirror, (p.spin.deg * 100.0).round() as i64)).collect();
+    v.sort();
+    v
+}
+
+/// SR23: identical sheets as the cycles of one sheet, after Nest all with
+/// Deal with equal sheets on. Two sheets are identical when they hold the
+/// same parts in the same places (as `sheet_groups` compares them) on the
+/// same sheet (its format equal in all but its cycles: a sheet added by hand
+/// folds only with another one added by hand) with the same cut lines and
+/// hand-picked cut order (then their parts also in the same order, as the
+/// cut order names them by place), neither is empty and neither has had
+/// remnants stored. The first keeps its place and is cut as often as all of them were
+/// (SR1); the others go. Returns, for each sheet before, its number after.
+pub fn fold_equal_sheets(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetFormat>, cuts: &mut Vec<Vec<CutLine>>, manual: &mut Vec<Vec<ManualCut>>) -> Vec<usize> {
+    let n = sheets.len();
+    if formats.len() < n {
+        return (0..n).collect();
+    }
+    let bare = |f: &SheetFormat| SheetFormat { cycles: 0, ..f.clone() };
+    let cut_of = |c: &[Vec<CutLine>], k: usize| c.get(k).cloned().unwrap_or_default();
+    let man_of = |m: &[Vec<ManualCut>], k: usize| m.get(k).cloned().unwrap_or_default();
+    // Each sheet: the sheet it folds into (before), else itself.
+    let mut into: Vec<usize> = (0..n).collect();
+    let mut firsts: Vec<(usize, Vec<LayoutKey>, SheetFormat)> = vec![];
+    for k in 0..n {
+        if sheets[k].is_empty() || !formats[k].made.is_empty() {
+            continue;
+        }
+        let (sig, f) = (layout_sig(&sheets[k]), bare(&formats[k]));
+        let same_order = |i: usize| man_of(manual, k).is_empty() || sheets[i].iter().zip(&sheets[k]).all(|(a, b)| layout_sig(std::slice::from_ref(a)) == layout_sig(std::slice::from_ref(b)));
+        match firsts.iter().find(|(i, s, g)| *s == sig && *g == f && cut_of(cuts, *i) == cut_of(cuts, k) && man_of(manual, *i) == man_of(manual, k) && same_order(*i)) {
+            Some(&(i, _, _)) => into[k] = i,
+            None => firsts.push((k, sig, f)),
+        }
+    }
+    let mut map = vec![0; n];
+    let mut runs = vec![0u32; n];
+    for k in 0..n {
+        runs[into[k]] += formats[k].runs() as u32;
+    }
+    let mut at = 0;
+    for k in 0..n {
+        if into[k] == k {
+            map[k] = at;
+            at += 1;
+        }
+    }
+    for k in 0..n {
+        map[k] = map[into[k]];
+    }
+    if at == n {
+        return map;
+    }
+    for k in 0..n {
+        if into[k] == k && runs[k] > 1 {
+            formats[k].cycles = runs[k];
+        }
+    }
+    keep_folded(sheets, &into);
+    keep_folded(formats, &into);
+    keep_folded(cuts, &into);
+    keep_folded(manual, &into);
+    map
+}
+
+/// `v` without the sheets folded into another (`into[k] != k`).
+fn keep_folded<T>(v: &mut Vec<T>, into: &[usize]) {
+    let mut k = 0;
+    v.retain(|_| {
+        let kept = into.get(k).is_none_or(|&i| i == k);
+        k += 1;
+        kept
+    });
 }
 
 /// Cutting plan of every sheet (manual picks first, the rest automatically),
@@ -2940,7 +3108,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
 
 impl JobFile {
     pub fn new_job(name: &str, spec: SheetSpec) -> JobFile {
-        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![] }
+        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], zoned: None }
     }
 
     pub fn plans(&self) -> Vec<SheetPlan> {

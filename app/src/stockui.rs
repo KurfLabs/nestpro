@@ -839,7 +839,9 @@ pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate:
     crate::settings_ui::card(ui, "Automatic nesting (Nest all)", "Which sheets from stock Nest all uses, and in what order.", |ui| {
         ui.checkbox(&mut st.use_stock, "Nest on sheets from stock");
         // SR13: on whether or not the stock is used.
-        ui.checkbox(&mut st.equal_sheets, "Deal with equal sheets").on_hover_text("When the parts left fill a sheet's layout again, cut that sheet several times (one nesting, its cycles) instead of nesting the next sheet");
+        ui.checkbox(&mut st.equal_sheets, "Deal with equal sheets").on_hover_text("When the parts left fill a sheet's layout again, cut that sheet several times (one nesting, its cycles) instead of nesting the next sheet; identical sheets, the ones you added too, show as one sheet cut several times");
+        // JS12: on whether or not the stock is used.
+        ui.checkbox(&mut st.best_list_order, "Use the job's sheets in the order that wastes least").on_hover_text("Nest all tries the counted lines of the job's sheet list in other orders and keeps the one that places the most parts with the least sheet left over; off, it takes them top to bottom");
         ui.add_enabled_ui(st.use_stock, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Order of sheets");

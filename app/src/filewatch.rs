@@ -106,6 +106,7 @@ impl App {
         self.cut_lines = j.cut_lines;
         self.manual_cuts = j.manual_cuts;
         self.stale = j.stale;
+        self.zoned = j.zoned;
         // AG11: the questions an agent left since the window read the job.
         self.review = j.review;
         self.sel_placed = None;

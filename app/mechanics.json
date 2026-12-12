@@ -8145,7 +8145,7 @@
  {
   "name": "sheet list order",
   "group": "job sheet list",
-  "value": "the list's lines first, in its order, then the stock, then the job's sheet size",
+  "value": "the list's lines first (its counted lines in the order that wastes least, JS12), then the stock, then the job's sheet size",
   "source": "JS3"
  },
  {
@@ -8169,7 +8169,7 @@
  {
   "name": "sheets added by hand per Add",
   "group": "job sheet list",
-  "value": "the number asked for (1 to 999), or 1 for as many as needed (and a sheet list line)",
+  "value": "with Empty in the job ticked: the number asked for (1 to 999), or 1 for as many as needed (and a sheet list line)",
   "source": "JS7"
  },
  {
@@ -8181,7 +8181,7 @@
  {
   "name": "empty added sheets at Nest all",
   "group": "job sheet list",
-  "value": "filled first, in the job's order, one sheet each; left empty when nothing fits",
+  "value": "filled first, in the job's order; with Deal with equal sheets on, those of one sheet as one layout cut as often as they allow (the rest stays empty); off, one sheet each; left empty when nothing fits",
   "source": "JS8"
  },
  {
@@ -8201,6 +8201,72 @@
   "group": "job sheet list",
   "value": "no CNC program; the other sheets keep their numbers",
   "source": "JS9"
+ },
+ {
+  "name": "Add sheets without the tick",
+  "group": "job sheet list",
+  "value": "one line on the job's sheet list with the count (the same sheet adds to its line); nothing in the tree",
+  "source": "JS11"
+ },
+ {
+  "name": "stock line most sheets asked",
+  "group": "job sheet list",
+  "value": "what the stock has plus what the job holds (unless sheets with no stock left may be used); also when a line's number is raised, never when lowered",
+  "source": "JS11"
+ },
+ {
+  "name": "use the job's sheets in the order that wastes least",
+  "group": "Do All",
+  "value": true,
+  "source": "JS12"
+ },
+ {
+  "name": "sheet list orders tried",
+  "group": "job sheet list",
+  "value": "at most 8: the list's own; each counted line moved to the front of its run; the run smallest first; largest first",
+  "source": "JS12"
+ },
+ {
+  "name": "sheet list lines that keep their place",
+  "group": "job sheet list",
+  "value": "empty sheets added by hand, as many as needed, remnants and drops from stock",
+  "source": "JS12"
+ },
+ {
+  "name": "sheet list order score",
+  "group": "job sheet list",
+  "value": "most pieces placed (at their cycles), then least unused sheet area on the sheets used; within 1 mm² the list's own order",
+  "source": "JS12"
+ },
+ {
+  "name": "sheet list order search time",
+  "group": "job sheet list",
+  "value": "at most a third of the maximum search time",
+  "source": "JS12"
+ },
+ {
+  "name": "counted line sheets past one nesting",
+  "group": "job sheet list",
+  "value": "as many as the list's lines count (more than the 60 one nesting makes); lines with as many as needed at most 60 together, then the next line",
+  "source": "JS3"
+ },
+ {
+  "name": "sheets a line used",
+  "group": "job sheet list",
+  "value": "each sheet with parts at its cycles, to the first line of its sheet with room; shown only with a current nesting",
+  "source": "JS13"
+ },
+ {
+  "name": "sheets added by hand in a line's number",
+  "group": "job sheet list",
+  "value": "counted (with parts or empty, at their cycles); the line offers the rest",
+  "source": "JS14"
+ },
+ {
+  "name": "make the added sheets a sheet count",
+  "group": "job sheet list",
+  "value": "each at its cycles onto its sheet's line (raised when it asks for fewer), else a new line; they leave the job; over 999 of one sheet refused",
+  "source": "JS15"
  },
  {
   "name": "sheet cycles",
@@ -8546,6 +8612,12 @@
   "group": "export",
   "value": "( RUN N TIMES - N SHEETS ); OMAX: Run N times (N sheets)",
   "source": "SR22"
+ },
+ {
+  "name": "identical sheets after Nest all",
+  "group": "sheet cycles",
+  "value": "one sheet cut as often as all of them (same parts to 0.1 mm and 0.01°, same sheet, cut lines and cut order)",
+  "source": "SR23"
  },
  {
   "name": "LC5 LASTLINE",

@@ -310,6 +310,7 @@ impl App {
             method: j.result.method.clone(),
             manual_cuts: j.manual_cuts.clone(),
             stale: j.stale,
+            zoned: j.zoned,
             booked: true,
             erp: j.erp.clone(),
             review: j.review.clone(),
