@@ -885,7 +885,7 @@ impl App {
         }
         self.tab = Tab::Home;
         self.status.clear();
-        if w == Workspace::Tube && matches!(self.pending, Some(Pending::ExportReview { .. })) {
+        if w == Workspace::Tube && !matches!(self.pending, Some(Pending::JobFileChanged { .. })) {
             self.drop_question();
         }
     }

@@ -10674,13 +10674,13 @@
  {
   "name": "Commands in Tube cutting",
   "group": "Jobs",
-  "value": "Tube cutting hides sheet commands on Jobs and Part 3D. Sheet nesting, export, stock, times, sheet editing keys and dropped sheet drawings are unavailable there. Switching to tube work dismisses the sheet export review. File commands and undo still apply to the whole job.",
+  "value": "Tube cutting hides sheet commands on Jobs and Part 3D. Sheet nesting, export, stock, times, sheet editing keys and dropped sheet drawings are unavailable there. Switching to tube work dismisses pending sheet edits and export reviews. File commands and undo still apply to the whole job.",
   "source": "TU25"
  },
  {
   "name": "Bar stock options",
   "group": "Tube cutting",
-  "value": "Use a 6000 mm bar, 10 mm front trim, 200 mm reserved tail, 5 mm part gap and a 500 mm minimum remnant unless specified. Additional lengths are unlimited for each matching section, effective corner radius and material. Ignore zero demand and refuse more than 100000 pieces or an order that does not fit.",
+  "value": "Use a 6000 mm bar, 10 mm front trim, 200 mm reserved tail, 5 mm part gap and a 500 mm minimum remnant unless specified. Additional lengths are unlimited for each matching section, effective corner radius and material. Match grades by current ID and retain the saved name for unresolved grades. Ignore zero demand and refuse more than 100000 pieces or an order that does not fit.",
   "source": "TU26"
  },
  {
@@ -10698,7 +10698,7 @@
  {
   "name": "Part program",
   "group": "Tube cutting",
-  "value": "One design makes one copy in its own coordinates, with ordered quantity shown separately. Check the section, ends and features. Follow the Part 3D cut order and include the positions, tool directions and surface normals in mm and unit vectors.",
+  "value": "One design makes one copy in its own coordinates, even with zero ordered. Show order quantity separately. Check the section, ends and features. Follow the Part 3D cut order and include the positions, tool directions and surface normals in mm and unit vectors.",
   "source": "TU29"
  },
  {

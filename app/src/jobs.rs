@@ -1265,6 +1265,10 @@ mod product_list_tests {
         assert!(matches!(a.pending, Some(crate::Pending::ExportReview { .. })));
         a.switch_workspace(Workspace::Tube);
         assert!(a.pending.is_none() && a.status.is_empty());
+        a.switch_workspace(Workspace::Cutting2D);
+        a.pending = Some(crate::Pending::NestedSpecChange { new_spec: a.spec.clone() });
+        a.switch_workspace(Workspace::Tube);
+        assert!(a.pending.is_none());
         let before = a.result.sheets.clone();
         a.set_selection(vec![0]);
         for screen in [Screen::Jobs, Screen::Part3D] {

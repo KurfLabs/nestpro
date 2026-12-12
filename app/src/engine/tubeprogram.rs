@@ -73,7 +73,7 @@ impl Program {
             frame: "X from left end along tube, Y across, Z up. Positions on outside surface, normals outward, tool toward head. Pieces numbered from 1.",
             section,
             material_id: p.material,
-            material: if p.material_name.is_empty() { super::material::name_or(p.material, "Unknown") } else { p.material_name.clone() },
+            material: super::material::name_or(p.material, if p.material_name.is_empty() { "Unknown" } else { &p.material_name }),
             length: stock.map_or(p.length, |b| b.length),
             cut_length: 0.0,
             leftover: stock.map(|b| b.leftover),
@@ -143,9 +143,6 @@ fn too_many() -> String {
 /// sampling curves, especially a long feature wrapped on a small tube.
 fn check(p: &TubePart) -> Result<(), String> {
     let s = &p.section;
-    if p.qty == 0 {
-        return Err("Set a positive order quantity before creating a program.".into());
-    }
     if p.features.len() > 512 || p.length > 100_000.0 || s.width.max(s.height) > 10_000.0 {
         return Err("Review supports up to 512 features, 100000 mm length and 10000 mm section sizes per part.".into());
     }
@@ -185,53 +182,23 @@ pub fn part(p: &TubePart) -> Result<Program, String> {
     Ok(program)
 }
 
-/// TU30. A single bar can contain several designs but must have one
-/// section and material. Only inspect designs used on this bar.
-pub fn bar(parts: &[TubePart], b: &bars::Bar) -> Result<Program, String> {
-    let stale = "The bar no longer fits its parts. Nest bars again before creating a program.";
-    let Some(first) = b.pieces.first().and_then(|piece| parts.get(piece.part)) else {
-        return Err("Choose a populated bar or nest bars again.".into());
-    };
-    if !b.length.is_finite() || b.length <= 0.0 || !b.leftover.is_finite() || b.leftover < 0.0 {
-        return Err(stale.into());
-    }
-    let mut program = Program::new(first, Some(b));
-    let mut copies = std::collections::HashMap::<usize, u32>::new();
+/// TU30. Plan::check has verified every position, quantity and profile.
+/// Inspect the geometry of only the designs used on this bar.
+pub(super) fn bar(parts: &[TubePart], b: &bars::Bar) -> Result<Program, String> {
+    let mut program = Program::new(&parts[b.pieces[0].part], Some(b));
+    let mut checked = std::collections::HashSet::new();
     let mut budget = MAX_POINTS;
-    let mut end = 0.0;
-    let mut square = false;
+    let mut square_end: Option<f64> = None;
     for piece in &b.pieces {
-        let p = parts.get(piece.part).ok_or(stale)?;
-        let count = copies.entry(piece.part).or_default();
-        if *count == 0 {
+        let p = &parts[piece.part];
+        if checked.insert(piece.part) {
             check(p).map_err(|e| format!("{} — {e}", p.name))?;
-            if !bars::compatible(first, p) {
-                return Err(stale.into());
-            }
         }
-        *count += 1;
-        let left = piece.start - bars::allowance(p, false);
-        let right = piece.end + bars::allowance(p, true);
-        if *count > p.qty || !left.is_finite() || !right.is_finite() || left < end - EPS || right > b.length + EPS
-            || (piece.start + p.length - piece.end).abs() > EPS
-            || piece.start >= piece.end
-        {
-            return Err(stale.into());
-        }
-        let coincident = square && p.ends[0].is_square() && (piece.start - end).abs() <= EPS;
-        if piece.shared != coincident {
-            return Err(if piece.shared {
-                stale.into()
-            } else {
-                "Two square ends would be cut twice at the same position. Enable Share square ends or increase the part gap, then nest again.".into()
-            });
+        if !piece.shared && p.ends[0].is_square() && square_end.is_some_and(|x| (piece.start - x).abs() <= EPS) {
+            return Err("Two square ends would be cut twice at the same position. Enable Share square ends or increase the part gap, then nest again.".into());
         }
         program.append(p, piece.start, piece.shared, &mut budget)?;
-        end = right;
-        square = p.ends[1].is_square();
-    }
-    if end + b.leftover > b.length + EPS {
-        return Err(stale.into());
+        square_end = p.ends[1].is_square().then_some(piece.end);
     }
     Ok(program)
 }
@@ -304,22 +271,15 @@ mod tests {
     }
 
     #[test]
-    fn reject_bad_geometry_or_stale_layout_without_blocking_an_unrelated_bar() {
+    fn reject_bad_geometry_without_blocking_an_unrelated_bar() {
         let mut parts = [design(Shape::Square), design(Shape::Round)];
         parts[1].features[0].along = 0.0;
         let nest = bars::nest(&parts, &bars::Settings::default()).unwrap();
         assert!(bar(&parts, &nest[0]).is_ok());
         let err = bar(&parts, &nest[1]).unwrap_err();
         assert!(err.contains("Feature 1") && err.contains("Part 3D"), "{err}");
-        let mut stale = nest[0].clone();
-        stale.pieces[1].shared = true;
-        assert!(bar(&parts, &stale).is_err());
-        stale.pieces[1].shared = false;
-        stale.pieces[1].start -= 10.0;
-        stale.pieces[1].end -= 10.0;
-        assert!(bar(&parts, &stale).is_err());
-        parts[0].qty = 1;
-        assert!(bar(&parts, &nest[0]).is_err());
+        parts[0].qty = 0;
+        assert_eq!(part(&parts[0]).unwrap().pieces[0].ordered, 0);
         parts[0].features[0].along = f64::NAN;
         assert!(part(&parts[0]).is_err());
     }

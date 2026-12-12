@@ -72,17 +72,14 @@ impl Settings {
     }
 }
 
-// TU26. Keep the saved name too, since two materials from different libraries
-// can have the same number. Compare the effective radius even when implicit.
+// TU26. A resolved grade follows its current name across a rename. Unknown
+// grades still need the saved name to distinguish matching file numbers. Compare the effective radius even when implicit.
 type Profile<'a> = (usize, &'a str, &'static str, [u64; 4]);
 
 fn profile(p: &TubePart) -> Profile<'_> {
     let s = &p.section;
-    (p.material, &p.material_name, s.shape.key(), [s.width, s.height, s.wall, s.corner_radius().abs()].map(f64::to_bits))
-}
-
-pub fn compatible(a: &TubePart, b: &TubePart) -> bool {
-    profile(a) == profile(b)
+    let fallback = if super::material::exists(p.material) { "" } else { &p.material_name };
+    (p.material, fallback, s.shape.key(), [s.width, s.height, s.wall, s.corner_radius().abs()].map(f64::to_bits))
 }
 
 /// TU27. The nominal length reaches each end's long point on the outside
@@ -204,22 +201,25 @@ mod tests {
     }
 
     #[test]
-    fn exact_stock_match_includes_the_saved_grade_and_effective_radius() {
+    fn stock_match_follows_a_renamed_grade_and_keeps_unknown_grades_separate() {
         let base = part("DEMO-A", 100.0, 1);
-        let mut parts = vec![base.clone(); 7];
+        let mut parts = vec![base.clone(); 9];
         parts[1].section.corner = Some(6.0); // implicit TU2 radius
         parts[2].section.corner = Some(5.0);
         parts[3].section.wall = 2.5;
         parts[4].material = 1;
         parts[5].material_name = "Steel B".to_string();
         parts[6].section = Section::new(Shape::Round, 50.0, None, 3.0, None).unwrap();
+        parts[7].material = super::super::material::UNRESOLVED;
+        parts[8].material = parts[7].material;
+        parts[8].material_name = "Other".into();
         let bars = nest(&parts, &Settings::default()).unwrap();
-        assert_eq!(bars.len(), 6);
-        assert_eq!(bars[0].pieces.len(), 2);
+        assert_eq!(bars.len(), 7);
+        assert_eq!(bars[0].pieces.len(), 3);
         assert_eq!(bars[0].pieces[1].part, 1);
         for bar in bars {
             let stock = &parts[bar.pieces[0].part];
-            assert!(bar.pieces.iter().all(|p| compatible(stock, &parts[p.part])));
+            assert!(bar.pieces.iter().all(|p| profile(stock) == profile(&parts[p.part])));
         }
     }
 

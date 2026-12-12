@@ -329,7 +329,7 @@ pub static OPS: &[Op] = &[
     Op { name: "tube-program", group: "Tube", kind: Kind::Read, help: "Create an offline review of the ordered 3D cuts for one design or nested bars. Choose part or bar, never both. No machine output. With out, save the full paths and return a summary.", args: &[
         a("part", Ty::Str, "One copy of this design, by name or number"), a("bar", Ty::Str, "A bar number from tube-bars, or all"), a("out", Ty::Path, "New .json review file"),
     ] },
-    Op { name: "tube-lt8", group: "Tube", kind: Kind::Global, help: "Regenerate the LT8 main program for review from a BPF file with its own CAM and machine settings. Does not build a loadable machine file.", args: &[
+    Op { name: "tube-bpf", group: "Tube", kind: Kind::Global, help: "Regenerate the LT8 main program for review from a BPF file with its own CAM and machine settings. Does not build a loadable machine file.", args: &[
         r("file", Ty::Path, "Source .bpf part"), a("out", Ty::Path, "New .json review file"),
     ] },
     Op { name: "tube-bench", group: "Tube", kind: Kind::Global, help: "Score the program our BLM LT8 post writes against the maker's (TUB-13, TUB-14): for each BLM part file (.bpf) in a folder and its sub-folders, take the part's cut paths, the machine settings file and the maker's LT8 main program kept in it, write our main program for the same part, and compare the two line by line, with the maker's date and time in the header. Gives each part's lines (the maker's, ours, the lines both share in order), whether it matches line for line, the first places where it differs (the maker's lines there and ours, with the line numbers) and how many places in all (none given when turning one into the other takes more than 1 500 lines added or removed), then the parts that match and the share of lines that do. Programs that take more than 20 000 lines added or removed are compared line against line in place, a lower bound marked shared_estimated. A part our post doesn't program yet gives the reason instead (e.g. micro-joints or labels). Reads the files only; writes nothing.", args: &[
@@ -1880,7 +1880,7 @@ pub fn run_global(ctx: &Ctx, op: &Op, args: &Value, open: Option<&JobFile>) -> R
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
         "tube-bench" => tube_bench(&a),
-        "tube-lt8" => {
+        "tube-bpf" => {
             let review = tubeplan::lt8_review(Path::new(&a.need_str("file")?))?;
             tube_review_out(ctx, &a, &review, format!("{} · {} lines. {}", review.source, review.main_program.lines().count(), review.warning))
         }
@@ -4341,7 +4341,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         "export" => {
             // AG10: no programs reach a machine's folder before the review.
             super::workorderops::review_refusal(job, "writing the programs to the machine's folder").map_or(Ok(()), Err)?;
-            refuse_if!(job.parts.is_empty() && !job.tube_parts.is_empty(), "Export writes sheet programs only. Use tube-info or tube-program for offline tube review.");
+            refuse_if!(job.parts.is_empty() && job.sheets.is_empty() && !job.tube_parts.is_empty(), "Export writes sheet programs only. Use tube-info or tube-program for offline tube review.");
             // EXP4: several machines at once, each into its own folder.
             if a.get("machines").is_some() {
                 return export_machines(ctx, job, &a);
@@ -4870,7 +4870,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
 pub const GUI_MAP: &[(&str, &str)] = &[
     ("Programming/Create part\nprogram", "tube-program"),
     ("Programming/Open\nbars", "tube-bars"),
-    ("Programming/LT8 from\nBPF", "tube-lt8"),
+    ("Programming/LT8 from\nBPF", "tube-bpf"),
     ("Bar layout/Nest\nbars", "tube-nest"),
     ("Bar layout/New tube\npart", "tube-add"),
     ("Tube programs/Selected\nbar", "tube-program"),

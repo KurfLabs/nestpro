@@ -15595,7 +15595,7 @@ fn bar_layout_and_reviews_survive_reopen_and_reject_outdated_orders() {
 
 #[test]
 fn job_info_separates_sheet_and_tube_work() {
-    let (_dir, path, mut s) = made_job("work_routes", "DEMO-001.snjob", json!({}));
+    let (dir, path, mut s) = made_job("work_routes", "DEMO-001.snjob", json!({}));
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["work"]["kind"], "Empty");
     call(&mut s, "tube-add", None, json!({"name":"Rail", "section":"square", "side":50, "wall":3, "length":600, "qty":4}));
     let info = call(&mut s, "info", None, json!({}));
@@ -15604,6 +15604,10 @@ fn job_info_separates_sheet_and_tube_work() {
     for op in ["nest", "export"] {
         assert!(err(&mut s, op, json!({})).contains("tube-info"));
     }
+    call(&mut s, "sheet-add", None, json!({"w":1000,"h":500}));
+    call(&mut s, "cut-line", None, json!({"sheet":1,"points":"500,0;500,500"}));
+    let export = call(&mut s, "export", None, json!({"dir":dir.join("review")}));
+    assert!(!export["files"].as_array().unwrap().is_empty());
     call(&mut s, "add-shape", None, json!({"shape":"disc", "w":100, "qty":3}));
     call(&mut s, "nest", None, json!({}));
     let mut reopened = Session::new(Ctx::builtin());
@@ -17774,7 +17778,7 @@ fn tube_bench_scores_our_lt8_programs_against_the_makers() {
     std::fs::write(d.join("notes.txt"), "not a part").unwrap();
 
     let mut s = Session::new(Ctx::builtin());
-    let review = call(&mut s, "tube-lt8", None, json!({"file":d.join("DEMO-001.bpf")}));
+    let review = call(&mut s, "tube-bpf", None, json!({"file":d.join("DEMO-001.bpf")}));
     assert_eq!(review["data"]["main_program"], ours);
     assert!(review["data"]["warning"].as_str().unwrap().contains("review only"));
     let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap()}));

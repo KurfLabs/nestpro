@@ -140,7 +140,7 @@ selection spans product and stock rows, and sheet playback sits below the drawin
 | End cuts: square, mitres seen from the Top and the Side, bevels for a weld; the head tilted along them in the run, silver or graphite with the light or night view | Part — no saddles or notches yet; the angle limits are guesses (TUB-7, TUB-31) | ★★★ |
 | The BLM LT8 main program for a part from the maker's CAD file, the same line for line as the maker's post (77 of 77 shop parts, `tube-bench`) | Part — software 02.01 only; no support table or part file for the machine yet; not yet for parts made here (TUB-13, TUB-14, TUB-32, TUB-33) | ★★★ |
 | Bars with several stock lengths, allowances, square end sharing, reusable leftovers and saved layouts. Agents use `tube-nest` and `tube-bars` | Part (TU26–TU28, TU32). Stock counts and mitre pairing remain open (TUB-10, TUB-11) | ★★★ |
-| Offline programs for one design, a selected bar or all bars. Review LT8 main programs from separate BPF files. Agents use `tube-program` and `tube-lt8` | Part (TU29–TU31, TU33–TU34). No loadable machine package (TUB-13, TUB-33) | ★★★ |
+| Offline programs for one design, a selected bar or all bars. Review LT8 main programs from separate BPF files. Agents use `tube-program` and `tube-bpf` | Part (TU29–TU31, TU33–TU34). No loadable machine package (TUB-13, TUB-33) | ★★★ |
 | Tube technology | Missing (TUB-12) | ★★★ |
 
 ## What this means for the next steps
