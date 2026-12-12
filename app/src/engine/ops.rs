@@ -325,7 +325,7 @@ pub static OPS: &[Op] = &[
         a("part", Ty::Str, "Only this part: its file name without .bpf"),
         a("diffs", Ty::Int, "How many places each part lists where it differs (default 3, 0–200)"),
     ] },
-    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length and its times in seconds from the run's start (pierce, from, to), the run's total and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
+    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length, its times in seconds from the run's start (pierce, from, to) and where the chuck holds the tube while it is cut (fed: the part's x at the head, least and most; TU21: the head stays at one place along the machine and the chuck feeds the tube in and out under it), the run's total and the whole run's fed and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
         a("part", Ty::Str, "One tube part: its number (from 1) or its name (default all)"), a("points", Ty::Bool, "Also each feature's cut path, point by point (default false)"),
     ] },
     // --- sheet and nesting ---
@@ -522,7 +522,7 @@ pub static OPS: &[Op] = &[
         a("size", Ty::Int, "Image width in pixels (default 1400)"), a("path", Ty::Bool, "Show the cut path, leads and order (default true)"),
         a("tube", Ty::Str, "Draw this tube part instead: its number (from 1, as tube-info lists them) or its name"),
         c("view", &["front", "back", "unrolled"], "tube: front (default: Top, Side and the left end), back (Bottom, Other side and the right end) or unrolled (each face laid out flat)"),
-        a("run", Ty::Num, "tube: draw its cutting run this many seconds in (tube-info gives each cut's times): the cuts made open and in grey, the one being made traced as far as the head, the head over the point it cuts and the tube turned under it (TU15, TU16); with view front or unrolled"),
+        a("run", Ty::Num, "tube: draw its cutting run this many seconds in (tube-info gives each cut's times): the cuts made open and in grey, the one being made traced as far as the head, the head over the point it cuts, the tube turned under it and fed by the chuck through the front chuck beside the head (TU15, TU16, TU21, TU22); with view front or unrolled"),
     ] },
     // --- reference ---
     // --- the shop (spec #178) ---
@@ -4614,10 +4614,14 @@ fn tube_run_json(p: &tube::TubePart) -> Value {
                 tube::Cut::Feature(k) => json!(k + 1),
                 _ => Value::Null,
             };
-            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": c.pierce, "from": c.start, "to": c.end })
+            // TU21: where the chuck holds the tube while it is cut: the
+            // part's x at the head, least and most.
+            let (lo, hi) = c.path.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| (lo.min(q.p[0]), hi.max(q.p[0])));
+            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": c.pierce, "from": c.start, "to": c.end, "fed": [r1(lo), r1(hi)] })
         })
         .collect();
-    json!({ "cuts": cuts, "total": run.total, "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
+    let (lo, hi) = tube::slides(p, &run);
+    json!({ "cuts": cuts, "total": run.total, "fed": [r1(lo), r1(hi)], "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
 }
 
 /// A tube part as `tube-info` gives it (number `i` from 0).
