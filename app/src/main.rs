@@ -3486,6 +3486,11 @@ impl App {
         // DR12: curves are drawn round where this machine's program cuts them as arcs.
         crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax || self.post.bystar.is_some());
         self.frames += 1;
+        // PL2: a product selected anywhere else ends the Product List's
+        // picks, so they never come back when it is selected again.
+        if self.prod_picks.left(self.sel_part) {
+            self.prod_picks = Default::default();
+        }
         self.quit_guard(&ctx);
         // The active job (ORDENACT.SYS in the original): the open job's library
         // record, so it opens again next time. Not while taking screenshots.

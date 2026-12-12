@@ -55,6 +55,12 @@ impl ProductPicks {
         self.count == count && self.sel == Some(sel) && self.rows.contains(&sel)
     }
 
+    /// Whether a product was selected since anywhere but the Product List,
+    /// which ends these picks (PL2).
+    pub fn left(&self, sel: Option<usize>) -> bool {
+        !self.rows.is_empty() && self.sel != sel
+    }
+
     /// Screenshots: `rows` picked (from 0) and the last one's menu open.
     pub fn for_shot(rows: &[usize], count: usize) -> Self {
         let last = rows.last().copied();
@@ -557,7 +563,7 @@ impl App {
         egui::ScrollArea::both().id_salt("products").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                 // The table's width last frame: each row takes clicks all across.
-                let width_id = ui.id().with("product_grid_width");
+                let width_id = ui.scope_id().with("product_grid_width");
                 let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
                 let grid = egui::Grid::new("product_grid").striped(true).num_columns(11).spacing([22.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
                     // Clicks pick rows, so no cell's text is picked instead.
@@ -569,7 +575,9 @@ impl App {
                         // the cells (they come after it), with an id of its own:
                         // where the row's stripe is (34 high, half the 6 between).
                         let across = Rect::from_min_size(ui.cursor().min, Vec2::new(width, 34.0)).expand2(Vec2::new(2.0, 3.0));
-                        let mut row = ui.interact(across, ui.id().with(("product_row", i)), Sense::click());
+                        // The id names the product: a menu left open closes when
+                        // another product moves into the row (a reload).
+                        let mut row = ui.interact(across, ui.scope_id().with(("product_row", i, &p.name)), Sense::click());
                         let (r, thumb) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::click());
                         part_thumb(ui.painter(), p, r.shrink(2.0), 0.5, th().card);
                         row |= thumb;
@@ -619,7 +627,10 @@ impl App {
         match act {
             // Double-clicking a product opens it on its own to apply technology,
             // like the original's drawing module (O1).
-            Some(ProductAct::Open(i)) => self.open_part(i),
+            Some(ProductAct::Open(i)) => {
+                self.pick_product(i, egui::Modifiers::NONE);
+                self.open_part(i);
+            }
             Some(ProductAct::Delete(rows)) => self.remove_parts(&rows),
             None => {}
         }
@@ -958,6 +969,7 @@ mod product_list_tests {
         assert_eq!(a.parts.len(), before.len() - 1);
         assert!(!names(&a).contains(&name), "{:?}", names(&a));
         assert!(a.status.starts_with(&format!("Deleted product '{name}'")), "{}", a.status);
+        assert_eq!(a.sel_part, Some(2), "the product that moved up into its row is selected");
         assert!(a.result.sheets.iter().flatten().all(|p| p.part < a.parts.len()));
         a.undo();
         assert_eq!(names(&a), before, "one Ctrl+Z puts it back where it was");
@@ -1018,32 +1030,41 @@ mod product_list_tests {
     #[test]
     fn picks_end_when_another_product_is_selected_or_the_file_is_reloaded() {
         // PL2: a product selected elsewhere (a part tile, a placed copy) ends
-        // the picks, even when the next one selected was picked too; so does
-        // reading the job file again after an agent changed it.
+        // the picks, even when the last one picked is selected again; so does
+        // reading the job file again after an agent changed it, and a menu
+        // left open then closes rather than act on the product moved into
+        // its row.
         let mut a = App::new(None);
-        a.pick_product(1, Modifiers::NONE);
-        a.pick_product(3, Modifiers::COMMAND);
-        assert_eq!(a.picked_products(), [1, 3]);
-        a.sel_part = Some(2);
-        a.sel_part = Some(1);
-        assert_eq!(a.picked_products(), [1], "the picks don't come back");
-
+        let before = names(&a);
         let dir = crate::testdir::TestDir::made("product_picks_reload");
         let path = dir.join("p.snjob");
         a.save_job_to(&path);
-        a.pick_product(1, Modifiers::NONE);
-        a.pick_product(3, Modifiers::COMMAND);
+        let mut l = List::new(&mut a);
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        l.click(&mut a, &before[3], Modifiers::COMMAND);
+        assert_eq!(a.picked_products(), [1, 3]);
+        a.sel_part = Some(2);
+        assert!(a.prod_picks.left(a.sel_part), "the next frame ends them");
+        a.prod_picks = Default::default();
+        a.sel_part = Some(3);
+        assert_eq!(a.picked_products(), [3], "the picks don't come back");
+
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        l.click(&mut a, &before[3], Modifiers::COMMAND);
+        l.right_click(&mut a, &before[3]);
+        assert!(l.shows("Delete products"));
         // An agent takes part 1 out and adds one: as many products, moved up.
         crate::filewatch::filewatch_tests::wait_tick(&path);
         let mut s = crate::engine::session::Session::new(crate::engine::Ctx::builtin());
         s.call("remove-part", Some(path.to_str().unwrap()), &serde_json::json!({"part": 1})).unwrap();
         s.call("add-shape", None, &serde_json::json!({"shape": "disc", "w": 150, "qty": 2, "name": "From agent"})).unwrap();
-        let n = a.parts.len();
         a.disk_poll = -10.0;
-        a.watch_job_file(&egui::Context::default());
+        a.watch_job_file(&l.ctx);
         assert!(a.status.starts_with("Reloaded"), "{}", a.status);
-        assert_eq!(a.parts.len(), n);
+        assert_eq!(a.parts.len(), before.len());
         assert_eq!(a.picked_products(), [3], "only the selected product, not rows that hold other products now");
+        l.frame(&mut a, vec![], Modifiers::NONE);
+        assert!(!l.shows("Delete products") && !l.shows("Delete product"), "the menu closed");
     }
 
     #[test]
@@ -1066,21 +1087,5 @@ mod product_list_tests {
         assert_eq!(a.parts[a.result.sheets[a.cur_sheet][0].part].name, shown, "the same sheet is shown");
         assert!(a.pending.is_none());
         assert!(a.status.contains("Sheet 1 had no parts left"), "{}", a.status);
-    }
-
-    #[test]
-    fn the_ribbons_delete_product_takes_the_picked_rows() {
-        // PL3: the ribbon button and the menu do the same.
-        let mut a = App::new(None);
-        let before = names(&a);
-        let mut l = List::new(&mut a);
-        l.click(&mut a, &before[7], Modifiers::NONE);
-        l.click(&mut a, &before[8], Modifiers::SHIFT);
-        let picked = a.picked_products();
-        assert_eq!(picked, [7, 8]);
-        a.remove_parts(&picked);
-        let left: Vec<String> = before.iter().enumerate().filter(|(k, _)| ![7, 8].contains(k)).map(|(_, n)| n.clone()).collect();
-        assert_eq!(names(&a), left);
-        assert_eq!(a.sel_part, Some(7.min(left.len() - 1)), "the product that moved up into the first row is selected");
     }
 }
