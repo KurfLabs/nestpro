@@ -1850,8 +1850,11 @@ impl App {
             // File commands first, as in most desktop programs; then editing,
             // then the job's own commands.
             let small = [Icon::New, Icon::Folder, Icon::Save, Icon::Undo, Icon::Redo, Icon::NestAll, Icon::Export, Icon::Times, Icon::Fit];
-            let tips = ["New job", "Open job: recent job files and Library jobs (Ctrl+O browses for a file)", "Save job (Ctrl+S)", "Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "Nest all (F5)", "Export CNC for every sheet", "Times and costs", "Fit sheet"];
+            let tips = ["New job", "Open job: recent job files and Library jobs (Ctrl+O browses for a file)", "Save job (Ctrl+S)", "Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "Nest all sheet parts (F5)", "Export CNC for every sheet", "Times and costs", "Fit sheet"];
             for (ic, tip) in small.into_iter().zip(tips) {
+                if self.in_tube() && matches!(ic, Icon::NestAll | Icon::Export | Icon::Times | Icon::Fit) {
+                    continue;
+                }
                 if matches!(ic, Icon::Undo | Icon::NestAll) {
                     // A thin divider between file, editing and job commands.
                     let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 22.0), Sense::hover());
@@ -1870,7 +1873,7 @@ impl App {
                 command_focus(ui, &resp, tip, enabled);
                 draw_icon(&ui.painter_at(r.expand(2.0)), r, ic, !enabled);
                 if ic == Icon::Folder {
-                    // The same recent-jobs list as Home › Open job ▾.
+                    // The same recent-jobs list as Home › Open job.
                     let resp = resp.on_hover_text(tip);
                     egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.open_job_menu(ui));
                     continue;
@@ -1908,17 +1911,15 @@ impl App {
                 self.spec.thickness / self.unit().factor(),
                 self.db_label()
             )
+        } else if self.screen == crate::Screen::Bars {
+            format!("Tube cutting  /  {}  /  Bars", self.job_name)
         } else if self.screen == crate::Screen::Part3D {
             let part = self.shown_tube().map_or(String::new(), |i| format!(" - {}", self.tube_parts()[i].name));
             format!("Tube cutting - Part 3D - {}{part}", self.job_name)
         } else if self.screen == crate::Screen::Jobs {
-            // Original title rule (MECHANICS.md "Mechanics read from the original" #8): "(screen) - " prefix, then
-            // "<order> - [<database>] - <app>", or "[<database>] - <app>" with no order.
-            if self.job_name.is_empty() {
-                format!("Jobs (CAM) - [{}] - Sheet Nesting", self.db_label())
-            } else {
-                format!("Jobs (CAM) - {} - [{}] - Sheet Nesting", self.job_name, self.db_label())
-            }
+            let work = self.job_work();
+            let route = if self.in_tube() { "Tube parts" } else { "Sheet parts" };
+            format!("Jobs  /  {}  ·  {}  /  {route}  -  [{}]", self.job_name, work.kind, self.db_label())
         } else {
             format!(
                 "Nesting and machining - {} - {}{} [sheet {} of {}]",
@@ -1967,22 +1968,13 @@ impl App {
                 pick
             });
             if let Some(w) = pick.inner {
-                self.store_job();
-                self.workspace = w;
-                // The Jobs screen is in both; another screen goes to the
-                // workspace's own work.
-                if self.screen != crate::Screen::Jobs {
-                    self.screen = if w == crate::Workspace::Tube { crate::Screen::Part3D } else { crate::Screen::Nesting };
-                }
-                if !matches!(self.tab, Tab::Home | Tab::Sheet | Tab::Technology | Tab::View | Tab::Machining | Tab::Simulation) || w == crate::Workspace::Tube {
-                    self.tab = Tab::Home;
-                }
+                self.switch_workspace(w);
             }
             ui.add_space(10.0);
             // Segmented switch: the workspace's screens (2D: Jobs, Nesting,
-            // Part; Tube: Jobs, Part 3D).
+            // Part; Tube: Jobs, Bars, Part 3D).
             let screens = self.workspace.screens();
-            let (track, _) = ui.allocate_exact_size(Vec2::new((if narrow { 62.0 } else { 72.0 }) * screens.len() as f32, 26.0), Sense::hover());
+            let (track, _) = ui.allocate_exact_size(Vec2::new((if narrow { 72.0 } else { 86.0 }) * screens.len() as f32, 26.0), Sense::hover());
             ui.painter().rect_filled(track, CornerRadius::same(8), th().hover);
             let seg_w = track.width() / screens.len() as f32;
             let target = screens.iter().position(|s| s.0 == self.screen).unwrap_or(0) as f32;
@@ -2026,7 +2018,7 @@ impl App {
             let tabs: &[(Tab, &str)] = if self.screen == crate::Screen::Part {
                 let all: &[(Tab, &str)] = &[(Tab::Home, "Home"), (Tab::Technology, "Technology"), (Tab::Machining, "Machining"), (Tab::View, "View"), (Tab::Simulation, "Simulation"), (Tab::Notes, "Notes"), (Tab::Utilities, "Utilities")];
                 if crate::drawing::utility_tab_shown(&self.dv) { all } else { &all[..6] }
-            } else if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Part3D) {
+            } else if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Bars | crate::Screen::Part3D) {
                 // The job manager has one ribbon; the sheet tabs belong to
                 // Nesting. Part 3D has the job's commands.
                 &[(Tab::Home, "Home")]
@@ -2160,8 +2152,8 @@ impl App {
         // Groups that don't fit fold, from the right, into one drop-down button
         // each (measured last frame). If even that is too wide the ribbon
         // scrolls sideways rather than squeezing labels into tall columns.
-        let tab = if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Part3D) { Tab::Home } else { self.tab };
-        let fit = egui::Id::unique(("ribbon_fit", self.screen as u8, tab as u8));
+        let tab = if matches!(self.screen, crate::Screen::Jobs | crate::Screen::Bars | crate::Screen::Part3D) { Tab::Home } else { self.tab };
+        let fit = egui::Id::unique(("ribbon_fit", self.screen as u8, self.in_tube(), tab as u8));
         let avail = ui.available_width() - 4.0;
         ui.ctx().data_mut(|d| {
             let f = d.get_temp_mut_or_default::<RibbonFit>(fit);
@@ -2170,7 +2162,7 @@ impl App {
             d.insert_temp(egui::Id::unique(RIBBON_FIT_CUR), Some(fit));
         });
         egui::ScrollArea::horizontal()
-            .id_salt(("ribbon", self.tab as u8))
+            .id_salt(("ribbon", self.in_tube(), self.tab as u8))
             .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
@@ -2180,6 +2172,7 @@ impl App {
                     match self.tab {
                         _ if self.screen == crate::Screen::Jobs => self.ribbon_jobs(ui),
                         _ if self.screen == crate::Screen::Part => self.ribbon_drawing(ui),
+                        _ if self.screen == crate::Screen::Bars => self.ribbon_bars(ui),
                         _ if self.screen == crate::Screen::Part3D => self.ribbon_tube(ui),
                         Tab::Home => self.ribbon_home(ui),
                         Tab::Sheet => self.ribbon_technology(ui),

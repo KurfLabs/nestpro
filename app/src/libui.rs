@@ -388,6 +388,7 @@ impl App {
             library_parts: self.lib_read.parts.clone(),
             material_name: crate::engine::material::read_name(self.spec.material, &self.job_material_names),
             tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
+            bar_plan: self.jobs.get(self.cur_job).and_then(|j| j.bar_plan.clone()),
             ..crate::jobfile::JobFile::new_job(&self.job_name, self.spec.clone())
         }
     }
@@ -1123,7 +1124,14 @@ impl App {
             ui.horizontal(|ui| {
                 let nj = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).count();
                 let np = self.libui.entries.len() - nj;
+                let tube = self.in_tube();
+                if tube {
+                    self.libui.tab = 0;
+                }
                 for (k, n) in [format!("Jobs ({nj})"), format!("Products ({np})")].iter().enumerate() {
+                    if tube && k == 1 {
+                        continue;
+                    }
                     if ui.selectable_label(self.libui.tab == k, RichText::new(n).strong()).clicked() {
                         self.libui.tab = k;
                     }
@@ -1429,7 +1437,12 @@ fn record_info(e: &Entry, un: crate::units::LenUnit, base: &crate::blm::BlmSetti
     let mat = crate::engine::material::name_or(e.material, "");
     if e.kind == Kind::Job {
         let gas = crate::gas::JobGas::of(e.gas, base.gas_id, &base.gas_name).shown();
-        format!("{mat} {} · {gas} · {} · {} products · {} sheets", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a, e.count_b)
+        let sheet = format!("{mat} {} · {gas} · {} · {} products · {} sheets", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a, e.count_b);
+        match e.tube_parts {
+            Some(n) if n > 0 && e.count_a == 0 && e.count_b == 0 => format!("Tube · {n} tube parts"),
+            Some(n) if n > 0 => format!("Sheet + Tube · {n} tube parts · {sheet}"),
+            _ => sheet,
+        }
     } else {
         format!("{mat} {} · {} · qty {}", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a)
     }
@@ -1568,7 +1581,7 @@ pub(crate) fn job_from_library(id: u64, name: String, j: crate::jobfile::JobFile
     result.normalise(&j.spec);
     let (folder, week) = place;
     let material_names = crate::engine::material::names_read(j.spec.material, &j.material_name);
-    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, zoned: j.zoned, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, held: j.held, erp: j.erp, review: j.review, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()), tube_parts: j.tube_parts, ..Default::default() }
+    crate::Job { week, name, parts: j.parts, spec: j.spec, result, stale: j.stale, zoned: j.zoned, lib_id: Some(id), cut_lines: j.cut_lines, manual_cuts: j.manual_cuts, held: j.held, erp: j.erp, review: j.review, lib_read, lib_folder: Some(folder), material_names, read_only: newer.map(|n| n.message()), tube_parts: j.tube_parts, bar_plan: j.bar_plan, ..Default::default() }
 }
 
 #[cfg(test)]
@@ -2157,6 +2170,8 @@ pub(crate) mod libui_tests {
         prog2.add_library_product(id);
         prog2.save_part_to_library(first);
         assert!(matches!(&prog2.libui.question, Some(SaveQuestion::Part { part, .. }) if *part == first), "{}", prog2.status);
+        prog2.switch_workspace(crate::Workspace::Tube);
+        assert!(prog2.libui.question.is_none());
         assert_eq!(library_part(&prog1, "DEMO-P1"), theirs);
     }
 

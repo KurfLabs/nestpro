@@ -1,14 +1,13 @@
-//! The Jobs screen: the WIP and Saved views of the Job Explorer (JX22–24),
-//! the product list of the open job, and its nested sheets
-//! as thumbnails (Sheet View) or as a table (Sheet list). Double-clicking a
-//! sheet opens it on the nesting screen.
+//! WIP and Saved in the shared Job Explorer (JX22–JX24). The workspace
+//! shows the job's sheet nests or its tube parts and bars (TU24).
 
 use crate::engine::folderops::Stage;
 use crate::library::Kind;
 use crate::libui::LibItem;
 use crate::theme::th;
 use crate::ui_parts::*;
-use crate::{cnc, App, SheetTab, Screen};
+use crate::{cnc, App, SheetTab, Screen, Workspace};
+use crate::engine::tube;
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
@@ -194,6 +193,18 @@ struct TreeCx<'a> {
     edit: &'a Option<crate::jobtree::TreeEdit>,
 }
 
+fn sheet_count(n: usize) -> String {
+    if n == 1 { "1 sheet".into() } else { format!("{n} sheets") }
+}
+
+fn part_count(n: usize, qty: u64) -> String {
+    match n {
+        0 => "None yet".into(),
+        1 => format!("1 design · {qty} pcs"),
+        _ => format!("{n} designs · {qty} pcs"),
+    }
+}
+
 impl App {
     pub fn ribbon_jobs(&mut self, ui: &mut egui::Ui) {
         let has_sheets = !self.result.sheets.is_empty();
@@ -203,18 +214,32 @@ impl App {
                 self.new_job_in_week(week);
             }
             if ribbon_button(ui, Icon::Copy, "Copy\njob", false, !self.jobs.is_empty())
-                .on_hover_text("Copy the open job with its products and sheets")
+                .on_hover_text("Copy the open job with its sheet parts, nests and tube parts")
                 .clicked()
             {
                 self.copy_job();
             }
             let saved = self.job_path.as_ref().map_or("not saved yet".to_string(), |p| p.display().to_string());
-            if ribbon_button(ui, Icon::Save, "Save\njob", false, true).on_hover_text(format!("Save the job — products, sheets and cut lines (Ctrl + S; Ctrl + Shift + S to choose where)\n{saved}")).clicked() {
+            if ribbon_button(ui, Icon::Save, "Save\njob", false, true).on_hover_text(format!("Save the job — sheet parts, nests and tube parts (Ctrl + S; Ctrl + Shift + S to choose where)\n{saved}")).clicked() {
                 self.save_job(false);
             }
             let r = crate::drawing::dropdown(ui, Icon::Folder, "Open\njob", true).on_hover_text("Recent jobs, the Library, or any job file (Ctrl + O)");
             egui::Popup::menu(&r).show(|ui| self.open_job_menu(ui));
         });
+        if self.in_tube() {
+            let part = self.shown_tube().or((!self.tube_parts().is_empty()).then_some(0));
+            ribbon_group(ui, "Tube parts", |ui| {
+                if ribbon_button(ui, Icon::AddPart, "New tube\npart", false, true).on_hover_text("Choose a section, length, material and quantity").clicked() {
+                    self.open_tube(None);
+                }
+                if ribbon_button_ex(ui, Icon::OpenPart, "Open in\nPart 3D", false, part.is_some(), true).on_hover_text("Edit this tube part and preview its cuts").clicked() {
+                    self.open_tube(part);
+                }
+            });
+            self.tube_program_buttons(ui, part);
+            self.ribbon_library(ui);
+            return;
+        }
         ribbon_group(ui, "Sheets", |ui| {
             if ribbon_button(ui, Icon::Stock, "Sheet\nstock", self.stockui.open, true).on_hover_text("Sheets and remnants in stock: quantities, priorities, locking, new sheets").clicked() {
                 self.stockui.open = !self.stockui.open;
@@ -256,7 +281,7 @@ impl App {
             }
         });
         ribbon_group(ui, "Nest", |ui| {
-            if ribbon_button_ex(ui, Icon::NestAll, "Nest\nall", false, !self.parts.is_empty(), true).on_hover_text("F5").clicked() {
+            if ribbon_button_ex(ui, Icon::NestAll, "Nest\nsheets", false, !self.parts.is_empty(), true).on_hover_text("Nest all sheet parts (F5)").clicked() {
                 self.run_nesting();
             }
         });
@@ -274,7 +299,7 @@ impl App {
         self.ribbon_erp(ui);
         self.ribbon_database(ui);
         ribbon_group(ui, "Output", |ui| {
-            if ribbon_button(ui, Icon::Export, "Export\nCNC", false, has_sheets).on_hover_text(crate::export_tip(self)).clicked() {
+            if ribbon_button(ui, Icon::Export, "Export\nsheets", false, has_sheets).on_hover_text(crate::export_tip(self)).clicked() {
                 self.export_checked();
             }
             self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true).clicked();
@@ -283,6 +308,43 @@ impl App {
 
     pub fn jobs_workspace(&mut self, ui: &mut egui::Ui) {
         self.dock_panels(ui);
+        egui::Panel::top("job_work")
+            .frame(egui::Frame::new().fill(th().panel).inner_margin(egui::Margin::symmetric(12, 10)))
+            .show(ui, |ui| self.job_overview(ui));
+        if self.parts.is_empty() && self.result.sheets.is_empty() && self.tube_parts().is_empty() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
+                ui.add_space(36.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("What are you making?");
+                    ui.label("This job can hold both sheet and tube parts.");
+                    ui.add_space(14.0);
+                    if self.in_tube() {
+                        if ui.button("New tube part").clicked() {
+                            self.open_tube(None);
+                        }
+                        if ui.button("Switch to 2D cutting").clicked() {
+                            self.switch_workspace(Workspace::Cutting2D);
+                        }
+                    } else {
+                        let add = ui.button("Add sheet part");
+                        add_part_menu(self, &add);
+                        if ui.button("New tube part").clicked() {
+                            self.switch_workspace(Workspace::Tube);
+                            self.open_tube(None);
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        if self.in_tube() {
+            self.tube_jobs(ui);
+            return;
+        }
+        if self.parts.is_empty() && self.result.sheets.is_empty() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| self.product_list(ui));
+            return;
+        }
         egui::Panel::bottom("sheet_tabs")
             .frame(egui::Frame::new().fill(th().pane_header).inner_margin(egui::Margin::symmetric(6, 2)))
             .show_separator_line(false)
@@ -309,6 +371,143 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(th().panel))
             .show(ui, |ui| self.product_list(ui));
+    }
+
+    /// TU24: one job, with both kinds of work visible and reachable even
+    /// before the first part has been added.
+    fn job_overview(&mut self, ui: &mut egui::Ui) {
+        let w = self.job_work();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&self.job_name).size(18.0).strong().color(th().text_strong));
+            egui::Frame::new().fill(th().accent_soft).corner_radius(5).inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| ui.label(RichText::new(w.kind).color(th().accent_fg).size(12.0).strong()));
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let tube = self.in_tube();
+            if ui.selectable_label(!tube, RichText::new("Sheet parts").strong()).clicked() {
+                self.switch_workspace(Workspace::Cutting2D);
+            }
+            ui.label(part_count(w.sheet_parts, w.sheet_pieces));
+            if w.sheets > 0 {
+                ui.label(format!("· {}", sheet_count(w.sheets)));
+            }
+            if self.stale && w.sheets > 0 {
+                ui.colored_label(th().warn_fg, "Check nests");
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+            if ui.selectable_label(tube, RichText::new("Tube parts").strong()).clicked() {
+                self.switch_workspace(Workspace::Tube);
+            }
+            ui.label(part_count(w.tube_parts, w.tube_pieces));
+            if w.tube_parts > 0 {
+                if let Ok(bars) = self.bar_layout() {
+                    ui.label(format!("· {} {}", bars.len(), if bars.len() == 1 { "bar" } else { "bars" }));
+                } else if self.bar_settings().is_some() {
+                    ui.colored_label(th().warn_fg, "Nest bars again");
+                }
+            }
+        });
+    }
+
+    pub(crate) fn open_tube(&mut self, part: Option<usize>) {
+        if let Some(i) = part {
+            self.pick_tube(i);
+        }
+        self.tube.full = false;
+        self.tube.adding_part = part.is_none();
+        self.screen = Screen::Part3D;
+        self.tab = crate::Tab::Home;
+    }
+
+    fn tube_jobs(&mut self, ui: &mut egui::Ui) {
+        if self.tube_parts().is_empty() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("No tube parts in this job");
+                    ui.label("Start with a section, length, material and quantity.");
+                    ui.add_space(8.0);
+                    if ui.button("New tube part").clicked() {
+                        self.open_tube(None);
+                    }
+                });
+            });
+            return;
+        }
+        if self.shown_tube().is_none() {
+            self.pick_tube(0);
+        }
+        let selected = self.shown_tube().unwrap();
+        let parts = &self.jobs[self.cur_job].tube_parts;
+        let checks = &mut self.tube.job_checks;
+        checks.truncate(parts.len());
+        for (i, part) in parts.iter().enumerate() {
+            match checks.get_mut(i) {
+                Some((old, _)) if old == part => {}
+                Some(row) => *row = (part.clone(), tube::problems(part)),
+                None => checks.push((part.clone(), tube::problems(part))),
+            }
+        }
+        egui::Panel::bottom("tube_preview").resizable(true).default_size(280.0).min_size(150.0)
+            .frame(egui::Frame::new().fill(th().pane_header).inner_margin(egui::Margin::symmetric(14, 10)))
+            .show(ui, |ui| {
+                let p = &self.tube_parts()[selected];
+                let problems = &self.tube.job_checks[selected].1;
+                let open = ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&p.name).strong().size(15.0));
+                    ui.label(format!("{}  ·  {}  ·  {} mm", p.section.shape.name(), p.section.label(), tube::fmt(p.length)));
+                    ui.separator();
+                    if problems.is_empty() {
+                        ui.colored_label(th().ok_fg, "No feature problems");
+                    } else {
+                        ui.colored_label(th().warn_fg, format!("{} to review", problems.len()))
+                            .on_hover_text(problems.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join("\n"));
+                    }
+                    ui.button("Open in Part 3D").clicked()
+                }).inner;
+                crate::tubeui::job_preview(ui, p);
+                if open {
+                    self.open_tube(Some(selected));
+                }
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
+            pane_header(ui, "Tube parts");
+            let mut picked = None;
+            egui::ScrollArea::both().id_salt("job_tube_parts").auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+                    egui::Grid::new("tube_grid").striped(true).num_columns(8).spacing([24.0, 6.0]).min_row_height(34.0).show(ui, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        crate::widgets::grid_head(ui, ["Reference", "Section (mm)", "Material", "Length (mm)", "Quantity", "Features", "Feature checks", ""],
+                            |h| RichText::new(h).strong().color(th().text_dim).size(12.0));
+                        for (i, p) in self.tube_parts().iter().enumerate() {
+                            let mut row = ui.selectable_label(selected == i, RichText::new(&p.name).strong());
+                            let material = crate::engine::material::name_or(p.material, if p.material_name.is_empty() { "?" } else { &p.material_name });
+                            for v in [format!("{}  {}", p.section.shape.name(), p.section.label()), material, tube::fmt(p.length), p.qty.to_string(), p.features.len().to_string()] {
+                                row |= ui.add(egui::Label::new(v).sense(Sense::click()));
+                            }
+                            let issues = &self.tube.job_checks[i].1;
+                            let label = if issues.is_empty() { RichText::new("Passed").color(th().ok_fg) } else { RichText::new(format!("{} to review", issues.len())).color(th().warn_fg) };
+                            row |= ui.add(egui::Label::new(label).sense(Sense::click()));
+                            let open = ui.small_button("Part 3D").clicked() || row.double_clicked();
+                            if open || row.clicked() {
+                                picked = Some((i, open));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+            if let Some((i, open)) = picked {
+                if open {
+                    self.open_tube(Some(i));
+                } else {
+                    self.pick_tube(i);
+                }
+            }
+        });
     }
 
     /// One Open jobs folder: its own name, the folders inside it (`kids`,
@@ -402,13 +601,16 @@ impl App {
                 None => changed.then_some(Act::Typing(*i, t)),
             };
         }
-        let (name, material, thickness, sheets) = if let Some(i) = index {
+        let (name, material, thickness, sheets, kind) = if let Some(i) = index {
             let j = &self.jobs[i];
             let (spec, result) = if active { (&self.spec, &self.result) } else { (&j.spec, &j.result) };
-            (self.open_name(i), spec.material, spec.thickness, crate::nest::sheets_cut(&result.formats, result.sheets.len()))
+            let sheets = crate::nest::sheets_cut(&result.formats, result.sheets.len());
+            let parts = if active { self.parts.len() } else { j.parts.len() };
+            let kind = crate::engine::work_kind(parts, sheets, j.tube_parts.len());
+            (self.open_name(i), spec.material, spec.thickness, sheets, Some(kind))
         } else {
             let e = entry?;
-            (e.name.as_str(), e.material, e.thickness, e.count_b)
+            (e.name.as_str(), e.material, e.thickness, e.count_b, e.work_kind())
         };
         let row = match entry {
             Some(e) => JobRow::Library(e.id),
@@ -422,9 +624,15 @@ impl App {
             Stage::Wip => (Stage::Saved, "Save any edits to the Library and move this job to Saved"),
             Stage::Saved => (Stage::Wip, "Return this job to programming in the shared Library"),
         };
-        let mut detail = self.mat_thk(material, thickness);
+        // TU24: tube jobs have no sheet gauge. Show the mix of work in
+        // either workspace, including before the job is opened.
+        let mut detail = match kind {
+            Some(label @ ("Tube" | "Empty" | "Sheet + Tube")) => label.to_owned(),
+            Some("Sheet") if self.in_tube() => format!("Sheet  ·  {}", self.mat_thk(material, thickness)),
+            _ => self.mat_thk(material, thickness),
+        };
         if sheets > 0 {
-            detail.push_str(&format!("  ·  {sheets} sheet{}", if sheets == 1 { "" } else { "s" }));
+            detail.push_str(&format!("  ·  {}", sheet_count(sheets)));
         }
         if let Some(p) = path.filter(|p| !p.is_empty()) {
             detail.push_str(&format!("  ·  {p}"));
@@ -511,7 +719,9 @@ impl App {
             };
             menu_pick(move_to.on_hover_text(tip).clicked(), ui, &mut act, || Act::Move(row.clone(), dest));
             if let Some(i) = index {
-                menu_pick(action_button(ui, "Add nesting (new sheet)", Icon::New).on_hover_text("Open the job in Nesting on a new empty sheet").clicked(), ui, &mut act, || Act::AddNesting(i));
+                if !self.in_tube() && kind != Some("Tube") {
+                    menu_pick(action_button(ui, "Add nesting (new sheet)", Icon::New).on_hover_text("Open Sheet nests on a new empty sheet").clicked(), ui, &mut act, || Act::AddNesting(i));
+                }
                 if self.job_record(i).is_none() {
                     menu_pick(action_button(ui, "Save in WIP", Icon::LibrarySave).on_hover_text("Keep this work in progress in the shared Library").clicked(), ui, &mut act, || Act::SaveToLib(i, Some(Stage::Wip)));
                 } else {
@@ -618,7 +828,7 @@ impl App {
                 self.local_jobs(ui, &list, &mut act);
             }
             self.library_job_tree(ui, &list, &mut act);
-            if self.job_stage == Stage::Saved {
+            if self.job_stage == Stage::Saved && !self.in_tube() {
                 self.db_job_tree(ui);
             }
             ui.add_space(4.0);
@@ -739,7 +949,7 @@ impl App {
                 if linked {
                     ui.label(format!("Close '{name}' and discard unsaved changes? Its Library record stays in place."));
                 } else {
-                    ui.label(format!("Delete the job '{name}' with its products and nestings?"));
+                    ui.label(format!("Delete the job '{name}' with all its sheet parts, nests and tube parts?"));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -933,6 +1143,23 @@ impl App {
     }
 
     pub fn job_summary_body(&mut self, ui: &mut egui::Ui) {
+        if self.in_tube() {
+            let w = self.job_work();
+            egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                ui.label(RichText::new(&self.job_name).strong().size(15.0));
+                ui.label(part_count(w.tube_parts, w.tube_pieces));
+                if let Some(p) = self.tube_parts().get(self.shown_tube().unwrap_or(0)) {
+                    ui.separator();
+                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(format!("{} · {} mm", p.section.shape.name(), p.section.label()));
+                    ui.label(format!("{} mm long · {} pcs", tube::fmt(p.length), p.qty));
+                }
+                ui.separator();
+                ui.colored_label(th().text_dim, "Create a part program for one design, or open Bars to lay out the full order.");
+                ui.label("Programs are for offline review only.");
+            });
+            return;
+        }
         let need: u32 = self.parts.iter().map(|p| p.qty).sum();
         let sheets = self.sheets_cut();
         let parts_area = self.parts_area_cut();
@@ -970,12 +1197,11 @@ impl App {
     }
 
     fn product_list(&mut self, ui: &mut egui::Ui) {
-        let need: u32 = self.parts.iter().map(|p| p.qty).sum();
-        pane_header(ui, &format!("Product List: {} / Total Qty: {}", self.parts.len(), need));
+        pane_header(ui, "Sheet parts");
         if self.parts.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("This job has no products yet.").color(th().text_dim));
+                ui.label(RichText::new("No sheet parts in this job.").color(th().text_dim));
                 let r = ui.button("+ Add product");
                 add_part_menu(self, &r);
             });
@@ -1113,7 +1339,7 @@ impl App {
     fn sheet_area(&mut self, ui: &mut egui::Ui) {
         let n = self.sheets_cut();
         let rows = self.sheet_groups().len();
-        pane_header(ui, &format!("Sheet View: {rows} / Total Qty: {n}"));
+        pane_header(ui, &format!("Sheet nests: {rows} / Sheets: {n}"));
         if n == 0 {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| {
@@ -1293,9 +1519,13 @@ impl App {
     }
 
     pub fn jobs_status_bar(&mut self, ui: &mut egui::Ui) {
+        if self.in_tube() {
+            self.tube_status_bar(ui);
+            return;
+        }
         let need: u32 = self.parts.iter().map(|p| p.qty).sum();
         ui.horizontal(|ui| {
-            ui.label(format!("Product List: {} / Total Qty: {}", self.parts.len(), need));
+            ui.label(format!("Sheet parts: {} / Total Qty: {}", self.parts.len(), need));
             ui.separator();
             ui.label(format!("Sheets: {}", self.sheets_cut()));
             ui.separator();
@@ -1543,6 +1773,145 @@ mod product_list_tests {
         assert_eq!(a.job_stage, Stage::Wip);
         assert_eq!(a.job_lib_id, Some(id));
         assert_eq!(a.job_name, "DEMO-live");
+    }
+
+    #[test]
+    fn saving_mixed_work_keeps_one_row_and_the_tube_workspace() {
+        let (_dir, mut a) = explorer("mixed_work");
+        a.demo_tubes();
+        let mut l = List::with(&mut a, App::job_tree_body);
+        assert!(shown_text(l.out.as_ref().unwrap()).contains("Sheet + Tube"));
+        l.click(&mut a, "To Saved", Modifiers::NONE);
+        assert!(a.in_tube() && l.shows("Saved   1") && l.shows("WIP   0"), "{}", a.status);
+        assert_eq!(a.lib_jobs()[0].work_kind(), Some("Sheet + Tube"));
+        l.right_click(&mut a, "DEMO-11");
+        assert!(l.shows("Move to WIP") && !l.shows("Add nesting (new sheet)"));
+        l.click(&mut a, "Move to WIP", Modifiers::NONE);
+        assert!(a.in_tube() && a.job_work().kind == "Sheet + Tube");
+        assert_eq!(a.lib_jobs().len(), 1);
+    }
+
+    fn tube_window(name: &str) -> (App, List, crate::testdir::TestDir) {
+        let dir = crate::testdir::TestDir::made(name);
+        let mut a = App::new(Some(dir.join("demo.png")));
+        a.cfg.library_dir = dir.join("library").display().to_string();
+        a.demo_tubes();
+        a.screen = Screen::Jobs;
+        let mut l = List { ctx: egui::Context::default(), t: 0.0, out: None, draw: App::frame_ui };
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        (a, l, dir)
+    }
+
+    #[test]
+    fn tube_jobs_selects_and_opens_the_right_part_and_keeps_sheet_work() {
+        let (mut a, mut l, _dir) = tube_window("tube_jobs_select");
+        let job = a.cur_job;
+        let sheets = a.result.sheets.clone();
+        assert!(l.shows("Sheet + Tube") && l.shows("3 designs · 7 pcs"));
+        assert!(l.shows("DEMO-TUBE-2") && l.shows("1 to review"));
+        assert!(!l.shows("Sheet nests") && !l.shows("Sheet stock"));
+        l.click(&mut a, "DEMO-TUBE-2", Modifiers::NONE);
+        assert_eq!(a.shown_tube(), Some(1));
+        l.click(&mut a, "Open in Part 3D", Modifiers::NONE);
+        assert!(a.screen == Screen::Part3D && a.shown_tube() == Some(1));
+        l.click(&mut a, "Jobs", Modifiers::NONE);
+        l.click(&mut a, "Sheet parts", Modifiers::NONE);
+        assert!(a.screen == Screen::Jobs && !a.in_tube());
+        assert!(l.shows("Sheet nests") && !l.shows("DEMO-TUBE-2"));
+        l.click(&mut a, "Tube parts", Modifiers::NONE);
+        assert!(a.in_tube() && a.shown_tube() == Some(1));
+        assert_eq!(a.cur_job, job);
+        assert_eq!(a.result.sheets, sheets);
+    }
+
+    #[test]
+    fn bars_screen_nests_programs_and_undo_restores_the_previous_layout() {
+        let (mut a, mut l, dir) = tube_window("bars_screen");
+        let before = a.result.sheets.clone();
+        l.click(&mut a, "Bars", Modifiers::NONE);
+        assert!(a.screen == Screen::Bars);
+        l.click(&mut a, "Nest bars", Modifiers::NONE);
+        let bars = a.bar_layout().unwrap().to_vec();
+        assert_eq!(bars.len(), 3);
+        l.click(&mut a, "Share square ends", Modifiers::NONE);
+        assert!(a.bars_draft_changed());
+        l.click(&mut a, "Create bar program", Modifiers::NONE);
+        assert!(a.tube_review.is_none());
+        l.click(&mut a, "Create part program", Modifiers::NONE);
+        assert!(matches!(&a.tube_review, Some(crate::tubeoutput::Review::Native(r, 0)) if r.first_bar.is_none()));
+        a.tube_review = None;
+        l.click(&mut a, "Use saved settings", Modifiers::NONE);
+        assert!(!a.bars_draft_changed());
+        l.click(&mut a, "Create bar program", Modifiers::NONE);
+        assert!(matches!(a.tube_review, Some(crate::tubeoutput::Review::Native(_, 0))));
+        a.tube_review = None;
+        a.undo();
+        assert!(a.bar_layout().is_err());
+        a.redo();
+        assert_eq!(a.bar_layout().unwrap(), bars);
+        let file = dir.join("DEMO-BARS.snjob");
+        a.save_job_to(&file);
+        a.new_job();
+        assert!(a.bar_settings().is_none());
+        a.open_job_file(&file);
+        assert_eq!(a.bar_layout().unwrap(), bars);
+        assert_eq!(a.result.sheets, before);
+    }
+
+    #[test]
+    fn tube_jobs_and_part_3d_ignore_sheet_commands() {
+        let (mut a, mut l, _dir) = tube_window("tube_jobs_keys");
+        a.switch_workspace(Workspace::Cutting2D);
+        a.export_checked();
+        assert!(matches!(a.pending, Some(crate::Pending::ExportReview { .. })));
+        a.switch_workspace(Workspace::Tube);
+        assert!(a.pending.is_none() && a.status.is_empty());
+        a.switch_workspace(Workspace::Cutting2D);
+        a.pending = Some(crate::Pending::NestedSpecChange { new_spec: a.spec.clone() });
+        a.switch_workspace(Workspace::Tube);
+        assert!(a.pending.is_none());
+        let before = a.result.sheets.clone();
+        a.set_selection(vec![0]);
+        for screen in [Screen::Jobs, Screen::Part3D] {
+            a.screen = screen;
+            for key in [egui::Key::Delete, egui::Key::R, egui::Key::D, egui::Key::F5] {
+                let modifiers = if key == egui::Key::D { Modifiers::COMMAND } else { Modifiers::NONE };
+                let keys = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                l.frame(&mut a, keys.into(), modifiers);
+                assert_eq!(a.result.sheets, before);
+                assert!(a.undo.is_empty() && a.pending.is_none());
+            }
+        }
+        a.screen = Screen::Jobs;
+        a.switch_workspace(Workspace::Cutting2D);
+        l.frame(&mut a, vec![Event::Key { key: egui::Key::F5, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        assert!(!a.undo.is_empty());
+    }
+
+    #[test]
+    fn single_route_jobs_open_on_their_own_side_and_new_jobs_keep_the_choice() {
+        let (mut a, mut l, dir) = tube_window("tube_jobs_file");
+        let tube = a.tube_parts()[0].clone();
+        a.new_job();
+        assert!(a.in_tube() && a.job_work().kind == "Empty");
+        l.frame(&mut a, vec![], Modifiers::NONE);
+        assert!(l.shows("What are you making?") && l.shows("Switch to 2D cutting"));
+        l.click(&mut a, "Switch to 2D cutting", Modifiers::NONE);
+        assert!(l.shows("Add sheet part"));
+        l.click(&mut a, "New tube part", Modifiers::NONE);
+        assert!(a.screen == Screen::Part3D && a.in_tube());
+        a.add_tube_part(tube).unwrap();
+        assert_eq!(a.job_work().kind, "Tube");
+        let file = dir.join("DEMO-TUBE.snjob");
+        a.save_job_to(&file);
+        a.open_job(1);
+        assert!(!a.in_tube() && a.job_work().kind == "Sheet");
+        a.open_job_file(&file);
+        assert!(a.in_tube() && a.screen == Screen::Jobs);
+        assert_eq!(a.job_work().tube_pieces, 4);
+        assert!(!a.job_tip(a.cur_job).contains("sheet(s)"));
     }
 
     fn names(a: &App) -> Vec<String> {

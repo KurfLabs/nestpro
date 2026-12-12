@@ -10679,6 +10679,78 @@
   "group": "Controls",
   "value": "List and Tiles use the same marks for parts and sheets. Painted arrows, dropdowns and menu icons work independently of the installed fonts. On narrow windows the title row holds Feedback, Options and theme controls to keep all ribbon tabs accessible. Tube features show their profile, and earlier and later cuts point up and down in list order. On a narrow tube view the timeline moves below the playback buttons to leave the cut list and inspector clear. The sheet simulation panel sits below the drawing. Usage stays in the status bar and pan help appears on hover. Products highlight across the row. Stock rows are selectable across columns, with a separate lock checkbox. Settings navigation scrolls independently.",
   "source": "UX6"
+ },
+ {
+  "name": "Job contents",
+  "group": "Jobs",
+  "value": "Sheet work means sheet parts or at least one sheet, including a blank added by hand. Tube work means at least one tube part. The job shows Sheet, Tube, Sheet + Tube or Empty. Each side counts designs and ordered pieces separately. The Library records the tube design count when it saves or rescans a job.",
+  "source": "TU23"
+ },
+ {
+  "name": "Jobs and parts",
+  "group": "Jobs",
+  "value": "Jobs opens first. A job with only one kind of work opens in that workspace. A mixed or empty job keeps the workspace in use. Choosing Sheet parts or Tube parts keeps the same job. Selecting a tube part previews its solid and checks. Open in Part 3D edits the selected design.",
+  "source": "TU24"
+ },
+ {
+  "name": "Commands in Tube cutting",
+  "group": "Jobs",
+  "value": "Tube cutting hides sheet commands on Jobs and Part 3D. Sheet nesting, export, stock, times, sheet editing keys and dropped sheet drawings are unavailable there. Switching to tube work dismisses pending sheet edits and export reviews. File commands and undo still apply to the whole job.",
+  "source": "TU25"
+ },
+ {
+  "name": "Bar stock options",
+  "group": "Tube cutting",
+  "value": "Use a 6000 mm bar, 10 mm front trim, 200 mm reserved tail, 5 mm part gap and a 500 mm minimum remnant unless specified. Additional lengths are unlimited for each matching section, effective corner radius and material. Match grades by current ID and retain the saved name for unresolved grades. Ignore zero demand and refuse more than 100000 pieces or an order that does not fit.",
+  "source": "TU26"
+ },
+ {
+  "name": "Bar placement",
+  "group": "Tube cutting",
+  "value": "Place long spans first, in job order on ties. Choose the tightest free space on the longest stock, then shorten each bar to the smallest offered size that fits. Reserve the wall times the tangent of the combined mitre inclination plus bevel at bevelled ends.",
+  "source": "TU27"
+ },
+ {
+  "name": "Shared ends and remnants",
+  "group": "Tube cutting",
+  "value": "Sharing is off by default. When enabled, consecutive square ends touch and use one cut. Mark positive free length after the last piece and before the reserved tail for reuse when it meets the minimum. Stock stays unchanged.",
+  "source": "TU28"
+ },
+ {
+  "name": "Part program",
+  "group": "Tube cutting",
+  "value": "One design makes one copy in its own coordinates, even with zero ordered. Show order quantity separately. Check the section, ends and features. Follow the Part 3D cut order and include the positions, tool directions and surface normals in mm and unit vectors.",
+  "source": "TU29"
+ },
+ {
+  "name": "Bar program",
+  "group": "Tube cutting",
+  "value": "Offset every cut by its piece start. A shared start uses the previous square separation. Refuse coincident unshared square ends, invalid geometry and stale layouts. Selecting all bars includes every ordered piece in a single review document.",
+  "source": "TU30"
+ },
+ {
+  "name": "Program limits",
+  "group": "Tube cutting",
+  "value": "Bound each review to 250000 path points, with at most 512 features per design, 100000 mm part length and 10000 mm across a section. These are software limits.",
+  "source": "TU31"
+ },
+ {
+  "name": "Bar layout in a job",
+  "group": "Tube cutting",
+  "value": "Nest bars on the Bars tab or with F5. Save the settings and placements with the job, including undo and redo. Reproduce the layout from the current order before using it. Reapply edited stock settings before making a bar program.",
+  "source": "TU32"
+ },
+ {
+  "name": "Tube program review",
+  "group": "Tube cutting",
+  "value": "Review one design, one bar or all bars. Save to a new JSON file only. This is offline geometry without leads, technology, compensation or collision verification. It never marks production complete.",
+  "source": "TU33"
+ },
+ {
+  "name": "LT8 main program review",
+  "group": "Tube cutting",
+  "value": "From a separate BPF with CAM and machine settings, regenerate the main program for inspection. The review excludes auxiliary tables and the loadable part file.",
+  "source": "TU34"
  }
 ]
 }

@@ -52,6 +52,25 @@ saves progress in the current stage. **Save job**
 (Ctrl+S) writes a separate job file. Local work should be saved before you
 close the app. Moving a job never sends a nest to the order system.
 
+## Tube cutting
+
+In **Jobs**, choose **Tube parts**. Open **Part 3D** to draw or check a design.
+**Create part program** reviews one copy. To lay out the full order, open **Bars**,
+check the stock lengths, trim, tail and gap, then choose **Nest bars**. Select a
+piece to see its position. Create a program for the selected bar or all bars.
+
+The saved JSON contains nominal 3D cut paths for offline review only. Stock lengths
+are assumed available and reusable lengths are marked without booking inventory.
+**LT8 from BPF** regenerates a main program for inspection from an existing part
+file with machine settings. Neither route creates a loadable machine package.
+
+```sh
+nestpro tube-program DEMO-001.snjob --part=1 --out=part-review.json
+nestpro tube-nest DEMO-001.snjob --length=6000 --lengths=3000,4500 --trim=10 --tail=200 --gap=5 --common=true
+nestpro tube-bars DEMO-001.snjob
+nestpro tube-program DEMO-001.snjob --bar=all --out=bar-review.json
+```
+
 ## For agents and scripts: command line and MCP
 
 The same program runs without its window. `nestpro.exe` with no arguments (or a

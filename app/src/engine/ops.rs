@@ -176,7 +176,7 @@ pub static OPS: &[Op] = &[
         a("level", Ty::Int, "Automatic nesting level 1-5 (default 3)"), c("machine", MACHINES, "Machine type (default laser)"),
         a("force", Ty::Bool, "Overwrite an existing file"),
     ] },
-    Op { name: "info", group: "Job", kind: Kind::Read, help: "Job report: sheet, what nest will nest on (nest_on: the stock first, with its sheets and remnants for the job, or the job's sheet size, and why; stock_thicknesses: every thickness of the job's material in stock, in mm, with its sheets and remnants; near_stock: when none is in stock at the job's thickness, a stocked one within 2 %, e.g. 11 ga for 3 mm), parts (ordered / nested / missing, technology), sheets (usage, cut length, pierces, time, remnant). With sheet=N, also every placed part on that sheet.", args: &[a("sheet", Ty::Int, "Also list the parts placed on this sheet")] },
+    Op { name: "info", group: "Job", kind: Kind::Read, help: "Job report: work (Sheet, Tube, Sheet + Tube or Empty with separate design and piece counts; tube-info gives tube details). Sheet work: sheet, what nest will nest on (nest_on: the stock first, with its sheets and remnants for the job, or the job's sheet size, and why; stock_thicknesses: every thickness of the job's material in stock, in mm, with its sheets and remnants; near_stock: when none is in stock at the job's thickness, a stocked one within 2 %, e.g. 11 ga for 3 mm), parts (ordered / nested / missing, technology), sheets (usage, cut length, pierces, time, remnant). With sheet=N, also every placed part on that sheet.", args: &[a("sheet", Ty::Int, "Also list the parts placed on this sheet")] },
     Op { name: "rename", group: "Job", kind: Kind::Write, help: "Rename the job or move it to another week/folder.", args: &[a("name", Ty::Str, "New job name"), a("week", Ty::Str, "New week/folder")] },
     Op { name: "undo", group: "Job", kind: Kind::Write, help: "Undo the last change (the MCP session keeps every step; the command line keeps one, in <job>.snjob~).", args: &[] },
     // --- parts ---
@@ -320,6 +320,18 @@ pub static OPS: &[Op] = &[
         a("top", Ty::Num, "The mitre seen from the Top, degrees (−60 … 60; 0 square)"), a("side", Ty::Num, "The mitre seen from the Side, degrees (−60 … 60; 0 square)"),
         a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "true: the end cut square again (top, side and bevel 0)"),
     ] },
+    Op { name: "tube-nest", group: "Tube", kind: Kind::Write, help: "Place all ordered tube pieces on bars, grouped by section and material. Saves the layout in the job. Omitted settings keep their saved values. Stock sizes are unlimited and remnants are marked only.", args: &[
+        a("length", Ty::Num, "Stock length in mm (6000)"), a("lengths", Ty::Str, "Additional lengths in mm, comma-separated. Empty clears them."),
+        a("trim", Ty::Num, "Front trim in mm (10)"), a("tail", Ty::Num, "Reserved tail in mm (200)"), a("gap", Ty::Num, "Gap between pieces in mm (5)"),
+        a("common", Ty::Bool, "Share adjacent square ends (false)"), a("remnant", Ty::Num, "Minimum leftover worth keeping in mm (500)"),
+    ] },
+    Op { name: "tube-bars", group: "Tube", kind: Kind::Read, help: "List the saved bars with each part, start and end, shared cuts and reusable leftovers. Use tube-nest to refresh a stale layout.", args: &[] },
+    Op { name: "tube-program", group: "Tube", kind: Kind::Read, help: "Create an offline review of the ordered 3D cuts for one design or nested bars. Choose part or bar, never both. No machine output. With out, save the full paths and return a summary.", args: &[
+        a("part", Ty::Str, "One copy of this design, by name or number"), a("bar", Ty::Str, "A bar number from tube-bars, or all"), a("out", Ty::Path, "New .json review file"),
+    ] },
+    Op { name: "tube-bpf", group: "Tube", kind: Kind::Global, help: "Regenerate the LT8 main program for review from a BPF file with its own CAM and machine settings. Does not build a loadable machine file.", args: &[
+        r("file", Ty::Path, "Source .bpf part"), a("out", Ty::Path, "New .json review file"),
+    ] },
     Op { name: "tube-bench", group: "Tube", kind: Kind::Global, help: "Score the program our BLM LT8 post writes against the maker's (TUB-13, TUB-14): for each BLM part file (.bpf) in a folder and its sub-folders, take the part's cut paths, the machine settings file and the maker's LT8 main program kept in it, write our main program for the same part, and compare the two line by line, with the maker's date and time in the header. Gives each part's lines (the maker's, ours, the lines both share in order), whether it matches line for line, the first places where it differs (the maker's lines there and ours, with the line numbers) and how many places in all (none given when turning one into the other takes more than 1 500 lines added or removed), then the parts that match and the share of lines that do. Programs that take more than 20 000 lines added or removed are compared line against line in place, a lower bound marked shared_estimated. A part our post doesn't program yet gives the reason instead (e.g. micro-joints or labels). Reads the files only; writes nothing.", args: &[
         r("folder", Ty::Path, "The folder of BLM part files (.bpf), searched with its sub-folders"),
         a("part", Ty::Str, "Only this part: its file name without .bpf"),
@@ -336,7 +348,7 @@ pub static OPS: &[Op] = &[
         a("machine_spacing", Ty::Bool, "true = take the part gap and margin from the machine file for the (new) material and thickness (see machine-tech); gap/margin given here still win"),
         c("pick", &["size", "stock"], "What nest nests on: size = only this sheet size, the stock's sheets of it first (the default when w or h is given); stock = any size in stock, in the stock's order, then this size"),
     ] },
-    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest all parts automatically (Do All). The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules). The job's sheet list (sheet-list) comes first: a line with a number is all the job has of that sheet, the sheets added by hand of it included, and its counted lines are taken in the order that wastes least (list_order). With equal_sheets on, identical sheets (also those added by hand) come out as one sheet cut several times. The data says what the nesting took from each line of the sheet list (sheet_list: used, left), after it (stock_used, size_used, added_used), and the order it took the list in when not top to bottom (list_order, line numbers).", args: &[
+    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest sheet parts only (Do All). For tube parts, use tube-info to review their features. Use tube-nest for bars. The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules). The job's sheet list (sheet-list) comes first: a line with a number is all the job has of that sheet, the sheets added by hand of it included, and its counted lines are taken in the order that wastes least (list_order). With equal_sheets on, identical sheets (also those added by hand) come out as one sheet cut several times. The data says what the nesting took from each line of the sheet list (sheet_list: used, left), after it (stock_used, size_used, added_used), and the order it took the list in when not top to bottom (list_order, line numbers).", args: &[
         a("group", Ty::Bool, "Nest each part group in its own zone (default: the machine's CT1 setting)"), a("level", Ty::Int, "Nesting level 1-5 for this run (kept)"),
         c("stock", &["auto", "only", "off"], "auto (default): the window's Do All options (use the stock, then the job's own sheet when it runs out if that option is on); only: stock sheets only; off: every sheet the job's size"),
         a("equal_sheets", Ty::Bool, "Deal with equal sheets (default: the shop's Do All option, on unless turned off): a sheet whose layout the parts left fill again is cut several times (one nesting, its cycles) instead of nested again"),
@@ -468,7 +480,7 @@ pub static OPS: &[Op] = &[
         a("sheet", Ty::Str, "Sheet number or \"all\" (default all)"), a("safe", Ty::Num, "Safe distance, mm (default: the part gap; 0 = don't check)"),
     ] },
     Op { name: "program", group: "Machining", kind: Kind::Read, help: "The CNC program of a sheet (the active machine's post: G-code, an LC5 set, a ByStar Fiber laser's .ccp cut program as it goes into its .bvc (export writes the .bvc), or an OMAX .omx path file), returned and optionally written to a file. machine= writes it for another of the machines in Settings for this call only (AG4).", args: &[SHEET, a("out", Ty::Path, "Also write it here"), MACHINE] },
-    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
+    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write sheet programs only. Tube CNC export is not available. Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
     // --- stock ---
     Op { name: "stock", group: "Stock", kind: Kind::Global, help: "The sheet stock (the Library folder's Sheets\\stock.json, shared with the window's Sheet stock): list sheets and remnants (each with who changed it last and when: changed_by, changed_at in this PC's local time), create a sheet, add or remove quantity (0 deletes), lock or unlock, edit, delete, or read the Do All / Sheet Remnants options (rules; set in the window). Every change is recorded as this PC's user, marked (agent).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "create", "add", "remove", "block", "unblock", "edit", "delete", "rules"] },
@@ -1163,6 +1175,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
         warnings.insert(0, note);
     }
     json!({
+        "work": super::job_work(&job.parts, nest::sheets_cut(&job.formats, job.sheets.len()), &job.tube_parts),
         "job": job.name, "week": job.week, "changed_since_nest": job.stale, "sheet": sheet,
         "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else if let Some(bp) = ctx.post.bystar.as_deref() { if bp.on("B017") { "ByStar Fiber laser (one .bvc for every nest, B017)" } else { "ByStar Fiber laser (a .bvc per nest, BV59)" } } else { "ISO G-code" } },
         "parts": parts, "sheets": sheets,
@@ -1868,6 +1881,10 @@ pub fn run_global(ctx: &Ctx, op: &Op, args: &Value, open: Option<&JobFile>) -> R
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
         "tube-bench" => tube_bench(&a),
+        "tube-bpf" => {
+            let review = tubeplan::lt8_review(Path::new(&a.need_str("file")?))?;
+            tube_review_out(ctx, &a, &review, format!("{} · {} lines. {}", review.source, review.main_program.lines().count(), review.warning))
+        }
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
         "machines" => Ok(Outcome::read(format!("Active machine: {}.", ctx.cfg.machine().name), machines(ctx))),
@@ -2538,14 +2555,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 None => None,
             };
             let v = info(job, ctx, d);
-            let m = format!(
-                "{}: {} part type(s), {} of {} nested on {} sheet(s).",
-                job.name,
-                job.parts.len(),
-                v["totals"]["nested"],
-                v["totals"]["ordered"],
-                job.sheets.len()
-            );
+            let work = &v["work"];
+            let mut m = format!("{} · {}.", job.name, work["kind"].as_str().unwrap_or_default());
+            if !job.parts.is_empty() || !job.sheets.is_empty() {
+                m.push_str(&format!(" Sheet: {} part type(s), {} of {} nested on {} sheet(s).", job.parts.len(), v["totals"]["nested"], work["sheet_pieces"], work["sheets"]));
+            }
+            if !job.tube_parts.is_empty() {
+                m.push_str(&format!(" Tube: {} part type(s), {} pieces. See tube-info for checks.", job.tube_parts.len(), work["tube_pieces"]));
+            }
             Ok(Outcome::read(m, v))
         }
         "rename" => {
@@ -3317,6 +3334,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             Ok(if unchanged { Outcome::read(m, Value::Null) } else { Outcome::msg(m) })
         }
         "nest" => {
+            refuse_if!(job.parts.is_empty() && !job.tube_parts.is_empty(), "Nest works on sheet parts only. Use tube-info to check the tube parts. Use tube-nest for bars.");
             set(&mut job.spec.level, int_in(&a, "level", 1..=5, "level is 1 to 5")?.map(|l| l as u8));
             refuse_if!(job.parts.is_empty(), "The job has no parts — add some first.");
             let group = a.bool("group")?.unwrap_or_else(|| crate::ct1::active().group_parts);
@@ -4325,6 +4343,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         "export" => {
             // AG10: no programs reach a machine's folder before the review.
             super::workorderops::review_refusal(job, "writing the programs to the machine's folder").map_or(Ok(()), Err)?;
+            refuse_if!(job.parts.is_empty() && job.sheets.is_empty() && !job.tube_parts.is_empty(), "Export writes sheet programs only. Use tube-info or tube-program for offline tube review.");
             // EXP4: several machines at once, each into its own folder.
             if a.get("machines").is_some() {
                 return export_machines(ctx, job, &a);
@@ -4352,6 +4371,39 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 msg += &remove_earlier_from(ctx, job, &[ex.dir.clone()]);
             }
             Ok(Outcome::read(msg, Value::Null).with_files(ex.files))
+        }
+        "tube-nest" => {
+            let mut s = job.bar_plan.as_ref().map(|p| p.settings.clone()).unwrap_or_default();
+            for (key, value) in [("length", &mut s.length), ("trim", &mut s.trim), ("tail", &mut s.tail), ("gap", &mut s.gap), ("remnant", &mut s.remnant)] {
+                if let Some(v) = a.num(key)? { *value = v; }
+            }
+            if let Some(v) = a.bool("common")? { s.common = v; }
+            if let Some(lengths) = a.str("lengths") {
+                s.lengths = if lengths.trim().is_empty() { vec![] } else {
+                    lengths.split(',').map(|v| v.trim().parse::<f64>().map_err(|_| "Give additional bar lengths as 3000,4500 in mm.")).collect::<Result<_,_>>()?
+                };
+            }
+            let plan = tubeplan::Plan::new(&job.tube_parts, s)?;
+            let mut out = bars_report(&job.tube_parts, &plan);
+            out.changed = job.bar_plan.as_ref() != Some(&plan);
+            job.bar_plan = Some(plan);
+            Ok(out)
+        }
+        "tube-bars" => {
+            let plan = job.bar_plan.as_deref().ok_or(tubeplan::NO_PLAN)?;
+            plan.check(&job.tube_parts)?;
+            Ok(bars_report(&job.tube_parts, plan))
+        }
+        "tube-program" => {
+            use tubeplan::Target;
+            let target = match (a.str("part"), a.str("bar")) {
+                (Some(p), None) => Target::Part(tube::find_part(&job.tube_parts, &p)?),
+                (None, Some(b)) if b == "all" => Target::All,
+                (None, Some(b)) => Target::Bar(b.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).ok_or("Choose bar=1 or bar=all.")?),
+                _ => return Err("Choose exactly one of part=1, bar=1 or bar=all.".into()),
+            };
+            let review = tubeplan::Review::make(&job.name, &job.tube_parts, job.bar_plan.as_deref(), target)?;
+            tube_review_out(ctx, &a, &review, review.summary())
         }
         "tube-add" => {
             let (i, msg) = tube_add(job, ctx, &a)?;
@@ -4446,6 +4498,31 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         }
         n => Err(format!("{n} is not built into the engine")),
     }
+}
+
+fn tube_review_out(ctx: &Ctx, a: &Args, review: &impl serde::Serialize, message: String) -> Result<Outcome, String> {
+    if let Some(out) = a.str("out").map(PathBuf::from) {
+        refuse_protected(ctx, &out)?;
+        crate::shared::may_write_in(&out, &ctx.versions(), "Tube review")?;
+        tubeplan::save(&out, review)?;
+        Ok(Outcome::read(message, Value::Null).with_files(vec![out]))
+    } else {
+        Ok(Outcome::read(message, serde_json::to_value(review).map_err(|e| e.to_string())?))
+    }
+}
+
+fn bars_report(parts: &[tube::TubePart], plan: &tubeplan::Plan) -> Outcome {
+    let bars: Vec<_> = plan.bars.iter().enumerate().map(|(i, b)| {
+        let pieces: Vec<_> = b.pieces.iter().map(|p| json!({
+            "part": p.part + 1, "name": parts[p.part].name, "start": p.start, "end": p.end, "shared": p.shared
+        })).collect();
+        let first = &parts[b.pieces[0].part];
+        json!({"bar": i+1, "length": b.length, "used": b.used, "leftover": b.leftover, "keep": b.keep, "pieces": pieces,
+            "section": first.section, "material": material::name_or(first.material, &first.material_name)})
+    }).collect();
+    let pieces = plan.bars.iter().map(|b| b.pieces.len()).sum::<usize>();
+    let keep = plan.bars.iter().filter(|b| b.keep).count();
+    Outcome::read(format!("{pieces} tube pieces on {} bar(s). {keep} remnant(s) worth keeping.", bars.len()), json!({"settings": plan.settings, "bars": bars}))
 }
 
 /// `tube-add`: the part made from the arguments and added to the job (its
@@ -4793,7 +4870,37 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
 /// "Group/{expression}", and each combo box that changes the job
 /// (`parity::JOB_COMBOS`) as "Combo/<name>".
 pub const GUI_MAP: &[(&str, &str)] = &[
+    ("Programming/Create part\nprogram", "tube-program"),
+    ("Programming/Open\nbars", "tube-bars"),
+    ("Programming/LT8 from\nBPF", "tube-bpf"),
+    ("Bar layout/Nest\nbars", "tube-nest"),
+    ("Bar layout/New tube\npart", "tube-add"),
+    ("Tube programs/Selected\nbar", "tube-program"),
+    ("Tube programs/All\nbars", "tube-program"),
+    ("barsui.rs/Nest bars", "tube-nest"),
+    ("barsui.rs/Use saved settings", "tube-bars"),
+    ("barsui.rs/Add stock length", "tube-nest"),
+    ("barsui.rs/Remove", "tube-nest"),
+    ("barsui.rs/Share square ends", "tube-nest"),
+    ("barsui.rs/New tube part", "tube-add"),
+    ("barsui.rs/Part 3D", "tube-info"),
+    ("barsui.rs/Create part program", "tube-program"),
+    ("barsui.rs/Create bar program", "tube-program"),
+    ("tubeoutput.rs/Previous bar", "tube-program"),
+    ("tubeoutput.rs/Next bar", "tube-program"),
+    ("tubeoutput.rs/Save review…", "tube-program"),
     // --- Jobs screen ---
+    ("Tube parts/New tube\npart", "tube-add"),
+    ("Tube parts/Open in\nPart 3D", "tube-info"),
+    ("jobs.rs/Sheet parts", "info"),
+    ("jobs.rs/Tube parts", "tube-info"),
+    ("jobs.rs/New tube part", "tube-add"),
+    ("jobs.rs/Add sheet part", "add-shape"),
+    ("jobs.rs/Switch to 2D cutting", "view: use the sheet operations on the same job"),
+    ("jobs.rs/Open in Part 3D", "tube-info"),
+    ("jobs.rs/Part 3D", "tube-info"),
+    ("Nest/Nest\nsheets", "nest"),
+    ("Output/Export\nsheets", "export"),
     ("Jobs/New\njob", "new"),
     ("Jobs/Copy\njob", "gui: copy the .snjob file, then rename"),
     ("Jobs/Save\njob", "gui: every change is saved to the job file"),

@@ -61,7 +61,7 @@ impl PaneId {
             Screen::Part => &[PaneId::PartList, PaneId::PartProps],
             Screen::Jobs => &[PaneId::JobTree, PaneId::JobSummary],
             // The tube parts list is the screen's own left panel.
-            Screen::Part3D => &[],
+            Screen::Part3D | Screen::Bars => &[],
         }
     }
 

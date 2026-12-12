@@ -51,6 +51,9 @@ pub mod smooth;
 pub mod sheetlist;
 pub mod stockflow;
 pub mod tube;
+pub mod bars;
+pub mod tubeplan;
+pub mod tubeprogram;
 pub mod tubecam;
 pub mod tubebench;
 
@@ -63,6 +66,37 @@ use crate::settings::{self, AppSettings};
 use crate::stock::Stock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// TU23: the job's two kinds of work. A default sheet size alone is no work.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct JobWork {
+    pub kind: &'static str,
+    pub sheet_parts: usize,
+    pub sheet_pieces: u64,
+    pub sheets: usize,
+    pub tube_parts: usize,
+    pub tube_pieces: u64,
+}
+
+pub fn work_kind(sheet_parts: usize, sheets: usize, tube_parts: usize) -> &'static str {
+    match (sheet_parts > 0 || sheets > 0, tube_parts > 0) {
+        (true, true) => "Sheet + Tube",
+        (true, false) => "Sheet",
+        (false, true) => "Tube",
+        (false, false) => "Empty",
+    }
+}
+
+pub fn job_work(parts: &[Part], sheets: usize, tubes: &[tube::TubePart]) -> JobWork {
+    JobWork {
+        kind: work_kind(parts.len(), sheets, tubes.len()),
+        sheet_parts: parts.len(),
+        sheet_pieces: parts.iter().map(|p| u64::from(p.qty)).sum(),
+        sheets,
+        tube_parts: tubes.len(),
+        tube_pieces: tubes.iter().map(|p| u64::from(p.qty)).sum(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The machine context: settings, the machine's post and technology file.
@@ -3108,7 +3142,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
 
 impl JobFile {
     pub fn new_job(name: &str, spec: SheetSpec) -> JobFile {
-        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], zoned: None }
+        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None }
     }
 
     pub fn plans(&self) -> Vec<SheetPlan> {

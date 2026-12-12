@@ -120,6 +120,11 @@ pub struct TubeView {
     goal: Option<(f64, f64)>,
     /// Open the Add feature form at the next frame.
     pub adding: bool,
+    /// Jobs requested the form, even if the last job left it collapsed.
+    pub adding_part: bool,
+    /// TU24: checking a design compares pairs of features. Keep the
+    /// results while the rows are unchanged, including across repaints.
+    pub job_checks: Vec<(TubePart, Vec<tube::Problem>)>,
     /// An undo step was taken for the feature field being changed now;
     /// for the end cut's.
     editing: bool,
@@ -147,6 +152,8 @@ impl Default for TubeView {
             speed: 1.0,
             goal: None,
             adding: false,
+            adding_part: false,
+            job_checks: Vec::new(),
             editing: false,
             editing_ends: false,
             shown_size: Vec2::ZERO,
@@ -246,6 +253,42 @@ const STACK_PLAY_BELOW: f32 = 710.0;
 const OWN_TRACK_BELOW: f32 = 510.0;
 const MIN_VIEW_WIDTH: f32 = 320.0;
 
+/// Same solid in Jobs and Part 3D. During playback the holes open in cut order.
+fn paint_solid(painter: &egui::Painter, pic: &tube::Picture, sp: impl Fn([f64; 2]) -> Pos2, sel: Option<usize>, open: impl Fn(usize) -> bool) {
+    let mut mesh = egui::Mesh::default();
+    for t in &pic.tris {
+        let c = match t.skin {
+            // A feature's cut-out opens when the run has cut it.
+            Skin::Hole if !open(t.feature) => continue,
+            Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
+            Skin::Hole => HOLE,
+            Skin::Inner => shaded(INNER, t.light),
+            Skin::End => shaded(END, t.light),
+            Skin::Outer => shaded(OUTER, t.light),
+        };
+        let n = mesh.vertices.len() as u32;
+        for q in t.pts {
+            mesh.colored_vertex(sp(q), c);
+        }
+        mesh.add_triangle(n, n + 1, n + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+pub(crate) fn job_preview(ui: &mut egui::Ui, part: &TubePart) {
+    let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let painter = ui.painter_at(r);
+    let pic = tube::picture(part, &Camera::default());
+    let mid = [(pic.min[0] + pic.max[0]) * 0.5, (pic.min[1] + pic.max[1]) * 0.5];
+    let scale = ((r.width() - 48.0) / (pic.max[0] - pic.min[0]).max(1.0) as f32)
+        .min((r.height() - 32.0) / (pic.max[1] - pic.min[1]).max(1.0) as f32).max(0.01);
+    let sp = |q: [f64; 2]| r.center() + Vec2::new((q[0] - mid[0]) as f32, (mid[1] - q[1]) as f32) * scale;
+    paint_solid(&painter, &pic, sp, None, |_| true);
+    for path in &pic.paths {
+        painter.add(egui::Shape::line(path.pts.iter().copied().map(sp).collect(), Stroke::new(1.5, CUT)));
+    }
+}
+
 impl App {
     /// The open job's tube parts.
     pub fn tube_parts(&self) -> &[TubePart] {
@@ -271,6 +314,7 @@ impl App {
         if let Some(j) = self.jobs.get_mut(self.cur_job) {
             j.tube_parts = list;
         }
+        self.recheck_bars();
         Ok(out)
     }
 
@@ -281,11 +325,12 @@ impl App {
         let mut list = j.tube_parts.clone();
         let out = f(&mut list)?;
         j.tube_parts = list;
+        self.recheck_bars();
         Ok(out)
     }
 
     /// Show tube part `i`: its run off, fitted in the view.
-    fn pick_tube(&mut self, i: usize) {
+    pub(crate) fn pick_tube(&mut self, i: usize) {
         self.tube.sel = Some(i);
         self.tube.sel_feature = None;
         self.tube.run = None;
@@ -436,7 +481,12 @@ impl App {
             ui.label(RichText::new("No tube parts in this job").color(th().text_dim));
         }
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(RichText::new("New tube part").strong()).id_salt("tube_new").default_open(parts.is_empty()).show(ui, |ui| self.new_tube_form(ui));
+        let add = std::mem::take(&mut self.tube.adding_part);
+        let form = egui::CollapsingHeader::new(RichText::new("New tube part").strong()).id_salt("tube_new")
+            .open(add.then_some(true)).default_open(parts.is_empty()).show(ui, |ui| self.new_tube_form(ui));
+        if add {
+            form.header_response.scroll_to_me(Some(egui::Align::Min));
+        }
     }
 
     /// The part, the picked feature (its fields change it), the Add
@@ -895,24 +945,7 @@ impl App {
         let sp = |q: [f64; 2]| origin + pan + Vec2::new((q[0] as f32 - cx) * zoom, -(q[1] as f32 - cy) * zoom);
         let sel = v.sel_feature;
         let solid = |pic: &tube::Picture| {
-            let mut mesh = egui::Mesh::default();
-            for t in &pic.tris {
-                let c = match t.skin {
-                    // A feature's cut-out opens when the run has cut it.
-                    Skin::Hole if now.is_some_and(|x| !run.feature_done(t.feature, x)) => continue,
-                    Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
-                    Skin::Hole => HOLE,
-                    Skin::Inner => shaded(INNER, t.light),
-                    Skin::End => shaded(END, t.light),
-                    Skin::Outer => shaded(OUTER, t.light),
-                };
-                let n = mesh.vertices.len() as u32;
-                for q in t.pts {
-                    mesh.colored_vertex(sp(q), c);
-                }
-                mesh.add_triangle(n, n + 1, n + 2);
-            }
-            painter.add(egui::Shape::mesh(mesh));
+            paint_solid(&painter, pic, sp, sel, |k| now.is_none_or(|x| run.feature_done(k, x)));
         };
         // Solids of the head and the machine: filled as one mesh each (no
         // seams between a round part's facets), each one's edges over it.
@@ -1223,7 +1256,7 @@ impl App {
     /// The status bar on Part 3D: the job's tube parts, the one shown, the run.
     pub fn tube_status_bar(&mut self, ui: &mut egui::Ui) {
         let parts = self.tube_parts();
-        let qty: u32 = parts.iter().map(|p| p.qty).sum();
+        let qty = self.job_work().tube_pieces;
         let (n, shown) = (parts.len(), self.shown_tube().map(|i| parts[i].clone()));
         ui.horizontal(|ui| {
             ui.label(format!("Tube parts: {n} / Total Qty: {qty}"));
@@ -1291,6 +1324,7 @@ impl App {
         }
         self.tube.full = std::env::args().any(|a| a == "--tube-full");
         self.tube.zoom = 0.0;
+        self.status.clear();
         self.workspace = crate::Workspace::Tube;
         self.screen = if std::env::args().any(|a| a == "--tube-screen=jobs") { crate::Screen::Jobs } else { crate::Screen::Part3D };
         self.tab = crate::Tab::Home;
@@ -1304,6 +1338,7 @@ impl App {
         let part = self.shown_tube();
         let feat = self.picked_feature();
         let n = part.map_or(0, |i| self.tube_parts()[i].features.len());
+        self.tube_program_buttons(ui, part);
         ribbon_group(ui, "Feature", |ui| {
             if ribbon_button(ui, Icon::Hole, "Hole", false, part.is_some())
                 .on_hover_text("Put a round hole on the part").clicked() {
