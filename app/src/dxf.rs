@@ -10,7 +10,8 @@
 //! Reads lines, arcs, circles, polylines (with bulges, old and new style),
 //! ellipses, splines, texts and block inserts, each in its own plane, from model
 //! space (`formats::dxfread`, the same geometry step as DWG). Cut pieces are
-//! joined end-to-end into closed loops (gaps up to 0.5 mm closed); the largest
+//! joined end-to-end into closed loops (gaps up to 0.5 mm closed, and an
+//! outline's one gap up to 3 mm with a note, IM14); the largest
 //! loop is the outer contour and the loops inside it are holes. Units are
 //! millimetres.
 
@@ -32,6 +33,9 @@ const HOLE_WORK: usize = 200_000_000;
 /// Gaps up to this size (mm) left after joining are closed with a straight piece
 /// ("close contours", on by default with 0.5 mm in every importer, IM8).
 pub const CLOSE_TOL: f64 = 0.5;
+/// IM14: the widest single gap (mm) closed when it is all that keeps the
+/// outline open; the import notes name it.
+pub const OUTLINE_GAP_MAX: f64 = 3.0;
 
 /// A part shape read from a drawing, moved so its bounding box starts at 0,0.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -385,6 +389,9 @@ pub struct ImportReport {
     /// Objects the drawing hides or draws as drafting lines, left out (DX3):
     /// (layer row, objects).
     pub hidden_left_out: Vec<(String, usize)>,
+    /// IM14: the outline's one gap wider than 0.5 mm that was closed with a
+    /// straight line: its two ends, on the part (mm from its lower left).
+    pub outline_gap: Option<[P; 2]>,
 }
 
 /// An object's colour as the drawing shows it (DX5): its own, its layer's
@@ -1147,6 +1154,76 @@ fn each_chain(mut list: Vec<Vec<P>>, cell: f64, mut grow: impl FnMut(Vec<P>, &mu
     }
 }
 
+/// IM14: the runs of open chains that one straight line could close. A run is
+/// chains linked end to end (ends within 0.5 mm, IM8) with no branch, where
+/// three or more ends meet; it is a candidate when it has exactly two loose
+/// ends, more than 0.5 mm and at most `OUTLINE_GAP_MAX` apart. Chains are
+/// grouped as runs because joining grows a chain from one end only, so one
+/// open outline can be left as two chains that meet at their starts. Each
+/// candidate: its two loose ends and its chains (indexes into `open`).
+fn one_gap_runs(open: &[Vec<P>]) -> Result<Vec<([P; 2], Vec<usize>)>, String> {
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    // End `e` is chain e / 2's start (even) or end (odd).
+    let end = |e: usize| {
+        let c = &open[e / 2];
+        if e % 2 == 0 { c[0] } else { c[c.len() - 1] }
+    };
+    let usable = |k: usize| open[k].len() >= 2 && open[k].iter().all(|p| p[0].is_finite() && p[1].is_finite());
+    let ends: Vec<usize> = (0..2 * open.len()).filter(|&e| usable(e / 2)).collect();
+    let mut grid = EndGrid::new(CLOSE_TOL);
+    for &e in &ends {
+        grid.add(end(e), e);
+    }
+    let dist = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let mut parent: Vec<usize> = (0..2 * open.len()).collect();
+    let mut met = vec![0usize; 2 * open.len()];
+    let mut work = 0usize;
+    for &e in &ends {
+        let p = end(e);
+        let mut near: Vec<usize> = vec![];
+        grid.each_cell(p, &|_| true, |v| {
+            work += v.len();
+            near.extend(v.iter().copied().filter(|&f| f != e && f != (e ^ 1) && dist(end(f), p) <= CLOSE_TOL));
+        });
+        if work > JOIN_WORK {
+            return Err(join_too_complex());
+        }
+        met[e] = near.len();
+        for f in std::iter::once(e ^ 1).chain(near) {
+            let (ra, rb) = (root(&mut parent, e), root(&mut parent, f));
+            parent[ra] = rb;
+        }
+    }
+    // Per run: its chains, its loose ends, and whether it branches.
+    let mut runs: BTreeMap<usize, (Vec<usize>, Vec<usize>, bool)> = BTreeMap::new();
+    for &e in &ends {
+        let r = root(&mut parent, e);
+        let run = runs.entry(r).or_default();
+        if e % 2 == 0 {
+            run.0.push(e / 2);
+        }
+        match met[e] {
+            0 => run.1.push(e),
+            1 => {}
+            _ => run.2 = true,
+        }
+    }
+    Ok(runs
+        .into_values()
+        .filter_map(|(chains, loose, branched)| {
+            let &[a, b] = loose.as_slice() else { return None };
+            let (a, b) = (end(a), end(b));
+            (!branched && dist(a, b) > CLOSE_TOL && dist(a, b) <= OUTLINE_GAP_MAX).then_some(([a, b], chains))
+        })
+        .collect())
+}
+
 /// The most segments the open lines may have for BE13's crossing search
 /// (every pair is tried); a drawing with more is read as before.
 const SPLIT_SEGS: usize = 6000;
@@ -1525,13 +1602,50 @@ pub fn build_shifted(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result
             }
         }
     }
+    // IM14: an outline left open in one place, by more than IM8's 0.5 mm and
+    // up to 3 mm, is closed with a straight line when that makes the biggest
+    // contour in the drawing (as BE13 decides); the notes name the gap. Only
+    // the run closed is joined again, so the other open lines stay as they were.
+    let mut outline_gap: Option<[P; 2]> = None;
+    {
+        let biggest = |l: &[Vec<P>]| l.iter().map(|q| area(q)).fold(0.0, f64::max);
+        // (area, gap, chains, loop, report); `tie`: two runs close equally big contours.
+        let mut best: Option<(f64, [P; 2], Vec<usize>, Vec<P>, ImportReport)> = None;
+        let mut tie = false;
+        for (gap, chains) in one_gap_runs(&open_lines)? {
+            let mut pieces: Vec<Vec<P>> = chains.iter().map(|&k| open_lines[k].clone()).collect();
+            pieces.push(gap.to_vec());
+            let (mut closed, mut rep) = (vec![], report.clone());
+            let rest = join_pieces(pieces, &mut closed, &mut rep)?;
+            let [one] = <[Vec<P>; 1]>::try_from(closed).unwrap_or_else(|_| [vec![]]);
+            if !rest.is_empty() || one.is_empty() {
+                continue;
+            }
+            let a = area(&one);
+            match &best {
+                Some((b, ..)) if (a - b).abs() <= JOIN_TOL => tie = true,
+                Some((b, ..)) if a < *b => {}
+                _ => {
+                    tie = false;
+                    best = Some((a, gap, chains, one, rep));
+                }
+            }
+        }
+        if let Some((_, gap, chains, one, rep)) = best.filter(|b| !tie && b.0 > biggest(&loops) + JOIN_TOL) {
+            loops.push(one);
+            report = rep;
+            outline_gap = Some(gap);
+            let gone: std::collections::BTreeSet<usize> = chains.into_iter().collect();
+            open_lines = open_lines.into_iter().enumerate().filter(|(k, _)| !gone.contains(k)).map(|(_, c)| c).collect();
+        }
+    }
     // A loop with a point that isn't a number (a damaged file) can't be an outline.
     let loops: Vec<Vec<P>> = loops.into_iter().filter(|l| l.iter().all(|p| p[0].is_finite() && p[1].is_finite())).map(|l| cleanup(l, eps)).filter(|l| l.len() >= 3).collect();
     let loops = drop_doubled_loops(loops, &mut report);
     if loops.is_empty() {
         // IMP-5: an object the reader left out may be the missing piece.
         let left = if report.skipped.is_empty() { String::new() } else { format!(" The reader left out {}, which may be what is missing: fix it in the drawing and import it again.", report.skipped.join(", ")) };
-        return Err(format!("No closed outline on the cut layers (pieces don't join within 0.5 mm).{left}"));
+        return Err(format!("No closed outline on the cut layers (pieces don't join within 0.5 mm, or across one gap up to 3 mm).{left}"));
     }
     let oi = (0..loops.len()).max_by(|&a, &b| area(&loops[a]).total_cmp(&area(&loops[b]))).unwrap();
     let outline = loops[oi].clone();
@@ -1591,6 +1705,7 @@ pub fn build_shifted(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result
             p[1] -= oy;
         }
     }
+    report.outline_gap = outline_gap.map(|g| g.map(|p| [p[0] - ox, p[1] - oy]));
     // Texts on a Mark layer are marked; texts on a cut layer stay drawing notes
     // (text can't be cut through); left-out layers drop theirs.
     let texts = d
@@ -1862,8 +1977,58 @@ mod tests {
         let (g, rep) = parse(&tri("100.05")).unwrap();
         assert_eq!((rep.gaps_closed, rep.open_pieces), (1, 0));
         assert!((g.w - 100.05).abs() < 1e-9);
-        // 0.6 mm is more than 0.5 mm: the pieces stay open.
-        assert!(parse(&tri("100.6")).is_err());
+        assert!(rep.outline_gap.is_none());
+        // 0.6 mm is more than 0.5 mm: IM8 leaves it open, and IM14 closes it
+        // as the outline's one gap, with a note.
+        let (g, rep) = parse(&tri("100.6")).unwrap();
+        assert_eq!((rep.gaps_closed, rep.open_pieces), (0, 0));
+        assert!((g.w - 100.6).abs() < 1e-9);
+        let [a, b] = rep.outline_gap.unwrap();
+        assert!(((a[0] - b[0]).hypot(a[1] - b[1]) - 0.6).abs() < 1e-9);
+        // Over 3 mm the pieces stay open.
+        assert!(parse(&tri("103.5")).is_err());
+    }
+
+    /// IM14: an outline open in one place by more than 0.5 mm and up to 3 mm
+    /// (a notch drawn without its flat bottom) is closed with a straight line
+    /// when that makes the biggest contour, and the notes name the gap.
+    #[test]
+    fn an_outline_open_in_one_place_is_closed_with_a_note() {
+        // A 100 × 50 plate with two V-notches on its top edge, each 10 wide and
+        // 5 deep with a flat bottom 1.2 long, and two Ø4 holes. The right
+        // notch's flat is missing. Lines in this order join into two chains
+        // that meet at their starts, so the gap's ends are on different chains.
+        // A notch's two sides; the left notch's flat comes last.
+        let notch = |x: f64| [[x, 50.0, x + 4.4, 45.0], [x + 5.6, 45.0, x + 10.0, 50.0]];
+        let mut lines = vec![[0.0, 50.0, 0.0, 0.0], [20.0, 50.0, 0.0, 50.0]];
+        lines.extend(notch(20.0));
+        lines.push([70.0, 50.0, 30.0, 50.0]);
+        lines.extend(notch(70.0));
+        lines.extend([[100.0, 50.0, 80.0, 50.0], [100.0, 0.0, 100.0, 50.0], [0.0, 0.0, 100.0, 0.0], [24.4, 45.0, 25.6, 45.0]]);
+        let holes = [(50.0, 25.0), (80.0, 25.0)].map(|(x, y)| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n40\n2\n")).concat();
+        let dxf = |l: &[[f64; 4]]| file(&format!("{holes}{}", l.iter().map(|a| line(*a)).collect::<String>()));
+        let whole = 5000.0 - 2.0 * (10.0 + 1.2) / 2.0 * 5.0;
+        for order in [lines.clone(), lines.iter().rev().copied().collect()] {
+            let (g, rep) = parse(&dxf(&order)).unwrap();
+            assert!((area(&g.outline) - whole).abs() < 1e-6, "{}", area(&g.outline));
+            assert_eq!((g.holes.len(), rep.open_pieces, rep.outside_loops, rep.gaps_closed), (2, 0, 0, 0));
+            let [a, b] = rep.outline_gap.unwrap();
+            assert!(((a[0] - b[0]).hypot(a[1] - b[1]) - 1.2).abs() < 1e-9 && (a[1] - 45.0).abs() < 1e-9 && (b[1] - 45.0).abs() < 1e-9);
+            let notes = crate::engine::import_notes("DEMO-001", &rep);
+            assert_eq!(notes, vec!["DEMO-001: the outline was open by 1.20 mm at 75.0, 45.0 mm from the part's lower left; closed with a straight line, check it against the drawing".to_string()]);
+        }
+        // Both flats missing: open in two places, read as before (the biggest
+        // closed contour, a hole, is the outline).
+        let two: Vec<[f64; 4]> = lines.iter().copied().filter(|a| *a != [24.4, 45.0, 25.6, 45.0]).collect();
+        let (g, rep) = parse(&dxf(&two)).unwrap();
+        assert!(rep.outline_gap.is_none() && g.w < 5.0, "{} × {}", g.w, g.h);
+        // A closed plate with an open C inside, its opening 2 mm: the C would
+        // close a smaller contour, so it stays an open line.
+        let rect = [[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 50.0], [100.0, 50.0, 0.0, 50.0], [0.0, 50.0, 0.0, 0.0]].map(line).concat();
+        let c = [[40.0, 20.0, 40.0, 30.0], [40.0, 30.0, 60.0, 30.0], [60.0, 30.0, 60.0, 20.0], [60.0, 20.0, 42.0, 20.0]].map(line).concat();
+        let (g, rep) = parse(&file(&format!("{rect}{c}"))).unwrap();
+        assert!((area(&g.outline) - 5000.0).abs() < 1e-6);
+        assert_eq!((g.holes.len(), rep.open_kept, rep.outline_gap), (0, 1, None));
     }
 
     #[test]

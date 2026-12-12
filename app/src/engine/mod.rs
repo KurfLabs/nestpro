@@ -583,10 +583,22 @@ pub fn same_reference<'a>(parts: impl IntoIterator<Item = (usize, &'a str)>) -> 
     None
 }
 
+/// IM14: the warning for an outline closed across a gap wider than 0.5 mm: its
+/// width and where its middle is on the part.
+pub fn outline_gap_note(name: &str, rep: &dxf::ImportReport) -> Option<String> {
+    let [a, b] = rep.outline_gap?;
+    let (w, x, y) = ((a[0] - b[0]).hypot(a[1] - b[1]), (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0);
+    Some(format!("{name}: the outline was open by {w:.2} mm at {x:.1}, {y:.1} mm from the part's lower left; closed with a straight line, check it against the drawing"))
+}
+
 /// What a drawing's import left out or changed, for the user (every format's
 /// skipped objects, open pieces, closed gaps, outlines outside the part).
 pub fn import_notes(name: &str, rep: &dxf::ImportReport) -> Vec<String> {
     let mut notes = vec![];
+    // IM14 first, so it is seen where only the first notes are shown.
+    if let Some(n) = outline_gap_note(name, rep) {
+        notes.push(n);
+    }
     if !rep.skipped.is_empty() {
         notes.push(format!("{name}: ignored {}", rep.skipped.join(", ")));
     }

@@ -107,8 +107,9 @@ pub fn role_of_words(words: &str) -> Option<crate::dxf::LayerRole> {
     [("cut", Cut), ("mark", Mark), ("left out", Ignore)].into_iter().find(|(w, _)| words.starts_with(w)).map(|(_, r)| r)
 }
 
-/// Turn a drawing's text into a part for `ip`, in mm.
-pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &smooth::SmoothSettings, color: usize) -> Result<(Part, Vec<String>), String> {
+/// Turn a drawing's text into a part for `ip`, in mm; `true` when its
+/// outline was closed across a gap wider than 0.5 mm (IM14).
+pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &smooth::SmoothSettings, color: usize) -> Result<(Part, Vec<String>, bool), String> {
     // In mm: the file's own unit, else the integration's drawing unit.
     let d = crate::dxf::read_in(text, drawing_units.mm())?;
     // DX3: what the drawing hides or draws as drafting lines stays out whatever its name.
@@ -123,7 +124,7 @@ pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &smo
     notes.extend(import_notes(&ip.name, &rep));
     notes.extend(smooth::on_import(&mut g, smooth, &ip.name));
     let part = Part { erp: ip.demands.clone(), ..Part::from_geo(crate::filename::part_reference("", &ip.name, ""), g, ip.qty(), color) };
-    Ok((part, notes))
+    Ok((part, notes, rep.outline_gap.is_some()))
 }
 
 /// One job to make from an import: one material's parts (F35).
@@ -147,6 +148,9 @@ pub struct Made {
     /// couldn't be read too (F36).
     pub expected: Vec<(String, String)>,
     pub notes: Vec<String>,
+    /// Parts whose drawing's outline was closed across a gap wider than
+    /// 0.5 mm (IM14), to check against their drawing; `notes` says where.
+    pub check: Vec<String>,
     /// The machine the work runs on (F21), when its operation or equipment
     /// is mapped: its name, and its place in Settings → Machines while it
     /// is still there.
@@ -166,6 +170,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
     let machine = mapped.as_ref().and_then(|m| cfg.machines.iter().position(|x| &x.name == m));
     let on = machine.map_or_else(|| cfg.machine(), |k| cfg.machines[k].clone());
     let mut notes = im.notes.clone();
+    let mut check: Vec<String> = vec![];
     let ips: Vec<ImportPart> = im.parts.iter().map(|(p, _)| p.clone()).collect();
     let materials = match &im.work_order {
         Some(_) => erp::split_by_material(&ips, &im.material),
@@ -204,8 +209,11 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
             let (ip, text) = &im.parts[k];
             let made = text.clone().and_then(|t| part_from(ip, &t, integ.drawing_units, &cfg.smooth, color + parts.len()));
             match made {
-                Ok((p, n)) => {
+                Ok((p, n, gap)) => {
                     notes.extend(n);
+                    if gap {
+                        check.push(p.name.clone());
+                    }
                     parts.push(p);
                 }
                 Err(e) => notes.push(format!("{} ({}): {e}", ip.name, ip.drawing.file_name)),
@@ -228,7 +236,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
         have.push((mat.clone(), Some(jobs.len())));
         jobs.push(NewJob { name: name.trim().to_string(), parts, spec, link });
     }
-    Made { week, jobs, have, expected, notes, machine: mapped.map(|m| (m, machine)) }
+    Made { week, jobs, have, expected, notes, check, machine: mapped.map(|m| (m, machine)) }
 }
 
 /// A file name safe in any folder: letters, digits, `-`, `_` and `.` kept.
