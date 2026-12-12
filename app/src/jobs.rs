@@ -627,7 +627,11 @@ impl App {
         match act {
             // Double-clicking a product opens it on its own to apply technology,
             // like the original's drawing module (O1).
-            Some(ProductAct::Open(i)) => self.open_part(i),
+            Some(ProductAct::Open(i)) => {
+                // The status line is about the product again, as after a double-click.
+                self.jobs_pick_sheet = false;
+                self.open_part(i);
+            }
             Some(ProductAct::Delete(rows)) => self.remove_parts(&rows),
             None => {}
         }

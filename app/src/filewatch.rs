@@ -140,7 +140,12 @@ impl App {
                 let primary = egui::Button::new(RichText::new("Reload from the file").color(Color32::WHITE).strong()).fill(th().accent);
                 if ui.add(primary).on_hover_text("Take the file's version; your changes here are dropped").clicked() {
                     match jobfile::load(path) {
-                        Ok(j) => self.reload_job_file(j, path),
+                        Ok(j) => {
+                            self.reload_job_file(j, path);
+                            // As after an automatic reload (PL2), also when
+                            // this button is pressed with Enter.
+                            egui::Popup::close_all(ctx);
+                        }
                         Err(e) => self.status = format!("Couldn't reload {}: {e}", path.display()),
                     }
                     close = true;
