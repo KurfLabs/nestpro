@@ -369,7 +369,7 @@ impl App {
                 self.sel_part = part;
             }
         }
-        self.mark_job_saved(i);
+        self.mark_library_saved(i);
         self.autorefresh.kept.remove(&c.id);
         let note = refresh::reload_note(c, &self.clock);
         self.status = format!("Reloaded {}: {note}.", self.jobs[i].name);

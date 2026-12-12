@@ -575,7 +575,8 @@ impl App {
                 Side::Left => egui::Panel::left(("dock_left", ws as u8)),
                 Side::Right => egui::Panel::right(("dock_right", ws as u8)),
             };
-            panel.resizable(true).default_size(NEW_PANE_W).min_size(180.0).frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
+            let width = if ids.contains(&PaneId::JobTree) { 292.0 } else { NEW_PANE_W };
+            panel.resizable(true).default_size(width).min_size(180.0).frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 self.dock.side_rects[k] = Some(full);
                 self.dock_column(ui, side, &ids, full);
@@ -681,6 +682,10 @@ impl App {
         let mut child = ui.new_child(UiBuilder::new().max_rect(body).id_salt(("pane_body", id)));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         self.pane_footer(&mut child, id);
+        if id == PaneId::JobTree {
+            self.pane_body(&mut child, id);
+            return;
+        }
         let out = egui::ScrollArea::vertical().id_salt(("pane_scroll", id)).auto_shrink([false, false]).show(&mut child, |ui| {
             ui.add_space(4.0);
             self.pane_body(ui, id);
@@ -763,6 +768,10 @@ impl App {
                 self.handle_header(ctx, id, hdr, Vec2::ZERO, acts);
                 if !self.dock.get(id).collapsed {
                     self.pane_footer(ui, id);
+                    if id == PaneId::JobTree {
+                        self.pane_body(ui, id);
+                        return;
+                    }
                     let out = egui::ScrollArea::vertical().id_salt(("float_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
                         ui.add_space(4.0);
                         self.pane_body(ui, id);

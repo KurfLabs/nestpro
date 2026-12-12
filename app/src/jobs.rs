@@ -1,6 +1,9 @@
-//! Jobs shares one explorer and shows the parts and work of the chosen
-//! workspace. Open a sheet nest for machining or a tube part for Part 3D.
+//! WIP and Saved in the shared Job Explorer (JX22–JX24). The workspace
+//! shows the job's sheet nests or its tube parts and bars (TU24).
 
+use crate::engine::folderops::Stage;
+use crate::library::Kind;
+use crate::libui::LibItem;
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::{cnc, App, SheetTab, Screen, Workspace};
@@ -8,10 +11,107 @@ use crate::engine::tube;
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+/// A Library row uses its stable record number, including while open.
+/// A draft can only be dragged from this window. Recheck it on drop.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JobRow {
+    Local(usize, String),
+    Library(u64),
+}
 
-/// What the Open jobs tree's menus asked for, done after drawing.
+/// JX24: confirm the jobs shown, including material jobs inside an order.
+pub(crate) enum FolderMove {
+    Local { week: String, drafts: Vec<(usize, String)> },
+    Library { folder: u64, dest: Stage, ids: Vec<u64> },
+}
+
 #[derive(Clone)]
-enum Act {
+struct JobDrag {
+    row: JobRow,
+    from: Stage,
+    name: String,
+}
+
+/// JX22: partition once by record number, never by the displayed name.
+/// Open records supply live details. Even if the share disappears, all
+/// work in this window is still reachable.
+#[derive(Default)]
+pub(crate) struct JobList {
+    pub local: Vec<usize>,
+    pub records: std::collections::HashMap<u64, Option<usize>>,
+    pub wip: usize,
+    pub saved: usize,
+    pub needle: String,
+}
+
+impl JobList {
+    fn new(app: &App) -> Self {
+        let needle = app.job_search.trim().to_lowercase();
+        let mut list = Self { needle, ..Default::default() };
+        let mut open = std::collections::HashMap::new();
+        for i in 0..app.jobs.len() {
+            if let Some(id) = app.job_record(i) {
+                open.insert(id, i);
+            }
+        }
+        let tree = &app.libui.jobs.tree;
+        let mut paths = std::collections::HashMap::new();
+        if app.libui.error.is_none() {
+            for e in app.libui.entries.iter().filter(|e| e.kind == Kind::Job) {
+                let index = open.remove(&e.id);
+                if !list.needle.is_empty()
+                    && !index.map_or(e.name.as_str(), |i| app.open_name(i)).to_lowercase().contains(&list.needle)
+                    && !paths.entry(tree.placed.get(&e.id).copied().unwrap_or_default()).or_insert_with(|| tree.path(tree.folder_of(e.id)).to_lowercase()).contains(&list.needle)
+                    && !crate::library::auto_ref(Kind::Job, e.id).to_lowercase().contains(&list.needle)
+                {
+                    continue;
+                }
+                list.records.insert(e.id, index);
+                match Stage::of(tree, e.id) {
+                    Stage::Wip => list.wip += 1,
+                    Stage::Saved => list.saved += 1,
+                }
+            }
+        }
+        for (i, j) in app.jobs.iter().enumerate() {
+            if app.job_record(i).is_some_and(|id| !open.contains_key(&id)) {
+                continue;
+            }
+            if list.needle.is_empty() || app.open_name(i).to_lowercase().contains(&list.needle) || j.week.to_lowercase().contains(&list.needle) {
+                list.local.push(i);
+            }
+        }
+        list.wip += list.local.len();
+        list
+    }
+}
+
+fn job_button(label: &str) -> egui::Button<'static> {
+    let text = if label == "Clear" { "×" } else { label };
+    egui::Button::new(RichText::new(text).size(12.0).strong().color(th().accent_fg))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .fill(th().panel).stroke(Stroke::new(1.0, th().accent_border))
+}
+
+fn job_tab(ui: &mut egui::Ui, label: &str, count: usize, width: f32, selected: bool) -> egui::Response {
+    let drop = !selected && egui::DragAndDrop::has_payload_of_type::<JobDrag>(ui.ctx());
+    let text = RichText::new(format!("{label}   {count}")).strong().color(if selected { Color32::WHITE } else { th().text });
+    let b = egui::Button::new(text)
+        .fill(if selected { th().accent } else if drop { th().accent_soft } else { th().pane_header })
+        .stroke(Stroke::new(if drop { 2.0 } else { 1.0 }, if selected || drop { th().accent } else { th().border }));
+    ui.add_sized([width, 29.0], b)
+}
+
+/// Job Explorer actions run after drawing.
+#[derive(Clone)]
+pub(crate) enum Act {
+    OpenFile(std::path::PathBuf),
+    OpenLibrary(u64),
+    Move(JobRow, Stage),
+    SaveFolder(String),
+    MoveFolder(u64, Stage),
+    Cut(u64),
+    Typing(usize, String),
     Open(usize),
     NewJob(String),
     NewFolder,
@@ -20,7 +120,7 @@ enum Act {
     EditJob(usize),
     AddNesting(usize),
     CopyJob(usize),
-    SaveToLib(usize),
+    SaveToLib(usize, Option<Stage>),
     CloseJob(usize),
     DeleteJob(usize),
     CommitFolder(String, String),
@@ -88,9 +188,9 @@ fn product_menu(ui: &mut egui::Ui, row: usize, picked: &[usize], act: &mut Optio
 
 /// What drawing an Open jobs folder needs from the tree around it.
 struct TreeCx<'a> {
-    needle: &'a str,
+    local: &'a [usize],
+    searching: bool,
     edit: &'a Option<crate::jobtree::TreeEdit>,
-    tips: &'a [String],
 }
 
 fn sheet_count(n: usize) -> String {
@@ -426,15 +526,25 @@ impl App {
                 return;
             }
         }
-        let resp = egui::CollapsingHeader::new(crate::jobtree::folder_label(week).to_string()).id_salt(("week", week)).default_open(true).show(ui, |ui| {
+        let inside = format!("{week}{}", crate::jobtree::SUBFOLDER);
+        let contains = |j: &crate::Job| j.week == week || j.week.starts_with(&inside);
+        let n = cx.local.iter().filter(|&&i| contains(&self.jobs[i])).count();
+        let title = format!("{}  ({n})", crate::jobtree::folder_label(week));
+        let mut header = egui::CollapsingHeader::new(title).id_salt(("week", week)).default_open(true);
+        if cx.searching || (self.reveal_job && self.jobs.get(self.cur_job).is_some_and(contains)) {
+            header = header.open(Some(true));
+        }
+        let resp = header.show(ui, |ui| {
             for k in kids {
                 self.open_jobs_folder(ui, k, &[], cx, act);
             }
             self.open_jobs_rows(ui, week, cx, act);
         });
-        let inside = format!("{week}{}", crate::jobtree::SUBFOLDER);
-        let n = self.jobs.iter().filter(|j| j.week == week || j.week.starts_with(&inside)).count();
         resp.header_response.on_hover_text(format!("{n} job(s) — right-click for New job, New folder, Change name, Delete")).context_menu(|ui| {
+            if n > 0 && !cx.searching && cx.local.iter().filter(|&&i| contains(&self.jobs[i])).all(|&i| self.job_record(i).is_none()) {
+                menu_pick(ui.button("Move jobs to Saved…").clicked(), ui, act, || Act::SaveFolder(week.into()));
+                ui.separator();
+            }
             ui.menu_button("New", |ui| {
                 menu_pick(action_button(ui, "Folder", Icon::Folder).clicked(), ui, act, || Act::NewFolder);
                 menu_pick(ui.button("Job").clicked(), ui, act, || Act::NewJob(week.to_string()));
@@ -445,76 +555,298 @@ impl App {
         });
     }
 
-    /// The jobs in one Open jobs folder, with their right-click menus.
-    fn open_jobs_rows(&mut self, ui: &mut egui::Ui, week: &str, cx: &TreeCx, act: &mut Option<Act>) {
-        let needle = cx.needle;
-        for (i, j) in self.jobs.iter().enumerate() {
-            if j.week != week || (!needle.is_empty() && !j.name.to_lowercase().contains(needle) && !week.to_lowercase().contains(needle)) {
-                continue;
+    fn open_name(&self, i: usize) -> &str {
+        if i == self.cur_job { &self.job_name } else { &self.jobs[i].name }
+    }
+
+    pub(crate) fn job_record(&self, i: usize) -> Option<u64> {
+        if i == self.cur_job { self.job_lib_id } else { self.jobs[i].lib_id }
+    }
+
+    /// JX23: drafts and changed WIP pass through the usual checked save.
+    /// A clean record moves in either direction without rebooking sheets.
+    fn move_job(&mut self, row: JobRow, to: Stage) {
+        let index = match row {
+            JobRow::Library(id) => {
+                let open = (0..self.jobs.len()).find(|&i| self.job_record(i) == Some(id));
+                match open {
+                    Some(i) if to == Stage::Saved && self.library_edits(i) => i,
+                    _ => {
+                        self.set_job_stage(id, to);
+                        return;
+                    }
+                }
             }
-            let name = if i == self.cur_job { &self.job_name } else { &j.name };
-            let sheets = if i == self.cur_job { self.sheets_cut() } else { crate::nest::sheets_cut(&j.result.formats, j.result.sheets.len()) };
-            if let Some(crate::jobtree::TreeEdit::Job { index, text }) = cx.edit {
-                if *index == i {
-                    let (t, changed, key) = crate::libtree::name_box(ui, text);
-                    if changed {
-                        self.tree_edit = Some(crate::jobtree::TreeEdit::Job { index: i, text: t.clone() });
-                    }
-                    if let Some(enter) = key {
-                        *act = Some(if enter { Act::CommitJob(i, t) } else { Act::CancelEdit });
-                    }
-                    continue;
+            JobRow::Local(i, name) if to == Stage::Saved && i < self.jobs.len() && self.open_name(i) == name => i,
+            _ => return,
+        };
+        self.switch_to_job(index);
+        if self.cur_job == index {
+            self.save_library_job(Some(Stage::Saved));
+        }
+    }
+
+    /// A single full-width hit target with the same layout for drafts,
+    /// open records and jobs that haven't been loaded into the window.
+    pub(crate) fn explorer_row(&self, ui: &mut egui::Ui, index: Option<usize>, entry: Option<&crate::library::Entry>, path: Option<&str>) -> Option<Act> {
+        let active = index == Some(self.cur_job);
+        let mut act = None;
+        if let Some(crate::jobtree::TreeEdit::Job { index: i, text }) = &self.tree_edit
+            && index == Some(*i)
+        {
+            let (t, changed, key) = crate::libtree::name_box(ui, text);
+            return match key {
+                Some(true) => Some(Act::CommitJob(*i, t)),
+                Some(false) => Some(Act::CancelEdit),
+                None => changed.then_some(Act::Typing(*i, t)),
+            };
+        }
+        let (name, material, thickness, sheets, kind) = if let Some(i) = index {
+            let j = &self.jobs[i];
+            let (spec, result) = if active { (&self.spec, &self.result) } else { (&j.spec, &j.result) };
+            let sheets = crate::nest::sheets_cut(&result.formats, result.sheets.len());
+            let parts = if active { self.parts.len() } else { j.parts.len() };
+            let kind = crate::engine::work_kind(parts, sheets, j.tube_parts.len());
+            (self.open_name(i), spec.material, spec.thickness, sheets, Some(kind))
+        } else {
+            let e = entry?;
+            (e.name.as_str(), e.material, e.thickness, e.count_b, e.work_kind())
+        };
+        let row = match entry {
+            Some(e) => JobRow::Library(e.id),
+            None => JobRow::Local(index?, name.to_string()),
+        };
+        let open = match index {
+            Some(i) => Act::Open(i),
+            None => Act::OpenLibrary(entry?.id),
+        };
+        let (dest, tip) = match self.job_stage {
+            Stage::Wip => (Stage::Saved, "Save any edits to the Library and move this job to Saved"),
+            Stage::Saved => (Stage::Wip, "Return this job to programming in the shared Library"),
+        };
+        // TU24: tube jobs have no sheet gauge. Show the mix of work in
+        // either workspace, including before the job is opened.
+        let mut detail = match kind {
+            Some(label @ ("Tube" | "Empty" | "Sheet + Tube")) => label.to_owned(),
+            Some("Sheet") if self.in_tube() => format!("Sheet  ·  {}", self.mat_thk(material, thickness)),
+            _ => self.mat_thk(material, thickness),
+        };
+        if sheets > 0 {
+            detail.push_str(&format!("  ·  {}", sheet_count(sheets)));
+        }
+        if let Some(p) = path.filter(|p| !p.is_empty()) {
+            detail.push_str(&format!("  ·  {p}"));
+        }
+        if entry.is_none() && index.is_some_and(|i| self.jobs[i].file.is_some()) {
+            detail.push_str("  ·  File");
+        }
+        let cut = entry.is_some_and(|e| self.libui.jobs.cut == Some(LibItem::Job(e.id)));
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click_and_drag());
+        let hot = r.hovered() || r.has_focus() || r.context_menu_opened();
+        let p = ui.painter();
+        if active || hot {
+            p.rect_filled(rect, 5.0, if active { th().accent_soft } else { th().hover });
+        }
+        if active {
+            p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 5.0), Vec2::new(3.0, 28.0)), 2.0, th().accent);
+        }
+        let show_button = (active || ui.rect_contains_pointer(rect)) && rect.width() >= 142.0;
+        let button_width = if dest == Stage::Saved { 72.0 } else { 60.0 };
+        let mut text_rect = rect.shrink2(Vec2::new(8.0, 2.0));
+        if show_button {
+            text_rect.max.x -= button_width + 6.0;
+        }
+        let mut labels = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        labels.spacing_mut().item_spacing.y = 0.0;
+        // F35: the order heading already gives the common prefix. Leave
+        // space for the material. Search, tooltips and edits use the full name.
+        let parent = if let Some(e) = entry {
+            let tree = &self.libui.jobs.tree;
+            tree.get(tree.folder_of(e.id)).filter(|f| f.parent != crate::folders::TOP).map(|f| f.name.as_str())
+        } else {
+            index.map(|i| self.jobs[i].week.as_str()).filter(|w| w.contains(crate::jobtree::SUBFOLDER)).map(crate::jobtree::folder_label)
+        };
+        let short = parent.filter(|_| self.job_search.is_empty()).and_then(|folder| {
+            // Library folder names replace slashes in an order number with dashes.
+            let prefix = name.get(..folder.len())?;
+            if prefix != folder && prefix.replace(['/', '\\'], "-") != folder {
+                return None;
+            }
+            name[folder.len()..].strip_prefix(' ').filter(|s| !s.is_empty())
+        }).unwrap_or(name);
+        let label = if cut { format!("✂ {short}") } else { short.to_string() };
+        let title = RichText::new(label).size(13.0).color(if active { th().accent_fg } else if cut { th().text_dim } else { th().text_strong });
+        labels.add(egui::Label::new(if active { title.strong() } else { title }).truncate().selectable(false));
+        labels.add(egui::Label::new(RichText::new(&detail).size(11.0).color(th().text_dim)).truncate().selectable(false));
+        if r.clicked() {
+            act = Some(open.clone());
+        }
+        if let Some(i) = index.filter(|_| r.double_clicked()) {
+            act = Some(Act::EditJob(i));
+        }
+        if r.drag_started() {
+            r.dnd_set_drag_payload(JobDrag { row: row.clone(), from: self.job_stage, name: name.into() });
+        }
+        if show_button {
+            let at = Rect::from_center_size(Pos2::new(rect.right() - 6.0 - button_width * 0.5, rect.center().y), Vec2::new(button_width, 24.0));
+            let b = match dest {
+                Stage::Saved => job_button("To Saved"),
+                Stage::Wip => job_button("To WIP"),
+            };
+            if ui.place(at, b).on_hover_text(tip).clicked() {
+                act = Some(Act::Move(row.clone(), dest));
+            }
+        }
+        if (active && self.reveal_job) || entry.is_some_and(|e| Some(e.id) == self.libui.jobs.focus) {
+            r.scroll_to_me(None);
+        }
+        r.on_hover_ui(|ui| {
+            if let Some(i) = index {
+                ui.label(self.job_tip(i));
+            } else {
+                ui.strong(name);
+                ui.label(detail);
+            }
+            if let Some(e) = entry {
+                ui.label(format!("{}  ·  {}", crate::library::auto_ref(Kind::Job, e.id), e.saved_note(&self.clock)));
+            }
+            ui.label(format!("Drag to {} or right-click for actions.", dest.label()));
+        }).context_menu(|ui| {
+            menu_pick(ui.button("Open").clicked(), ui, &mut act, || open);
+            let move_to = match dest {
+                Stage::Saved => ui.button("Move to Saved"),
+                Stage::Wip => ui.button("Move to WIP"),
+            };
+            menu_pick(move_to.on_hover_text(tip).clicked(), ui, &mut act, || Act::Move(row.clone(), dest));
+            if let Some(i) = index {
+                if !self.in_tube() && kind != Some("Tube") {
+                    menu_pick(action_button(ui, "Add nesting (new sheet)", Icon::New).on_hover_text("Open Sheet nests on a new empty sheet").clicked(), ui, &mut act, || Act::AddNesting(i));
+                }
+                if self.job_record(i).is_none() {
+                    menu_pick(action_button(ui, "Save in WIP", Icon::LibrarySave).on_hover_text("Keep this work in progress in the shared Library").clicked(), ui, &mut act, || Act::SaveToLib(i, Some(Stage::Wip)));
+                } else {
+                    menu_pick(action_button(ui, "Save to library", Icon::LibrarySave).on_hover_text("Update this job without moving it").clicked(), ui, &mut act, || Act::SaveToLib(i, None));
+                }
+                ui.separator();
+                menu_pick(ui.button("Copy").clicked(), ui, &mut act, || Act::CopyJob(i));
+                menu_pick(ui.button("Change name").clicked(), ui, &mut act, || Act::EditJob(i));
+                if self.job_record(i).is_some() {
+                    menu_pick(ui.button("Close").on_hover_text("Close here and leave the Library record in its current stage").clicked(), ui, &mut act, || Act::CloseJob(i));
+                    menu_pick(ui.button("Discard changes…").on_hover_text("Close without saving edits. The Library record stays in place.").clicked(), ui, &mut act, || Act::DeleteJob(i));
+                } else {
+                    menu_pick(ui.button("Delete…").clicked(), ui, &mut act, || Act::DeleteJob(i));
                 }
             }
-            ui.scope(|ui| {
-                let parts = if i == self.cur_job { self.parts.len() } else { j.parts.len() };
-                let kind = crate::engine::work_kind(parts, sheets, j.tube_parts.len());
-                let saved = if i == self.cur_job { self.job_lib_id.is_some() } else { j.lib_id.is_some() };
-                let mut label = egui::text::LayoutJob::default();
-                let mut append = |text: &str, size, color| label.append(text, 0.0, egui::TextFormat::simple(FontId::proportional(size), color));
-                append(name, 13.0, th().text_strong);
-                append(&format!("\n{kind}"), 11.5, if j.tube_parts.is_empty() { th().text_dim } else { th().accent_fg });
-                if sheets > 0 {
-                    append(&format!("  ·  {}", sheet_count(sheets)), 11.5, th().text_dim);
+            if let Some(e) = entry {
+                menu_pick(ui.button("Cut").on_hover_text("Paste into another Library folder").clicked(), ui, &mut act, || Act::Cut(e.id));
+            }
+        });
+        if let Some(note) = entry.and_then(|e| self.in_use_note(e.id)) {
+            ui.label(RichText::new(format!("🔒 {note}")).size(11.0).color(th().warn_fg));
+        }
+        act
+    }
+
+    fn open_jobs_rows(&self, ui: &mut egui::Ui, week: &str, cx: &TreeCx, act: &mut Option<Act>) {
+        for &i in cx.local {
+            if self.jobs[i].week == week {
+                if let Some(a) = self.explorer_row(ui, Some(i), None, None) {
+                    *act = Some(a);
                 }
-                if saved {
-                    append("  ✔", 11.5, th().accent_fg);
+            }
+        }
+    }
+
+    /// The two counts are also search results and drop targets. They stay
+    /// in reach even when a long job list scrolls.
+    fn job_tabs(&mut self, ui: &mut egui::Ui, list: &JobList, act: &mut Option<Act>) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = (ui.available_width() - 4.0) * 0.5;
+            for (stage, r) in [
+                (Stage::Wip, job_tab(ui, "WIP", list.wip, width, self.job_stage == Stage::Wip)
+                    .on_hover_text("Work in progress on this PC and jobs returned to programming in the Library")),
+                (Stage::Saved, job_tab(ui, "Saved", list.saved, width, self.job_stage == Stage::Saved)
+                    .on_hover_text("Jobs filed in the Library. Open one to inspect it or move it back to WIP.")),
+            ] {
+                if r.clicked() {
+                    self.job_stage = stage;
+                    self.tree_edit = None;
                 }
-                let row = ui.selectable_label(i == self.cur_job, label).on_hover_text(&cx.tips[i]);
-                if row.clicked() {
-                    *act = Some(Act::Open(i));
+                if let Some(d) = r.dnd_release_payload::<JobDrag>() && d.from != stage {
+                    *act = Some(Act::Move(d.row.clone(), stage));
                 }
-                if row.double_clicked() {
-                    *act = Some(Act::EditJob(i));
-                }
-                row.context_menu(|ui| {
-                    menu_pick(ui.button("Open").clicked(), ui, act, || Act::Open(i));
-                    if !self.in_tube() {
-                        menu_pick(action_button(ui, "Add nesting (new sheet)", Icon::New).on_hover_text("Open Sheet nests on a new empty sheet").clicked(), ui, act, || Act::AddNesting(i));
-                    }
-                    menu_pick(action_button(ui, "Save to library", Icon::LibrarySave).on_hover_text("Keep this job in the Library, under Saved jobs").clicked(), ui, act, || Act::SaveToLib(i));
-                    ui.separator();
-                    menu_pick(ui.button("Copy").clicked(), ui, act, || Act::CopyJob(i));
-                    menu_pick(ui.button("Change name").clicked(), ui, act, || Act::EditJob(i));
-                    menu_pick(ui.add_enabled(saved, egui::Button::new("Close")).on_hover_text("Take it out of Open jobs; it stays in Saved jobs").on_disabled_hover_text("Save it to the library first — or Delete it").clicked(), ui, act, || Act::CloseJob(i));
-                    menu_pick(ui.button("Delete…").clicked(), ui, act, || Act::DeleteJob(i));
-                });
-            });
+            }
+        });
+        if let Some(d) = egui::DragAndDrop::payload::<JobDrag>(ui.ctx()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag_job")));
+                let label = painter.layout_no_wrap(d.name.clone(), FontId::proportional(13.0), th().accent_fg);
+                let at = pos + Vec2::splat(16.0);
+                painter.rect_filled(Rect::from_min_size(at, label.size()).expand(4.0), 4.0, th().accent_soft);
+                painter.galley(at, label, th().accent_fg);
+            }
         }
     }
 
     pub fn job_tree_body(&mut self, ui: &mut egui::Ui) {
+        if !self.libui.loaded {
+            self.lib_refresh();
+        }
+        let mut act = None;
+        ui.add_space(5.0);
+        if self.reveal_job {
+            self.job_stage = match self.job_lib_id.filter(|&id| self.libui.error.is_none() && self.libui.entries.iter().any(|e| e.kind == Kind::Job && e.id == id)) {
+                Some(id) => {
+                    self.reveal_library_job(id);
+                    Stage::of(&self.libui.jobs.tree, id)
+                }
+                None => Stage::Wip,
+            };
+        }
+        let list = JobList::new(self);
+        self.job_tabs(ui, &list, &mut act);
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.add(egui::TextEdit::singleline(&mut self.job_search).hint_text("🔍 Find a job or folder…").desired_width(ui.available_width() - 8.0));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let clear = !self.job_search.is_empty();
+            let w = (ui.available_width() - if clear { 84.0 } else { 56.0 }).max(40.0);
+            let search = egui::TextEdit::singleline(&mut self.job_search).hint_text("Find job or folder…");
+            if ui.add_sized([w, 24.0], search).changed() {
+                ui.ctx().request_repaint();
+            }
+            if clear && ui.add_sized([24.0, 24.0], job_button("Clear")).on_hover_text("Clear search").clicked() {
+                self.job_search.clear();
+            }
+            if ui.add_sized([51.0, 24.0], job_button("+ New")).on_hover_text("New job in WIP").clicked() {
+                act = Some(Act::NewJob(String::new()));
+            }
         });
-        ui.add_space(4.0);
-        let needle = self.job_search.to_lowercase();
-        let weeks = self.job_folder_list();
-        let mut act: Option<Act> = None;
+        let out = egui::ScrollArea::vertical().id_salt(("job_stage", self.job_stage.label())).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if self.job_stage == Stage::Wip {
+                self.local_jobs(ui, &list, &mut act);
+            }
+            self.library_job_tree(ui, &list, &mut act);
+            if self.job_stage == Stage::Saved && !self.in_tube() {
+                self.db_job_tree(ui);
+            }
+            ui.add_space(4.0);
+        });
+        crate::ui_parts::fade_if_more(ui, &out);
+        self.reveal_job = false;
+        self.libui.jobs.focus = None;
+        self.job_action(ui, act);
+    }
+
+    fn local_jobs(&mut self, ui: &mut egui::Ui, list: &JobList, act: &mut Option<Act>) {
         let edit = self.tree_edit.clone();
-        let tips: Vec<String> = (0..self.jobs.len()).map(|i| self.job_tip(i)).collect();
-        // JX21: a folder "Fulcrum › WO-7" is drawn inside folder Fulcrum.
+        let mut weeks = Vec::new();
+        for week in list.local.iter().map(|&i| &self.jobs[i].week).chain(self.job_folders.iter().filter(|_| list.needle.is_empty())) {
+            if !weeks.contains(week) {
+                weeks.push(week.clone());
+            }
+        }
         let mut tops: Vec<(String, Vec<String>)> = vec![];
         for w in &weeks {
             let top = crate::jobtree::folder_parent(w).unwrap_or(w).to_string();
@@ -526,31 +858,55 @@ impl App {
                 tops[k].1.push(w.clone());
             }
         }
-        let cx = TreeCx { needle: &needle, edit: &edit, tips: &tips };
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            // The jobs open right now (examples, new, opened from files or the library).
-            let root = egui::CollapsingHeader::new(RichText::new(format!("Open jobs ({})", self.jobs.len())).strong()).id_salt("jobs_root").default_open(true).show(ui, |ui| {
-                // Named folders first, then the jobs in no folder, straight
-                // under Open jobs (no nameless folder row).
-                for (top, kids) in tops.iter().filter(|t| !t.0.is_empty()) {
-                    self.open_jobs_folder(ui, top, kids, &cx, &mut act);
-                }
-                self.open_jobs_rows(ui, "", &cx, &mut act);
-            });
-            root.header_response.on_hover_text("Open jobs: the jobs loaded in this window now (examples, new jobs, opened files and programs, jobs opened from the library). ✔ = saved in the library; others are lost when the app closes unless you Save job or Save to library.\nRight-click: New ▸ Folder / Job").context_menu(|ui| {
+        let cx = TreeCx { local: &list.local, edit: &edit, searching: !list.needle.is_empty() };
+        let label = "On this PC";
+        if !list.local.is_empty() || list.wip == 0 || !weeks.is_empty() {
+            let r = ui.add(egui::Label::new(RichText::new(label).size(11.0).strong().color(th().text_dim)).sense(Sense::click()));
+            r.on_hover_text("New jobs and open files. Move to Saved to keep a job in the Library. Right-click for a new job or folder.").context_menu(|ui| {
                 ui.menu_button("New", |ui| {
-                    menu_pick(action_button(ui, "Folder", Icon::Folder).clicked(), ui, &mut act, || Act::NewFolder);
-                    // Open jobs' own New ▸ Job: a job in no folder, right under it.
-                    menu_pick(ui.button("Job").clicked(), ui, &mut act, || Act::NewJob(String::new()));
+                    menu_pick(action_button(ui, "Folder", Icon::Folder).clicked(), ui, act, || Act::NewFolder);
+                    menu_pick(ui.button("Job").clicked(), ui, act, || Act::NewJob(String::new()));
                 });
             });
-        });
+        }
+        if list.wip == 0 {
+            let empty = if list.needle.is_empty() { "No work in progress. Start a job or move one back from Saved." } else { "No matching work in progress." };
+            ui.label(RichText::new(empty).color(th().text_dim));
+        }
+        for (top, kids) in tops.iter().filter(|t| !t.0.is_empty()) {
+            self.open_jobs_folder(ui, top, kids, &cx, act);
+        }
+        self.open_jobs_rows(ui, "", &cx, act);
+    }
+
+    fn job_action(&mut self, ui: &mut egui::Ui, act: Option<Act>) {
         match act {
             // A library job someone else has in use asks first (CU8).
             Some(Act::Open(i)) => self.switch_to_job(i),
+            Some(Act::OpenFile(p)) => {
+                self.job_search.clear();
+                self.open_job_file(&p);
+            }
+            Some(Act::Move(row, dest)) => self.move_job(row, dest),
+            Some(Act::SaveFolder(week)) => {
+                let inside = format!("{week}{}", crate::jobtree::SUBFOLDER);
+                let drafts = self.jobs.iter().enumerate()
+                    .filter(|(i, j)| self.job_record(*i).is_none() && (j.week == week || j.week.starts_with(&inside)))
+                    .map(|(i, _)| (i, self.open_name(i).to_owned())).collect();
+                self.pending_job_move = Some(FolderMove::Local { week, drafts });
+            }
+            Some(Act::MoveFolder(folder, dest)) => {
+                let ids = dest.in_folder(&self.libui.jobs.tree, &self.libui.entries, folder);
+                self.pending_job_move = Some(FolderMove::Library { folder, dest, ids });
+            }
+            Some(Act::OpenLibrary(id)) => self.open_library_job(id),
+            Some(Act::Cut(id)) => self.lib_cut(Kind::Job, LibItem::Job(id)),
+            Some(Act::Typing(index, text)) => self.tree_edit = Some(crate::jobtree::TreeEdit::Job { index, text }),
             Some(Act::NewJob(w)) => self.new_job_in_week(w),
-            Some(Act::NewFolder) => self.new_folder(),
+            Some(Act::NewFolder) => {
+                self.job_search.clear();
+                self.new_folder();
+            }
             Some(Act::EditFolder(f)) => self.tree_edit = Some(crate::jobtree::TreeEdit::Folder { text: crate::jobtree::folder_label(&f).to_string(), old: f }),
             Some(Act::DeleteFolder(f)) => self.delete_folder(&f),
             Some(Act::EditJob(i)) => {
@@ -564,9 +920,11 @@ impl App {
             }
             Some(Act::DeleteJob(i)) => self.confirm_delete_job = Some(i),
             Some(Act::CloseJob(i)) => self.close_job(i),
-            Some(Act::SaveToLib(i)) => {
-                self.open_job(i);
-                self.save_job_to_library();
+            Some(Act::SaveToLib(i, stage)) => {
+                self.switch_to_job(i);
+                if self.cur_job == i {
+                    self.save_library_job(stage);
+                }
             }
             Some(Act::CommitFolder(old, t)) => {
                 if self.rename_folder(&old, &t) {
@@ -581,15 +939,22 @@ impl App {
             Some(Act::CancelEdit) => self.tree_edit = None,
             None => {}
         }
+        self.confirm_folder_move(ui.ctx());
         // Delete a job: asked first, as the original does.
         if let Some(i) = self.confirm_delete_job {
             let name = if i == self.cur_job { self.job_name.clone() } else { self.jobs.get(i).map(|j| j.name.clone()).unwrap_or_default() };
             let mut keep = true;
-            egui::Window::new("Delete job").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-                ui.label(format!("Delete the job '{name}' with all its sheet parts, nests and tube parts?"));
+            let linked = self.job_record(i).is_some();
+            egui::Window::new(if linked { "Discard changes" } else { "Delete job" }).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                if linked {
+                    ui.label(format!("Close '{name}' and discard unsaved changes? Its Library record stays in place."));
+                } else {
+                    ui.label(format!("Delete the job '{name}' with all its sheet parts, nests and tube parts?"));
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
+                    let confirm = if linked { ui.button("Discard changes") } else { ui.button("Delete") };
+                    if confirm.clicked() {
                         self.delete_job(i);
                         keep = false;
                     }
@@ -602,9 +967,79 @@ impl App {
                 self.confirm_delete_job = None;
             }
         }
-        self.library_job_tree(ui);
-        if !self.in_tube() {
-            self.db_job_tree(ui);
+    }
+
+    fn confirm_folder_move(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_job_move.take() else { return };
+        let (path, dest, names) = match &pending {
+            FolderMove::Local { week, drafts } => (week.clone(), Stage::Saved, drafts.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()),
+            FolderMove::Library { folder, dest, ids } => {
+                let names = self.libui.entries.iter().filter(|e| e.kind == Kind::Job && ids.binary_search(&e.id).is_ok()).map(|e| e.name.as_str()).collect();
+                (self.libui.jobs.tree.path(*folder), *dest, names)
+            }
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("move_jobs")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading(format!("Move {} to {}?", crate::folders::noun(Kind::Job, names.len()), dest.label()));
+            ui.strong(path);
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                for name in names {
+                    ui.label(name);
+                }
+            });
+            if matches!(pending, FolderMove::Local { .. }) {
+                ui.label("Each job saves to the Library and books stock as usual. If a save needs attention, earlier saves stand and the rest stay in WIP.");
+            } else {
+                ui.label("This changes the stage on every PC sharing the Library. The jobs keep their folders and sheet bookings.");
+            }
+            ui.horizontal(|ui| {
+                confirm = ui.button("Move jobs").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if confirm {
+            self.move_folder_jobs(pending);
+        } else if !cancel && !modal.should_close() {
+            self.pending_job_move = Some(pending);
+        }
+    }
+
+    fn move_folder_jobs(&mut self, pending: FolderMove) {
+        match pending {
+            FolderMove::Local { drafts, .. } => {
+                let count = drafts.len();
+                for (done, (i, name)) in drafts.into_iter().enumerate() {
+                    if i >= self.jobs.len() || self.job_record(i).is_some() || self.open_name(i) != name {
+                        self.status = format!("Moved {done} of {count}. The list changed. Choose the remaining jobs again.");
+                        return;
+                    }
+                    self.move_job(JobRow::Local(i, name), Stage::Saved);
+                    if self.job_record(i).is_none() {
+                        self.status = format!("Moved {done} of {count}. {}", self.status);
+                        return;
+                    }
+                }
+                self.status = format!("Moved {} to Saved in the Library.", crate::folders::noun(Kind::Job, count));
+            }
+            FolderMove::Library { folder, dest, ids } => {
+                let Some(&first) = ids.first() else { return };
+                if dest == Stage::Saved {
+                    for i in 0..self.jobs.len() {
+                        if self.job_record(i).is_some_and(|id| ids.binary_search(&id).is_ok()) && self.library_edits(i) {
+                            self.status = format!("Save {} to the Library first or move it individually. Nothing moved.", self.open_name(i));
+                            return;
+                        }
+                    }
+                }
+                if let Some(message) = self.lib_change(Kind::Job, |t, es| dest.assign_folder(t, es, folder, &ids)) {
+                    self.status = message;
+                    self.job_stage = dest;
+                    self.job_search.clear();
+                    self.reveal_library_job(self.job_lib_id.filter(|id| ids.contains(id)).unwrap_or(first));
+                }
+            }
         }
     }
 
@@ -1123,17 +1558,21 @@ mod product_list_tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
-    /// The Product List drawn frame after frame, as the window draws it.
+    /// Draw the Product List or Job Explorer as the window draws it.
     struct List {
+        draw: fn(&mut App, &mut egui::Ui),
         ctx: egui::Context,
         t: f64,
         out: Option<egui::FullOutput>,
-        window: bool,
     }
 
     impl List {
         fn new(a: &mut App) -> Self {
-            let mut l = List { ctx: egui::Context::default(), t: 0.0, out: None, window: false };
+            Self::with(a, App::product_list)
+        }
+
+        fn with(a: &mut App, draw: fn(&mut App, &mut egui::Ui)) -> Self {
+            let mut l = List { draw, ctx: egui::Context::default(), t: 0.0, out: None };
             l.frame(a, vec![], Modifiers::NONE);
             l.frame(a, vec![], Modifiers::NONE);
             l
@@ -1144,9 +1583,7 @@ mod product_list_tests {
             self.t += 0.05;
             events.insert(0, Event::ModifiersChanged(modifiers));
             let raw = RawInput { events, time: Some(self.t), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))), ..Default::default() };
-            let mut out = self.ctx.run_ui(raw, |ui| {
-                if self.window { a.frame_ui(ui); } else { a.product_list(ui); }
-            });
+            let mut out = self.ctx.run_ui(raw, |ui| (self.draw)(a, ui));
             out.textures_delta.clear();
             self.out = Some(out);
         }
@@ -1193,13 +1630,174 @@ mod product_list_tests {
         }
     }
 
+    fn explorer(tag: &str) -> (crate::testdir::TestDir, App) {
+        let dir = crate::libui::libui_tests::new_library(tag);
+        let mut app = crate::libui::libui_tests::window(&dir, "demo", "DEMO-PC", &crate::shared::Clock::pc());
+        app.cfg.connections.clear();
+        app.cfg.recent_jobs.clear();
+        app.jobs.truncate(1);
+        app.jobs[0].week.clear();
+        app.job_name = "DEMO-11".into();
+        app.store_job();
+        app.lib_refresh();
+        (dir, app)
+    }
+
+    #[test]
+    fn one_row_moves_both_ways_by_button_menu_and_drag_even_for_the_last_job() {
+        let (_d, mut a) = explorer("one_row");
+        let mut l = List::with(&mut a, App::job_tree_body);
+        assert!(l.shows("WIP   1") && l.shows("Saved   0"));
+        l.click(&mut a, "To Saved", Modifiers::NONE);
+        let id = a.job_lib_id.expect("the draft was saved");
+        assert_eq!(a.jobs.len(), 1);
+        assert_eq!(a.job_stage, Stage::Saved);
+        assert!(l.shows("Saved   1") && l.shows("WIP   0"));
+        assert_eq!(shown_text(l.out.as_ref().unwrap()).matches("DEMO-11").count(), 1);
+        let rev = a.lib_read.revision;
+        l.click(&mut a, "WIP   0", Modifiers::NONE);
+        assert!(!l.shows("DEMO-11"));
+        l.click(&mut a, "Saved   1", Modifiers::NONE);
+        l.right_click(&mut a, "DEMO-11");
+        l.click(&mut a, "Move to WIP", Modifiers::NONE);
+        assert_eq!(a.job_stage, Stage::Wip);
+        assert!(a.libui.jobs.tree.wip.contains(&id));
+        assert!(l.shows("Saved   0") && l.shows("WIP   1"));
+        let start = l.at("DEMO-11").unwrap();
+        let end = l.at("Saved   0").unwrap();
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for frame in [
+            vec![Event::PointerMoved(start)], vec![press(start, true)],
+            vec![Event::PointerMoved(start + Vec2::new(12.0, 0.0))],
+            vec![Event::PointerMoved(end)], vec![press(end, false)], vec![],
+        ] {
+            l.frame(&mut a, frame, Modifiers::NONE);
+        }
+        assert_eq!(a.job_stage, Stage::Saved);
+        assert_eq!(a.job_lib_id, Some(id));
+        assert_eq!(a.lib_read.revision, rev, "clean moves never resave the job");
+        assert_eq!(a.lib_jobs().len(), 1);
+        assert!(l.shows("DEMO-11") && l.shows("To WIP"));
+    }
+
+    #[test]
+    fn a_two_material_order_moves_together_and_edits_are_never_left_behind() {
+        let (_d, mut a) = explorer("order_move");
+        a.demo_erp_two_materials();
+        a.erp.open = false;
+        let mut l = List::with(&mut a, App::job_tree_body);
+        l.right_click(&mut a, "DEMO-7/8 Acme, LLC  (2)");
+        l.click(&mut a, "Move jobs to Saved…", Modifiers::NONE);
+        assert!(l.shows("Move 2 jobs to Saved?"));
+        l.click(&mut a, "Move jobs", Modifiers::NONE);
+        assert_eq!(a.lib_jobs().len(), 2, "{}", a.status);
+        let tree = &a.libui.jobs.tree;
+        let folder = tree.folder_of(a.job_lib_id.unwrap());
+        let ids = Stage::Wip.in_folder(tree, &a.libui.entries, folder);
+        assert_eq!(ids.len(), 2);
+        let group = |dest| FolderMove::Library { folder, dest, ids: ids.clone() };
+        a.move_folder_jobs(group(Stage::Wip));
+        assert_eq!(a.job_stage, Stage::Wip, "{}", a.status);
+        assert_eq!(a.libui.jobs.tree.wip.len(), 2);
+        a.parts[0].qty += 1;
+        a.move_folder_jobs(group(Stage::Saved));
+        assert!(a.status.contains("Nothing moved"), "{}", a.status);
+        assert_eq!(a.libui.jobs.tree.wip.len(), 2);
+        a.save_job_to_library();
+        a.move_folder_jobs(group(Stage::Saved));
+        assert!(a.libui.jobs.tree.wip.is_empty(), "{}", a.status);
+        assert_eq!(a.lib_jobs().len(), 2);
+        assert!(a.erp_job.as_ref().unwrap().sent.is_none());
+    }
+
+    #[test]
+    fn filed_edits_update_the_one_record_and_a_refusal_keeps_the_work_in_wip() {
+        let (d, mut a) = explorer("file_edits");
+        a.jobs[0].week = crate::jobtree::subfolder("Acme", "DEMO-ORDER");
+        a.save_library_job(Some(Stage::Wip));
+        let id = a.job_lib_id.unwrap();
+        let row = JobRow::Library(id);
+        assert_eq!(a.job_stage, Stage::Wip);
+        let mut b = crate::libui::libui_tests::window(&d, "demo", "DEMO-PC-2", &a.clock);
+        b.lib_refresh();
+        assert!(b.libui.jobs.tree.wip.contains(&id));
+        b.open_library_job(id);
+        assert_eq!(b.libui.jobs.tree.path(b.libui.jobs.tree.folder_of(id)), "Acme/DEMO-ORDER");
+        a.parts[0].qty += 1;
+        a.save_job_to_library();
+        assert!(a.libui.jobs.tree.wip.contains(&id), "save while programming");
+        b.parts[0].qty += 2;
+        b.move_job(row.clone(), Stage::Saved);
+        assert!(b.libui.question.is_some(), "{}", b.status);
+        assert!(b.libui.jobs.tree.wip.contains(&id));
+        a.parts[0].qty += 4;
+        // Saving a standalone copy does not update the Library's revision.
+        a.shot = Some(d.join("unused"));
+        a.save_job_to(&d.join("DEMO-copy.snjob"));
+        a.move_job(row, Stage::Saved);
+        let stored = a.library().unwrap().load_job(id).unwrap();
+        assert_eq!(stored.parts[0].qty, a.parts[0].qty);
+        assert_eq!(a.lib_jobs().len(), 1);
+        assert!(!a.libui.jobs.tree.wip.contains(&id));
+        assert_eq!(a.libui.jobs.tree.path(a.libui.jobs.tree.folder_of(id)), "Acme/DEMO-ORDER");
+    }
+
+    #[test]
+    fn sidebar_search_uses_live_names_and_open_files_do_not_repeat_in_recent() {
+        let (dir, mut a) = explorer("job_search");
+        a.shot = Some(dir.join("unused"));
+        let file = dir.join("DEMO-11.snjob");
+        a.save_job_to(&file);
+        a.parts[0].qty += 2;
+        let qty = a.parts[0].qty;
+        a.open_job_file(&file);
+        assert_eq!((a.jobs.len(), a.parts[0].qty), (1, qty));
+        a.reveal_job = false;
+        a.job_stage = Stage::Saved;
+        let mut l = List::with(&mut a, App::job_tree_body);
+        assert!(!shown_text(l.out.as_ref().unwrap()).contains("Recent job files"));
+        a.save_job_to_library();
+        let id = a.job_lib_id.unwrap();
+        a.job_name = "DEMO-live".into();
+        a.job_search = "LIVE".into();
+        let list = JobList::new(&a);
+        assert_eq!((list.wip, list.saved, list.records[&id]), (0, 1, Some(0)));
+        l.frame(&mut a, vec![], Modifiers::NONE);
+        assert!(l.shows("DEMO-live") && !l.shows("DEMO-11"));
+        a.libui.error = Some("Offline".into());
+        let list = JobList::new(&a);
+        assert_eq!((list.wip, list.saved, list.local), (1, 0, vec![0]));
+        a.cfg.library_dir = dir.join("offline").display().to_string();
+        a.job_stage = Stage::Wip;
+        a.move_job(JobRow::Local(0, a.job_name.clone()), Stage::Saved);
+        assert_eq!(a.job_stage, Stage::Wip);
+        assert_eq!(a.job_lib_id, Some(id));
+        assert_eq!(a.job_name, "DEMO-live");
+    }
+
+    #[test]
+    fn saving_mixed_work_keeps_one_row_and_the_tube_workspace() {
+        let (_dir, mut a) = explorer("mixed_work");
+        a.demo_tubes();
+        let mut l = List::with(&mut a, App::job_tree_body);
+        assert!(shown_text(l.out.as_ref().unwrap()).contains("Sheet + Tube"));
+        l.click(&mut a, "To Saved", Modifiers::NONE);
+        assert!(a.in_tube() && l.shows("Saved   1") && l.shows("WIP   0"), "{}", a.status);
+        assert_eq!(a.lib_jobs()[0].work_kind(), Some("Sheet + Tube"));
+        l.right_click(&mut a, "DEMO-11");
+        assert!(l.shows("Move to WIP") && !l.shows("Add nesting (new sheet)"));
+        l.click(&mut a, "Move to WIP", Modifiers::NONE);
+        assert!(a.in_tube() && a.job_work().kind == "Sheet + Tube");
+        assert_eq!(a.lib_jobs().len(), 1);
+    }
+
     fn tube_window(name: &str) -> (App, List, crate::testdir::TestDir) {
         let dir = crate::testdir::TestDir::made(name);
         let mut a = App::new(Some(dir.join("demo.png")));
         a.cfg.library_dir = dir.join("library").display().to_string();
         a.demo_tubes();
         a.screen = Screen::Jobs;
-        let mut l = List { ctx: egui::Context::default(), t: 0.0, out: None, window: true };
+        let mut l = List { ctx: egui::Context::default(), t: 0.0, out: None, draw: App::frame_ui };
         for _ in 0..3 {
             l.frame(&mut a, vec![], Modifiers::NONE);
         }

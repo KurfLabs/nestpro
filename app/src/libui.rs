@@ -2,6 +2,7 @@
 //! app's own library (library.rs), browse and search it, open jobs and add
 //! stored products to the open job.
 
+use crate::engine::folderops::Stage;
 use crate::library::{Changed, Entry, Kind, Library, Record, Refused, SaveTo};
 use crate::libtree::{TreeAct, TreeLook};
 use crate::theme::th;
@@ -161,6 +162,8 @@ pub struct FolderView {
     pub cut: Option<LibItem>,
     pub edit: Option<(u64, String)>,
     pub reveal: Vec<u64>,
+    /// Scroll to the job just moved even when a different job is active.
+    pub focus: Option<u64>,
 }
 
 impl LibUi {
@@ -546,6 +549,8 @@ impl App {
         self.stockui.loaded = false;
         self.stockui.sel = None;
         self.job_lib_id = None;
+        self.pending_job_move = None;
+        self.reveal_job = true;
         self.lib_read = Default::default();
         self.libui.question = None;
         self.libui.overwrite = None;
@@ -553,6 +558,7 @@ impl App {
         self.autorefresh.forget();
         for j in &mut self.jobs {
             j.lib_id = None;
+            j.library_sig = None;
             j.lib_read = Default::default();
             // Its folder's number is the old Library's too (JX15).
             j.lib_folder = None;
@@ -594,6 +600,12 @@ impl App {
     /// is saved and the window asks what to do (LB7, LB9): before remnants
     /// are named, and under the write lock before any stock is booked (LB8).
     pub fn save_job_to_library(&mut self) {
+        self.save_library_job(None);
+    }
+
+    /// JX23: a normal save updates the record in its current stage. An
+    /// explicit move files edited WIP only after the save has succeeded.
+    pub(crate) fn save_library_job(&mut self, stage: Option<Stage>) {
         // UP9: a job a newer version saved is never saved by this one.
         if let Some(why) = self.read_only() {
             self.libui.overwrite = None;
@@ -624,7 +636,7 @@ impl App {
             self.ask_about_job(c);
             return;
         }
-        if !self.ready_to_save(crate::stockui::SaveTarget::Library) {
+        if !self.ready_to_save(crate::stockui::SaveTarget::Library { stage }) {
             return;
         }
         crate::shared::pause("library reached");
@@ -638,6 +650,25 @@ impl App {
         let mut stock_note = String::new();
         let name = self.job_name.clone();
         let folder = self.jobs.get(self.cur_job).and_then(|j| j.lib_folder);
+        // JX23: keep the save and filing under one write lock. A PC that
+        // may save a job opened anyway still can't move someone else's job.
+        let change_stage = stage.filter(|&s| to.id().is_some() || s == Stage::Wip);
+        let filing = if change_stage.is_some() {
+            let lock = match lib.lock() {
+                Ok(lock) => lock,
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            };
+            if let Some(id) = to.id() && let Err(u) = crate::engine::inuse::may_change(&lib, id) {
+                self.status = format!("{} Close it there before moving it. Nothing was saved.", u.said(&self.clock));
+                return;
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let r = lib.save_job_with(to, &name, folder, self.spec.material, || {
             // Overwrite (LB9): their sheets go back to stock and their unused
             // remnants come out, then this job is booked as a new one. Done
@@ -661,13 +692,18 @@ impl App {
             stock_note = self.stock_on_save();
             Ok(self.current_jobfile())
         });
+        let moved = r.as_ref().ok().zip(change_stage).map(|(rec, dest)| {
+            crate::folders::change(&lib, Kind::Job, |t, es| dest.assign(t, es, rec.id))
+        });
+        drop(filing);
         match r {
             Ok(rec) => {
                 self.job_lib_id = Some(rec.id);
                 self.lib_read.revision = rec.revision;
                 self.lib_read.restore = rec.restore;
-                self.mark_job_saved(self.cur_job);
+                self.mark_library_saved(self.cur_job);
                 self.lib_refresh_kept(&[]);
+                self.reveal_job = true;
                 let f = self.libui.jobs.tree.folder_of(rec.id);
                 if let Some(j) = self.jobs.get_mut(self.cur_job) {
                     j.lib_folder = Some(f);
@@ -678,6 +714,15 @@ impl App {
                 // use now, and held (CU5).
                 self.inuse.lost.remove(&rec.id);
                 self.sync_holds();
+                if let Some(dest) = stage {
+                    self.job_search.clear();
+                    if let Some(Err(e)) = moved {
+                        self.status.push_str(&format!(" Could not move to {}. {}", dest.label(), e.say(Kind::Job, false)));
+                    } else {
+                        self.job_stage = dest;
+                        self.status = format!("{} is now in {} in the Library.{stock_note}", self.job_name, dest.label());
+                    }
+                }
             }
             Err(Refused::Changed(c)) => self.ask_about_job(c),
             Err(Refused::InUse(u)) => self.ask_in_use(u),
@@ -710,7 +755,7 @@ impl App {
         let place = self.lib_place(c.id);
         self.jobs[cur] = job_from_library(c.id, name, j, place, newer);
         self.open_job_forced(cur);
-        self.mark_job_saved(cur);
+        self.mark_library_saved(cur);
         self.lib_refresh();
         self.status = format!("Reloaded {} as {} saved it; your changes were dropped.", self.job_name, c.saved_by(&self.clock));
     }
@@ -975,7 +1020,7 @@ impl App {
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.refresh();
-        self.mark_job_saved(self.cur_job);
+        self.mark_library_saved(self.cur_job);
         self.status = format!("Opened library job {id}: {}.", self.job_name);
     }
 
@@ -1324,43 +1369,35 @@ impl App {
         }
     }
 
-    /// The library's jobs in the Job Explorer, in the Library's folder tree
-    /// (libtree.rs, JX10–JX15).
-    pub fn library_job_tree(&mut self, ui: &mut egui::Ui) {
-        if !self.libui.loaded {
-            self.lib_refresh();
+    /// Recent files are shortcuts, separate from the shared job counts.
+    /// An open file is already in the explorer. Never offer it twice.
+    fn recent_job_files(&mut self, ui: &mut egui::Ui, needle: &str, act: &mut Option<crate::jobs::Act>) {
+        let recent: Vec<_> = self.cfg.recent_jobs.iter().filter(|r| {
+            let p = std::path::Path::new(r);
+            (needle.is_empty() || r.to_lowercase().contains(needle)) && self.open_file_index(p).is_none()
+        }).cloned().collect();
+        if recent.is_empty() {
+            return;
         }
-        let needle = self.job_search.to_lowercase();
-        let mut open: Option<u64> = None;
-        ui.add_space(6.0);
-        // Job files opened or saved lately, next to the library's jobs, so a
-        // job saved with Save job is found here too.
-        let recent: Vec<String> = self.cfg.recent_jobs.clone();
-        let mut open_file: Option<std::path::PathBuf> = None;
-        // None yet: no row at all, so an empty list adds nothing to read.
-        if !recent.is_empty() {
-            let look = &mut self.libui.recent;
-            egui::CollapsingHeader::new(RichText::new(format!("Recent job files ({})", recent.len())).strong()).id_salt("recent_files_root").default_open(true).show(ui, |ui| {
-                let there = look.there(&recent, Some(ui.ctx()));
-                for (r, &ok) in recent.iter().zip(&there) {
-                    let p = std::path::PathBuf::from(r);
-                    let name = p.file_stem().map_or(r.clone(), |n| n.to_string_lossy().to_string());
-                    if ui.add_enabled(ok, egui::Button::new(name).frame(false)).on_hover_text(if ok { r.clone() } else { format!("{r}\n(moved or deleted)") }).clicked() {
-                        open_file = Some(p);
-                    }
+        let mut h = egui::CollapsingHeader::new(format!("Recent job files ({})", recent.len())).id_salt("recent_files_root");
+        if !needle.is_empty() {
+            h = h.open(Some(true));
+        }
+        h.show(ui, |ui| {
+            let there = self.libui.recent.there(&recent, Some(ui.ctx()));
+            for (r, ok) in recent.iter().zip(there) {
+                let p = std::path::PathBuf::from(r);
+                let name = p.file_stem().map_or(r.clone(), |n| n.to_string_lossy().to_string());
+                if ui.add_enabled(ok, egui::Button::new(name).frame(false)).on_hover_text(if ok { r.clone() } else { format!("{r}\n(moved or deleted)") }).clicked() {
+                    *act = Some(crate::jobs::Act::OpenFile(p));
                 }
-            });
-        }
-        if let Some(p) = open_file {
-            self.open_job_file(&p);
-        }
-        if !recent.is_empty() {
-            ui.add_space(4.0);
-        }
-        // Unreachable, not empty (LB11).
+            }
+        });
+    }
+
+    pub(crate) fn library_job_tree(&mut self, ui: &mut egui::Ui, list: &crate::jobs::JobList, act: &mut Option<crate::jobs::Act>) {
         if let Some(e) = self.libui.error.clone() {
             ui.label(RichText::new("Saved jobs — can't be reached").color(th().text_dim));
-            ui.add_space(2.0);
             let (again, folder) = unreachable_note(ui, &e);
             if again {
                 self.lib_retry();
@@ -1368,13 +1405,13 @@ impl App {
             if folder {
                 self.open_settings(crate::settings_ui::Section::Folders);
             }
-            return;
+        } else if self.job_stage == Stage::Saved || list.wip > list.local.len() {
+            if let Some(a) = self.library_folder_tree(ui, list) {
+                *act = Some(a);
+            }
         }
-        if let Some(id) = self.library_folder_tree(ui, &needle) {
-            open = Some(id);
-        }
-        if let Some(id) = open {
-            self.open_library_job(id);
+        if self.job_stage == Stage::Saved {
+            self.recent_job_files(ui, &list.needle, act);
         }
     }
 }
@@ -2528,7 +2565,7 @@ pub(crate) mod libui_tests {
         let window = shown(&ctx, |c| a.library_window(c));
         assert!(window.contains(&said), "Library window:\n{window}");
         assert!(!window.contains("No jobs in the Library yet"), "shown as empty:\n{window}");
-        let explorer = shown_in_panel(&ctx, |ui| a.library_job_tree(ui));
+        let explorer = shown_in_panel(&ctx, |ui| a.job_tree_body(ui));
         assert!(explorer.contains(&said), "Job Explorer:\n{explorer}");
         assert!(!explorer.contains("Saved jobs — none yet"), "shown as empty:\n{explorer}");
         let add = shown_in_panel(&ctx, |ui| {
@@ -2558,10 +2595,10 @@ pub(crate) mod libui_tests {
     }
 
     /// The Job Explorer with one new job and nothing saved yet: the job sits
-    /// straight under Open jobs (no nameless folder row above it), with no
+    /// straight under On this PC (no nameless folder row above it), with no
     /// sheet count, and no empty "Job files" row.
     #[test]
-    fn a_new_job_sits_straight_under_open_jobs_without_empty_rows() {
+    fn a_new_job_sits_in_wip_without_empty_rows() {
         let d = scratch("explorer_tidy");
         let dir = d.join("Library");
         library::create(&dir).unwrap();
@@ -2578,12 +2615,12 @@ pub(crate) mod libui_tests {
         let ctx = egui::Context::default();
         let text = shown_in_panel(&ctx, |ui| a.job_tree_body(ui));
         let lines: Vec<&str> = text.lines().collect();
-        let head = lines.iter().position(|l| *l == "Open jobs (1)").unwrap_or_else(|| panic!("no Open jobs heading:\n{text}"));
-        assert_eq!(lines.get(head + 1), Some(&"DEMO-NEW"), "the job right under Open jobs:\n{text}");
+        let head = lines.iter().position(|l| *l == "On this PC").unwrap_or_else(|| panic!("no local heading:\n{text}"));
+        assert_eq!(lines.get(head + 1), Some(&"DEMO-NEW"), "the job right under On this PC:\n{text}");
         for gone in ["this window", "Job files", " sh", "(Library)"] {
             assert!(!text.contains(gone), "{gone:?} still shown:\n{text}");
         }
-        assert!(text.contains("Saved jobs — none yet"), "{text}");
+        assert!(text.contains("WIP   1") && text.contains("Saved   0"), "{text}");
     }
 
     /// LB12: picking a folder in Settings that holds no Library (new, empty,

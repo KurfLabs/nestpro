@@ -514,11 +514,12 @@ pub static OPS: &[Op] = &[
         a("minutes", Ty::Num, "How long to keep saving, minutes (default 1)"), a("rounds", Ty::Int, "Stop after this many rounds instead (each round: 2 job saves, 2 library part saves, 1 stock change)"),
         a("pc", Ty::Str, "Name to tag this run with (default: this PC's name)"),
     ] },
-    Op { name: "job-folders", group: "Library", kind: Kind::Global, help: "The Library's job folders, the same on every PC that shares the Library (the Job Explorer's Library section): list the tree (each folder's path and #number, what it holds, and every saved job's folder), make a folder (new), change a folder's name (rename), delete an empty folder (delete), or move a saved job or a folder into another folder or to the top (move). Folder names are unique within their folder, without case (error 9); a folder never goes into itself or one of its own folders; a folder that still holds jobs or folders isn't deleted.", args: &[
-        Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "new", "rename", "delete", "move"] },
-        a("folder", Ty::Str, "The folder: its path from the top, names separated by / (\"Acme/2026-11\", without case), or #<number> from list. new: the folder to make it in (default: the top); rename, delete: the folder; move: the folder to move"),
+    Op { name: "job-folders", group: "Library", kind: Kind::Global, help: "The Library's job folders, the same on every PC that shares the Library (the Job Explorer's Library section): list the tree (each folder's path and #number, what it holds, and every job's folder and programming stage), move a job or all jobs in a folder and its subfolders between WIP and Saved without changing folders or booking sheets (stage), make a folder (new), change a folder's name (rename), delete an empty folder (delete), or move a saved job or a folder into another folder or to the top (move). Folder names are unique within their folder, without case (error 9); a folder never goes into itself or one of its own folders; a folder that still holds jobs or folders isn't deleted.", args: &[
+        Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "new", "rename", "delete", "move", "stage"] },
+        a("folder", Ty::Str, "The folder: its path from the top, names separated by / (\"Acme/2026-11\", without case), or #<number> from list. new: the folder to make it in (default: the top); rename, delete: the folder; move: the folder to move. stage: all jobs in this folder and its subfolders"),
         a("name", Ty::Str, "new: the new folder's name (default \"New folder\", then \"New folder (1)\"…); rename: its new name"),
-        a("saved_job", Ty::Str, "move: the saved job to move: its reference (JOB000012) or record number from list, or its name when no other saved job has it"),
+        a("saved_job", Ty::Str, "move or stage: the saved job to move: its reference (JOB000012) or record number from list, or its name when no other saved job has it"),
+        c("stage", &["wip", "saved"], "stage: wip for programming, saved to file it. Shared by all PCs. Save any edits with library mode=save-job first."),
         a("to", Ty::Str, "move: where to: a folder's path or #<number>, or \"/\" for the top of the Library"),
     ] },
     Op { name: "part-folders", group: "Library", kind: Kind::Global, help: "The Library's part folders, apart from its job folders and the same on every PC that shares the Library (the Library window's Products tab): list the tree (each folder's path and #number, what it holds, and every library part's folder), make a folder (new), change a folder's name (rename), delete an empty folder (delete), or move a library part or a folder into another folder or to the top (move). A part saved into the Library for the first time goes into the part folder named like its job's folder (`library save-part`). Folder names are unique within their folder, without case (error 9); a folder never goes into itself or one of its own folders; a folder that still holds parts or folders isn't deleted.", args: &[
@@ -2943,6 +2944,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                             // A job's gas (GS16): its own, else the machine's
                             // as saved. A library part carries none.
                             if e.kind == crate::library::Kind::Job {
+                                v["stage"] = json!(super::folderops::Stage::of(&jobs, e.id).label().to_lowercase());
                                 put_gas(&mut v, &crate::gas::JobGas::of(e.gas, ctx.blm.gas_id, &ctx.blm.gas_name));
                             }
                             v
@@ -5208,8 +5210,25 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/in the order they are on the sheet", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports the sheet order in use (CO31)"),
     ("settings_ui.rs/Move row up", "todo: [TEC-37] machine settings are changed in the app only"),
     ("dock.rs/Reset panel layout", "view:"),
-    // Open jobs (the window's list): an agent's job is its file.
-    ("jobs.rs/Open", "gui: name the job file in each call"),
+    // JX22–JX23: library mode=save-job for any edits, then job-folders mode=stage.
+    ("jobs.rs/Open", "library"),
+    ("jobs.rs/WIP", "view: job-folders mode=list shows the stage of each Library job"),
+    ("jobs.rs/Saved", "view: job-folders mode=list shows the stage of each Library job"),
+    ("jobs.rs/To WIP", "job-folders"),
+    ("jobs.rs/Save in WIP", "job-folders"),
+    ("jobs.rs/To Saved", "job-folders"),
+    ("jobs.rs/Move to WIP", "job-folders"),
+    ("jobs.rs/Move to Saved", "job-folders"),
+    ("jobs.rs/Move jobs to Saved…", "library"),
+    ("jobs.rs/Move jobs", "gui: confirm saving local jobs or changing the stage of a Library folder"),
+    ("libtree.rs/Move jobs to Saved…", "job-folders"),
+    ("libtree.rs/Move jobs to WIP…", "job-folders"),
+    ("jobs.rs/Cut", "job-folders"),
+    ("jobs.rs/Discard changes…", "gui: closes a job without writing local edits to the Library"),
+    ("jobs.rs/Discard changes", "gui: confirms closing a job without saving"),
+    ("jobs.rs/Clear", "view: clear the job search"),
+    ("jobs.rs/+ New", "new"),
+    ("jobs.rs/New", "gui: opens the menu for a local job or folder"),
     ("jobs.rs/Add nesting (new sheet)", "sheet-add"),
     ("jobs.rs/Save to library", "library"),
     ("jobs.rs/Copy", "gui: copy the .snjob file, then rename"),
@@ -5223,7 +5242,6 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("jobs.rs/Delete product", "remove-part"),
     ("jobs.rs/Delete products", "remove-part"),
     // The Library's job and part trees (part-folders does the same for parts).
-    ("libtree.rs/Open", "library"),
     ("libtree.rs/Cut", "job-folders"),
     ("libtree.rs/Delete", "job-folders"),
     ("libtree.rs/Change name", "job-folders"),
@@ -5395,7 +5413,7 @@ mod parity {
     /// can't be found this way). The OK/Cancel kind of a dialog is left out.
     pub fn panel_controls() -> Vec<(String, String)> {
         // The set-up's own buttons and cards (setupui.rs) count too.
-        const CALLS: &[(&str, bool)] = &[("action_button(ui, ", false), ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false), (".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false), ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false)];
+        const CALLS: &[(&str, bool)] = &[("action_button(ui, ", false), ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false), (".button(", false), (".small_button(", false), (".menu_button(", false), (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false), ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false), ("job_tab(ui, ", false), ("job_button(", false)];
         const DIALOG: &[&str] = &["OK", "Cancel", "Close", "Yes", "No", "✖", "×"];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out: Vec<(String, String)> = vec![];

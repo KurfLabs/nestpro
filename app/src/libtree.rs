@@ -5,6 +5,7 @@
 //! Cut, Paste, Delete, Change name, Refresh.
 
 use crate::folders::{self, Folder, Refused, Tree, TOP};
+use crate::engine::folderops::Stage;
 use crate::library::{auto_ref, Entry, Kind, Library};
 use crate::libui::LibItem;
 use crate::theme::th;
@@ -16,6 +17,7 @@ use std::collections::HashMap;
 /// What a tree's menus asked for, done after drawing.
 #[derive(Clone)]
 pub(crate) enum TreeAct {
+    Explorer(crate::jobs::Act),
     /// A job: open it; a library part: add it to the open job.
     Open(u64),
     /// A library part: delete it from the Library.
@@ -55,6 +57,7 @@ struct Shown<'a> {
     edit: Option<(u64, String)>,
     reveal: Vec<u64>,
     reveal_all: bool,
+    wip: bool,
 }
 
 /// What drawing one folder needs from the tree around it.
@@ -136,6 +139,30 @@ impl<'a> TreeIndex<'a> {
 }
 
 impl App {
+    /// JX23: changing queues leaves the same job in the same folder.
+    pub(crate) fn set_job_stage(&mut self, id: u64, stage: Stage) -> bool {
+        let Some(message) = self.lib_change(Kind::Job, |t, es| stage.assign(t, es, id)) else { return false };
+        self.status = message;
+        self.job_stage = stage;
+        self.job_search.clear();
+        self.reveal_library_job(id);
+        true
+    }
+
+    pub(crate) fn reveal_library_job(&mut self, id: u64) {
+        let view = &mut self.libui.jobs;
+        let mut at = view.tree.folder_of(id);
+        view.focus = Some(id);
+        view.reveal.push(TOP);
+        while let Some(f) = view.tree.get(at) {
+            if view.reveal.contains(&at) {
+                break;
+            }
+            view.reveal.push(at);
+            at = f.parent;
+        }
+    }
+
     /// Read both folder trees again (with the list already read).
     pub(crate) fn lib_reload_tree(&mut self, lib: &Library) {
         for kind in [Kind::Job, Kind::Product] {
@@ -146,7 +173,7 @@ impl App {
     /// Change the Library's job or part folders under its write lock (JX10,
     /// JX18), then show the tree as it is now, other PCs' changes included.
     /// A refusal goes to the status line.
-    fn lib_change<T>(&mut self, kind: Kind, f: impl FnOnce(&mut Tree, &[Entry]) -> Result<T, Refused>) -> Option<T> {
+    pub(crate) fn lib_change<T>(&mut self, kind: Kind, f: impl FnOnce(&mut Tree, &[Entry]) -> Result<T, Refused>) -> Option<T> {
         let lib = self.library().map_err(|e| self.status = e).ok()?;
         let r = folders::change(&lib, kind, f);
         self.libui.entries = lib.entries();
@@ -250,7 +277,7 @@ impl App {
             (v.cut, v.edit.clone(), std::mem::take(&mut v.reveal))
         };
         let act = {
-            let shown = Shown { kind, tree: self.libui.tree_of(kind), cut, edit, reveal, reveal_all };
+            let shown = Shown { kind, tree: self.libui.tree_of(kind), cut, edit, reveal, reveal_all, wip: false };
             // The Library's records of this kind, in the list's order.
             let records: Vec<&Entry> = self.libui.entries.iter().filter(|e| e.kind == kind).collect();
             draw_tree(ui, &shown, &records, needle, look, row)
@@ -294,63 +321,43 @@ impl App {
                 self.lib_refresh();
                 self.status = "Library read again.".into();
             }
-            record @ Some(TreeAct::Open(_) | TreeAct::Remove(_)) => return record,
+            record @ Some(TreeAct::Explorer(_) | TreeAct::Open(_) | TreeAct::Remove(_)) => return record,
             None => {}
         }
         None
     }
 
-    /// The Library section of the Job Explorer: the job folder tree with the
-    /// original's folder menu (JX1: New ▸ Folder, Cut, Paste, Delete, Change
-    /// name, Refresh), each folder's sub-folders first, then its jobs. With a
-    /// search, the matching jobs with their folders. Returns a job to open.
-    pub(crate) fn library_folder_tree(&mut self, ui: &mut egui::Ui, needle: &str) -> Option<u64> {
-        let lib_tip = format!("Saved jobs: kept in the Library ({}), the same on every PC that shares it. Click one to open it (it joins Open jobs).", self.library_dir().display());
-        let jobs = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).count();
+    /// JX22: draw a shared record once, with the open job's live counts
+    /// and actions when it is loaded. Folder edits still target the one
+    /// shared tree, whichever stage is visible.
+    pub(crate) fn library_folder_tree(&mut self, ui: &mut egui::Ui, list: &crate::jobs::JobList) -> Option<crate::jobs::Act> {
+        let wip = self.job_stage == Stage::Wip;
         let look = TreeLook {
-            title: format!("Saved jobs ({jobs})"),
-            tip: format!("{lib_tip}\nRight-click: New ▸ Folder, Paste, Refresh"),
-            empty: "Saved jobs — none yet".into(),
-            empty_tip: format!("Jobs saved in {}.\nRight-click an open job → Save to library (or Jobs → Save to library) to keep it here; right-click here for New ▸ Folder.", self.library_dir().display()),
-            salt: "lib_jobs_root",
+            title: "Library".into(),
+            tip: format!("Shared jobs in {}. Right-click for New folder, Paste and Refresh.", self.library_dir().display()),
+            empty: "No saved jobs yet. Move a job here from WIP.".into(),
+            empty_tip: "Right-click for New folder, Paste and Refresh.".into(),
+            salt: if wip { "library_wip" } else { "library_saved" },
         };
-        let open_ids: Vec<u64> = self.jobs.iter().filter_map(|j| j.lib_id).chain(self.job_lib_id).collect();
-        let cut = self.libui.jobs.cut;
-        let clock = self.clock.clone();
-        let current = self.job_lib_id;
-        // The jobs other PCs have in use (CU10).
-        let notes: std::collections::BTreeMap<u64, String> = self.inuse.others.keys().filter_map(|&id| self.in_use_note(id).map(|n| (id, n))).collect();
-        let job_row = move |ui: &mut egui::Ui, e: &Entry, path: Option<&str>, act: &mut Option<TreeAct>| {
-            let open_now = open_ids.contains(&e.id);
-            // A job with no sheets yet: no count, as in Open jobs.
-            let sheets = if e.count_b > 0 { format!("  ·  {} sh", e.count_b) } else { String::new() };
-            let work = e.work_kind().map_or(String::new(), |kind| format!("  ·  {kind}"));
-            let mut label = format!("{}{work}{sheets}{}", e.name, if open_now { "  · open" } else { "" });
-            if let Some(p) = path.filter(|p| !p.is_empty()) {
-                label = format!("{label}  ·  {p}");
-            }
-            let mut text = egui::RichText::new(label);
-            if cut == Some(LibItem::Job(e.id)) {
-                text = egui::RichText::new(format!("✂ {}", text.text())).color(th().text_dim);
-            }
-            // Who last saved it, and when (LB6).
-            let saved = e.saved_note(&clock);
-            let saved = if saved.is_empty() { String::new() } else { format!("\n{saved}") };
-            let r = ui.selectable_label(current == Some(e.id), text).on_hover_text(format!("{} — {lib_tip}{saved}\nRight-click: Open, Cut", auto_ref(Kind::Job, e.id)));
-            // Another PC has it in use (CU10): said under it.
-            if let Some(n) = notes.get(&e.id) {
-                ui.label(egui::RichText::new(format!("🔒 {n}")).size(11.0).color(th().warn_fg));
-            }
-            if r.clicked() {
-                *act = Some(TreeAct::Open(e.id));
-            }
-            r.context_menu(|ui| {
-                menu_pick(ui.button("Open").clicked(), ui, act, || TreeAct::Open(e.id));
-                menu_pick(ui.button("Cut").on_hover_text("Then right-click a folder (or the Library) and Paste to move the job there").clicked(), ui, act, || TreeAct::Cut(LibItem::Job(e.id)));
-            });
+        let reveal = std::mem::take(&mut self.libui.jobs.reveal);
+        let act = {
+            let view = &self.libui.jobs;
+            let shown = Shown {
+                kind: Kind::Job, tree: &view.tree, cut: view.cut,
+                edit: view.edit.clone(), reveal, reveal_all: self.libui.reveal_all, wip,
+            };
+            let records: Vec<_> = self.libui.entries.iter()
+                .filter(|e| e.kind == Kind::Job && list.records.contains_key(&e.id) && Stage::of(&view.tree, e.id) == self.job_stage)
+                .collect();
+            let row = |ui: &mut egui::Ui, e: &Entry, path: Option<&str>, act: &mut Option<TreeAct>| {
+                if let Some(a) = self.explorer_row(ui, list.records[&e.id], Some(e), path) {
+                    *act = Some(TreeAct::Explorer(a));
+                }
+            };
+            draw_tree(ui, &shown, &records, &list.needle, &look, &row)
         };
-        match self.lib_tree(ui, Kind::Job, needle, &look, &job_row) {
-            Some(TreeAct::Open(id)) => Some(id),
+        match self.lib_tree_act(Kind::Job, act) {
+            Some(TreeAct::Explorer(a)) => Some(a),
             _ => None,
         }
     }
@@ -364,6 +371,15 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
     let mut act: Option<TreeAct> = None;
     // A folder's menu, and the tree's own (`id` TOP): JX1.
     let menu = |ui: &mut egui::Ui, id: u64, act: &mut Option<TreeAct>| {
+        if kind == Kind::Job && id != TOP && records.iter().any(|e| tree.is_within(tree.folder_of(e.id), id)) {
+            let (button, dest) = if shown.wip {
+                (ui.button("Move jobs to Saved…"), Stage::Saved)
+            } else {
+                (ui.button("Move jobs to WIP…"), Stage::Wip)
+            };
+            menu_pick(button.clicked(), ui, act, || TreeAct::Explorer(crate::jobs::Act::MoveFolder(id, dest)));
+            ui.separator();
+        }
         ui.menu_button("New", |ui| {
             menu_pick(crate::ui_parts::action_button(ui, "Folder", crate::ui_parts::Icon::Folder).clicked(), ui, act, || TreeAct::NewFolder(id));
         });
@@ -377,12 +393,16 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
         ui.separator();
         menu_pick(ui.button("Refresh").on_hover_text("Read the Library again: what other PCs saved, made or moved").clicked(), ui, act, || TreeAct::Refresh);
     };
-    if records.is_empty() && tree.folders.is_empty() {
+    if records.is_empty() && tree.folders.is_empty() && needle.is_empty() {
         // One quiet line until the tree has records or folders.
         ui.label(egui::RichText::new(&look.empty).color(th().text_dim)).on_hover_text(&look.empty_tip).context_menu(|ui| menu(ui, TOP, &mut act));
         return act;
     }
-    let root = egui::CollapsingHeader::new(egui::RichText::new(&look.title).strong()).id_salt(look.salt).default_open(true).show(ui, |ui| {
+    let mut header = egui::CollapsingHeader::new(egui::RichText::new(&look.title).strong()).id_salt(look.salt).default_open(true);
+    if !needle.is_empty() || !shown.reveal.is_empty() {
+        header = header.open(Some(true));
+    }
+    let root = header.show(ui, |ui| {
         let index = TreeIndex::new(tree, records);
         if !needle.is_empty() {
             // Searching: the matching records, each with its folder. Each
@@ -403,7 +423,7 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
                 .iter()
                 .filter_map(|&e| {
                     let (p, low) = path_of(e);
-                    (e.name.to_lowercase().contains(needle) || low.contains(needle)).then_some((e, p))
+                    (kind == Kind::Job || e.name.to_lowercase().contains(needle) || low.contains(needle)).then_some((e, p))
                 })
                 .collect();
             if found.is_empty() {
@@ -430,11 +450,15 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
                     continue;
                 }
                 let inside = ix.records_within(f.id);
+                let wip = ctx.shown.wip;
+                if wip && inside == 0 && !ctx.shown.reveal.contains(&f.id) {
+                    continue;
+                }
                 let mut title = egui::RichText::new(format!("📁 {}  ({inside})", f.name));
                 if ctx.shown.cut == Some(LibItem::Folder(f.id)) {
                     title = egui::RichText::new(format!("✂ 📁 {}  ({inside})", f.name)).color(th().text_dim);
                 }
-                let mut h = egui::CollapsingHeader::new(title).id_salt((salt, f.id)).default_open(false);
+                let mut h = egui::CollapsingHeader::new(title).id_salt((salt, f.id)).default_open(wip);
                 if ctx.shown.reveal_all || ctx.shown.reveal.contains(&f.id) {
                     h = h.open(Some(true));
                 }

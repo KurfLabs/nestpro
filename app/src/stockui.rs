@@ -744,7 +744,7 @@ pub use crate::engine::stockflow::NameRow;
 #[derive(Clone, Debug)]
 pub enum SaveTarget {
     File(std::path::PathBuf),
-    Library,
+    Library { stage: Option<crate::engine::folderops::Stage> },
 }
 
 /// The "name the new remnants" step of a save (Prompt for references when
@@ -835,7 +835,7 @@ impl App {
             self.remnant_names = Some(names);
             match nm.target {
                 SaveTarget::File(p) => self.save_job_to(&p),
-                SaveTarget::Library => self.save_job_to_library(),
+                SaveTarget::Library { stage } => self.save_library_job(stage),
             }
             self.cfg.stock = keep;
             self.remnant_names = None;

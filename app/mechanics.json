@@ -6606,6 +6606,27 @@
   "source": "MECHANICS JX21; estimated"
  },
  {
+  "name": "one job per sidebar row",
+  "group": "job explorer",
+  "value": "show each Library record once with live details when open, and unlisted jobs in local WIP",
+  "estimated": true,
+  "source": "JX22"
+ },
+ {
+  "name": "programming stage",
+  "group": "job explorer",
+  "value": "first Library save enters Saved unless Save in WIP is used, shared WIP persists across ordinary saves, clean moves keep the record, folder and stock",
+  "estimated": true,
+  "source": "JX23"
+ },
+ {
+  "name": "move jobs in a folder",
+  "group": "job explorer",
+  "value": "confirm jobs in the folder and subfolders, save local drafts in turn, move shared records together under one lock",
+  "estimated": true,
+  "source": "JX24"
+ },
+ {
   "name": "product row right-click menu",
   "group": "product list",
   "value": "Open part, Delete product; Delete products when the row is one of several picked",

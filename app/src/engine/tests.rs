@@ -4539,6 +4539,44 @@ fn agents_make_rename_move_and_delete_job_folders_and_are_told_what_to_do_instea
     assert_eq!((l["data"][0]["name"].as_str(), l["data"][0]["folder"].as_str()), (Some("DEMO-001"), Some("2026-11")), "{l}");
 }
 
+#[test]
+fn programming_stage_is_shared_and_independent_of_folder_stock_and_record() {
+    use crate::library::{Kind, Library};
+    let d = dir("programming_stage");
+    let (mut s, dir, clock) = agent_session(&d, "demo", "DEMO-PC", 1_794_215_640);
+    let path = d.join("DEMO-1.snjob");
+    call(&mut s, "new", Some(path.to_str().unwrap()), json!({"name":"DEMO-1", "week":"W12"}));
+    let id = call(&mut s, "library", None, json!({"mode":"save-job"}))["data"]["id"].as_u64().unwrap();
+    let lib = Library::open(&dir, &Who::new("demo", "DEMO-PC"), &clock).unwrap();
+    let before = std::fs::read(lib.path(Kind::Job, id)).unwrap();
+    let stock = std::fs::read(crate::stock::Stock::file(&dir)).ok();
+    let list = |s: &mut Session| call(s, "job-folders", None, json!({"mode":"list"}))["data"]["jobs"].clone();
+    assert_eq!(list(&mut s)[0]["stage"], "saved");
+    let stage = json!({"mode":"stage", "saved_job":"DEMO-1", "stage":"wip"});
+    call(&mut s, "job-folders", None, stage.clone());
+    let mut other = Session::new(stock_ctx_again(&dir));
+    let rows = list(&mut other);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["stage"], "wip");
+    assert_eq!(rows[0]["folder"], "W12");
+    assert_eq!(call(&mut s, "library", None, json!({"mode":"list"}))["data"][0]["stage"], "wip");
+    assert!(call(&mut s, "job-folders", None, stage)["message"].as_str().unwrap().contains("already"));
+    call(&mut other, "job-folders", None, json!({"mode":"stage", "saved_job":format!("{id}"), "stage":"saved"}));
+    assert_eq!(list(&mut s)[0]["stage"], "saved");
+    assert_eq!(std::fs::read(lib.path(Kind::Job, id)).unwrap(), before);
+    assert_eq!(std::fs::read(crate::stock::Stock::file(&dir)).ok(), stock);
+    let path2 = d.join("DEMO-2.snjob");
+    call(&mut s, "new", Some(path2.to_str().unwrap()), json!({"name":"DEMO-2", "week":"W12"}));
+    call(&mut s, "library", None, json!({"mode":"save-job"}));
+    call(&mut s, "job-folders", None, json!({"mode":"stage", "folder":"W12", "stage":"wip"}));
+    let all = list(&mut other);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(all.as_array().unwrap().iter().all(|e| e["stage"] == "wip"));
+    assert!(err(&mut s, "job-folders", json!({"mode":"stage","folder":"/","stage":"wip"})).contains("specific"));
+    assert!(err(&mut s, "job-folders", json!({"mode":"stage","saved_job":"DEMO-1"})).contains("stage=wip"));
+    assert!(err(&mut s, "job-folders", json!({"mode":"stage","saved_job":"DEMO-404","stage":"wip"})).contains("mode=list"));
+}
+
 // ---------------------------------------------------------------------------
 // The Library's part folders through the agents' `part-folders` (JX18–JX20).
 // ---------------------------------------------------------------------------
@@ -6613,6 +6651,9 @@ fn agents_are_refused_a_job_in_use_and_never_hold_one() {
     assert_eq!(std::fs::read(window.path(Kind::Job, id)).unwrap(), record, "a refused save wrote the record");
     let e = err(&mut s, "job-folders", json!({"mode": "move", "saved_job": "DEMO-7", "to": "/"}));
     assert!(e.starts_with("DEMO-7 is in use by Sam on PROG-2 since 09:14. It can't be moved while it's in use. Try again later. Nothing was changed."), "{e}");
+    let e = err(&mut s, "job-folders", json!({"mode": "stage", "saved_job": "DEMO-7", "stage": "wip"}));
+    assert!(e.contains("in use by Sam on PROG-2"), "{e}");
+    assert_eq!(call(&mut s, "job-folders", None, json!({"mode":"list"}))["data"]["jobs"][0]["stage"], "saved");
     let deep = "'Acme/2026-11/Week 46' holds DEMO-7, which is in use by Sam on PROG-2 since 09:14.";
     let e = err(&mut s, "job-folders", json!({"mode": "rename", "folder": "Acme", "name": "Acme Ltd"}));
     assert!(e.contains("'Acme' holds DEMO-7, which is in use by Sam on PROG-2 since 09:14.") && e.contains("Try again later"), "{e}");

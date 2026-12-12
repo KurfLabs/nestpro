@@ -31,7 +31,6 @@ importui.rs/Cut technology
 importui.rs/Show
 jobs.rs/+ Add product
 jobs.rs/Connect
-jobs.rs/New
 jobtree.rs/Close without saving
 libtree.rs/New
 libui.rs/Try again
