@@ -9186,6 +9186,18 @@
   "source": "TU20"
  },
  {
+  "name": "The chuck feeds the tube under the head",
+  "group": "Tube parts",
+  "value": "during the run the head stays at one place along the machine (moving up, down, across and tilting); the chuck feeds the bar in and out so the point cut stands at the head, and turns it",
+  "source": "TU21"
+ },
+ {
+  "name": "The tube laser as drawn",
+  "group": "Tube parts",
+  "value": "a fixed front chuck beside the head with four jaws turning with the tube, the chuck at the bar's end on a carriage and rail; drawn in the head's proportion (estimate), the real places from the machine (TUB-1)",
+  "source": "TU22"
+ },
+ {
   "name": "files per sheet program",
   "group": "ByStar Fiber post",
   "value": "ccp, JobInfo.xml, png zipped into one .bvc in that order",

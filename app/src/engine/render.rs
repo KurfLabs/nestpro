@@ -382,41 +382,62 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
         return unrolled_scene(part, width_px, run.as_ref());
     }
     let state = run.as_ref().and_then(|(r, t)| r.at(&part.section, *t));
-    let mut cam = if view == TubeView::Back { Camera { yaw: 208.0, pitch: -30.0, roll: 0.0 } } else { Camera::default() };
+    let mut cam = if view == TubeView::Back { Camera { yaw: 208.0, pitch: -30.0, ..Camera::default() } } else { Camera::default() };
     if let Some(a) = state {
-        // TU16: the tube turned so the head is straight above its point.
-        cam.roll = a.roll;
+        // TU16: the tube turned so the head is straight above its point;
+        // TU21: fed by the chuck so that point stands at the head.
+        (cam.roll, cam.slide) = (a.roll, a.slide());
     }
     let pic = tube::picture(part, &cam);
-    // An agent's picture is on white: the head's light paint (TU18).
+    // An agent's picture is on white: the head's and the machine's light
+    // paint (TU18, TU22).
     let head = state.map(|a| tube::head_picture(&cam, &part.section, a.head, a.axis, false));
-    let (mut lo, mut hi) = (pic.min, pic.max);
-    for q in head.iter().flat_map(|h| h.faces.iter().flat_map(|f| f.pts.iter())) {
-        lo = [lo[0].min(q[0]), lo[1].min(q[1])];
-        hi = [hi[0].max(q[0]), hi[1].max(q[1])];
-    }
+    let machine = state.zip(run.as_ref()).map(|(_, (r, _))| tube::machine_picture(part, r, &cam, false));
+    // During the run, framed on the machine over the whole run, so every
+    // moment of it is drawn the same size and place (TU21, TU22).
+    let (lo, hi) = match &run {
+        Some((r, _)) if state.is_some() => tube::machine_box(part, r, &cam),
+        _ => (pic.min, pic.max),
+    };
     let m = ((hi[0] - lo[0]).max(hi[1] - lo[1]) * 0.04).max(4.0);
     let mut sc = Scene::new([lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m], width_px);
     let open = |k: usize| run.as_ref().is_none_or(|(r, t)| r.feature_done(k, *t));
-    for t in &pic.tris {
-        let c = match t.skin {
-            // A feature's cut-out opens when the run has cut it.
-            Skin::Hole if !open(t.feature) => continue,
-            Skin::Hole => TUBE_HOLE,
-            k => {
-                let base = match k {
-                    Skin::Inner => TUBE_INNER,
-                    Skin::End => TUBE_END,
-                    _ => TUBE_OUTER,
-                };
-                let l = t.light;
-                [(base[0] * l).min(255.0) as u8, (base[1] * l).min(255.0) as u8, (base[2] * l).min(255.0) as u8, 255]
+    let solid = |sc: &mut Scene, pic: &tube::Picture| {
+        for t in &pic.tris {
+            let c = match t.skin {
+                // A feature's cut-out opens when the run has cut it.
+                Skin::Hole if !open(t.feature) => continue,
+                Skin::Hole => TUBE_HOLE,
+                k => {
+                    let base = match k {
+                        Skin::Inner => TUBE_INNER,
+                        Skin::End => TUBE_END,
+                        _ => TUBE_OUTER,
+                    };
+                    let l = t.light;
+                    [(base[0] * l).min(255.0) as u8, (base[1] * l).min(255.0) as u8, (base[2] * l).min(255.0) as u8, 255]
+                }
+            };
+            let ring = t.pts.to_vec();
+            sc.fill(vec![ring.clone()], c);
+            // The same colour round its edge hides the seams between triangles.
+            sc.line(ring, true, c, 0.6);
+        }
+    };
+    // TU22: the machine behind the tube, the bar on to the chuck and the
+    // part in the order the eye sees them.
+    match &machine {
+        Some(mp) => {
+            solid_faces(&mut sc, &mp.behind);
+            if mp.bar_first {
+                solid(&mut sc, &mp.bar);
+                solid(&mut sc, &pic);
+            } else {
+                solid(&mut sc, &pic);
+                solid(&mut sc, &mp.bar);
             }
-        };
-        let ring = t.pts.to_vec();
-        sc.fill(vec![ring.clone()], c);
-        // The same colour round its edge hides the seams between triangles.
-        sc.line(ring, true, c, 0.6);
+        }
+        None => solid(&mut sc, &pic),
     }
     let cur = state.and_then(|a| run.as_ref().map(|(r, _)| r.cuts[a.cut].cut));
     for r in &pic.paths {
@@ -440,20 +461,15 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
             }
         }
     }
+    if let Some(mp) = &machine {
+        solid_faces(&mut sc, &mp.front);
+    }
     if let (Some(a), Some(h)) = (state, &head) {
         if matches!(a.doing, Doing::Cutting | Doing::Piercing) {
             sc.line(vec![h.tip, h.point], false, TUBE_BEAM, 2.0);
             sc.dot(h.point, 7.0, TUBE_BEAM);
         }
-        for f in &h.faces {
-            let c = [f.rgb[0], f.rgb[1], f.rgb[2], 255];
-            sc.fill(vec![f.pts.clone()], c);
-            match f.edge {
-                Some(e) => sc.line(f.pts.clone(), true, [e[0], e[1], e[2], 255], 1.0),
-                // The same colour round a round part's facets hides the seams.
-                None => sc.line(f.pts.clone(), true, c, 0.6),
-            }
-        }
+        solid_faces(&mut sc, &h.faces);
     }
     for (at, text) in &pic.labels {
         // The drawing's letters have no degree sign: a round tube's angles
@@ -461,6 +477,19 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
         sc.label(&text.replace('°', ""), *at, 13.0, INK);
     }
     sc
+}
+
+/// The head's or the machine's faces, far first (TU18, TU22).
+fn solid_faces(sc: &mut Scene, faces: &[super::tube::HeadFace]) {
+    for f in faces {
+        let c = [f.rgb[0], f.rgb[1], f.rgb[2], 255];
+        sc.fill(vec![f.pts.clone()], c);
+        match f.edge {
+            Some(e) => sc.line(f.pts.clone(), true, [e[0], e[1], e[2], 255], 1.0),
+            // The same colour round a round part's facets hides the seams.
+            None => sc.line(f.pts.clone(), true, c, 0.6),
+        }
+    }
 }
 
 /// Each face of a tube part laid out flat, the first at the top, its name

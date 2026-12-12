@@ -807,14 +807,18 @@ impl App {
         }
         let v = &mut self.tube;
         // TU16: the tube turns so the head is straight above the point it
-        // cuts; with the run off it turns back square.
-        let target = state.map_or(0.0, |a| a.roll);
-        let d = wrap180(target - v.cam.roll);
-        if d.abs() > 0.05 {
-            v.cam.roll = wrap180(v.cam.roll + d * (1.0 - (-dt * 8.0).exp()));
-            moving = true;
+        // cuts, and TU21: the chuck feeds it in or out so that point stands
+        // at the head; with the run off it eases back square and in place.
+        // During the run they follow it exactly, so the head stays put.
+        let (roll, slide) = state.map_or((0.0, 0.0), |a| (a.roll, a.slide()));
+        let (d, ds) = (wrap180(roll - v.cam.roll), slide - v.cam.slide);
+        if state.is_some() || (d.abs() <= 0.05 && ds.abs() <= 0.05) {
+            (v.cam.roll, v.cam.slide) = (roll, slide);
         } else {
-            v.cam.roll = target;
+            let k = 1.0 - (-dt * 8.0).exp();
+            v.cam.roll = wrap180(v.cam.roll + d * k);
+            v.cam.slide += ds * k;
+            moving = true;
         }
         if let Some((gy, gp)) = v.goal {
             let k = 1.0 - (-dt * 9.0).exp();
@@ -847,10 +851,10 @@ impl App {
             v.zoom = 0.0;
         }
         let pic = tube::picture(&part, &v.cam);
-        // During the run, room for the head above the tube and leaning out
-        // past its ends.
-        let room = if v.run.is_some() { tube::head_room(&part, &v.cam) } else { [0.0; 3] };
-        let (w, h) = ((pic.max[0] - pic.min[0] + room[1] + room[2]).max(1.0) as f32, (pic.max[1] - pic.min[1] + room[0]).max(1.0) as f32);
+        // During the run, the machine as the tube is fed in and out under
+        // the head (TU21, TU22); with it off, the part.
+        let (lo, hi) = if v.run.is_some() { tube::machine_box(&part, run, &v.cam) } else { (pic.min, pic.max) };
+        let (w, h) = ((hi[0] - lo[0]).max(1.0) as f32, (hi[1] - lo[1]).max(1.0) as f32);
         // The room the cards leave: the name or the part card above, the
         // play bar below, in full view the inspector on the right.
         let free = Rect::from_min_max(rect.min + Vec2::new(0.0, 56.0), rect.max - Vec2::new(if v.full { 336.0 } else { 0.0 }, 72.0));
@@ -871,30 +875,72 @@ impl App {
             }
         }
         // Centred on the middle of the axis, which stays put as the tube
-        // turns (and on the head's room with it).
-        let c = v.cam.project([part.length / 2.0, 0.0, 0.0]);
-        let (cx, cy) = ((c[0] + (room[2] - room[1]) / 2.0) as f32, (c[1] + room[0] / 2.0) as f32);
+        // turns; during the run on the machine's middle, which stays put
+        // as the tube turns and slides.
+        let (cx, cy) = if v.run.is_some() {
+            (((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32)
+        } else {
+            let c = v.cam.project([part.length / 2.0, 0.0, 0.0]);
+            (c[0] as f32, c[1] as f32)
+        };
         let (zoom, pan, cam) = (v.zoom, v.pan, v.cam);
         let sp = |q: [f64; 2]| origin + pan + Vec2::new((q[0] as f32 - cx) * zoom, -(q[1] as f32 - cy) * zoom);
         let sel = v.sel_feature;
-        let mut mesh = egui::Mesh::default();
-        for t in &pic.tris {
-            let c = match t.skin {
-                // A feature's cut-out opens when the run has cut it.
-                Skin::Hole if now.is_some_and(|x| !run.feature_done(t.feature, x)) => continue,
-                Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
-                Skin::Hole => HOLE,
-                Skin::Inner => shaded(INNER, t.light),
-                Skin::End => shaded(END, t.light),
-                Skin::Outer => shaded(OUTER, t.light),
-            };
-            let n = mesh.vertices.len() as u32;
-            for q in t.pts {
-                mesh.colored_vertex(sp(q), c);
+        let solid = |pic: &tube::Picture| {
+            let mut mesh = egui::Mesh::default();
+            for t in &pic.tris {
+                let c = match t.skin {
+                    // A feature's cut-out opens when the run has cut it.
+                    Skin::Hole if now.is_some_and(|x| !run.feature_done(t.feature, x)) => continue,
+                    Skin::Hole if Some(t.feature) == sel => HOLE_PICKED,
+                    Skin::Hole => HOLE,
+                    Skin::Inner => shaded(INNER, t.light),
+                    Skin::End => shaded(END, t.light),
+                    Skin::Outer => shaded(OUTER, t.light),
+                };
+                let n = mesh.vertices.len() as u32;
+                for q in t.pts {
+                    mesh.colored_vertex(sp(q), c);
+                }
+                mesh.add_triangle(n, n + 1, n + 2);
             }
-            mesh.add_triangle(n, n + 1, n + 2);
+            painter.add(egui::Shape::mesh(mesh));
+        };
+        // Solids of the head and the machine: filled as one mesh each (no
+        // seams between a round part's facets), each one's edges over it.
+        let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let faces = |list: &[tube::HeadFace]| {
+            for f in list {
+                let pts: Vec<Pos2> = f.pts.iter().map(|&q| sp(q)).collect();
+                let mut mesh = egui::Mesh::default();
+                for &p in &pts {
+                    mesh.colored_vertex(p, rgb(f.rgb));
+                }
+                for k in 1..pts.len().saturating_sub(1) as u32 {
+                    mesh.add_triangle(0, k, k + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                if let Some(e) = f.edge {
+                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, rgb(e))));
+                }
+            }
+        };
+        // TU22: during the run, the machine behind the tube, the bar on to
+        // the chuck and the part in the order the eye sees them.
+        let machine = state.map(|_| tube::machine_picture(&part, run, &cam, th().dark));
+        match &machine {
+            Some(m) => {
+                faces(&m.behind);
+                if m.bar_first {
+                    solid(&m.bar);
+                    solid(&pic);
+                } else {
+                    solid(&pic);
+                    solid(&m.bar);
+                }
+            }
+            None => solid(&pic),
         }
-        painter.add(egui::Shape::mesh(mesh));
         // The cut paths: during the run, the cuts made in grey, the one
         // being made faint under its trail, the rest in red; the picked
         // feature's last, so it is drawn over the others.
@@ -925,7 +971,11 @@ impl App {
                     painter.add(egui::Shape::line(line.iter().map(|&q| sp(q)).collect(), Stroke::new(3.0, GLOW)));
                 }
             }
-            // The head over the point it cuts.
+            // The machine in front of the tube, then the head over the
+            // point it cuts.
+            if let Some(m) = &machine {
+                faces(&m.front);
+            }
             let hp = tube::head_picture(&cam, &part.section, a.head, a.axis, th().dark);
             if matches!(a.doing, Doing::Cutting | Doing::Piercing) {
                 let p = sp(hp.point);
@@ -933,23 +983,7 @@ impl App {
                 painter.circle_filled(p, 7.0, with_alpha(BEAM, 80));
                 painter.circle_filled(p, 3.0, Color32::from_rgb(255, 236, 170));
             }
-            // Filled as one mesh (no seams between a round part's facets),
-            // each solid's edges over it.
-            let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-            for f in &hp.faces {
-                let pts: Vec<Pos2> = f.pts.iter().map(|&q| sp(q)).collect();
-                let mut mesh = egui::Mesh::default();
-                for &p in &pts {
-                    mesh.colored_vertex(p, rgb(f.rgb));
-                }
-                for k in 1..pts.len().saturating_sub(1) as u32 {
-                    mesh.add_triangle(0, k, k + 1);
-                }
-                painter.add(egui::Shape::mesh(mesh));
-                if let Some(e) = f.edge {
-                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, rgb(e))));
-                }
-            }
+            faces(&hp.faces);
         }
         for (q, text) in &pic.labels {
             let p = sp(*q);
@@ -1142,7 +1176,8 @@ impl App {
     fn axes(&self, painter: &egui::Painter, rect: Rect) {
         let o = Pos2::new(rect.left() + 46.0, rect.bottom() - 110.0);
         for (dir, name, col) in [([1.0, 0.0, 0.0], "X", Color32::from_rgb(239, 68, 68)), ([0.0, 1.0, 0.0], "Y", Color32::from_rgb(34, 197, 94)), ([0.0, 0.0, 1.0], "Z", Color32::from_rgb(59, 130, 246))] {
-            let q = self.tube.cam.project(dir);
+            // Directions: as the tube turns, not as it slides.
+            let q = Camera { slide: 0.0, ..self.tube.cam }.project(dir);
             let e = o + Vec2::new(q[0] as f32, -q[1] as f32) * 28.0;
             painter.line_segment([o, e], Stroke::new(2.0, col));
             painter.text(e + (e - o).normalized() * 9.0, Align2::CENTER_CENTER, name, FontId::proportional(11.5), col);
@@ -1213,9 +1248,9 @@ impl App {
         self.tube.sel_feature = arg("--tube-feature=").map(|k| (k as usize).saturating_sub(1));
         self.tube.run = arg("--tube-run=").map(|t| RunPlay { t, playing: false });
         if let (Some(r), Some(i)) = (self.tube.run, self.shown_tube()) {
-            // The tube already turned for the picture.
+            // The tube already turned and fed for the picture.
             if let Some(a) = tube::run(&self.tube_parts()[i]).at(&self.tube_parts()[i].section, r.t) {
-                self.tube.cam.roll = a.roll;
+                (self.tube.cam.roll, self.tube.cam.slide) = (a.roll, a.slide());
             }
         }
         self.tube.full = std::env::args().any(|a| a == "--tube-full");

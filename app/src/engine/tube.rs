@@ -1057,8 +1057,11 @@ fn move_at(s: &Section, a: (V3, V3), b: (V3, V3), t: f64) -> (V3, V3) {
     let lift = RUN_LIFT + if turn.abs() > 1e-6 { (outer - ra.min(rb)).max(0.0) } else { 0.0 };
     let r = ra + (rb - ra) * t + lift * (PI * t).sin();
     let p = [a.0[0] + (b.0[0] - a.0[0]) * t, r * th.cos(), r * th.sin()];
-    // The tool turns with the tube and tilts from one cut's lean to the next's.
-    let phi = ang(a.1) + wrap(ang(b.1) - ang(a.1)) * t;
+    // The tool turns with the tube (the same way round as the point, so
+    // the head stays on the head's side) and tilts from one cut's lean to
+    // the next's.
+    let rel = |p: (V3, V3)| wrap(ang(p.1) - ang(p.0));
+    let phi = th + rel(a) + wrap(rel(b) - rel(a)) * t;
     let (la, lb) = (a.1[1].hypot(a.1[2]), b.1[1].hypot(b.1[2]));
     let l = la + (lb - la) * t;
     (p, norm([a.1[0] + (b.1[0] - a.1[0]) * t, l * phi.cos(), l * phi.sin()]))
@@ -1395,18 +1398,21 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
 /// vertical (0: looking at the Side face; more: from further left), `pitch`
 /// raises it (0: level; 90: from straight above). `roll` is how far the
 /// tube itself is turned about its axis, degrees about +X (TU16): the eye
-/// stays, the part turns under it.
+/// stays, the part turns under it. `slide` is how far the chuck has fed
+/// the tube along the machine (TU21): the part's x that stands at the
+/// head; 0 with the run off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub yaw: f64,
     pub pitch: f64,
     pub roll: f64,
+    pub slide: f64,
 }
 
 impl Default for Camera {
     /// The starting view: the left end, the Top and the Side in sight.
     fn default() -> Camera {
-        Camera { yaw: 28.0, pitch: 30.0, roll: 0.0 }
+        Camera { yaw: 28.0, pitch: 30.0, roll: 0.0, slide: 0.0 }
     }
 }
 
@@ -1418,14 +1424,25 @@ impl Camera {
         let r = [y.cos(), -y.sin(), 0.0];
         // The part turned by roll seen from the eye is the eye turned back
         // by roll seen from the part.
-        let (c, s) = (self.roll.to_radians().cos(), self.roll.to_radians().sin());
-        let back = |v: V3| [v[0], v[1] * c + v[2] * s, -v[1] * s + v[2] * c];
-        (back(r), back(cross(e, r)), back(e))
+        (self.unturn(r), self.unturn(cross(e, r)), self.unturn(e))
     }
     /// A point on the drawing (x right, y up) and how near the eye it is.
     pub fn project(&self, p: V3) -> [f64; 3] {
         let (r, u, e) = self.basis();
+        let p = [p[0] - self.slide, p[1], p[2]];
         [dot(p, r), dot(p, u), dot(p, e)]
+    }
+    /// A point fixed in the machine (TU21: x along the machine from the
+    /// head, y and z as the part's before it turns) in the part's frame,
+    /// so it is drawn with the part.
+    pub fn from_machine(&self, m: V3) -> V3 {
+        let v = self.unturn(m);
+        [v[0] + self.slide, v[1], v[2]]
+    }
+    /// A direction fixed in the machine, in the part's frame.
+    fn unturn(&self, v: V3) -> V3 {
+        let (c, s) = (self.roll.to_radians().cos(), self.roll.to_radians().sin());
+        [v[0], v[1] * c + v[2] * s, -v[1] * s + v[2] * c]
     }
     /// A surface with this normal faces the eye.
     pub fn sees(&self, n: V3) -> bool {
@@ -1690,31 +1707,24 @@ fn head_scale(s: &Section) -> f64 {
     0.4 * s.width.max(s.height) / 50.0
 }
 
-/// The room the head takes beyond the tube on a picture from `cam`
-/// (TU16, TU18): above it, and past the left end and the right where it
-/// leans out over a mitre or a bevel (TU19, TU20).
-pub fn head_room(part: &TubePart, cam: &Camera) -> [f64; 3] {
-    let h = HEAD_TOP * head_scale(&part.section);
-    // How far the tool leans out past the end (leaning in over the part
-    // stays within the picture).
-    let lean = |right: bool| end_path(part, right).iter().map(|c| if right { c.tool[0] } else { -c.tool[0] }).fold(0.0, f64::max);
-    let along = cam.yaw.to_radians().cos().abs();
-    [h * cam.pitch.clamp(-89.9, 89.9).to_radians().cos(), h * lean(false) * along, h * lean(true) * along]
-}
-
 /// The head standing over `head`, pointing along `axis`, sized to the
 /// section and seen from `cam`; painted for the night view or the light
 /// one (TU18).
 pub fn head_picture(cam: &Camera, s: &Section, head: V3, axis: V3, night: bool) -> HeadPic {
     let g = head_scale(s);
-    let (r, u, e) = cam.basis();
-    let l = norm(add(add(mul(r, -0.45), mul(u, 0.75)), mul(e, 0.6)));
-    let half = norm(add(l, e));
-    let pr = |v: V3| {
+    let q = |v: V3| {
         let q = cam.project(v);
         [q[0], q[1]]
     };
-    let mut solids = head_solids(head, axis, g);
+    HeadPic { faces: shade(cam, head_solids(head, axis, g), night), tip: q(add(head, mul(norm(axis), HEAD_TIP * g))), point: q(head) }
+}
+
+/// Solids seen from `cam`, far ones first, each face lit and painted in
+/// its finish (TU18); faces turned away are left out.
+fn shade(cam: &Camera, mut solids: Vec<Vec<Facet>>, night: bool) -> Vec<HeadFace> {
+    let (r, u, e) = cam.basis();
+    let l = norm(add(add(mul(r, -0.45), mul(u, 0.75)), mul(e, 0.6)));
+    let half = norm(add(l, e));
     // Far solids first; each is convex, so its own faces don't overlap.
     let depth = |f: &Vec<Facet>| {
         let pts = f.iter().flat_map(|x| x.pts.iter());
@@ -1732,9 +1742,204 @@ pub fn head_picture(cam: &Camera, s: &Section, head: V3, axis: V3, night: bool) 
         let sp = dot(f.n, half).max(0.0).powf(tight) * shine;
         let rgb: [u8; 3] = std::array::from_fn(|i| (dark[i] + (lit[i] - dark[i]) * k + 255.0 * sp).clamp(0.0, 255.0) as u8);
         let edge = (f.edged && dot(f.n, e) > 0.12).then(|| rgb.map(|c| c.saturating_add(26)));
-        faces.push(HeadFace { pts: f.pts.iter().map(|&p| pr(p)).collect(), rgb, edge });
+        faces.push(HeadFace {
+            pts: f.pts.iter().map(|&p| {
+                let q = cam.project(p);
+                [q[0], q[1]]
+            }).collect(),
+            rgb,
+            edge,
+        });
     }
-    HeadPic { faces, tip: pr(add(head, mul(norm(axis), HEAD_TIP * g))), point: pr(head) }
+    faces
+}
+
+// ---------------------------------------------------------------------------
+// The machine round the tube: the chuck and the front chuck (TU21, TU22)
+// ---------------------------------------------------------------------------
+
+/// TU22: the machine as drawn, in head mm (scaled with the head, TU18):
+/// the front chuck's middle behind the head, on the chuck's side, and its
+/// thickness along the bar; its frame's width; how much of the bar the
+/// chuck's jaws hold; how close the chuck comes to the front chuck; the
+/// chuck's body along the bar, and its carriage behind it.
+const REST_AT: f64 = 110.0;
+const REST_LEN: f64 = 40.0;
+const REST_FRAME: f64 = 30.0;
+const JAW_GRIP: f64 = 50.0;
+const CHUCK_CLEAR: f64 = 60.0;
+const CHUCK_LEN: f64 = 46.0;
+const CARRIAGE_LEN: f64 = 110.0;
+
+impl RunAt {
+    /// TU21: how far the chuck has fed the tube: the part's x that stands
+    /// at the head (the head stays at one place along the machine).
+    pub fn slide(&self) -> f64 {
+        self.head[0]
+    }
+}
+
+/// TU21: the least and the most the chuck feeds the tube over a run (its
+/// cut paths' x; the moves between them run straight from one to the
+/// next). A run with no cuts: the part's two ends.
+pub fn slides(part: &TubePart, run: &Run) -> (f64, f64) {
+    let (lo, hi) = run.cuts.iter().flat_map(|c| c.path.iter().map(|p| p.p[0])).fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    if lo > hi { (0.0, part.length) } else { (lo, hi) }
+}
+
+/// The machine's sizes for a part (TU22), mm of the picture.
+struct Rig {
+    g: f64,
+    /// How far the tube's skin is from its axis straight up (Top), across
+    /// (Side) and the most anywhere round.
+    up: f64,
+    across: f64,
+    outer: f64,
+    /// The front chuck's opening (half), its frame's outside (half, also
+    /// the chuck's radius), the floor the machine stands on.
+    open: f64,
+    frame: f64,
+    floor: f64,
+    /// The bar's end in the chuck, in the part's frame (TU21).
+    end: f64,
+}
+
+fn rig(part: &TubePart, run: &Run) -> Rig {
+    let s = &part.section;
+    let g = head_scale(s);
+    let (across, up) = (s.width / 2.0, s.height / 2.0);
+    let outer = if s.shape == Shape::Round {
+        across
+    } else {
+        let r = s.corner_radius();
+        (across - r).hypot(up - r) + r
+    };
+    // Clear of the jaws as they turn with the tube.
+    let open = outer.max(across.max(up) + 16.0 * g) + 10.0 * g;
+    let frame = open + REST_FRAME * g;
+    // The bar runs on past the part to the chuck, far enough for the
+    // chuck to stay clear of the front chuck at the run's furthest feed.
+    let end = slides(part, run).1 + (REST_AT + REST_LEN / 2.0 + CHUCK_CLEAR + JAW_GRIP) * g;
+    Rig { g, up, across, outer, open, frame, floor: -frame - 70.0 * g, end }
+}
+
+/// The machine on a picture (TU21, TU22): the faces behind the tube and
+/// those in front of it, each list far first; the bar from the part's
+/// right end to the chuck, and whether it is drawn before the part (it is
+/// further from the eye).
+#[derive(Clone, Debug)]
+pub struct MachinePic {
+    pub behind: Vec<HeadFace>,
+    pub front: Vec<HeadFace>,
+    pub bar: Picture,
+    pub bar_first: bool,
+}
+
+/// TU21, TU22: the machine round the tube at a moment of the run, seen
+/// from `cam` (its roll and slide the run's). The head stays at one place
+/// along the machine; the chuck holds the bar's far end, feeds it in and
+/// out and turns it; the front chuck stands beside the head on the
+/// chuck's side, fixed, its jaws turning with the tube as it slides
+/// through them.
+pub fn machine_picture(part: &TubePart, run: &Run, cam: &Camera, night: bool) -> MachinePic {
+    let k = rig(part, run);
+    let g = k.g;
+    let x_ = [1.0, 0.0, 0.0];
+    // Boxes fixed in the machine, by their x, y and z spans.
+    let fixed = |x: (f64, f64), y: (f64, f64), z: (f64, f64), fin: Finish| {
+        let o = cam.from_machine([(x.0 + x.1) / 2.0, (y.0 + y.1) / 2.0, z.0]);
+        head_box(o, (cam.unturn([0.0, 0.0, 1.0]), cam.unturn(x_), cam.unturn([0.0, 1.0, 0.0])), x.1 - x.0, y.1 - y.0, z.1 - z.0, fin)
+    };
+    // The four jaws on the tube's skin (Top, Other side, Bottom, Side),
+    // turning with it: from x0 to x1 in the part's frame, `w` wide, `h`
+    // out from the skin.
+    let jaws = |x0: f64, x1: f64, w: f64, h: f64, fin: Finish| -> Vec<Vec<Facet>> {
+        [([0.0, 0.0, 1.0], k.up), ([0.0, 1.0, 0.0], k.across), ([0.0, 0.0, -1.0], k.up), ([0.0, -1.0, 0.0], k.across)]
+            .into_iter()
+            .map(|(d, c)| head_box(add([(x0 + x1) / 2.0, 0.0, 0.0], mul(d, c)), (d, x_, cross(d, x_)), x1 - x0, w, h, fin))
+            .collect()
+    };
+    let mut solids: Vec<Vec<Facet>> = vec![];
+    // The front chuck: its frame round the opening, on a stand.
+    let rx = ((REST_AT - REST_LEN / 2.0) * g, (REST_AT + REST_LEN / 2.0) * g);
+    let (o, f) = (k.open, k.frame);
+    solids.push(fixed(rx, (-f, f), (o, f), Finish::Body));
+    solids.push(fixed(rx, (-f, f), (-f, -o), Finish::Body));
+    solids.push(fixed(rx, (-f, -o), (-o, o), Finish::Body));
+    solids.push(fixed(rx, (o, f), (-o, o), Finish::Body));
+    solids.push(fixed(rx, (-0.6 * f, 0.6 * f), (k.floor, -f), Finish::Body));
+    let at = cam.slide + REST_AT * g;
+    solids.extend(jaws(at - 0.45 * REST_LEN * g, at + 0.45 * REST_LEN * g, 16.0 * g, 14.0 * g, Finish::Trim));
+    // The chuck at the bar's end: its jaws on the bar, its round body and
+    // band turning with it, its carriage behind on the rail.
+    solids.extend(jaws(k.end - JAW_GRIP * g, k.end + 4.0 * g, 18.0 * g, 22.0 * g, Finish::Trim));
+    let axis = (x_, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    solids.push(head_ring([k.end, 0.0, 0.0], axis, f, f, CHUCK_LEN * g, Finish::Chrome));
+    solids.push(head_ring([k.end + CHUCK_LEN * g, 0.0, 0.0], axis, 0.92 * f, 0.92 * f, 10.0 * g, Finish::Band));
+    let back = k.end - cam.slide + (CHUCK_LEN + 10.0) * g;
+    let side = f + 10.0 * g;
+    solids.push(fixed((back, back + CARRIAGE_LEN * g), (-side, side), (-side, side), Finish::Body));
+    solids.push(fixed((back + 10.0 * g, back + (CARRIAGE_LEN - 10.0) * g), (-0.6 * f, 0.6 * f), (k.floor, -side), Finish::Trim));
+    // The rail the carriage runs on, from the front chuck to the chuck's
+    // furthest back.
+    let far = k.end - slides(part, run).0 + (CHUCK_LEN + 10.0 + CARRIAGE_LEN) * g;
+    solids.push(fixed((rx.1, far), (-0.45 * f, 0.45 * f), (k.floor - 16.0 * g, k.floor), Finish::Trim));
+    // In front of the tube or behind it: by the solid's middle against the
+    // tube's axis at the same place along it.
+    let e = cam.basis().2;
+    let (behind, front): (Vec<_>, Vec<_>) = solids.into_iter().partition(|solid| {
+        let pts: Vec<V3> = solid.iter().flat_map(|x| x.pts.iter().copied()).collect();
+        let c = mul(pts.iter().fold([0.0; 3], |a, &p| add(a, p)), 1.0 / pts.len().max(1) as f64);
+        dot(c, e) < dot([c[0].clamp(0.0, k.end), 0.0, 0.0], e)
+    });
+    // The bar: the tube's section from the part's right end (its plane, as
+    // the separation cut leaves it) into the chuck.
+    let r = part.ends[1];
+    let (ky, kz) = end_slopes(r, true);
+    let reach = slope_reach(&part.section, ky, kz);
+    let shift = part.length - 2.0 * reach;
+    let bar = TubePart {
+        name: String::new(),
+        material: part.material,
+        material_name: String::new(),
+        section: part.section.clone(),
+        length: k.end + 4.0 * g - shift,
+        qty: 1,
+        ends: [EndCut { top: -r.top, side: -r.side, bevel: 0.0 }, EndCut::default()],
+        features: vec![],
+    };
+    let mut bar = picture(&bar, &Camera { slide: cam.slide - shift, ..*cam });
+    bar.labels.clear();
+    // The bar is behind the part when the eye is on the part's side of the
+    // separation cut's plane.
+    MachinePic { behind: shade(cam, behind, night), front: shade(cam, front, night), bar, bar_first: dot(end_normal(part, true), e) < 0.0 }
+}
+
+/// TU21, TU22: what the machine takes on a picture from `cam` over the
+/// whole run, the tube fed in and out and the head over it: its corners'
+/// least and most (x, y); fixed while the tube turns and slides.
+pub fn machine_box(part: &TubePart, run: &Run, cam: &Camera) -> ([f64; 2], [f64; 2]) {
+    let k = rig(part, run);
+    let g = k.g;
+    let (lo, hi) = slides(part, run);
+    // The head leans out along the bar on mitres and bevels, and lifts
+    // clear past the corners on a move (TU15).
+    let lean = run.cuts.iter().flat_map(|c| c.path.iter().map(|p| p.tool[0].abs())).fold(0.0, f64::max);
+    let xs = [-hi - (70.0 + HEAD_TOP * lean) * g, k.end - lo + (CHUCK_LEN + 10.0 + CARRIAGE_LEN) * g];
+    let side = k.frame + 10.0 * g;
+    let zs = [k.floor - 16.0 * g, 2.0 * k.outer + RUN_LIFT + HEAD_TOP * g];
+    let fixed = Camera { roll: 0.0, slide: 0.0, ..*cam };
+    let (mut a, mut b) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for x in xs {
+        for y in [-side, side] {
+            for z in zs {
+                let q = fixed.project([x, y, z]);
+                a = [a[0].min(q[0]), a[1].min(q[1])];
+                b = [b[0].max(q[0]), b[1].max(q[1])];
+            }
+        }
+    }
+    (a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,6 +2237,52 @@ mod tests {
         // A point on the Side lies on the Side's band, across as placed.
         let (band, q) = flat_at(&p, [300.0, -25.0, 7.0], Face::Side.normal());
         assert_eq!((band, q), (1, [300.0, 7.0]));
+    }
+
+    /// TU21, TU22: the chuck feeds the tube so the point cut stands at the
+    /// head: the head is at one place along the machine all through the
+    /// run, the machine's frame is the same seen through a turned and fed
+    /// camera, and the chuck never comes up to the front chuck.
+    #[test]
+    fn the_chuck_feeds_the_tube_under_a_head_that_stays() {
+        let mut p = TubePart::new("DEMO-TUBE-1", 0, "", Section::new(Shape::Square, 50.0, None, 3.0, None).unwrap(), 600.0, 1).unwrap();
+        // Side (ending below the middle) to Other side: the tube turns half
+        // round between them, the tool the same way round as the point.
+        for (face, along, across) in [(Face::Side, 450.0, -10.0), (Face::OtherSide, 300.0, 0.0), (Face::Top, 100.0, 0.0)] {
+            p.add_feature(Feature { kind: Kind::Hole { diameter: 12.0 }, on: On::Face(face), along, across }).unwrap();
+        }
+        p.set_end(true, EndCut { side: 30.0, ..Default::default() }).unwrap();
+        let r = run(&p);
+        assert_eq!(slides(&p, &r), (0.0, 600.0));
+        let fixed = Camera::default();
+        let k = rig(&p, &r);
+        for i in 0..=200 {
+            let a = r.at(&p.section, r.total * i as f64 / 200.0).unwrap();
+            let cam = Camera { roll: a.roll, slide: a.slide(), ..fixed };
+            // The head at x 0 along the machine.
+            let q = cam.project(a.head);
+            let m = fixed.project([0.0, 0.0, 0.0]);
+            let along = fixed.project([1.0, 0.0, 0.0]);
+            let x = ((q[0] - m[0]) * (along[0] - m[0]) + (q[1] - m[1]) * (along[1] - m[1]) + (q[2] - m[2]) * (along[2] - m[2])) / (along[0] - m[0]).hypot(along[1] - m[1]).hypot(along[2] - m[2]).powi(2);
+            assert!(x.abs() < 1e-6, "head at {x} along the machine at {i}");
+            // A point fixed in the machine looks the same however the tube is turned and fed.
+            let pt = [123.0, -40.0, 17.0];
+            let (u, v) = (cam.project(cam.from_machine(pt)), fixed.project(pt));
+            assert!((0..3).all(|j| (u[j] - v[j]).abs() < 1e-9), "{u:?} {v:?}");
+            assert_eq!(machine_box(&p, &r, &cam), machine_box(&p, &r, &fixed));
+            // The chuck's jaws stay clear of the front chuck.
+            assert!(k.end - JAW_GRIP * k.g - a.slide() >= (REST_AT + REST_LEN / 2.0 + CHUCK_CLEAR) * k.g - 1e-9);
+            // TU15: the head stays above the tube, on moves too.
+            let (c, sn) = (a.roll.to_radians().cos(), a.roll.to_radians().sin());
+            assert!(a.head[1] * sn + a.head[2] * c > 0.0, "head under the tube at {i}: {:?} roll {}", a.head, a.roll);
+        }
+        // Fed out to the Side hole at 450, back in to 300 and to 100.
+        let fed = |n: usize| r.at(&p.section, r.cuts[n].pierce).unwrap().slide();
+        assert!((fed(1) - 450.0).abs() <= 6.0 && (fed(2) - 300.0).abs() <= 6.0 && (fed(3) - 100.0).abs() <= 6.0, "{} {} {}", fed(1), fed(2), fed(3));
+        let mp = machine_picture(&p, &r, &Camera { slide: 300.0, ..fixed }, false);
+        assert!(!mp.behind.is_empty() && !mp.front.is_empty() && !mp.bar.tris.is_empty());
+        // Seen from the left the part is nearer than the bar.
+        assert!(mp.bar_first);
     }
 
     /// TU19, TU20: a mitre's long point is at the part's length and its
