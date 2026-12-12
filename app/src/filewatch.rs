@@ -95,7 +95,9 @@ impl App {
             }
             job.read_only = newer.map(|n| n.message());
             job.tube_parts = j.tube_parts.clone();
+            job.bar_plan = j.bar_plan.clone();
         }
+        self.reset_bars();
         self.job_name = j.name;
         self.parts = j.parts;
         self.spec = j.spec;

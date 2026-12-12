@@ -316,6 +316,7 @@ impl App {
             review: j.review.clone(),
             material_name: crate::engine::material::read_name(j.spec.material, &j.material_names),
             tube_parts: j.tube_parts.clone(),
+            bar_plan: j.bar_plan.clone(),
             ..crate::jobfile::JobFile::new_job(&j.name, j.spec.clone())
         }
     }
@@ -426,19 +427,22 @@ impl App {
     /// Tooltip for a job row.
     pub fn job_tip(&self, i: usize) -> String {
         let Some(j) = self.jobs.get(i) else { return String::new() };
-        let (name, parts, spec, sheets) = if i == self.cur_job { (&self.job_name, &self.parts, &self.spec, self.result.sheets.len()) } else { (&j.name, &j.parts, &j.spec, j.result.sheets.len()) };
-        let qty: u32 = parts.iter().map(|p| p.qty).sum();
-        let cam = if i == self.cur_job { self.cam_changed } else { j.cam_changed };
-        format!(
-            "{name}\nFolder: {}\n{} product(s), {qty} piece(s)\n{sheets} nesting(s) · {} · {} · {}\nLast nesting change: {}\nRight-click: open, add nesting, rename, delete",
-            j.week,
-            parts.len(),
-            self.mat_thk(spec.material, spec.thickness),
-            // GS16: the job's gas beside its material and thickness.
-            crate::engine::job_gas(spec, &self.blm).shown(),
-            self.unit().size(spec.w, spec.h, 0),
-            cam_date_label(cam)
-        )
+        let (name, parts, spec, result) = if i == self.cur_job { (&self.job_name, &self.parts, &self.spec, &self.result) } else { (&j.name, &j.parts, &j.spec, &j.result) };
+        let w = crate::engine::job_work(parts, crate::nest::sheets_cut(&result.formats, result.sheets.len()), &j.tube_parts);
+        let mut tip = format!("{name} · {}\nFolder: {}", w.kind, j.week);
+        if w.tube_parts > 0 {
+            tip.push_str(&format!("\nTube: {} design(s), {} piece(s)", w.tube_parts, w.tube_pieces));
+        }
+        if w.sheet_parts > 0 || w.sheets > 0 {
+            let cam = if i == self.cur_job { self.cam_changed } else { j.cam_changed };
+            tip.push_str(&format!(
+                "\nSheet: {} design(s), {} piece(s)\n{} sheet(s) · {} · {} · {}\nLast nesting change: {}",
+                w.sheet_parts, w.sheet_pieces, w.sheets, self.mat_thk(spec.material, spec.thickness),
+                crate::engine::job_gas(spec, &self.blm).shown(), self.unit().size(spec.w, spec.h, 0), cam_date_label(cam)
+            ));
+        }
+        tip.push_str("\nRight-click for job commands");
+        tip
     }
 }
 
