@@ -627,10 +627,7 @@ impl App {
         match act {
             // Double-clicking a product opens it on its own to apply technology,
             // like the original's drawing module (O1).
-            Some(ProductAct::Open(i)) => {
-                self.pick_product(i, egui::Modifiers::NONE);
-                self.open_part(i);
-            }
+            Some(ProductAct::Open(i)) => self.open_part(i),
             Some(ProductAct::Delete(rows)) => self.remove_parts(&rows),
             None => {}
         }
@@ -1048,6 +1045,11 @@ mod product_list_tests {
         a.prod_picks = Default::default();
         a.sel_part = Some(3);
         assert_eq!(a.picked_products(), [3], "the picks don't come back");
+        // Opening the last one picked (the Part tab opens the selected one).
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        l.click(&mut a, &before[3], Modifiers::COMMAND);
+        a.open_part(3);
+        assert_eq!(a.picked_products(), [3]);
 
         l.click(&mut a, &before[1], Modifiers::NONE);
         l.click(&mut a, &before[3], Modifiers::COMMAND);
@@ -1065,6 +1067,20 @@ mod product_list_tests {
         assert_eq!(a.picked_products(), [3], "only the selected product, not rows that hold other products now");
         l.frame(&mut a, vec![], Modifiers::NONE);
         assert!(!l.shows("Delete products") && !l.shows("Delete product"), "the menu closed");
+        // The last product replaced by another of the same name: the menu
+        // left open on its row closes too.
+        let last = a.parts.len();
+        let name = a.parts[last - 1].name.clone();
+        l.right_click(&mut a, &name);
+        assert!(l.shows("Delete product"));
+        crate::filewatch::filewatch_tests::wait_tick(&path);
+        s.call("remove-part", None, &serde_json::json!({"part": last})).unwrap();
+        s.call("add-shape", None, &serde_json::json!({"shape": "disc", "w": 90, "qty": 1, "name": name})).unwrap();
+        a.disk_poll = -10.0;
+        a.watch_job_file(&l.ctx);
+        assert!(a.status.starts_with("Reloaded"), "{}", a.status);
+        l.frame(&mut a, vec![], Modifiers::NONE);
+        assert!(!l.shows("Delete product"), "the menu closed");
     }
 
     #[test]

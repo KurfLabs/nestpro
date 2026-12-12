@@ -306,8 +306,10 @@ impl App {
             return;
         }
         self.store_job();
-        // An opened part's technology commands work on that part.
+        // An opened part's technology commands work on that part, and the
+        // Product List's picks end: it is the one selected now (PL2).
         self.tech_all = false;
+        self.prod_picks = Default::default();
         self.open_set = self.open_set_for(idx, self.open_scope);
         self.open_idx = self.open_set.iter().position(|&i| i == idx).unwrap_or(0);
         self.sel_part = Some(idx);

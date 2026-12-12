@@ -74,6 +74,9 @@ impl App {
         }
         if self.job_now_sig() == link.local_sig {
             self.reload_job_file(disk, &link.path);
+            // A menu left open was about the job as it was: a Product List
+            // row's would act on the product now in its row (PL2).
+            egui::Popup::close_all(ctx);
         } else {
             self.pending = Some(Pending::JobFileChanged { path: link.path.clone() });
         }
