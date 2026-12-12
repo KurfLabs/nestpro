@@ -74,6 +74,9 @@ impl App {
         }
         if self.job_now_sig() == link.local_sig {
             self.reload_job_file(disk, &link.path);
+            // A menu left open was about the job as it was: a Product List
+            // row's would act on the product now in its row (PL2).
+            egui::Popup::close_all(ctx);
         } else {
             self.pending = Some(Pending::JobFileChanged { path: link.path.clone() });
         }
@@ -112,6 +115,8 @@ impl App {
         if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
             self.sel_part = None;
         }
+        // Rows picked in the Product List may be other products now (PL2).
+        self.prod_picks = Default::default();
         self.refresh();
         self.store_job();
         self.link_job_file(path, &copy);
@@ -135,7 +140,12 @@ impl App {
                 let primary = egui::Button::new(RichText::new("Reload from the file").color(Color32::WHITE).strong()).fill(th().accent);
                 if ui.add(primary).on_hover_text("Take the file's version; your changes here are dropped").clicked() {
                     match jobfile::load(path) {
-                        Ok(j) => self.reload_job_file(j, path),
+                        Ok(j) => {
+                            self.reload_job_file(j, path);
+                            // As after an automatic reload (PL2), also when
+                            // this button is pressed with Enter.
+                            egui::Popup::close_all(ctx);
+                        }
                         Err(e) => self.status = format!("Couldn't reload {}: {e}", path.display()),
                     }
                     close = true;

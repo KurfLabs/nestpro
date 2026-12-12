@@ -250,7 +250,9 @@ pub static OPS: &[Op] = &[
         a("second", Ty::Points, "join: on the piece of the second element to take away; bridge: on the element the bridge runs to"),
         a("width", Ty::Num, "bridge: the bridge's width, mm"), a("tol", Ty::Num, "How near a pick must be to its element, mm (default 1)"),
     ] },
-    Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take a part out of the job (its placed copies go too).", args: &[PART] },
+    Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take parts out of the job, each with its placed copies; the parts after them move up a number. Several at once with a list, as picking rows in the window's Product List and Delete product does (PL3). A sheet left with no parts is taken out (one added with sheet-add stays, JS9), and the reply says which.", args: &[
+        r("part", Ty::Parts, "The part or parts: a number (from 1), a name, or a list (\"1,3\" or [1,\"Plate\"]); \"all\" empties the job"),
+    ] },
     Op { name: "part-info", group: "Parts", kind: Kind::Read, help: "A part's geometry and technology: size, area, cut length, every contour (numbered: holes first, the outline, then open lines; open or closed; its box on the part, [x0, y0, x1, y1] in mm from the part's lower-left; its state: cut, mark, no-cut, bend-line or leave-out, set with contour-tech; cut contours with their cut quality by the machine's name, e.g. Slow (1), or Quality n when the machine names none, and where it comes from: by hand (contour-tech quality=), part size range, part, machine size band or default; each cut or marked contour's place in the cut order, cut_order from 1, and cut_order_by_hand when set with part-cut-order), the whole cut order (contours in the order cut, and those set by hand), every element (numbered, for lead-at / joint-at), texts, and Verify Part / Verify Machining results.", args: &[PART] },
     Op { name: "part-measure", group: "Parts", kind: Kind::Read, help: "Measure a part's drawing as the part screen's Measure tools do, in part mm (the frame part-info and the part screen use). No points: every line (length, angle), arc (radius, diameter, centre, sweep, length) and circle (diameter, radius, centre) of every contour, numbered as in part-info; arcs are read back from the drawing's flattened points. One point: the line, arc or circle there. Two points: distance, dX, dY and angle from the first to the second. Three: the angle at the second. Each point first snaps as `snap` says, within `reach`.", args: &[
         PART,
@@ -824,7 +826,9 @@ pub fn parts_sel(parts: &[Part], v: Option<&Value>, default_all: bool) -> Result
                 out.extend(one(t)?);
             }
         }
-        Value::String(s) if s.contains(',') && !s.eq_ignore_ascii_case("all") && parts.iter().all(|p| p.name != *s) => {
+        // A name with a comma in it, as `one` finds names (trimmed, any case),
+        // is that part, not a list.
+        Value::String(s) if s.contains(',') && !s.eq_ignore_ascii_case("all") && parts.iter().all(|p| key(&p.name) != key(s.trim())) => {
             for t in s.split(',') {
                 out.extend(one(&Value::String(t.to_string()))?);
             }
@@ -2730,14 +2734,19 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             Ok(Outcome::msg(done.message))
         }
         "remove-part" => {
-            let i = one_part(job, &a)?;
-            let n = job.parts[i].name.clone();
+            // PL3: one part or several, all in one change.
+            let t = parts_sel(&job.parts, a.get("part"), false)?;
+            let names: Vec<String> = t.iter().map(|&i| format!("'{}'", job.parts[i].name)).collect();
+            let what = match t[..] {
+                [_] => format!("{} and its placed copies", names[0]),
+                _ => format!("{} parts ({}) and their placed copies", t.len(), names.join(", ")),
+            };
             let had = job.sheets_with_parts();
-            remove_part(&mut job.parts, &mut job.sheets, i);
+            remove_parts(&mut job.parts, &mut job.sheets, &t);
             job.manual_cuts.iter_mut().for_each(Vec::clear);
             let gone = job.drop_emptied(&had);
             job.stale = true;
-            Ok(Outcome::msg(format!("Removed '{n}' and its placed copies.{gone}")))
+            Ok(Outcome::msg(format!("Removed {what}.{gone}")))
         }
         "part-info" => {
             let i = one_part(job, &a)?;
@@ -5002,6 +5011,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("jobs.rs/Delete", "gui: an empty week folder of the window's open jobs"),
     ("jobs.rs/Job", "new"),
     ("jobs.rs/📁 Folder", "gui: a job's week is set with rename week="),
+    ("jobs.rs/Open part", "part-info"),
+    ("jobs.rs/Delete product", "remove-part"),
+    ("jobs.rs/Delete products", "remove-part"),
     // The Library's job and part trees (part-folders does the same for parts).
     ("libtree.rs/Open", "library"),
     ("libtree.rs/Cut", "job-folders"),
