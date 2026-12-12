@@ -13,7 +13,7 @@ const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// How an agent should work with the tools (sent at initialize).
 pub const INSTRUCTIONS: &str = "Sheet Nesting (nestpro) — 2D cutting CAM for laser/plasma/oxyfuel/waterjet, a rebuild of Lantek Expert's cutting workflow.\n\
-Check `info` for the job's work. Sheet and tube designs and quantities are counted separately. For tubes use `tube_add`, `tube_info` and `render` with tube. Bar nesting and tube export are unavailable.\n\
+Check `info` for the job's work. Sheet and tube designs and quantities are counted separately. For tubes use `tube_add`, `tube_info` and `render` with tube. Use `tube_nest` then `tube_bars` for layouts. `tube_program` reviews one part or nested bars offline. `tube_lt8` regenerates only the main program from a separate BPF for review.\n\
 For sheet work: 1) `new` (job file path, sheet size, material, thickness) or pass an existing job path; an order from another system comes in with `import_xml` (Lantek import XML, one job file per material and thickness), and a machine program set back into a job with `import_program`; \
 2) add parts: `import_drawing` (DXF, DWG, MEC, IGES, PDF, ESSI, DSTV, GEO; check `drawing_layers` first for multi-layer drawings) and/or `add_shape`, set quantities with `edit_part`; \
 3) sheets: `stock` mode=list shows the sheets and remnants on the rack (create/add them there); `nest` takes them from stock in the stock's order (remnants first) and uses the job's own sheet when none are stocked; `sheet_add`/`sheet_change` pick a sheet by hand. Then look: `info` (usage, missing parts, which stock sheet each is) and `render` (a picture of the sheet); fix by hand with `place`/`move`/`rotate`/`unplace`/`compact` if needed; \

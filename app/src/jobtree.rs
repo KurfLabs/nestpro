@@ -316,6 +316,7 @@ impl App {
             review: j.review.clone(),
             material_name: crate::engine::material::read_name(j.spec.material, &j.material_names),
             tube_parts: j.tube_parts.clone(),
+            bar_plan: j.bar_plan.clone(),
             ..crate::jobfile::JobFile::new_job(&j.name, j.spec.clone())
         }
     }

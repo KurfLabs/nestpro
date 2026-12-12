@@ -64,6 +64,8 @@ mod jobfile;
 mod materials;
 mod matpick;
 mod jobs;
+mod barsui;
+mod tubeoutput;
 mod libui;
 mod library;
 mod folders;
@@ -149,6 +151,7 @@ pub enum Screen {
     Part,
     /// Tube cutting's Part 3D tab: the job's tube parts as solids (TUB-4).
     Part3D,
+    Bars,
 }
 
 /// APP-37, ADR 0009: the ways of working on the same jobs. Each has its own
@@ -166,7 +169,7 @@ impl Workspace {
     pub fn screens(self) -> &'static [(Screen, &'static str)] {
         match self {
             Workspace::Cutting2D => &[(Screen::Jobs, "Jobs"), (Screen::Nesting, "Sheet nests"), (Screen::Part, "Part")],
-            Workspace::Tube => &[(Screen::Jobs, "Jobs"), (Screen::Part3D, "Part 3D")],
+            Workspace::Tube => &[(Screen::Jobs, "Jobs"), (Screen::Bars, "Bars"), (Screen::Part3D, "Part 3D")],
         }
     }
     /// The workspace a screen belongs to (Jobs is in both: None).
@@ -174,7 +177,7 @@ impl Workspace {
         match screen {
             Screen::Jobs => None,
             Screen::Nesting | Screen::Part => Some(Workspace::Cutting2D),
-            Screen::Part3D => Some(Workspace::Tube),
+            Screen::Part3D | Screen::Bars => Some(Workspace::Tube),
         }
     }
 }
@@ -298,6 +301,7 @@ pub struct Job {
     /// The job's tube parts (TUB-3), worked on in the Tube cutting
     /// workspace; kept here, the same in every workspace.
     pub tube_parts: Vec<engine::tube::TubePart>,
+    pub bar_plan: Option<std::sync::Arc<engine::tubeplan::Plan>>,
 }
 
 impl Job {
@@ -471,6 +475,9 @@ pub struct App {
     pub workspace: Workspace,
     /// The Part 3D tab: the tube part picked, the view and the forms.
     pub tube: tubeui::TubeView,
+    pub bars_ui: barsui::BarsUi,
+    pub tube_review: Option<tubeoutput::Review>,
+    bar_error: Option<String>,
     pub sheet_tab: SheetTab,
     pub jobs: Vec<Job>,
     pub cur_job: usize,
@@ -697,6 +704,7 @@ pub struct Snapshot {
     manual_cuts: Vec<Vec<cnc::ManualCut>>,
     /// The job's tube parts (Part 3D's changes undo too).
     tube_parts: Vec<engine::tube::TubePart>,
+    bar_plan: Option<std::sync::Arc<engine::tubeplan::Plan>>,
 }
 
 fn demo_parts() -> Vec<Part> {
@@ -934,6 +942,7 @@ impl App {
         // TU24: open single-route work on its own side. Mixed and new
         // jobs stay in the workspace the programmer chose.
         self.tube = Default::default();
+        self.reset_bars();
         let sheet = !j.parts.is_empty() || !j.result.sheets.is_empty();
         let tube = !j.tube_parts.is_empty();
         if tube != sheet && tube != self.in_tube() {
@@ -1169,7 +1178,7 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, zoned: j.zoned, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), ..Default::default() });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, zoned: j.zoned, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), bar_plan: j.bar_plan.clone(), ..Default::default() });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
@@ -1943,6 +1952,7 @@ impl App {
             cut_lines: self.cut_lines.clone(),
             manual_cuts: self.manual_cuts.clone(),
             tube_parts: self.tube_parts().to_vec(),
+            bar_plan: self.jobs.get(self.cur_job).and_then(|j| j.bar_plan.clone()),
         }
     }
 
@@ -1993,7 +2003,9 @@ impl App {
         self.manual_cuts = s.manual_cuts;
         if let Some(j) = self.jobs.get_mut(self.cur_job) {
             j.tube_parts = s.tube_parts;
+            j.bar_plan = s.bar_plan;
         }
+        self.reset_bars();
         self.drop_sheet_picks();
         // A part on the pointer may be one the restored job doesn't have.
         self.ghost = None;
@@ -3541,6 +3553,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.catch_up_plans(&ctx);
         self.frame_ui(ui);
+        self.tube_review_window(&ctx);
         self.catch_up_plans(&ctx);
     }
 }
@@ -3718,7 +3731,7 @@ impl App {
             // Alt/Ctrl + arrows, Ctrl+Q/W, M, Ctrl+E… on the selected parts.
             self.sheet_keys(&ctx);
         }
-        let typing = ctx.memory(|m| m.focused().is_some());
+        let typing = self.tube_review.is_some() || ctx.memory(|m| m.focused().is_some());
         if !typing {
             let (undo, redo, dup) = ctx.input_mut(|i| {
                 let redo = i.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -3738,6 +3751,9 @@ impl App {
                 self.duplicate_selected();
             }
             let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5) && !self.in_tube(), i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
+            if self.screen == Screen::Bars && ctx.input(|i| i.key_pressed(Key::F5)) && self.read_only().is_none() {
+                self.apply_bar_settings();
+            }
             if f5 {
                 self.run_nesting();
             }
@@ -3813,6 +3829,13 @@ impl App {
                     Screen::Part => self.part_status_bar(ui),
                     Screen::Nesting => self.status_bar(ui),
                     Screen::Part3D => self.tube_status_bar(ui),
+                    Screen::Bars => {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}  ·  {} tube pieces", self.job_name, self.job_work().tube_pieces));
+                            ui.separator();
+                            ui.label(egui::RichText::new(&self.status).color(th().text_dim));
+                        });
+                    }
                 }
             });
         if self.screen == Screen::Part {
@@ -3822,6 +3845,11 @@ impl App {
             self.dock_overlay(&ctx);
             self.pending_dialog(&ctx);
             self.joint_sizes_window(&ctx);
+            return;
+        }
+        if self.screen == Screen::Bars {
+            self.bars_workspace(ui);
+            self.pending_dialog(&ctx);
             return;
         }
         if self.screen == Screen::Part3D {
@@ -4815,6 +4843,22 @@ fn main() -> eframe::Result {
             }
             if flag("--jobs") {
                 app.screen = Screen::Jobs;
+            }
+            // Review an opened demo job with the same commands as the ribbon.
+            if app.shot.is_some() && arg("--open-job=").is_some() && let Some(view) = arg("--tube-screen=") {
+                app.workspace = Workspace::Tube;
+                app.screen = Screen::Jobs;
+                app.status.clear();
+                if !app.tube_parts().is_empty() { app.pick_tube(0); }
+                match view.as_str() {
+                    "part" => app.screen = Screen::Part3D,
+                    "part-program" => app.create_tube_program(Some(0), None),
+                    "bars" | "bar-program" => {
+                        app.screen = Screen::Bars;
+                        if view == "bar-program" { app.create_tube_program(None, None); }
+                    }
+                    _ => {}
+                }
             }
             // --product-menu=2,4 (screenshots): those Product List rows picked
             // (from 1) and the last one's right-click menu open (PL1, PL2).

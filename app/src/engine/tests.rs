@@ -15565,6 +15565,35 @@ fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bar_layout_and_reviews_survive_reopen_and_reject_outdated_orders() {
+    let (dir, file, mut s) = made_job("bar_review", "DEMO-001.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"name":"Rail","section":"square","side":50,"wall":3,"length":600,"qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"top","along":120,"diameter":12}));
+    assert!(err(&mut s, "tube-program", json!({"bar":1})).contains("tube-nest"));
+    let one = call(&mut s, "tube-program", None, json!({"part":"Rail"}));
+    assert_eq!(one["data"]["programs"][0]["cuts"].as_array().unwrap().len(), 3);
+    let nest = call(&mut s, "tube-nest", None, json!({"length":1250,"lengths":"700","trim":10,"tail":40,"common":true}));
+    assert_eq!(nest["data"]["bars"][0]["pieces"][1]["start"], 610.0);
+    assert_eq!(nest["data"]["bars"][1]["length"], 700.0);
+    let mut s = Session::new(Ctx::builtin());
+    let reopened = call(&mut s, "tube-bars", file.to_str(), json!({}));
+    assert_eq!(reopened["data"], nest["data"]);
+    let out = dir.join("review.json");
+    call(&mut s, "tube-program", None, json!({"bar":"all","out":out}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["programs"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["programs"][0]["cuts"].as_array().unwrap().len(), 5);
+    assert!(err(&mut s, "tube-program", json!({"bar":1,"out":out})).contains("new review"));
+    assert!(err(&mut s, "tube-program", json!({"part":1,"bar":1})).contains("exactly one"));
+    assert!(err(&mut s, "tube-nest", json!({"length":100,"lengths":""})).contains("usable"));
+    assert_eq!(call(&mut s, "tube-bars", None, json!({}))["data"], nest["data"]);
+    call(&mut s, "tube-add", None, json!({"name":"Post","section":"round","diameter":30,"wall":2,"length":500}));
+    assert!(err(&mut s, "tube-program", json!({"bar":1})).contains("Nest bars again"));
+    call(&mut s, "undo", None, json!({}));
+    assert_eq!(call(&mut s, "tube-program", None, json!({"bar":2}))["data"]["first_bar"], 2);
+}
+
+#[test]
 fn job_info_separates_sheet_and_tube_work() {
     let (_dir, path, mut s) = made_job("work_routes", "DEMO-001.snjob", json!({}));
     assert_eq!(call(&mut s, "info", None, json!({}))["data"]["work"]["kind"], "Empty");
@@ -17745,6 +17774,9 @@ fn tube_bench_scores_our_lt8_programs_against_the_makers() {
     std::fs::write(d.join("notes.txt"), "not a part").unwrap();
 
     let mut s = Session::new(Ctx::builtin());
+    let review = call(&mut s, "tube-lt8", None, json!({"file":d.join("DEMO-001.bpf")}));
+    assert_eq!(review["data"]["main_program"], ours);
+    assert!(review["data"]["warning"].as_str().unwrap().contains("review only"));
     let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap()}));
     let m = r["message"].as_str().unwrap();
     assert!(m.starts_with("1 of 2 part(s) match the maker's LT8 program line for line"), "{m}");

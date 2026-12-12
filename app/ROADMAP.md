@@ -130,16 +130,18 @@ selection spans product and stock rows, and sheet playback sits below the drawin
 | Feature | Rebuild | Pri |
 |---|---|---|
 | Jobs opens first and shows sheet and tube work together with separate quantities. Tube parts have feature checks, a preview and Open in Part 3D. Sheet commands stay in 2D cutting. Agents see both sets of counts in `info.work` | Have (TU23–TU25, TUB-28). Program status and older list entries remain open (TUB-35, TUB-36) | ★★★ |
-| Workspace switcher: 2D cutting · Tube cutting in front of the screen tabs | Have (Tube: Jobs, Part 3D; the Bars tab is still to do) | |
+| Workspace switcher: 2D cutting · Tube cutting in front of the screen tabs | Have (Tube: Jobs, Bars, Part 3D) | |
 | Tube parts in a job: round, square and rectangular tube, wall, corner radius, length, quantity, material | Part — typed per part, no section library yet (TUB-2, TUB-3) | ★★★ |
 | Holes, slots and rectangles on faces, checked on the flat, from the ends and for overlaps | Part — no drawn shapes, text or both-wall cuts yet (TUB-6) | ★★★ |
 | Part 3D workbench: the cut list, the inspector, turn, zoom, pan, named views, face names, cut paths, Full view, the faces unrolled under the solid | Part — faces not picked on the solid, nothing drawn on the unrolled faces yet (TUB-4, TUB-5) | ★★★ |
 | Cut order by hand; a feature's place and sizes changed in place | Part — no automatic order, leads or joints (TUB-9); a part's own sizes can't change yet (TUB-27) | ★★★ |
-| The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head and fed in and out by the chuck through a front chuck, the head staying put and tilting (TU23, TU24) | Part — one speed for every part; machine sizes drawn to the head's scale; no collisions (TUB-16, TUB-30, TUB-35) | ★★ |
-| Agents: `tube-add`, `tube-feature`, `tube-feature-change`, `tube-order`, `tube-end`, `tube-info` (with the run), `render tube=… view=front/back/unrolled run=…` | Part — saddles, notches, bars and the program to come (TUB-19) | ★★★ |
+| The cutting run on Part 3D: play, step by cut, the head on the paths, cut-outs opening, the tube turning under the head and fed in and out by the chuck through a front chuck, the head staying put and tilting (TU21, TU22) | Part — one speed for every part; machine sizes drawn to the head's scale; no collisions (TUB-16, TUB-30, TUB-34) | ★★ |
+| Agents: `tube-add`, `tube-feature`, `tube-feature-change`, `tube-order`, `tube-end`, `tube-info` (with the run), `render tube=… view=front/back/unrolled run=…` | Part — saddles, notches and machine delivery to come (TUB-19) | ★★★ |
 | End cuts: square, mitres seen from the Top and the Side, bevels for a weld; the head tilted along them in the run, silver or graphite with the light or night view | Part — no saddles or notches yet; the angle limits are guesses (TUB-7, TUB-31) | ★★★ |
 | The BLM LT8 main program for a part from the maker's CAD file, the same line for line as the maker's post (77 of 77 shop parts, `tube-bench`) | Part — software 02.01 only; no support table or part file for the machine yet; not yet for parts made here (TUB-13, TUB-14, TUB-32, TUB-33) | ★★★ |
-| Bars, tube technology | Missing (TUB-10, TUB-12) | ★★★ |
+| Bars with several stock lengths, allowances, square end sharing, reusable leftovers and saved layouts. Agents use `tube-nest` and `tube-bars` | Part (TU26–TU28, TU32). Stock counts and mitre pairing remain open (TUB-10, TUB-11) | ★★★ |
+| Offline programs for one design, a selected bar or all bars. Review LT8 main programs from separate BPF files. Agents use `tube-program` and `tube-lt8` | Part (TU29–TU31, TU33–TU34). No loadable machine package (TUB-13, TUB-33) | ★★★ |
+| Tube technology | Missing (TUB-12) | ★★★ |
 
 ## What this means for the next steps
 

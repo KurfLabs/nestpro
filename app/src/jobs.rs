@@ -136,6 +136,7 @@ impl App {
                     self.open_tube(part);
                 }
             });
+            self.tube_program_buttons(ui, part);
             self.ribbon_library(ui);
             return;
         }
@@ -302,12 +303,16 @@ impl App {
             }
             ui.label(part_count(w.tube_parts, w.tube_pieces));
             if w.tube_parts > 0 {
-                ui.colored_label(th().text_dim, "· Part preview only").on_hover_text("Bar nesting and tube CNC export are not available yet.");
+                if let Ok(bars) = self.bar_layout() {
+                    ui.label(format!("· {} {}", bars.len(), if bars.len() == 1 { "bar" } else { "bars" }));
+                } else if self.bar_settings().is_some() {
+                    ui.colored_label(th().warn_fg, "Nest bars again");
+                }
             }
         });
     }
 
-    fn open_tube(&mut self, part: Option<usize>) {
+    pub(crate) fn open_tube(&mut self, part: Option<usize>) {
         if let Some(i) = part {
             self.pick_tube(i);
         }
@@ -715,7 +720,8 @@ impl App {
                     ui.label(format!("{} mm long · {} pcs", tube::fmt(p.length), p.qty));
                 }
                 ui.separator();
-                ui.colored_label(th().text_dim, "Bar nesting and tube CNC export are not available yet.");
+                ui.colored_label(th().text_dim, "Create a part program for one design, or open Bars to lay out the full order.");
+                ui.label("Programs are for offline review only.");
             });
             return;
         }
@@ -1220,6 +1226,35 @@ mod product_list_tests {
         assert!(a.in_tube() && a.shown_tube() == Some(1));
         assert_eq!(a.cur_job, job);
         assert_eq!(a.result.sheets, sheets);
+    }
+
+    #[test]
+    fn bars_screen_nests_programs_and_undo_restores_the_previous_layout() {
+        let (mut a, mut l, dir) = tube_window("bars_screen");
+        let before = a.result.sheets.clone();
+        l.click(&mut a, "Bars", Modifiers::NONE);
+        assert!(a.screen == Screen::Bars);
+        l.click(&mut a, "Nest bars", Modifiers::NONE);
+        let bars = a.bar_layout().unwrap().to_vec();
+        assert_eq!(bars.len(), 3);
+        l.click(&mut a, "Share square ends", Modifiers::NONE);
+        assert!(a.bars_draft_changed());
+        l.click(&mut a, "Use saved settings", Modifiers::NONE);
+        assert!(!a.bars_draft_changed());
+        l.click(&mut a, "Create bar program", Modifiers::NONE);
+        assert!(matches!(a.tube_review, Some(crate::tubeoutput::Review::Native(_, 0))));
+        a.tube_review = None;
+        a.undo();
+        assert!(a.bar_layout().is_err());
+        a.redo();
+        assert_eq!(a.bar_layout().unwrap(), bars);
+        let file = dir.join("DEMO-BARS.snjob");
+        a.save_job_to(&file);
+        a.new_job();
+        assert!(a.bar_settings().is_none());
+        a.open_job_file(&file);
+        assert_eq!(a.bar_layout().unwrap(), bars);
+        assert_eq!(a.result.sheets, before);
     }
 
     #[test]

@@ -314,6 +314,7 @@ impl App {
         if let Some(j) = self.jobs.get_mut(self.cur_job) {
             j.tube_parts = list;
         }
+        self.recheck_bars();
         Ok(out)
     }
 
@@ -324,6 +325,7 @@ impl App {
         let mut list = j.tube_parts.clone();
         let out = f(&mut list)?;
         j.tube_parts = list;
+        self.recheck_bars();
         Ok(out)
     }
 
@@ -1336,6 +1338,7 @@ impl App {
         let part = self.shown_tube();
         let feat = self.picked_feature();
         let n = part.map_or(0, |i| self.tube_parts()[i].features.len());
+        self.tube_program_buttons(ui, part);
         ribbon_group(ui, "Feature", |ui| {
             if ribbon_button(ui, Icon::Hole, "Hole", false, part.is_some())
                 .on_hover_text("Put a round hole on the part").clicked() {

@@ -70,6 +70,7 @@ impl App {
             Screen::Nesting => "Nesting",
             Screen::Part => "Part",
             Screen::Part3D => "Part 3D",
+            Screen::Bars => "Bars",
         };
         let tab = match self.tab {
             Tab::Home => "Home",
