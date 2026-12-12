@@ -324,7 +324,8 @@ impl App {
             let open_now = open_ids.contains(&e.id);
             // A job with no sheets yet: no count, as in Open jobs.
             let sheets = if e.count_b > 0 { format!("  ·  {} sh", e.count_b) } else { String::new() };
-            let mut label = format!("{}{sheets}{}", e.name, if open_now { "  · open" } else { "" });
+            let work = e.work_kind().map_or(String::new(), |kind| format!("  ·  {kind}"));
+            let mut label = format!("{}{work}{sheets}{}", e.name, if open_now { "  · open" } else { "" });
             if let Some(p) = path.filter(|p| !p.is_empty()) {
                 label = format!("{label}  ·  {p}");
             }
@@ -1227,7 +1228,7 @@ mod tree_index_tests {
     use crate::library::{Entry, Kind};
 
     fn record(id: u64) -> Entry {
-        Entry { kind: Kind::Job, id, name: format!("DEMO-{id}"), folder: String::new(), material: 0, material_name: String::new(), thickness: 3.0, w: 0.0, h: 0.0, count_a: 0, count_b: 0, updated: 0, tech: false, saved_by: None, gas: None }
+        Entry { kind: Kind::Job, id, name: format!("DEMO-{id}"), folder: String::new(), material: 0, material_name: String::new(), thickness: 3.0, w: 0.0, h: 0.0, count_a: 0, count_b: 0, tube_parts: None, updated: 0, tech: false, saved_by: None, gas: None }
     }
 
     /// The tree's answers, looked up once per drawing, are the tree's own,

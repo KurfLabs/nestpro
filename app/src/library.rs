@@ -81,6 +81,9 @@ pub struct Entry {
     /// Jobs: products and sheets; products: default quantity and 0.
     pub count_a: usize,
     pub count_b: usize,
+    /// TU23: absent on old index rows until the next save or rescan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tube_parts: Option<usize>,
     /// Seconds since 1970 of the last save.
     pub updated: u64,
     /// Products: set up with their own technology (leads, joints, quality)
@@ -99,6 +102,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn work_kind(&self) -> Option<&'static str> {
+        self.tube_parts.map(|n| crate::engine::work_kind(self.count_a, self.count_b, n))
+    }
+
     /// "Saved by sam on PROG-2, 9 Nov 09:20" (LB6); "Saved 9 Nov 09:20" for
     /// a record saved before saves recorded who.
     pub fn saved_note(&self, clock: &Clock) -> String {
@@ -1214,7 +1221,7 @@ fn saved_line(saved: Option<&Saved>, written: u64) -> (u64, Option<Who>) {
 
 fn job_entry(id: u64, j: &JobFile, written: u64) -> Entry {
     let (updated, saved_by) = saved_line(j.saved.as_ref(), written);
-    Entry { kind: Kind::Job, id, name: j.name.clone(), folder: j.week.clone(), material: j.spec.material, material_name: unresolved_name(j.spec.material, &j.material_name), thickness: j.spec.thickness, w: j.spec.w, h: j.spec.h, count_a: j.parts.len(), count_b: crate::nest::sheets_cut(&j.formats, j.sheets.len()), updated, tech: false, saved_by, gas: j.spec.gas }
+    Entry { kind: Kind::Job, id, name: j.name.clone(), folder: j.week.clone(), material: j.spec.material, material_name: unresolved_name(j.spec.material, &j.material_name), thickness: j.spec.thickness, w: j.spec.w, h: j.spec.h, count_a: j.parts.len(), tube_parts: Some(j.tube_parts.len()), count_b: crate::nest::sheets_cut(&j.formats, j.sheets.len()), updated, tech: false, saved_by, gas: j.spec.gas }
 }
 
 fn product_entry(id: u64, p: &ProductFile, written: u64) -> Entry {
@@ -1222,7 +1229,7 @@ fn product_entry(id: u64, p: &ProductFile, written: u64) -> Entry {
     let tech = p.part.tech.is_some() || !p.part.texts.is_empty();
     let (updated, saved_by) = saved_line(p.saved.as_ref(), written);
     let material = crate::engine::material::read_material(p.material, &p.material_name);
-    Entry { kind: Kind::Product, id, name: p.part.name.clone(), folder: p.folder.clone(), material, material_name: unresolved_name(material, &p.material_name), thickness: p.thickness, w, h, count_a: p.part.qty as usize, count_b: 0, updated, tech, saved_by, gas: None }
+    Entry { kind: Kind::Product, id, name: p.part.name.clone(), folder: p.folder.clone(), material, material_name: unresolved_name(material, &p.material_name), thickness: p.thickness, w, h, count_a: p.part.qty as usize, tube_parts: None, count_b: 0, updated, tech, saved_by, gas: None }
 }
 
 /// Thickness filters below this mean "any thickness" (rule PK3: Lantek adds
@@ -1455,6 +1462,24 @@ mod library_tests {
     fn job(name: &str) -> JobFile {
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         JobFile::new_job(name, spec)
+    }
+
+    #[test]
+    fn saved_tube_jobs_keep_their_type_after_a_rescan() {
+        use crate::engine::tube::{Section, Shape, TubePart};
+        let dir = scratch("tube_job_index");
+        let lib = Library::open(&dir, &Who::new("sam", "PROG-1"), &Clock::pc()).unwrap();
+        let mut j = job("DEMO-042");
+        let section = Section::new(Shape::Square, 50.0, None, 3.0, None).unwrap();
+        j.tube_parts.push(TubePart::new("Rail", 0, "", section, 600.0, 4).unwrap());
+        let id = lib.save_job(&j, SaveTo::New).unwrap().id;
+        assert_eq!(lib.entries()[0].work_kind(), Some("Tube"));
+        j.parts.push(crate::engine::shape_part(crate::nest::Shape::Rectangle, 1, 0));
+        lib.save_job(&j, SaveTo::Over(id)).unwrap();
+        let before = lib.entries();
+        assert_eq!(before[0].work_kind(), Some("Sheet + Tube"));
+        lib.rebuild_index().unwrap();
+        assert_eq!(lib.entries(), before);
     }
 
     #[test]

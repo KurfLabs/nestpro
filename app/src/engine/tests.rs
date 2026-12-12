@@ -15564,6 +15564,27 @@ fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
 // checked and drawn through the agent operations.
 // ---------------------------------------------------------------------------
 
+#[test]
+fn job_info_separates_sheet_and_tube_work() {
+    let (_dir, path, mut s) = made_job("work_routes", "DEMO-001.snjob", json!({}));
+    assert_eq!(call(&mut s, "info", None, json!({}))["data"]["work"]["kind"], "Empty");
+    call(&mut s, "tube-add", None, json!({"name":"Rail", "section":"square", "side":50, "wall":3, "length":600, "qty":4}));
+    let info = call(&mut s, "info", None, json!({}));
+    assert_eq!(info["data"]["work"]["kind"], "Tube");
+    assert!(!info["message"].as_str().unwrap().contains("nested"));
+    for op in ["nest", "export"] {
+        assert!(err(&mut s, op, json!({})).contains("tube-info"));
+    }
+    call(&mut s, "add-shape", None, json!({"shape":"disc", "w":100, "qty":3}));
+    call(&mut s, "nest", None, json!({}));
+    let mut reopened = Session::new(Ctx::builtin());
+    let info = call(&mut reopened, "info", path.to_str(), json!({}));
+    assert_eq!(info["data"]["work"], json!({"kind":"Sheet + Tube","sheet_parts":1,"sheet_pieces":3,"sheets":1,"tube_parts":1,"tube_pieces":4}));
+    assert_eq!(info["data"]["totals"]["ordered"], 3);
+    call(&mut reopened, "tube-remove", None, json!({"part":"Rail"}));
+    assert_eq!(call(&mut reopened, "info", None, json!({}))["data"]["work"]["kind"], "Sheet");
+}
+
 /// TUB-19: an agent makes a square tube part (TU2's corner), puts holes,
 /// a slot and a rectangle on its faces, reads their cut paths back (TU1,
 /// TU5), is told where one is wrong (TU6–TU8), takes features and the part

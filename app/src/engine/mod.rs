@@ -64,6 +64,37 @@ use crate::stock::Stock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// TU23: the job's two kinds of work. A default sheet size alone is no work.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct JobWork {
+    pub kind: &'static str,
+    pub sheet_parts: usize,
+    pub sheet_pieces: u64,
+    pub sheets: usize,
+    pub tube_parts: usize,
+    pub tube_pieces: u64,
+}
+
+pub fn work_kind(sheet_parts: usize, sheets: usize, tube_parts: usize) -> &'static str {
+    match (sheet_parts > 0 || sheets > 0, tube_parts > 0) {
+        (true, true) => "Sheet + Tube",
+        (true, false) => "Sheet",
+        (false, true) => "Tube",
+        (false, false) => "Empty",
+    }
+}
+
+pub fn job_work(parts: &[Part], sheets: usize, tubes: &[tube::TubePart]) -> JobWork {
+    JobWork {
+        kind: work_kind(parts.len(), sheets, tubes.len()),
+        sheet_parts: parts.len(),
+        sheet_pieces: parts.iter().map(|p| u64::from(p.qty)).sum(),
+        sheets,
+        tube_parts: tubes.len(),
+        tube_pieces: tubes.iter().map(|p| u64::from(p.qty)).sum(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The machine context: settings, the machine's post and technology file.
 // ---------------------------------------------------------------------------

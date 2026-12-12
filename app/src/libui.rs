@@ -1078,7 +1078,14 @@ impl App {
             ui.horizontal(|ui| {
                 let nj = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).count();
                 let np = self.libui.entries.len() - nj;
+                let tube = self.in_tube();
+                if tube {
+                    self.libui.tab = 0;
+                }
                 for (k, n) in [format!("Jobs ({nj})"), format!("Products ({np})")].iter().enumerate() {
+                    if tube && k == 1 {
+                        continue;
+                    }
                     if ui.selectable_label(self.libui.tab == k, RichText::new(n).strong()).clicked() {
                         self.libui.tab = k;
                     }
@@ -1392,7 +1399,12 @@ fn record_info(e: &Entry, un: crate::units::LenUnit, base: &crate::blm::BlmSetti
     let mat = crate::engine::material::name_or(e.material, "");
     if e.kind == Kind::Job {
         let gas = crate::gas::JobGas::of(e.gas, base.gas_id, &base.gas_name).shown();
-        format!("{mat} {} · {gas} · {} · {} products · {} sheets", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a, e.count_b)
+        let sheet = format!("{mat} {} · {gas} · {} · {} products · {} sheets", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a, e.count_b);
+        match e.tube_parts {
+            Some(n) if n > 0 && e.count_a == 0 && e.count_b == 0 => format!("Tube · {n} tube parts"),
+            Some(n) if n > 0 => format!("Sheet + Tube · {n} tube parts · {sheet}"),
+            _ => sheet,
+        }
     } else {
         format!("{mat} {} · {} · qty {}", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a)
     }

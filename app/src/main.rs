@@ -165,7 +165,7 @@ impl Workspace {
     /// The screen tabs the workspace has, in order.
     pub fn screens(self) -> &'static [(Screen, &'static str)] {
         match self {
-            Workspace::Cutting2D => &[(Screen::Jobs, "Jobs"), (Screen::Nesting, "Nesting"), (Screen::Part, "Part")],
+            Workspace::Cutting2D => &[(Screen::Jobs, "Jobs"), (Screen::Nesting, "Sheet nests"), (Screen::Part, "Part")],
             Workspace::Tube => &[(Screen::Jobs, "Jobs"), (Screen::Part3D, "Part 3D")],
         }
     }
@@ -856,6 +856,32 @@ impl App {
         a
     }
 
+    /// TU25: Jobs is shared. A dedicated screen owns its commands even
+    /// before the next frame draws the workspace switcher.
+    pub fn in_tube(&self) -> bool {
+        Workspace::of(self.screen).unwrap_or(self.workspace) == Workspace::Tube
+    }
+
+    pub fn job_work(&self) -> engine::JobWork {
+        engine::job_work(&self.parts, self.sheets_cut(), self.tube_parts())
+    }
+
+    pub fn switch_workspace(&mut self, w: Workspace) {
+        if self.in_tube() == (w == Workspace::Tube) {
+            return;
+        }
+        self.store_job();
+        self.workspace = w;
+        if self.screen != Screen::Jobs {
+            self.screen = if w == Workspace::Tube { Screen::Part3D } else { Screen::Nesting };
+        }
+        self.tab = Tab::Home;
+        self.status.clear();
+        if w == Workspace::Tube && matches!(self.pending, Some(Pending::ExportReview { .. })) {
+            self.drop_question();
+        }
+    }
+
     /// Keep the open job's copy in the job list up to date.
     pub fn store_job(&mut self) {
         if let Some(j) = self.jobs.get_mut(self.cur_job) {
@@ -905,6 +931,16 @@ impl App {
     pub(crate) fn load_job(&mut self, i: usize, plan: bool) {
         let j = self.jobs[i].clone();
         self.cur_job = i;
+        // TU24: open single-route work on its own side. Mixed and new
+        // jobs stay in the workspace the programmer chose.
+        self.tube = Default::default();
+        let sheet = !j.parts.is_empty() || !j.result.sheets.is_empty();
+        let tube = !j.tube_parts.is_empty();
+        if tube != sheet && tube != self.in_tube() {
+            self.workspace = if tube { Workspace::Tube } else { Workspace::Cutting2D };
+            self.screen = Screen::Jobs;
+            self.tab = Tab::Home;
+        }
         self.job_name = j.name;
         self.parts = j.parts;
         self.spec = j.spec;
@@ -1147,7 +1183,8 @@ impl App {
         self.store_job();
         self.mark_job_saved(self.cur_job);
         self.note_recent_job(path);
-        self.status = format!("Opened job {} from {} — {} product(s), {}.", self.job_name, path.display(), self.parts.len(), engine::sheets_text(&self.result.formats, self.result.sheets.len()));
+        let work = self.job_work();
+        self.status = format!("Opened job {} from {} — {} · {} sheet pcs · {} tube pcs.", self.job_name, path.display(), work.kind, work.sheet_pieces, work.tube_pieces);
         if let Some(why) = self.read_only() {
             self.status = format!("Opened job {} read-only. {why}", self.job_name);
         }
@@ -1263,7 +1300,15 @@ impl App {
         for e in self.libui.entries.iter().filter(|e| e.kind == library::Kind::Job) {
             // Its folder as the Library's folder tree shows it (JX10).
             let folder = self.libui.jobs.tree.path(self.libui.jobs.tree.folder_of(e.id));
-            let what = format!("{} · {} sheet(s){}", self.mat_thk(e.material, e.thickness), e.count_b, if folder.is_empty() { String::new() } else { format!(" · {folder}") });
+            let kind = e.work_kind().unwrap_or("Job");
+            let mut what = if e.count_a > 0 || e.count_b > 0 {
+                format!("{kind} · {} · {} sheet(s)", self.mat_thk(e.material, e.thickness), e.count_b)
+            } else {
+                kind.to_string()
+            };
+            if !folder.is_empty() {
+                what.push_str(&format!(" · {folder}"));
+            }
             rows.push((e.updated, e.name.clone(), what, Src::Lib(e.id), true));
         }
         rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1378,7 +1423,7 @@ impl App {
         self.jobs.push(Job::new(week, name, vec![], engine::with_prefs(&self.spec, &self.cfg), NestResult::default()));
         let i = self.jobs.len() - 1;
         self.open_job(i);
-        self.status = format!("Created job {} — add products, then nest.", self.job_name);
+        self.status = format!("Created job {} — add sheet or tube parts.", self.job_name);
     }
 
     /// Copy the open job, products and sheets included, under the same name rule.
@@ -2642,6 +2687,9 @@ impl App {
     }
 
     pub fn new_job(&mut self) {
+        self.workspace = Workspace::of(self.screen).unwrap_or(self.workspace);
+        self.screen = Screen::Jobs;
+        self.tab = Tab::Home;
         // A job is never emptied in place: it would keep the old job's file,
         // Library record, stock and work order, and Save would write the new
         // job over the old one. Read-only jobs too (UP9: Undo would bring the
@@ -3489,10 +3537,10 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.catch_up_plans(&ctx);
-        self.frame_ui(ui, frame);
+        self.frame_ui(ui);
         self.catch_up_plans(&ctx);
     }
 }
@@ -3534,7 +3582,7 @@ impl App {
         }
     }
 
-    fn frame_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // DR12: curves are drawn round where this machine's program cuts them as arcs.
         crate::engine::arcview::set_writes_arcs(self.blm.on || self.post.omax || self.post.bystar.is_some());
@@ -3605,14 +3653,20 @@ impl App {
         self.rollback_window(&ctx);
         self.whats_new_window(&ctx);
         self.library_window(&ctx);
-        self.import_window(&ctx);
-        self.stock_window(&ctx);
+        if !self.in_tube() {
+            self.import_window(&ctx);
+            self.stock_window(&ctx);
+            self.erp_window(&ctx);
+            self.db_browser(&ctx);
+            self.nest_verify_window(&ctx);
+            self.drops_window(&ctx);
+            self.sheet_list_window(&ctx);
+        }
         if self.demo_open_menu {
             egui::Area::new(egui::Id::unique("demo_open_menu")).order(egui::Order::Foreground).fixed_pos(Pos2::new(8.0, 138.0)).show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| self.open_job_menu(ui));
             });
         }
-        self.erp_window(&ctx);
         self.naming_window(&ctx);
         self.save_question_window(&ctx);
         self.in_use_window(&ctx);
@@ -3627,10 +3681,6 @@ impl App {
         self.feedback_window(&ctx);
         self.restore_note_card(&ctx);
         self.unknown_material_card(&ctx);
-        self.db_browser(&ctx);
-        self.nest_verify_window(&ctx);
-        self.drops_window(&ctx);
-        self.sheet_list_window(&ctx);
         if self.follow_system {
             if let Some(t) = ctx.system_theme() {
                 let dark = t == egui::Theme::Dark;
@@ -3654,7 +3704,11 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import_drawings(dropped);
+            if self.in_tube() {
+                self.status = "Switch to 2D cutting to import sheet drawings. Use New tube part for tube work.".into();
+            } else {
+                self.import_drawings(dropped);
+            }
         }
         // A copy on the pointer ends when its sheet changes, the screen
         // changes or another tool starts (QR4); a pattern follows the sheet
@@ -3679,13 +3733,11 @@ impl App {
             }
             // With a pattern on the pointer the keys for the selected parts
             // wait (the selection is the copy dropped last, not what is held).
-            let held = self.pattern_on();
-            // The sheet's keys do nothing on Part 3D: its parts are tubes.
-            let held = held || self.screen == Screen::Part3D;
+            let held = self.pattern_on() || self.in_tube();
             if dup && !held {
                 self.duplicate_selected();
             }
-            let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5) && self.screen != Screen::Part3D, i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
+            let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5) && !self.in_tube(), i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
             if f5 {
                 self.run_nesting();
             }
@@ -3780,9 +3832,11 @@ impl App {
         if self.screen == Screen::Jobs {
             self.jobs_workspace(ui);
             self.dock_overlay(&ctx);
-            self.times_window(&ctx);
+            if !self.in_tube() {
+                self.times_window(&ctx);
+                self.joint_sizes_window(&ctx);
+            }
             self.pending_dialog(&ctx);
-            self.joint_sizes_window(&ctx);
             return;
         }
         egui::Panel::bottom("bottom_tabs")
@@ -3981,6 +4035,7 @@ fn main() -> eframe::Result {
             // the shop moved on from ends here), then the active job is
             // reopened from it (rule AJ2: no record = no active job).
             if load_layout {
+                app.screen = Screen::Jobs;
                 app.open_at_start();
             }
             // SH17: a new PC starts in the set-up; SH20: one left unfinished

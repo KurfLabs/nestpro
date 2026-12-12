@@ -176,7 +176,7 @@ pub static OPS: &[Op] = &[
         a("level", Ty::Int, "Automatic nesting level 1-5 (default 3)"), c("machine", MACHINES, "Machine type (default laser)"),
         a("force", Ty::Bool, "Overwrite an existing file"),
     ] },
-    Op { name: "info", group: "Job", kind: Kind::Read, help: "Job report: sheet, what nest will nest on (nest_on: the stock first, with its sheets and remnants for the job, or the job's sheet size, and why; stock_thicknesses: every thickness of the job's material in stock, in mm, with its sheets and remnants; near_stock: when none is in stock at the job's thickness, a stocked one within 2 %, e.g. 11 ga for 3 mm), parts (ordered / nested / missing, technology), sheets (usage, cut length, pierces, time, remnant). With sheet=N, also every placed part on that sheet.", args: &[a("sheet", Ty::Int, "Also list the parts placed on this sheet")] },
+    Op { name: "info", group: "Job", kind: Kind::Read, help: "Job report: work (Sheet, Tube, Sheet + Tube or Empty with separate design and piece counts; tube-info gives tube details). Sheet work: sheet, what nest will nest on (nest_on: the stock first, with its sheets and remnants for the job, or the job's sheet size, and why; stock_thicknesses: every thickness of the job's material in stock, in mm, with its sheets and remnants; near_stock: when none is in stock at the job's thickness, a stocked one within 2 %, e.g. 11 ga for 3 mm), parts (ordered / nested / missing, technology), sheets (usage, cut length, pierces, time, remnant). With sheet=N, also every placed part on that sheet.", args: &[a("sheet", Ty::Int, "Also list the parts placed on this sheet")] },
     Op { name: "rename", group: "Job", kind: Kind::Write, help: "Rename the job or move it to another week/folder.", args: &[a("name", Ty::Str, "New job name"), a("week", Ty::Str, "New week/folder")] },
     Op { name: "undo", group: "Job", kind: Kind::Write, help: "Undo the last change (the MCP session keeps every step; the command line keeps one, in <job>.snjob~).", args: &[] },
     // --- parts ---
@@ -336,7 +336,7 @@ pub static OPS: &[Op] = &[
         a("machine_spacing", Ty::Bool, "true = take the part gap and margin from the machine file for the (new) material and thickness (see machine-tech); gap/margin given here still win"),
         c("pick", &["size", "stock"], "What nest nests on: size = only this sheet size, the stock's sheets of it first (the default when w or h is given); stock = any size in stock, in the stock's order, then this size"),
     ] },
-    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest all parts automatically (Do All). The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules). The job's sheet list (sheet-list) comes first: a line with a number is all the job has of that sheet, the sheets added by hand of it included, and its counted lines are taken in the order that wastes least (list_order). With equal_sheets on, identical sheets (also those added by hand) come out as one sheet cut several times. The data says what the nesting took from each line of the sheet list (sheet_list: used, left), after it (stock_used, size_used, added_used), and the order it took the list in when not top to bottom (list_order, line numbers).", args: &[
+    Op { name: "nest", group: "Nesting", kind: Kind::Write, help: "Nest sheet parts only (Do All). For tube parts, use tube-info to review their features. Bar nesting is not available. The sheets added by hand (sheet-add) stay: those with parts exactly as they are, the empty ones filled first, in their order; every other sheet is nested again (its cut lines and hand-picked cut order go). When the sheet stock has sheets or remnants for the job's material and thickness, they are taken in the stock's order (remnants first, then by size or priority; locked ones never), one sheet at a time, each filled by the best method; stock sheets below the minimum efficiency are dropped; with the window's options on, the best sheet combination and the best sheet format are searched within the maximum time (Sheet stock → Options; see stock mode=rules). The job's sheet list (sheet-list) comes first: a line with a number is all the job has of that sheet, the sheets added by hand of it included, and its counted lines are taken in the order that wastes least (list_order). With equal_sheets on, identical sheets (also those added by hand) come out as one sheet cut several times. The data says what the nesting took from each line of the sheet list (sheet_list: used, left), after it (stock_used, size_used, added_used), and the order it took the list in when not top to bottom (list_order, line numbers).", args: &[
         a("group", Ty::Bool, "Nest each part group in its own zone (default: the machine's CT1 setting)"), a("level", Ty::Int, "Nesting level 1-5 for this run (kept)"),
         c("stock", &["auto", "only", "off"], "auto (default): the window's Do All options (use the stock, then the job's own sheet when it runs out if that option is on); only: stock sheets only; off: every sheet the job's size"),
         a("equal_sheets", Ty::Bool, "Deal with equal sheets (default: the shop's Do All option, on unless turned off): a sheet whose layout the parts left fill again is cut several times (one nesting, its cycles) instead of nested again"),
@@ -468,7 +468,7 @@ pub static OPS: &[Op] = &[
         a("sheet", Ty::Str, "Sheet number or \"all\" (default all)"), a("safe", Ty::Num, "Safe distance, mm (default: the part gap; 0 = don't check)"),
     ] },
     Op { name: "program", group: "Machining", kind: Kind::Read, help: "The CNC program of a sheet (the active machine's post: G-code, an LC5 set, a ByStar Fiber laser's .ccp cut program as it goes into its .bvc (export writes the .bvc), or an OMAX .omx path file), returned and optionally written to a file. machine= writes it for another of the machines in Settings for this call only (AG4).", args: &[SHEET, a("out", Ty::Path, "Also write it here"), MACHINE] },
-    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
+    Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write sheet programs only. Tube CNC export is not available. Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
     // --- stock ---
     Op { name: "stock", group: "Stock", kind: Kind::Global, help: "The sheet stock (the Library folder's Sheets\\stock.json, shared with the window's Sheet stock): list sheets and remnants (each with who changed it last and when: changed_by, changed_at in this PC's local time), create a sheet, add or remove quantity (0 deletes), lock or unlock, edit, delete, or read the Do All / Sheet Remnants options (rules; set in the window). Every change is recorded as this PC's user, marked (agent).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "create", "add", "remove", "block", "unblock", "edit", "delete", "rules"] },
@@ -1162,6 +1162,7 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
         warnings.insert(0, note);
     }
     json!({
+        "work": super::job_work(&job.parts, nest::sheets_cut(&job.formats, job.sheets.len()), &job.tube_parts),
         "job": job.name, "week": job.week, "changed_since_nest": job.stale, "sheet": sheet,
         "machine": { "name": ctx.cfg.machine().name, "output": if ctx.blm.on { "BLM LC5 (Siemens 840D set)" } else if ctx.post.omax { "OMAX waterjet (.omx)" } else if let Some(bp) = ctx.post.bystar.as_deref() { if bp.on("B017") { "ByStar Fiber laser (one .bvc for every nest, B017)" } else { "ByStar Fiber laser (a .bvc per nest, BV59)" } } else { "ISO G-code" } },
         "parts": parts, "sheets": sheets,
@@ -2537,14 +2538,14 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 None => None,
             };
             let v = info(job, ctx, d);
-            let m = format!(
-                "{}: {} part type(s), {} of {} nested on {} sheet(s).",
-                job.name,
-                job.parts.len(),
-                v["totals"]["nested"],
-                v["totals"]["ordered"],
-                job.sheets.len()
-            );
+            let work = &v["work"];
+            let mut m = format!("{} · {}.", job.name, work["kind"].as_str().unwrap_or_default());
+            if !job.parts.is_empty() || !job.sheets.is_empty() {
+                m.push_str(&format!(" Sheet: {} part type(s), {} of {} nested on {} sheet(s).", job.parts.len(), v["totals"]["nested"], work["sheet_pieces"], work["sheets"]));
+            }
+            if !job.tube_parts.is_empty() {
+                m.push_str(&format!(" Tube: {} part type(s), {} pieces. See tube-info for checks.", job.tube_parts.len(), work["tube_pieces"]));
+            }
             Ok(Outcome::read(m, v))
         }
         "rename" => {
@@ -3315,6 +3316,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             Ok(if unchanged { Outcome::read(m, Value::Null) } else { Outcome::msg(m) })
         }
         "nest" => {
+            refuse_if!(job.parts.is_empty() && !job.tube_parts.is_empty(), "Nest works on sheet parts only. Use tube-info to check the tube parts. Bar nesting is not available yet.");
             set(&mut job.spec.level, int_in(&a, "level", 1..=5, "level is 1 to 5")?.map(|l| l as u8));
             refuse_if!(job.parts.is_empty(), "The job has no parts — add some first.");
             let group = a.bool("group")?.unwrap_or_else(|| crate::ct1::active().group_parts);
@@ -4323,6 +4325,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         "export" => {
             // AG10: no programs reach a machine's folder before the review.
             super::workorderops::review_refusal(job, "writing the programs to the machine's folder").map_or(Ok(()), Err)?;
+            refuse_if!(job.parts.is_empty() && !job.tube_parts.is_empty(), "Export writes sheet programs only. Use tube-info or render tube=1 to review a tube part. Tube CNC export is not available yet.");
             // EXP4: several machines at once, each into its own folder.
             if a.get("machines").is_some() {
                 return export_machines(ctx, job, &a);
@@ -4792,6 +4795,17 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
 /// (`parity::JOB_COMBOS`) as "Combo/<name>".
 pub const GUI_MAP: &[(&str, &str)] = &[
     // --- Jobs screen ---
+    ("Tube parts/New tube\npart", "tube-add"),
+    ("Tube parts/Open in\nPart 3D", "tube-info"),
+    ("jobs.rs/Sheet parts", "info"),
+    ("jobs.rs/Tube parts", "tube-info"),
+    ("jobs.rs/New tube part", "tube-add"),
+    ("jobs.rs/Add sheet part", "add-shape"),
+    ("jobs.rs/Switch to 2D cutting", "view: use the sheet operations on the same job"),
+    ("jobs.rs/Open in Part 3D", "tube-info"),
+    ("jobs.rs/Part 3D", "tube-info"),
+    ("Nest/Nest\nsheets", "nest"),
+    ("Output/Export\nsheets", "export"),
     ("Jobs/New\njob", "new"),
     ("Jobs/Copy\njob", "gui: copy the .snjob file, then rename"),
     ("Jobs/Save\njob", "gui: every change is saved to the job file"),

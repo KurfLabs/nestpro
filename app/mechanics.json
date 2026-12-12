@@ -10658,6 +10658,24 @@
   "group": "Controls",
   "value": "List and Tiles use the same marks for parts and sheets. Painted arrows, dropdowns and menu icons work independently of the installed fonts. On narrow windows the title row holds Feedback, Options and theme controls to keep all ribbon tabs accessible. Tube features show their profile, and earlier and later cuts point up and down in list order. On a narrow tube view the timeline moves below the playback buttons to leave the cut list and inspector clear. The sheet simulation panel sits below the drawing. Usage stays in the status bar and pan help appears on hover. Products highlight across the row. Stock rows are selectable across columns, with a separate lock checkbox. Settings navigation scrolls independently.",
   "source": "UX6"
+ },
+ {
+  "name": "Job contents",
+  "group": "Jobs",
+  "value": "Sheet work means sheet parts or at least one sheet, including a blank added by hand. Tube work means at least one tube part. The job shows Sheet, Tube, Sheet + Tube or Empty. Each side counts designs and ordered pieces separately. The Library records the tube design count when it saves or rescans a job.",
+  "source": "TU23"
+ },
+ {
+  "name": "Jobs and parts",
+  "group": "Jobs",
+  "value": "Jobs opens first. A job with only one kind of work opens in that workspace. A mixed or empty job keeps the workspace in use. Choosing Sheet parts or Tube parts keeps the same job. Selecting a tube part previews its solid and checks. Open in Part 3D edits the selected design.",
+  "source": "TU24"
+ },
+ {
+  "name": "Commands in Tube cutting",
+  "group": "Jobs",
+  "value": "Tube cutting hides sheet commands on Jobs and Part 3D. Sheet nesting, export, stock, times, sheet editing keys and dropped sheet drawings are unavailable there. Switching to tube work dismisses the sheet export review. File commands and undo still apply to the whole job.",
+  "source": "TU25"
  }
 ]
 }
