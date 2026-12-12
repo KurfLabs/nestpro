@@ -11,6 +11,68 @@ use crate::folders::{self, Refused, Tree, TOP};
 use crate::library::{auto_ref, Entry, Kind, Library};
 use serde_json::{json, Value};
 
+/// JX22–JX23: a programming stage belongs to the shared job number.
+/// A new or previously saved record starts in Saved. A draft has no
+/// number and stays in WIP until its first successful Library save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Wip,
+    Saved,
+}
+
+impl Stage {
+    pub fn of(tree: &Tree, id: u64) -> Self {
+        if tree.wip.contains(&id) { Self::Wip } else { Self::Saved }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wip => "WIP",
+            Self::Saved => "Saved",
+        }
+    }
+
+    /// JX24: the jobs that would change stage, including subfolders.
+    pub fn in_folder(self, tree: &Tree, records: &[Entry], folder: u64) -> Vec<u64> {
+        let mut ids: Vec<_> = records.iter()
+            .filter(|e| e.kind == Kind::Job && Self::of(tree, e.id) != self && tree.is_within(tree.folder_of(e.id), folder))
+            .map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Check the confirmed group under the lock. If another PC added or
+    /// moved a job since the preview, ask for a fresh selection.
+    pub fn assign_folder(self, tree: &mut Tree, records: &[Entry], folder: u64, expected: &[u64]) -> Result<String, Refused> {
+        if folder == TOP || tree.get(folder).is_none() || self.in_folder(tree, records, folder) != expected {
+            return Err(Refused::Failed("The folder changed. Refresh and choose the jobs again. Nothing moved.".into()));
+        }
+        for &id in expected {
+            self.set(tree, id);
+        }
+        Ok(format!("Moved {} from {} to {}.", folders::noun(Kind::Job, expected.len()), tree.place(folder), self.label()))
+    }
+
+    fn set(self, tree: &mut Tree, id: u64) -> bool {
+        match self {
+            Self::Wip => tree.wip.insert(id),
+            Self::Saved => tree.wip.remove(&id),
+        }
+    }
+
+    /// Called under the folder write lock with the current list. No job
+    /// save, stock change, folder move or change to the work order.
+    pub fn assign(self, tree: &mut Tree, records: &[Entry], id: u64) -> Result<String, Refused> {
+        let Some(job) = records.iter().find(|e| e.kind == Kind::Job && e.id == id) else {
+            return Err(Refused::Gone(format!("Job {}", auto_ref(Kind::Job, id))));
+        };
+        let changed = self.set(tree, id);
+        let action = if changed { "moved to" } else { "is already in" };
+        Ok(format!("{} {action} {}.", job.name, self.label()))
+    }
+}
+
 /// What a tree holds, as list names it ("jobs" or "parts"); the argument
 /// naming the record to move (`saved_job` or `library_part`); and the record
 /// in words ("saved job" or "library part").
@@ -34,7 +96,13 @@ fn listing(kind: Kind, t: &Tree, records: &[Entry]) -> Value {
         })
         .collect();
     fs.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_lowercase());
-    let rs: Vec<Value> = records.iter().map(|e| json!({"ref": auto_ref(kind, e.id), "record": e.id, "name": e.name, "folder": t.path(t.folder_of(e.id))})).collect();
+    let rs: Vec<Value> = records.iter().map(|e| {
+        let mut v = json!({"ref": auto_ref(kind, e.id), "record": e.id, "name": e.name, "folder": t.path(t.folder_of(e.id))});
+        if kind == Kind::Job {
+            v["stage"] = json!(Stage::of(t, e.id).label().to_lowercase());
+        }
+        v
+    }).collect();
     let mut out = json!({"folders": fs, "outline": t.outline(records)});
     out[words(kind).0] = json!(rs);
     out
@@ -90,6 +158,28 @@ pub fn run(ctx: &Ctx, a: &Args, kind: Kind) -> Result<Outcome, String> {
         "list" => {
             let rs = records(&lib);
             Ok(Outcome::read(format!("{} folder(s) and {} {}(s) in the Library.", now.folders.len(), rs.len(), words(kind).2), listing(kind, &now, &rs)))
+        }
+        "stage" if kind == Kind::Job => {
+            let stage = match a.str("stage").as_deref() {
+                Some("wip") => Stage::Wip,
+                Some("saved") => Stage::Saved,
+                _ => return Err("Choose stage=wip to resume programming or stage=saved to file the job.".into()),
+            };
+            match (a.str("saved_job"), a.str("folder")) {
+                (Some(s), None) => {
+                    let id = saved_record(kind, &records(&lib), &now, &s)?;
+                    change(&|t, es| stage.assign(t, es, id))
+                }
+                (None, Some(path)) => {
+                    let folder = folder_at(kind, &now, &path)?;
+                    if folder == TOP {
+                        return Err("Choose a specific order folder or give saved_job for a single job.".into());
+                    }
+                    let ids = stage.in_folder(&now, &records(&lib), folder);
+                    change(&|t, es| stage.assign_folder(t, es, folder, &ids))
+                }
+                _ => Err("Give either saved_job or folder from job-folders mode=list. For a new job, use library mode=save-job first.".into()),
+            }
         }
         "new" => {
             let parent = folder_at(kind, &now, &a.str("folder").unwrap_or_default())?;
@@ -159,6 +249,6 @@ pub fn run(ctx: &Ctx, a: &Args, kind: Kind) -> Result<Outcome, String> {
                 (None, None) => Err(format!("move needs what to move: a {} ({arg}: its reference, e.g. {}) or a folder (folder: its path or #number).", words(kind).2, auto_ref(kind, 12))),
             }
         }
-        m => Err(format!("{op} mode '{m}'? list, new, rename, delete or move")),
+        m => Err(format!("{op} mode '{m}'? list, new, rename, delete{} or move", if kind == Kind::Job { ", stage" } else { "" })),
     }
 }

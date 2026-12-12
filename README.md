@@ -33,6 +33,25 @@ tools/check.sh --boat                  # the same, with the tests on a boat.dev 
 Linux needs GTK 3 for file dialogs (`libgtk-3-dev` on Debian/Ubuntu). To read an existing
 Lantek install, set `LANTEK_DIR` to its folder (default `C:\Lantek\Expert`).
 
+## Programming jobs
+
+In **Jobs → Job Explorer**, start a job in **WIP**. Use **To Saved** or drag
+the row onto **Saved** to save the work to the Library. **To WIP** puts a
+Library job back into programming in its existing folder. Other PCs see the
+change when they refresh. Opening a job to check it leaves it in place.
+
+For an order with several materials, right-click its folder and choose
+**Move jobs to Saved** or **Move jobs to WIP**. Check the list before confirming.
+This includes subfolders in the selected section. Local jobs save one at a time.
+If a save needs attention, earlier saves stand. For Library folders, save any
+outstanding changes first. The whole group changes stage together.
+
+To save unfinished work to the Library, right-click it and choose **Save in WIP**.
+**Save to library** files a new job in Saved. For an existing Library job it
+saves progress in the current stage. **Save job**
+(Ctrl+S) writes a separate job file. Local work should be saved before you
+close the app. Moving a job never sends a nest to the order system.
+
 ## For agents and scripts: command line and MCP
 
 The same program runs without its window. `nestpro.exe` with no arguments (or a
@@ -108,7 +127,12 @@ nestpro ops --gui      # which GUI ribbon command each operation stands for
 - **Job folders** are the Library's, the same on every PC: `job-folders
   --mode=list` shows the tree, and `new`, `rename`, `delete` (empty folders
   only) and `move` (a saved job or a folder) change it, as the Job Explorer's
-  Library section does. **Part folders** are a tree of their own:
+  Library section does. Both `job-folders --mode=list` and `library --mode=list`
+  report each Library job's stage. Use
+  `job-folders --mode=stage --saved_job=JOB000012 --stage=wip` to resume
+  programming. After saving edits with `library --mode=save-job`, use
+  `--stage=saved` to file it. Give `--folder=Acme/DEMO-1` in place of
+  `--saved_job` for the jobs in a folder and its subfolders. **Part folders** are a tree of their own:
   `part-folders` does the same for library parts (`move --library_part=…`),
   as the Library window's Products tab does.
 - **Feedback.** `nestpro feedback --mode=send --kind=problem --text "…"` saves

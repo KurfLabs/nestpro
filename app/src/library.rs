@@ -1118,7 +1118,10 @@ impl Library {
             crate::engine::inuse::forget_job(self, id, &lock);
         }
         // Its place in its folder tree goes with it (JX10, JX18).
-        let _ = crate::folders::change(self, kind, |t, _| t.put(id, crate::folders::TOP));
+        let _ = crate::folders::change(self, kind, |t, _| {
+            t.wip.remove(&id);
+            t.put(id, crate::folders::TOP)
+        });
         Ok(())
     }
 

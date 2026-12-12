@@ -14,7 +14,7 @@
 use crate::library::{Entry, Kind, Library};
 use crate::shared::{self, WriteLock};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The Library's top: the parent of the top-level folders, and the place of
 /// a job in no folder.
@@ -50,11 +50,14 @@ pub struct Tree {
     /// Each filed record's folder: record number → folder number. A record
     /// with no line is at the top.
     pub placed: BTreeMap<u64, u64>,
+    /// JX23: job numbers back in programming. Independent of folder placement.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub wip: BTreeSet<u64>,
 }
 
 impl Default for Tree {
     fn default() -> Self {
-        Tree { format: FORMAT.into(), version: VERSION, last: 0, folders: vec![], placed: BTreeMap::new() }
+        Tree { format: FORMAT.into(), version: VERSION, last: 0, folders: vec![], placed: BTreeMap::new(), wip: BTreeSet::new() }
     }
 }
 
@@ -477,7 +480,7 @@ fn in_use_refusal(lib: &Library, before: &Tree, after: &Tree, entries: &[Entry])
     if held.is_empty() {
         return Ok(());
     }
-    for e in entries.iter().filter(|e| before.folder_of(e.id) != after.folder_of(e.id)) {
+    for e in entries.iter().filter(|e| before.folder_of(e.id) != after.folder_of(e.id) || before.wip.contains(&e.id) != after.wip.contains(&e.id)) {
         if let Some(u) = held.get(&e.id) {
             return Err(Refused::InUse(format!("{} It can't be moved while it's in use.", u.said(&lib.clock))));
         }

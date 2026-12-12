@@ -95,12 +95,20 @@ impl App {
             self.tree_edit = None;
         }
         self.confirm_delete_job = None;
+        self.pending_job_move = None;
     }
 
-    /// Folders of the open jobs, in order: those holding jobs, then empty ones.
+    /// Local folder commands must leave already filed jobs alone, even if
+    /// their original week has the same name (JX22).
+    fn local_job(&self, i: usize) -> bool {
+        self.job_record(i).is_none_or(|id| self.libui.error.is_some() ||
+            !self.libui.entries.iter().any(|e| e.kind == crate::library::Kind::Job && e.id == id))
+    }
+
+    /// Folders of the local jobs, in order: those holding jobs, then empty ones.
     pub fn job_folder_list(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
-        for j in &self.jobs {
+        for (_, j) in self.jobs.iter().enumerate().filter(|(i, _)| self.local_job(*i)) {
             if !out.contains(&j.week) {
                 out.push(j.week.clone());
             }
@@ -146,9 +154,9 @@ impl App {
             Ok(n) => {
                 let inside = format!("{old}{SUBFOLDER}");
                 let moved = |w: &str| if w == old { Some(n.clone()) } else { w.strip_prefix(&inside).map(|rest| subfolder(&n, rest)) };
-                for j in self.jobs.iter_mut() {
-                    if let Some(w) = moved(&j.week) {
-                        j.week = w;
+                for i in 0..self.jobs.len() {
+                    if self.local_job(i) && let Some(w) = moved(&self.jobs[i].week) {
+                        self.jobs[i].week = w;
                     }
                 }
                 for f in self.job_folders.iter_mut() {
@@ -169,7 +177,7 @@ impl App {
     /// Delete a folder: only when it holds no jobs (the jobs would be lost).
     pub fn delete_folder(&mut self, name: &str) {
         let inside = format!("{name}{SUBFOLDER}");
-        let n = self.jobs.iter().filter(|j| j.week == name || j.week.starts_with(&inside)).count();
+        let n = self.jobs.iter().enumerate().filter(|(i, j)| self.local_job(*i) && (j.week == name || j.week.starts_with(&inside))).count();
         if n > 0 {
             self.status = format!("'{name}' still holds {n} job(s) — move or delete them first.");
             return;
@@ -225,15 +233,15 @@ impl App {
         self.store_job();
         let name = self.jobs[i].name.clone();
         let folder = self.jobs[i].week.clone();
-        self.jobs.remove(i);
+        let linked = self.jobs.remove(i).lib_id.is_some();
         // Keep the (now maybe empty) folder in the tree.
-        if !self.job_folders.contains(&folder) {
+        if !linked && !self.job_folders.contains(&folder) {
             self.job_folders.push(folder);
         }
         let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
         // Load the job that is now current (open_job skips the current index).
         self.open_job_forced(next);
-        self.status = format!("Job {name} deleted.");
+        self.status = if linked { format!("Closed {name} without saving changes.") } else { format!("Job {name} deleted.") };
     }
 
     pub(crate) fn open_job_forced(&mut self, i: usize) {
@@ -260,7 +268,7 @@ impl App {
             return;
         }
         if unsaved {
-            self.status = format!("{} has changes that aren't saved — save it first (or Delete it to drop them).", j.name);
+            self.status = format!("{} has changes that aren't saved. Save first or choose Discard changes.", j.name);
             return;
         }
         if self.jobs.len() == 1 {
@@ -271,7 +279,7 @@ impl App {
         self.jobs.remove(i);
         let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
         self.open_job_forced(next);
-        self.status = format!("Closed {name} — it stays in Saved jobs in the Library.");
+        self.status = format!("Closed {name} — it stays in the Library.");
     }
 
     /// Add nesting: the job opens in the Nesting module on a new, empty sheet
@@ -326,6 +334,17 @@ impl App {
             let sig = crate::engine::imports::job_sig(&self.job_file_at(i));
             self.jobs[i].saved = Some(sig);
         }
+    }
+
+    /// JX23: distinguish a Library save from a file copy when filing work.
+    pub fn mark_library_saved(&mut self, i: usize) {
+        self.mark_job_saved(i);
+        self.jobs[i].library_sig = self.jobs[i].saved;
+    }
+
+    pub fn library_edits(&mut self, i: usize) -> bool {
+        let sig = crate::engine::imports::job_sig(&self.job_file_at(i));
+        self.jobs[i].library_sig != Some(sig)
     }
 
     /// Does the job at `i` have changes that aren't saved? A job never saved
@@ -430,7 +449,7 @@ impl App {
         let qty: u32 = parts.iter().map(|p| p.qty).sum();
         let cam = if i == self.cur_job { self.cam_changed } else { j.cam_changed };
         format!(
-            "{name}\nFolder: {}\n{} product(s), {qty} piece(s)\n{sheets} nesting(s) · {} · {} · {}\nLast nesting change: {}\nRight-click: open, add nesting, rename, delete",
+            "{name}\nFolder: {}\n{} product(s), {qty} piece(s)\n{sheets} nesting(s) · {} · {} · {}\nLast nesting change: {}\nRight-click for job actions.",
             j.week,
             parts.len(),
             self.mat_thk(spec.material, spec.thickness),

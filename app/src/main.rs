@@ -282,6 +282,8 @@ pub struct Job {
     /// The job as last saved or opened (`job_sig`); None = never saved. It
     /// has unsaved changes when it no longer matches (jobtree.rs).
     pub saved: Option<u64>,
+    /// JX23: a separate file save doesn't update the Library's copy.
+    pub library_sig: Option<u64>,
     /// The Library folder a job saved into the Library for the first time
     /// goes into (JX15): the folder of the library job it was opened or
     /// copied from. None: by its folder's name.
@@ -474,6 +476,10 @@ pub struct App {
     pub jobs: Vec<Job>,
     pub cur_job: usize,
     pub job_search: String,
+    pub job_stage: engine::folderops::Stage,
+    pending_job_move: Option<jobs::FolderMove>,
+    /// Reveal the active job once, leaving tab and folder choices alone thereafter.
+    pub reveal_job: bool,
     /// Original option: append the labor ticket to the product status line.
     pub show_labor_ticket: bool,
     /// Which list the Jobs status line describes (last one clicked).
@@ -904,6 +910,9 @@ impl App {
     pub(crate) fn load_job(&mut self, i: usize, plan: bool) {
         let j = self.jobs[i].clone();
         self.cur_job = i;
+        self.reveal_job = true;
+        // A paused save belongs to the previous job and its remnants.
+        self.naming = None;
         self.job_name = j.name;
         self.parts = j.parts;
         self.spec = j.spec;
@@ -1114,11 +1123,28 @@ impl App {
         }
     }
 
-    /// Open a saved job as a job of its own (a second copy gets " (1)").
+    /// JX22: an open file already has a row. Don't read a network share
+    /// to compare recent paths while drawing the list.
+    pub(crate) fn open_file_index(&self, path: &std::path::Path) -> Option<usize> {
+        self.jobs.iter().enumerate().position(|(i, j)| {
+            let link = if i == self.cur_job { &self.job_link } else { &j.file };
+            link.as_ref().is_some_and(|l| l.path == path || (cfg!(windows) && l.path.as_os_str().eq_ignore_ascii_case(path.as_os_str())))
+        })
+    }
+
+    /// Reopening a file brings its work to the front, including edits.
     pub fn open_job_file(&mut self, path: &std::path::Path) {
         // N1: no job is opened while a roll out runs.
         if self.rollout.rolling {
             self.status = rolloutui::ROLLING.into();
+            return;
+        }
+        if let Some(i) = self.open_file_index(path) {
+            self.switch_to_job(i);
+            if self.cur_job == i {
+                self.reveal_job = true;
+                self.status = format!("{} is already open.", self.job_name);
+            }
             return;
         }
         let (j, written) = match jobfile::load_versioned(path) {
@@ -1375,6 +1401,7 @@ impl App {
         };
         self.store_job();
         self.jobs.push(Job::new(week, name, vec![], engine::with_prefs(&self.spec, &self.cfg), NestResult::default()));
+        self.job_search.clear();
         let i = self.jobs.len() - 1;
         self.open_job(i);
         self.status = format!("Created job {} — add products, then nest.", self.job_name);
@@ -1393,6 +1420,7 @@ impl App {
         // Not the original's library record or file, or saving the copy would
         // overwrite it; and never saved.
         j.lib_id = None;
+        j.library_sig = None;
         j.file = None;
         j.saved = None;
         // Nor its stock: the copy takes its own sheets when it's saved, and the
@@ -1408,6 +1436,7 @@ impl App {
             e.sent = None;
         }
         self.jobs.insert(self.cur_job + 1, j);
+        self.job_search.clear();
         self.jobs_reindexed();
         let i = self.cur_job + 1;
         self.open_job(i);
