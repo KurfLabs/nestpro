@@ -121,28 +121,19 @@ def environment(home):
 
 
 @contextmanager
-def disposable(key):
-    if key is None:
-        with tempfile.TemporaryDirectory(prefix="ui-") as directory:
-            yield Path(directory)
-    else:
-        # Backup and setup pages display absolute paths. Repeat the *name*
-        # without ever reusing a folder, even if a previous run was killed.
-        name = hashlib.sha256(key.encode()).hexdigest()[:16]
-        home = Path(tempfile.gettempdir()) / ("nestpro-demo-" + name)
-        home.mkdir(mode=0o700)
-        try:
-            yield home
-        finally:
-            shutil.rmtree(home)
+def disposable():
+    # Give repeats different physical paths too. A folder leaking into
+    # a label must not appear stable just because it was used twice.
+    with tempfile.TemporaryDirectory(prefix="nestpro-ui-") as directory:
+        yield Path(directory)
 
 
-def demo(binary, args, *, check=None, png=None, root=ROOT, key=None):
+def demo(binary, args, *, check=None, png=None, root=ROOT):
     """A fresh, disposable home even for repeats of the very same frame."""
     if check is None and png is None:
         raise ValueError("request a headless check or a native image")
     legacy = root != ROOT and bootstrap(root)
-    with disposable(key) as home:
+    with disposable() as home:
         folder = str(home)
         app = home / "app"
         (app / "Library").mkdir(parents=True)
@@ -174,9 +165,11 @@ def demo(binary, args, *, check=None, png=None, root=ROOT, key=None):
         if run.returncode:
             error = (run.stderr + run.stdout)[-1200:].replace(folder, "DEMO")
             raise RuntimeError(f"desktop exited {run.returncode} · {error}")
+        if not legacy and home.name in run.stdout:
+            raise RuntimeError("a temporary folder name appeared in the desktop evidence")
         if check is not None:
             try:
-                result = json.loads(run.stdout.splitlines()[-1].replace(folder, "DEMO"))
+                result = json.loads(run.stdout.splitlines()[-1])
             except (IndexError, ValueError) as exc:
                 raise RuntimeError("desktop did not report the requested check") from exc
             if not isinstance(result, dict) or "actions" not in result:

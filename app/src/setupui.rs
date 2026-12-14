@@ -71,6 +71,19 @@ struct Review {
 }
 
 impl Wizard {
+    #[cfg(feature = "ui-checks")]
+    pub(crate) fn label_demo_folders(&mut self, root: &crate::ui_checks::labels::DemoFolders) {
+        if let Some(edit) = &mut self.backups && let Ok(folder) = &mut edit.folder {
+            root.folder(folder);
+        }
+        if let Some(review) = &mut self.review {
+            root.folder(&mut review.library);
+            for place in &mut review.places {
+                root.folder(&mut place.path);
+            }
+        }
+    }
+
     pub fn way(&self) -> Option<Way> {
         self.fr.pick
     }

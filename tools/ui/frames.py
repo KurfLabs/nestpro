@@ -80,22 +80,22 @@ class Frames:
                 if index["key"] == key:
                     self.cached = index["cases"]
 
-    def capture(self, name, args, expected, dest, *, base=False):
+    def capture(self, args, expected, dest, *, base=False):
         opt = self.options
         subject = "Target" if base else "Candidate"
         state = demo(opt.before if base else opt.binary, args, png=dest,
-                     root=opt.reference if base else ROOT, key=self.profile + "/" + name)
+                     root=opt.reference if base else ROOT)
         if base and self.legacy:
             return None
         if errors := expected.check(state, self.profile, native=True):
             raise WrongScreen(f"{subject} · " + " · ".join(errors))
         return state
 
-    def repeat(self, name, args, expected, first, *, base=False):
+    def repeat(self, args, expected, first, *, base=False):
         opt = self.options
         side = "target" if base else "candidate"
         second = opt.out / ("repeat-" + side) / first.name
-        self.capture(name, args, expected, second, base=base)
+        self.capture(args, expected, second, base=base)
         diff = opt.out / ("unstable-" + side) / first.name
         result = compare(opt.binary, self.display, first, second, diff)
         if result["pixels"]:
@@ -107,7 +107,7 @@ class Frames:
         opt = self.options
         after = opt.out / "after" / (name + ".png")
         before = None
-        state = self.capture(name, args, expected, after)
+        state = self.capture(args, expected, after)
         row["native"] = state
         if name in self.baseline:
             before = opt.out / "before" / after.name
@@ -121,14 +121,14 @@ class Frames:
                 before.parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(source, before)
             else:
-                self.capture(name, self.baseline[name], previous, before, base=True)
+                self.capture(self.baseline[name], previous, before, base=True)
         change = compare(opt.binary, self.display, before, after, opt.out / "diff" / after.name)
         # Nightly captures must repeat. A PR can reuse an exact match.
         # A new or changed scene needs a second, independent rendering.
         if self.profile != "windows" and (opt.full or change.get("pixels") != 0):
-            self.repeat(name, args, expected, after)
+            self.repeat(args, expected, after)
             if before and not self.legacy and name not in self.cached:
-                self.repeat(name, self.baseline[name], previous, before, base=True)
+                self.repeat(self.baseline[name], previous, before, base=True)
         if opt.before:
             row["difference"] = change
         row["image"] = True

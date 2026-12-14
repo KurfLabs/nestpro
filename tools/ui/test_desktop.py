@@ -229,16 +229,27 @@ class Host(unittest.TestCase):
                         USERNAME="unused", NESTPRO_FAKE_RELEASES="unused"):
             env = cases.environment(self.home)
             self.assertNotIn("unused", env.values())
-        key = str(self.home)
-        with cases.disposable(key) as folder:
+        with cases.disposable() as folder:
             (folder / "data").touch()
-            with self.assertRaises(FileExistsError):
-                with cases.disposable(key):
-                    self.fail("reused the previous run")
+            with cases.disposable() as concurrent:
+                self.assertNotEqual(folder, concurrent)
+                self.assertFalse((concurrent / "data").exists())
             self.assertTrue((folder / "data").exists())
-        with cases.disposable(key) as again:
-            self.assertEqual(again, folder)
+        self.assertFalse(folder.exists())
+        with cases.disposable() as again:
+            self.assertNotEqual(again, folder)
             self.assertFalse((again / "data").exists())
+
+    def test_runner_paths_must_not_appear_in_demo_evidence(self):
+        def leak(command, *, cwd, **options):
+            (cwd / "frame.png").write_bytes(b"frame")
+            response = json.dumps({"state": "Shop", "actions": [], "text": [str(cwd / "Backups")]})
+            return subprocess.CompletedProcess(command, 0, response, "")
+        with patch("cases.subprocess.run", side_effect=leak):
+            for flags in (dict(check="scan"), dict(png=self.out), dict(check="stock", png=self.out)):
+                with self.assertRaisesRegex(RuntimeError, "temporary folder"):
+                    cases.demo(self.binary, [], **flags)
+                self.assertFalse(self.out.exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the Linux gallery uses Xvfb")
     def test_shot_script_cannot_report_yesterdays_frame_or_a_failed_process(self):
@@ -315,11 +326,11 @@ class Host(unittest.TestCase):
                                       binary=self.binary))
         with patch("frames.demo", return_value={"state": "wrong"}):
             with self.assertRaises(WrongScreen):
-                host.capture("controls-gallery", [], verify.CONTROLS, self.out)
+                host.capture([], verify.CONTROLS, self.out)
         with patch.object(host, "capture"), patch("frames.compare", return_value={
                 "pixels": 1, "bounds": [1, 2, 2, 3]}):
             with self.assertRaises(Unstable):
-                host.repeat("controls-gallery", [], verify.CONTROLS, self.out)
+                host.repeat([], verify.CONTROLS, self.out)
 
     def test_replay_keeps_the_first_failure_and_checks_its_actions_and_viewport(self):
         row = {"name": "tube-part", "checks": [], "issues": []}

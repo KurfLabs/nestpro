@@ -175,6 +175,9 @@ xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp' \
 ## Repeatability and troubleshooting
 
 Each process gets a fresh home, settings, temporary directory and Library.
+Repeat captures deliberately use different folders. Backup and setup examples
+show a stable demo path after the file operations finish. A temporary folder
+name in the reported controls, text or task results fails the run.
 Demo orders, database entries and release responses are local. The child
 process environment excludes tokens and configured shop locations. The app
 uses bundled fonts, a fixed demo clock, stable display names, fixed simulation

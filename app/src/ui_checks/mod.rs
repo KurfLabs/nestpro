@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 mod compare;
 mod flows;
+pub(crate) mod labels;
 mod layout;
 mod snapshot;
 pub(super) use compare::compare;

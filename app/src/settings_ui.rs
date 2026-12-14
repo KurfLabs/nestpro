@@ -3334,6 +3334,13 @@ impl App {
         }
         if self.setui.shop.is_none() {
             self.setui.backups = Some(crate::backup::overview(&dir, &self.cfg.backups));
+            #[cfg(feature = "ui-checks")]
+            if self.review_shot && let Some(Ok(overview)) = &mut self.setui.backups
+                && let Ok(folder) = &mut overview.folder
+                && let Some(root) = crate::ui_checks::labels::DemoFolders::current()
+            {
+                root.folder(folder);
+            }
             // A Library that is no shop must be one to start a shop in
             // (LB12): read once with the shop, not at every frame.
             self.setui.shop = Some(crate::engine::shop::status(&dir).and_then(|s| match s {

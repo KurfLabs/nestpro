@@ -5602,6 +5602,8 @@ fn main() -> eframe::Result {
             if app.review_shot && !flag("--keep-notices") {
                 app.last_status.clone_from(&app.status);
             }
+            #[cfg(feature = "ui-checks")]
+            if app.review_shot { ui_checks::labels::prepare(&mut app); }
             app
         }
     };
