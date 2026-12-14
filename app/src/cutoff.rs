@@ -257,6 +257,37 @@ pub fn area_centre(poly: &[P]) -> P {
     if a.abs() < 1e-9 { nest::centroid(poly) } else { [cx / (3.0 * a), cy / (3.0 * a)] }
 }
 
+/// UX10: a label belongs to one drop, even when several adjacent pieces
+/// are much narrower than the full readout. Keep a strip's dimensions
+/// parallel to the strip. Hover still gives the full size and area.
+fn remnant_tag(p: &egui::Painter, span: Rect, focus: Pos2, dims: &str, area: &str, blocked: impl Fn(Rect) -> bool) -> Option<Rect> {
+    let bounds = span.intersect(crate::controls::sheet_overlay(p.clip_rect())).shrink(3.0);
+    if bounds.width().min(bounds.height()) < 19.0 { return None; }
+    let vertical = bounds.width() < 86.0 && bounds.height() > bounds.width();
+    let room = if vertical { bounds.size().yx() } else { bounds.size() };
+    let font = FontId::proportional(12.0);
+    for text in [format!("Remnant  {dims}\n{area}"), format!("{dims}\n{area}"), format!("{dims}  ·  {area}"), dims.into()] {
+        let g = p.layout_no_wrap(text, font.clone(), Color32::WHITE);
+        let size = g.size() + Vec2::new(12.0, 6.0);
+        if size.x > room.x || size.y > room.y { continue; }
+        let size = if vertical { size.yx() } else { size };
+        // Try both ends before shortening the label or leaving it to hover.
+        let lo = bounds.min;
+        let hi = (bounds.max - size).max(lo);
+        let near = (focus - size * 0.5).clamp(lo, hi);
+        let Some(rect) = [near, Pos2::new(near.x, lo.y), Pos2::new(near.x, hi.y), Pos2::new(lo.x, near.y), Pos2::new(hi.x, near.y)]
+            .into_iter().map(|pos| Rect::from_min_size(pos, size))
+            .find(|&r| !blocked(r.expand(2.5)) && !crate::design::window_over(p.ctx(), r))
+        else { continue; };
+        p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(73, 53, 8, 246));
+        let at = rect.center() - g.size() * 0.5;
+        let angle = if vertical { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+        p.add(egui::epaint::TextShape::new(at, g, Color32::WHITE).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
+        return Some(rect);
+    }
+    None
+}
+
 fn remnant_area_of(line: &[P], spec: &SheetSpec) -> f64 {
     remnant_region(line, spec).map_or(0.0, |r| nest::area(&r))
 }
@@ -626,8 +657,8 @@ impl App {
     pub fn ribbon_cutoff(&mut self, ui: &mut egui::Ui) {
         let has = !self.result.sheets.is_empty();
         ribbon_group(ui, "Remnants & cut lines", |ui| {
-            if ribbon_button(ui, Icon::CutLine, "Cut off\nleftover", false, has)
-                .on_hover_text(format!("Add a remnant line: the leftover beyond the parts is cut off and kept as a remnant — in the chosen shape ({}), {} past the parts (the same as Home → Cut off leftover)", self.cfg.stock.line.shape.label(), self.unit().len(self.cfg.stock.line.offset, 0)))
+            if ribbon_button(ui, Icon::CutLine, "Cut off\nleftover", false, has,
+                format!("Add a remnant line: the leftover beyond the parts is cut off and kept as a remnant — in the chosen shape ({}), {} past the parts (the same as Home → Cut off leftover)", self.cfg.stock.line.shape.label(), self.unit().len(self.cfg.stock.line.offset, 0)))
                 .clicked()
             {
                 self.auto_remnant_edge();
@@ -635,56 +666,60 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 let mut shape = self.cfg.stock.line.shape;
-                crate::widgets::pick_list(ui, "remline_shape", Some(150.0), shape.label(), &mut shape, crate::remline::LineShape::ALL, |s| s.label());
+                crate::widgets::pick_list(ui, "remline_shape", Some(150.0), shape.label(), &mut shape, crate::remline::LineShape::ALL, |s| s.label()).accessible_name("Remnant line shape");
                 if shape != self.cfg.stock.line.shape {
                     self.cfg.stock.line.shape = shape;
                     let _ = self.cfg.save();
                 }
                 if ui.small_button("Remnant options…").on_hover_text("Sheet Remnants: offset, minimum width, Min X/Y, rounding, bridges at the edge, minimum area, standard drop sizes").clicked() {
                     self.stockui.open = true;
-                    self.stockui.show_options = true;
+                    self.stockui.page = crate::stockui::StockPage::Line;
                     self.stockui.loaded = false;
                 }
             });
             let open = self.dropsui.open;
-            if ribbon_button(ui, Icon::Grid, "Drop\nlayouts", open, has)
-                .on_hover_text("The ways your standard drop sizes can cut this sheet's leftover, side by side — click one to cut the sheet that way (sizes in Remnant options)")
+            if ribbon_button(ui, Icon::Grid, "Drop\nlayouts", open, has,
+                "The ways your standard drop sizes can cut this sheet's leftover, side by side — click one to cut the sheet that way (sizes in Remnant options)")
                 .clicked()
             {
                 self.dropsui.open = !open;
             }
-            if ribbon_button(ui, Icon::Fit, "Exact\nedge", false, has)
-                .on_hover_text("A stepped remnant line that hugs the parts, keeping every free corner of the sheet")
+            if ribbon_button(ui, Icon::Fit, "Exact\nedge", false, has,
+                "A stepped remnant line that hugs the parts, keeping every free corner of the sheet")
                 .clicked()
             {
                 self.exact_remnant_edge();
             }
+            // In a two-row group, keep the presets above the manual tools.
+            if ui.layout().main_wrap { ui.end_row(); }
             let straight = self.cut_tool == Some(CutTool::Straight);
-            if ribbon_button(ui, Icon::CutLine, "Straight\nline", straight, true)
-                .on_hover_text("Click two points. Edge to edge it cuts a remnant off; ends snap to the sheet edges. Shift = square.")
+            if ribbon_button(ui, Icon::CutLine, "Straight\nline", straight, true,
+                "Click two points. Edge to edge it cuts a remnant off; ends snap to the sheet edges. Shift = square.")
                 .clicked()
             {
                 self.cut_tool = if straight { None } else { Some(CutTool::Straight) };
                 self.cut_draft.clear();
             }
             let path = self.cut_tool == Some(CutTool::Path);
-            if ribbon_button(ui, Icon::Joint, "Draw\npath", path, true)
-                .on_hover_text("Draw your own cut path on the sheet, no part needed: click points, double-click or Enter to finish, Backspace undoes a point")
+            if ribbon_button(ui, Icon::Joint, "Draw\npath", path, true,
+                "Draw your own cut path on the sheet, no part needed: click points, double-click or Enter to finish, Backspace undoes a point")
                 .clicked()
             {
                 self.cut_tool = if path { None } else { Some(CutTool::Path) };
                 self.cut_draft.clear();
             }
             let semi = matches!(self.cut_tool, Some(CutTool::Semi(_)));
-            let r = ribbon_button(ui, Icon::Fit, "Semi-\nautomatic", semi, has).on_hover_text("Click an area — beside the parts, in a gap or in an empty hole — to make it a remnant");
+            let r = ribbon_button(ui, Icon::Fit, "Semi-\nautomatic", semi, has,
+                format!("Click a free area or an empty hole to make a remnant. Method: {}. Use the arrow or right-click to change it.", self.semi_mode.label()));
             if r.clicked() {
                 self.cut_tool = if semi { None } else { Some(CutTool::Semi(self.semi_mode)) };
                 self.cut_draft.clear();
             }
-            r.context_menu(|ui| {
+            ribbon_options(ui, "Semi-automatic method", &r, has, |ui| {
                 for m in crate::remline::SemiMode::ALL {
                     if ui.selectable_label(self.semi_mode == m, m.label()).clicked() {
                         self.semi_mode = m;
+                        group_after_pick(&r, true);
                         if semi {
                             self.cut_tool = Some(CutTool::Semi(m));
                         }
@@ -692,16 +727,24 @@ impl App {
                     }
                 }
             });
-            if ribbon_button(ui, Icon::Remove, "Delete\nline", false, self.sel_cut.is_some()).clicked() {
+            if ribbon_button(ui, Icon::Remove, "Delete\nline", false, self.sel_cut.is_some(), "Remove the selected remnant cut line from this sheet.").clicked() {
                 self.delete_cut_line();
             }
             let f = self.result.format(self.cur_sheet, &self.spec);
-            let can_turn = f.remnant && f.outline.is_some() && self.result.sheets.get(self.cur_sheet).is_none_or(|s| s.is_empty());
-            let r = ribbon_button(ui, Icon::Rotate, "Rotate\nremnant", false, can_turn).on_hover_text("Turn or mirror this remnant sheet (only while it's empty)");
-            r.context_menu(|ui| {
+            let can_turn = f.remnant && f.outline.is_some() && self.cut_list().is_empty()
+                && self.result.sheets.get(self.cur_sheet).is_none_or(|s| s.is_empty());
+            let r = ribbon_button(ui, Icon::Rotate, "Rotate\nremnant", false, can_turn,
+                "Turn an empty remnant 90°. Use the arrow or right-click for other angles and mirrors.");
+            ribbon_options(ui, "Rotate or mirror", &r, can_turn, |ui| {
                 for t in RemnantTurn::ALL {
-                    if ui.button(t.label()).clicked() {
+                    let icon = match t {
+                        RemnantTurn::MirrorX => Icon::Mirror,
+                        RemnantTurn::MirrorY => Icon::MirrorTb,
+                        _ => Icon::Rotate,
+                    };
+                    if crate::ui_parts::action_button(ui, t.label(), icon).clicked() {
                         self.transform_remnant(t);
+                        group_after_pick(&r, false);
                         ui.close();
                     }
                 }
@@ -713,10 +756,10 @@ impl App {
                 ui.add_space(8.0);
                 ui.checkbox(&mut self.round_edge, "Round corners").on_hover_text("Round the corners of the exact edge");
                 let txt = match self.remnant_info() {
-                    Some((w, h, _)) => format!("Remnant {w:.0} × {h:.0}"),
-                    None => format!("{} line(s)", self.cut_list().len()),
+                    Some((w, h, _)) => format!("Remnant {}", self.unit().dims(w, h, 0)),
+                    None => crate::design::count(self.cut_list().len(), "line"),
                 };
-                ui.label(RichText::new(txt).size(11.0).color(th().text_dim));
+                ui.label(RichText::new(txt).size(11.5).color(th().text_dim));
             });
         });
         if self.cut_tool.is_some() {
@@ -732,10 +775,25 @@ impl App {
         let ctx = ui.ctx().clone();
         let tol = (LINE_PICK_PX / s.max(1e-6)) as f64;
         let snap = (EDGE_SNAP_PX / s.max(1e-6)) as f64;
-        let keys = !ctx.egui_wants_keyboard_input();
+        let keys = crate::design::workspace_keys(&ctx);
         // --- the remnant, then the lines ---
         let hover_w = resp.hover_pos().map(to_w);
-        for piece in self.remnant_pieces() {
+        let show_tags = self.sheet_tool_hint().is_none() && !self.moving_parts() && self.radial.is_none();
+        let marks = self.remnant_marks_shown(ui.ctx(), self.cur_sheet);
+        let mut occupied = Vec::new();
+        let mut detail = None;
+        let pieces = self.remnant_pieces();
+        if show_tags && !pieces.is_empty() {
+            for mark in &marks {
+                let mut bounds = Rect::NOTHING;
+                for &pt in mark { bounds.extend_with(to_s(pt)); }
+                occupied.push(bounds);
+            }
+            for line in self.cut_list().iter().filter(|l| l.kind == CutKind::Free) {
+                occupied.extend(line.pts.windows(2).map(|ab| Rect::from_two_pos(to_s(ab[0]), to_s(ab[1])).expand(1.5)));
+            }
+        }
+        for piece in pieces {
             {
                 let r = piece.outer.clone();
                 let sp: Vec<[f64; 2]> = r.iter().map(|&p| map.screen(p)).collect();
@@ -778,19 +836,34 @@ impl App {
                     }
                     k += step;
                 }
-                let c = area_centre(&r);
-                let (w, h) = piece.size();
-                let a = piece.area_mm2();
-                let txt = format!("Remnant  {}\n{}", self.unit().size(w, h, 0), self.unit().area(a));
-                let g = painter.layout(txt, FontId::proportional(12.0), Color32::WHITE, 200.0);
-                let rr = Rect::from_center_size(to_s(c), g.size() + Vec2::new(16.0, 10.0));
-                painter.rect_filled(rr, CornerRadius::same(6), Color32::from_rgba_unmultiplied(120, 90, 10, 210));
-                painter.galley(rr.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
+                if show_tags {
+                    let (w, h) = piece.size();
+                    let dims = self.unit().size(w, h, 0);
+                    let area = self.unit().area(piece.area_mm2());
+                    let span = Rect::from_min_max(Pos2::new(bl as f32, bt as f32), Pos2::new(br as f32, bb as f32));
+                    if let Some(at) = resp.hover_pos().filter(|at| span.contains(*at))
+                        && let Some(w) = hover_w
+                        && nest::point_in_poly(&r, w) && !piece.holes.iter().any(|h| nest::point_in_poly(h, w))
+                    {
+                        detail = Some((at, format!("Remnant  {dims}\n{area}")));
+                    } else {
+                        let blocked = |rect: Rect| {
+                            occupied.iter().any(|other| other.intersects(rect)) ||
+                                [rect.center(), rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].into_iter().any(|pt| {
+                                    let w = to_w(pt);
+                                    !nest::point_in_poly(&r, w) || piece.holes.iter().any(|h| nest::point_in_poly(h, w))
+                                })
+                        };
+                        if let Some(rect) = remnant_tag(painter, span, to_s(area_centre(&r)), &dims, &area, blocked) {
+                            occupied.push(rect);
+                        }
+                    }
+                }
             }
         }
         // The sheet's own marks and the automatic marks on the remnants
         // (engraved before the remnant line).
-        for st in self.remnant_marks_shown(ui.ctx(), self.cur_sheet) {
+        for st in marks {
             map.line(painter, &st, false, Stroke::new(1.2, Color32::from_rgb(255, 240, 200)));
         }
         for (i, l) in self.cut_list().iter().enumerate() {
@@ -827,7 +900,7 @@ impl App {
                         self.semi_auto_at(mode, w);
                     }
                 }
-                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Crosshair); }
                 return;
             }
             if resp.double_clicked() && tool == CutTool::Path {
@@ -863,11 +936,15 @@ impl App {
                 if let Some(&last) = prev.last() {
                     let len: f64 = prev.windows(2).map(|w| dist(w[0], w[1])).sum();
                     let tip = format!("{}{}{}", self.unit().len(len, 0), if edge_to_edge { " · cuts a remnant off" } else { "" }, if bad { " · crosses a part" } else { "" });
-                    painter.text(to_s(last) + Vec2::new(12.0, -12.0), Align2::LEFT_BOTTOM, tip, FontId::proportional(12.0), col);
+                    let tone = if bad { crate::design::Tone::Danger } else { crate::design::Tone::Info };
+                    crate::controls::sheet_readout(painter, to_s(last), tip, tone);
                 }
             }
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Crosshair); }
             return;
+        }
+        if let Some((at, text)) = detail {
+            crate::controls::sheet_readout(painter, at, text, crate::design::Tone::Warning);
         }
         // --- picking and deleting lines ---
         if resp.clicked() {
@@ -900,6 +977,30 @@ mod cutoff_tests {
     }
     fn at(x: f64, y: f64) -> Placed {
         Placed { part: 0, x, y, w: 500.0, h: 300.0, turns: 0, mirror: false, spin: Default::default() }
+    }
+
+    #[test]
+    fn drop_labels_fit_their_own_piece_and_never_cover_each_other() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let mut used = Vec::<Rect>::new();
+            for (x, y, w, h) in [(0.0, 0.0, 116.0, 58.0), (116.0, 0.0, 116.0, 58.0), (0.0, 58.0, 32.0, 195.0)] {
+                let span = Rect::from_min_size(Pos2::new(100.0 + x, 100.0 + y), Vec2::new(w, h));
+                let placed = remnant_tag(p, span, span.center(), "1219 × 609 mm", "0.743 m²", |b| used.iter().any(|r| r.intersects(b))).unwrap();
+                assert!(span.contains_rect(placed));
+                assert!(!used.iter().any(|r| placed.intersects(*r)));
+                if w < 40.0 { assert!(placed.height() > placed.width()); }
+                used.push(placed);
+                assert!(remnant_tag(p, span, span.center(), "1219 × 609 mm", "0.743 m²", |_| true).is_none());
+            }
+            let tiny = Rect::from_center_size(ui.max_rect().center(), Vec2::splat(13.0));
+            assert!(remnant_tag(p, tiny, tiny.center(), "40 × 40 mm", "0.002 m²", |_| false).is_none());
+            let strip = Rect::from_min_size(Pos2::new(30.0, 50.0), Vec2::new(36.0, 216.0));
+            let mark = Rect::from_min_size(Pos2::new(35.0, 110.0), Vec2::new(28.0, 38.0));
+            let tag = remnant_tag(p, strip, strip.center(), "202 × 1000 mm", "0.190 m²", |r| r.intersects(mark)).unwrap();
+            assert!(strip.contains_rect(tag) && !mark.intersects(tag));
+        }).textures_delta.clear();
     }
 
     #[test]

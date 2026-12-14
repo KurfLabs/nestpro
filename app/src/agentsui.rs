@@ -2,12 +2,13 @@
 //! Code, Codex, Cursor…) to this PC's nestpro, and a check that it answers.
 //! The rules are in engine::agents (AG5–AG8).
 
+use crate::design::{self, Tone};
 use crate::engine::agents::{self, Desktop};
 use crate::settings_ui::{page_button, row};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, RichText, Stroke};
+use egui::{Color32, CornerRadius, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
@@ -59,9 +60,7 @@ fn paste_block(ui: &mut egui::Ui, text: &str) {
 }
 
 fn copy_button(ui: &mut egui::Ui, text: &str) {
-    if ui.button("Copy").on_hover_text("Copy it to the clipboard").clicked() {
-        ui.ctx().copy_text(text.to_string());
-    }
+    design::copy_button(ui, "Copy", "Copy to the clipboard", || text.to_string());
 }
 
 /// A card's coloured badge: its colour and the sign in it. Our own simple
@@ -86,10 +85,8 @@ fn badge(fill: Color32, sign: &'static str, mono: bool) -> Badge {
 /// colour down the left edge.
 fn agent_card<R>(ui: &mut egui::Ui, badge: Badge, title: &str, tag: Option<&str>, sub: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = th();
-    let out = egui::Frame::new()
-        .fill(t.card)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(CornerRadius::same(10))
+    crate::settings_ui::anchor(ui, title);
+    let out = crate::design::surface()
         .inner_margin(egui::Margin { left: 18, right: 14, top: 14, bottom: 14 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -101,15 +98,9 @@ fn agent_card<R>(ui: &mut egui::Ui, badge: Badge, title: &str, tag: Option<&str>
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).size(14.5).strong().color(t.text_strong));
+                        ui.label(crate::design::heading(ui, title, 15.0));
                         if let Some(tag) = tag {
-                            egui::Frame::new()
-                                .fill(badge.fill.gamma_multiply(0.16))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(7, 1))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(tag).size(11.0).color(if crate::theme::is_dark() { t.text_strong } else { badge.fill }));
-                                });
+                            design::badge(ui, Tone::Neutral, tag);
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(t.text_dim)).wrap());
@@ -126,24 +117,17 @@ fn agent_card<R>(ui: &mut egui::Ui, badge: Badge, title: &str, tag: Option<&str>
 }
 
 fn note(ui: &mut egui::Ui, ok: bool, text: &str) {
-    let t = th();
-    ui.label(RichText::new(format!("{} {text}", if ok { "✔" } else { "⚠" })).size(12.0).color(if ok { t.ok_fg } else { t.warn_fg }));
+    design::message(ui, if ok { Tone::Good } else { Tone::Warning }, text);
 }
 
 impl App {
     pub(crate) fn settings_agents(&mut self, ui: &mut egui::Ui) {
-        let t = th();
-        let exe = this_program();
-        ui.label(RichText::new("Agents").size(18.0).strong().color(t.text_strong));
-        ui.label(
-            RichText::new(
-                "Let an AI agent (Claude, Codex, Cursor…) program jobs on this PC: it starts this program in the background and uses the same \
-                 operations as the window — new jobs, parts, nesting, technology, programs. It never sends anything to a machine and doesn't \
-                 change these settings. A job it changes reloads here when it is open.",
-            )
-            .size(11.5)
-            .color(t.text_dim),
-        );
+        let demo = self.shot.is_some();
+        let exe = if demo { PathBuf::from(r"C:\Apps\nestpro\nestpro.exe") } else { this_program() };
+        ui.label(design::secondary(
+            "Connect agents and scripts to the same job, nesting and program tools you use here. \
+             The app reloads an open job after an agent changes it. Agents cannot send programs to a machine or change these settings.",
+        ));
         ui.add_space(8.0);
 
         // AG8: the server, and a check that it answers.
@@ -152,14 +136,14 @@ impl App {
         } else if self.setui.agents.checking.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
-        agent_card(ui, badge(th().accent, "🔌", false), "This program", None, "Every agent below starts it with mcp and talks to it over its input and output: nothing listens on the network.", |ui| {
+        agent_card(ui, badge(th().accent, "🔌", false), "This program", None, "Agents start this program with the mcp command. The connection stays on this PC.", |ui| {
             row(ui, "Program", |ui| {
                 // Long paths are cut short (all of it on hover), so Copy stays in view.
                 let w = (ui.available_width() - 70.0).max(120.0);
                 ui.allocate_ui(egui::vec2(w, 22.0), |ui| ui.add(egui::Label::new(RichText::new(exe.display().to_string()).monospace().size(11.5)).truncate()));
                 copy_button(ui, &exe.display().to_string());
             });
-            row(ui, "", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 let busy = self.setui.agents.checking.is_some();
                 if page_button(ui, "Agents", "Test the connection", !busy).on_hover_text("Starts this program as an agent would, asks for its tools and stops it").clicked() {
                     self.setui.agents.start_check();
@@ -168,18 +152,18 @@ impl App {
                     ui.spinner();
                     ui.label(RichText::new("Starting it…").size(12.0).color(th().text_dim));
                 }
-                match &self.setui.agents.checked {
-                    Some(Ok(c)) => note(ui, true, &format!("Works: nestpro {} answers with {} tools.", c.version, c.tools)),
-                    Some(Err(e)) => note(ui, false, e),
-                    None => {}
-                }
             });
+            match &self.setui.agents.checked {
+                Some(Ok(c)) => note(ui, true, &format!("Connected to nestpro {} with {} tools.", c.version, c.tools)),
+                Some(Err(e)) => note(ui, false, e),
+                None => {}
+            }
         });
         ui.add_space(10.0);
 
         // AG6: Claude Desktop, added in one click.
         if self.setui.agents.desktop.is_none() {
-            let file = agents::desktop_config();
+            let file = if demo { None } else { agents::desktop_config() };
             let st = agents::desktop_status(file.as_deref(), &exe);
             self.setui.agents.desktop = Some((file, st));
         }
@@ -192,16 +176,21 @@ impl App {
                 Desktop::Added { command, .. } => (false, format!("Added, but it starts another copy: {command}. Add it again to use this one.")),
                 Desktop::Unreadable(_, e) => (false, format!("Its settings file can't be read ({e}), so it is left alone. Paste the block below into it by hand.")),
             };
-            note(ui, ok, &text);
+            if matches!(st, Desktop::NotAdded(_) | Desktop::NotInstalled) {
+                design::message(ui, Tone::Neutral, &text);
+            } else {
+                note(ui, ok, &text);
+            }
             if let Some(f) = &file {
                 ui.label(RichText::new(f.display().to_string()).monospace().size(11.0).color(th().text_dim));
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let can = matches!(st, Desktop::NotAdded(_) | Desktop::Added { this: false, .. });
                 let added = matches!(st, Desktop::Added { .. });
                 if page_button(ui, "Agents", "Add to Claude Desktop", can)
-                    .on_hover_text("Keeps everything else in its settings, and the file as it was beside it (.bak)")
+                    .on_hover_text("Keep the existing settings and save a copy of the file beside it (.bak)")
+                    .on_disabled_hover_text(if added { "This program is already added." } else { "Open Claude Desktop once and check that its settings can be read." })
                     .clicked()
                 {
                     if let Some(f) = &file {
@@ -209,7 +198,7 @@ impl App {
                         self.setui.agents.desktop = None;
                     }
                 }
-                if page_button(ui, "Agents", "Remove from Claude Desktop", added).clicked() {
+                if page_button(ui, "Agents", "Remove from Claude Desktop", added).on_disabled_hover_text("No connection to remove.").clicked() {
                     if let Some(f) = &file {
                         self.setui.agents.note = Some(agents::desktop_remove(f).map_or_else(|e| (false, e), |m| (true, m)));
                         self.setui.agents.desktop = None;

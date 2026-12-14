@@ -5,6 +5,7 @@
 //! `engine::arrange`; MECHANICS.md "Moving parts by hand" (HM1–HM12).
 
 use crate::controls::{Mark, mark_button};
+use crate::design::{self, Tone};
 use crate::engine::arrange::{self, Dir};
 use crate::engine::pattern::{self, Over};
 use crate::engine::selection::{Take, Window};
@@ -12,7 +13,7 @@ use crate::nest::{self, Placed, P};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, Vec2};
+use egui::{Color32, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, Vec2};
 
 /// How far a plain arrow key moves the view, screen pixels (HM13, estimate).
 pub const PAN_STEP_PX: f32 = 80.0;
@@ -240,7 +241,7 @@ impl App {
     /// The Nesting screen's keys for the selected parts (HM1, HM5, HM6).
     pub fn sheet_keys(&mut self, ctx: &egui::Context) {
         // Only a text box being typed in keeps the keys (a focused button doesn't).
-        if ctx.egui_wants_keyboard_input() || self.ghost.is_some() || self.cut_tool.is_some() || self.manual_mode || self.drag.is_some() || self.turn_drag.is_some() || self.carry.is_some() || self.result.sheets.is_empty() {
+        if !design::workspace_keys(ctx) || self.ghost.is_some() || self.cut_tool.is_some() || self.manual_mode || self.drag.is_some() || self.turn_drag.is_some() || self.carry.is_some() || self.result.sheets.is_empty() {
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -727,7 +728,7 @@ impl App {
             self.carry_move(to_w(hp), s, no_snap);
         }
         let (esc, shift) = ui.input(|i| (i.key_pressed(Key::Escape), i.modifiers.shift));
-        if esc || resp.secondary_clicked() {
+        if (esc && design::workspace_keys(ui.ctx())) || resp.secondary_clicked() {
             self.cancel_carry();
         } else if resp.clicked() || resp.drag_stopped_by(PointerButton::Primary) {
             self.carry_drop(shift);
@@ -765,36 +766,35 @@ impl App {
         };
         let (short, can) = (pattern::short(&u), pattern::placeable(&u));
         let mut answer: Option<Option<Over>> = None;
-        let win = egui::Window::new("Not enough pieces left").collapsible(false).resizable(false);
-        let win = match pos {
-            Some(p) => win.fixed_pos(p + Vec2::new(18.0, 18.0)),
-            None => win.anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO),
-        };
+        let mut win = design::prompt(ctx, "pattern_shortage", "Not enough pieces left", 414.0);
+        if let Some(p) = pos {
+            win = win.pivot(egui::Align2::LEFT_TOP).fixed_pos(p + Vec2::splat(18.0));
+        }
         win.show(ctx, |ui| {
-            ui.set_max_width(360.0);
-            ui.label(pattern::question(&self.parts, &u));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            design::window_body(ui);
+            design::message(ui, Tone::Warning, &pattern::question(&self.parts, &u));
+            ui.label(design::secondary("Your choice applies to the rest of this pattern."));
+            design::actions(ui, |ui| {
                 if can > 0 {
                     let label = if can == 1 { "Place just the 1 left".to_string() } else { format!("Place just the {can} left") };
-                    if ui.button(label).on_hover_text("The order stays as it is; the piece you hold goes down first, then the nearest (Enter)").clicked() {
+                    if design::named_primary(ui, "Place remaining", &label, true).on_hover_text("The order stays as it is; the piece you hold goes down first, then the nearest (Enter)").clicked() {
                         answer = Some(Some(Over::OnlyLeft));
                     }
                 }
                 let label = if short == 1 { "Add 1 extra".to_string() } else { format!("Add {short} extras") };
-                if ui.button(label).on_hover_text("Place the whole copy; the order grows by the pieces beyond it").clicked() {
+                if design::named_button(ui, "Add extras", &label).on_hover_text("Place the whole copy; the order grows by the pieces beyond it").clicked() {
                     answer = Some(Some(Over::Extras));
                 }
                 if ui.button("Cancel").on_hover_text("Don't drop this copy; the pattern stays on the pointer (Esc)").clicked() {
                     answer = Some(None);
                 }
             });
-            ui.label(egui::RichText::new("Your choice holds for the rest of this pattern.").size(11.5).color(th().text_dim));
         });
         let (esc, enter, shift) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter), i.modifiers.shift));
-        if esc {
+        let keys = design::window_keys(ctx, "pattern_shortage");
+        if keys && esc {
             answer = Some(None);
-        } else if enter && answer.is_none() {
+        } else if keys && enter && answer.is_none() {
             answer = Some(Some(if can > 0 { Over::OnlyLeft } else { Over::Extras }));
         }
         if let Some(a) = answer {
@@ -830,22 +830,8 @@ impl App {
             if !c.valid {
                 info += " · no room here";
             }
-            let fill = if !c.valid {
-                tone
-            } else if pattern::short(&u) > 0 {
-                Color32::from_rgb(217, 119, 6)
-            } else {
-                th().accent
-            };
-            let galley = painter.layout_no_wrap(info, egui::FontId::proportional(12.0), Color32::WHITE);
-            let size = galley.size() + Vec2::new(14.0, 8.0);
-            let clip = painter.clip_rect();
-            let mut pos = at + Vec2::new(16.0, -size.y - 10.0);
-            pos.x = pos.x.min(clip.right() - size.x - 4.0).max(clip.left() + 4.0);
-            pos.y = pos.y.max(clip.top() + 4.0);
-            let chip = Rect::from_min_size(pos, size);
-            painter.rect_filled(chip, CornerRadius::same(6), crate::ui_parts::with_alpha(fill, 230));
-            painter.galley(chip.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
+            let state = if !c.valid { Tone::Danger } else if pattern::short(&u) > 0 { Tone::Warning } else { Tone::Info };
+            crate::controls::sheet_readout(painter, at, info, state);
         }
     }
 
@@ -943,9 +929,9 @@ impl App {
         }
     }
 
-    /// Overlapping parts outlined in red, and while collision checking is off
-    /// a badge saying so with how many parts overlap (QR5, QR6).
-    pub fn overlap_canvas(&self, painter: &egui::Painter, rect: Rect, map: &crate::view::Map) {
+    /// QR5, QR6: outline the parts in conflict. The summary and next
+    /// problem button share the parts tray header, clear of the drawing.
+    pub fn overlap_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
         let red = Color32::from_rgb(239, 68, 68);
         let Some(sheet) = self.result.sheets.get(self.cur_sheet) else { return };
         // While parts are being moved the list is from before the move.
@@ -960,31 +946,6 @@ impl App {
                 }
             }
         }
-        let (_, off, _) = self.sheet_problems();
-        if self.collision && self.overlaps.is_empty() && off == 0 {
-            return;
-        }
-        let mut text = if self.collision { String::new() } else { "Collisions OFF".to_string() };
-        if !self.overlaps.is_empty() || off > 0 {
-            let n = self.overlaps.len();
-            if !text.is_empty() {
-                text += "  ·  ";
-            }
-            let mut what = vec![];
-            if n > 0 {
-                what.push(format!("{n} overlap{}", if n == 1 { "" } else { "s" }));
-            }
-            if off > 0 {
-                what.push(format!("{off} part{} off the sheet", if off == 1 { "" } else { "s" }));
-            }
-            text += &format!("{} — the CNC export will warn", what.join(", "));
-        }
-        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), Color32::WHITE);
-        let size = galley.size() + Vec2::new(20.0, 10.0);
-        let chip = Rect::from_min_size(Pos2::new(rect.center().x - size.x / 2.0, rect.top() + 10.0), size);
-        painter.rect_filled(chip.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(8), Color32::from_black_alpha(60));
-        painter.rect_filled(chip, CornerRadius::same(8), if self.overlaps.is_empty() { Color32::from_rgb(180, 83, 9) } else { red });
-        painter.galley(chip.min + Vec2::new(10.0, 5.0), galley, Color32::WHITE);
     }
 
     /// Screenshots: `--select=1,3` selects those parts on the sheet;
@@ -1051,7 +1012,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Step").size(11.5).color(th().text_dim))
                     .on_hover_text("The movement value: Alt + arrow keys move the selected parts this far (Ctrl+R)");
-                let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, u, 1000.0);
+                let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, u, 1000.0).accessible_name("Movement step");
                 ui.label(egui::RichText::new("Alt + arrow").size(11.0).color(th().text_dim));
                 if r.changed() {
                     self.cfg.nesting.step = self.cfg.nesting.step.max(0.001);
@@ -1088,18 +1049,15 @@ impl App {
             return;
         }
         let unit = self.cfg.nesting.units;
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "movement_value");
         let mut done = false;
-        egui::Window::new("Movement value")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 120.0))
-            .show(ctx, |ui| {
-                ui.label("How far Alt + arrow keys move the selected parts (they don't stop at other parts).");
+        design::prompt(ctx, "movement_value", "Movement value", 454.0).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
+            design::inset(ui, "Alt + arrow keys", |ui| {
+                ui.label(design::secondary("Move selected parts by this distance, even past other parts."));
                 ui.horizontal(|ui| {
-                    ui.label("Move by");
-                    let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, unit, 1000.0);
+                    let label = ui.label("Move by");
+                    let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, unit, 1000.0).labelled_by(label.id);
                     if r.changed() {
                         self.cfg.nesting.step = self.cfg.nesting.step.max(0.001);
                     }
@@ -1120,10 +1078,13 @@ impl App {
                         }
                     }
                 });
-                ui.label(egui::RichText::new("Ctrl + arrow keys slide the parts all the way to the next part (at the part gap) or the margin.").size(11.5).color(th().text_dim));
-                done |= ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
             });
-        if !open || done || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            design::message(ui, Tone::Info, "Ctrl + arrow keys slide to the next part or the margin, allowing for the part gap.");
+            design::actions(ui, |ui| {
+                done |= design::primary(ui, "OK", true).clicked() || (design::window_keys(ctx, "movement_value") && ui.input(|i| i.key_pressed(Key::Enter)));
+            });
+        });
+        if !open || done {
             self.step_popup = false;
             self.save_prefs();
             self.status = format!("Movement value: {}.", unit.show_long(self.cfg.nesting.step));

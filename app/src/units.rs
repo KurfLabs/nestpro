@@ -4,6 +4,7 @@
 //! fractions ("1/4", "1 1/2", "0.25"), and either unit can be typed with its
 //! suffix ("6 mm", "1/4in", "1/4\"").
 
+use crate::design::ChoiceList;
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -259,16 +260,16 @@ pub fn thickness_box(ui: &mut egui::Ui, id: &str, mm: &mut f64, unit: LenUnit) -
     let before = *mm;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        drag_len_in(ui, mm, unit, MIN_THICKNESS, MAX_THICKNESS)
+        drag_len_in(ui, mm, unit, MIN_THICKNESS, MAX_THICKNESS).accessible_name("Thickness")
             .on_hover_text("Type the thickness: 0.25, 1/4, 3/16 or 10ga in inches, or 6mm / 0.25in in either unit");
-        egui::ComboBox::from_id_salt(id).width(18.0).selected_text("").show_ui(ui, |ui| {
-            ui.set_min_width(150.0);
+        egui::ComboBox::from_id_salt(id).width(24.0).selected_text("").show_choices(ui, |ui| {
+            crate::design::menu_header(ui, "Common thicknesses");
             for (t, name) in unit.thickness_presets() {
                 if ui.selectable_label((t - *mm).abs() < 1e-6, name).clicked() {
                     *mm = t;
                 }
             }
-        });
+        }).response.on_hover_text("Choose a common thickness");
     });
     (*mm - before).abs() > 1e-9
 }
@@ -277,7 +278,7 @@ pub fn thickness_box(ui: &mut egui::Ui, id: &str, mm: &mut f64, unit: LenUnit) -
 /// the box instead of a ▾ list — for places that are a pop-up themselves.
 pub fn thickness_inline(ui: &mut egui::Ui, mm: &mut f64, unit: LenUnit) -> bool {
     let before = *mm;
-    drag_len_in(ui, mm, unit, MIN_THICKNESS, MAX_THICKNESS).on_hover_text("Type the thickness: 0.25, 1/4, 3/16 or 10ga in inches, or 6mm / 0.25in in either unit");
+    drag_len_in(ui, mm, unit, MIN_THICKNESS, MAX_THICKNESS).accessible_name("Thickness").on_hover_text("Type the thickness: 0.25, 1/4, 3/16 or 10ga in inches, or 6mm / 0.25in in either unit");
     ui.horizontal_wrapped(|ui| {
         for (t, name) in unit.thickness_presets() {
             let short = name.split("  ·").next().unwrap_or(&name).to_string();

@@ -11,6 +11,38 @@ use crate::stock::{self, EffMode, Item, Stock, StockSettings};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// UX11, ST5: a change made from the shelf refers to the item on display.
+/// An adjustment using the last sheet has the same effect as a deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryEdit {
+    Adjust(i32),
+    Remove,
+}
+
+impl InventoryEdit {
+    pub fn removes(self, item: &Item) -> bool {
+        match self {
+            Self::Adjust(delta) => item.qty.saturating_add(delta) <= 0,
+            Self::Remove => true,
+        }
+    }
+
+    /// Run inside Stock::update. A change by another PC could turn a
+    /// reduction into a deletion or invalidate a pending confirmation.
+    pub fn apply(self, stock: &mut Stock, shown: &Item) -> Result<(), String> {
+        if stock.get(&shown.reference) != Some(shown) {
+            return Err(format!("{} changed in stock. Check the refreshed list before trying again.", shown.reference));
+        }
+        match self {
+            Self::Adjust(delta) => stock.change_qty(&shown.reference, delta),
+            Self::Remove => {
+                stock.delete(&shown.reference);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// What nesting from stock needs to know besides the parts and the sheet.
 pub struct StockUse<'a> {
     /// The library folder the stock file lives in.

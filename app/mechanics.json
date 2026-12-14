@@ -10681,6 +10681,36 @@
   "source": "UX6"
  },
  {
+  "name": "Workspace and ribbon",
+  "group": "Controls",
+  "value": "Switch between 2D and Tube above the screen and tool tabs. Ctrl+F1 hides or restores the ribbon. Read Ctrl and Shift at the key press for the ribbon, Settings, Open, Save and Save As. Holding a shortcut does not repeat those commands. Narrow windows fold groups into menus and show arrows to reach more commands. A group stays open for its nested choices. The arrow beside a remnant tool and a right-click on that tool open the same options. Hover explains the command and how to enable it when possible. Tab stays inside a window that covers the workspace. Ctrl+F selects the search text in the front list or picker. In a single-choice list, Enter or Space accepts a highlighted row and Escape cancels. Tab continues from that field. Escape dismisses a child menu before the group or drawing.",
+  "source": "UX7"
+ },
+ {
+  "name": "Find settings",
+  "group": "Controls",
+  "value": "Press Ctrl+, to open Settings. Find any of the 13 pages by name or task. Enter opens the first match. Choose Follow system in Appearance to resume matching the desktop after a manual theme change. A specific result such as equipment mapping, quality by size or a supported post switch opens and marks its section. A switch code also filters the list. On this page jumps within the current page and expands Post codes on request. Ordinary page changes start at the top. Links from stock, import, orders and output open the related setting and preserve the starting selection. Materials match aliases and retain edits through filtering. Review the replacement before removing a machine or database connection.",
+  "source": "UX8"
+ },
+ {
+  "name": "Connector and orders",
+  "group": "Controls",
+  "value": "ERP / MES groups the connection test, work orders, work stations, reporting and import. Identify the active connection and where its credentials come from. Changing the address or credentials clears the previous test result. Keep order filters and selection actions with the waiting list. Tab reaches the rows and Space toggles a selection. Use Material jobs to switch between jobs on one order step. Opening a selected job for sheet work leaves nesting to the programmer.",
+  "source": "UX9"
+ },
+ {
+  "name": "Working views",
+  "group": "Controls",
+  "value": "Jobs separates sheet and tube work. List and Tiles retain the selected sheet. The drawing, bar position and tube selectors support reference searches. Enter opens a match and Escape leaves the selection alone. Show tube orders and pending quantities before nesting. Distinguish the selected feature from the cut playing. Fit reserves room for controls. Cut order labels avoid one another and manual picks have a finish action. Sheet notices stay with their job. Sheet playback has a temporary panel. Show the entire program in a scrolling list. In Verify Machining, keep findings with the checked sheets and request a new check when the plan, scope or clearance changes (VM3). Flag empty, partly unreachable or overlapping quality ranges without changing the order of the rules (CT1).",
+  "source": "UX10"
+ },
+ {
+  "name": "Desktop components",
+  "group": "Controls",
+  "value": "Use common type, spacing, light and dark surfaces, status text and focus outlines in both workspaces. Reveal a selection that moves out of view. Bring a newly focused control into view without an animation and let the user scroll away. Keep reviews within the display and show destinations before export. In Sheet stock with items, Ctrl+F finds a reference on the current shelf. Enter selects without applying. Show everything clears both searches and all filters. Keep filtered selections available with a warning and give the reset priority when there are no matches. Short windows link to inventory controls and back. Review deletion of a shared job, product or stock record, including a reduction to zero. Show quantities used on the job and booked in the Library. Identify unsaved edits and the consequences for sheet stock when a Library record changes. A part removed by a restore keeps its drawing reference for review. Before adjusting or removing stock, compare the item with the current record under the write lock. Stop if the record changed.",
+  "source": "UX11"
+ },
+ {
   "name": "Job contents",
   "group": "Jobs",
   "value": "Sheet work means sheet parts or at least one sheet, including a blank added by hand. Tube work means at least one tube part. The job shows Sheet, Tube, Sheet + Tube or Empty. Each side counts designs and ordered pieces separately. The Library records the tube design count when it saves or rescans a job.",

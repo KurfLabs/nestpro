@@ -15,6 +15,34 @@ use crate::techtable::SpeedSource;
 use crate::units::LenUnit;
 use serde_json::{json, Value};
 
+/// UX10, CT1: explain the first lower limit and the priority of overlapping
+/// part ranges. Leave the rows as entered, including disabled ones.
+pub fn range_warnings(rows: &[crate::nest::CutRange], unit: LenUnit) -> Vec<String> {
+    let mut notes = vec![];
+    let Some((first, start)) = rows.iter().enumerate().find(|(_, row)| row.on) else { return notes };
+    let mut overlap = false;
+    for (k, row) in rows.iter().enumerate().filter(|(_, r)| r.on) {
+        if row.max_r <= row.min_r {
+            notes.push(format!("Row {} matches no sizes. Set its upper radius above {}.", k + 1, unit.len(row.min_r, 3)));
+            continue;
+        }
+        if row.min_r < start.min_r {
+            notes.push(format!("Row {} starts below row {}. Radii below {} cannot match any row.", k + 1, first + 1, unit.len(start.min_r, 3)));
+        }
+        if overlap { continue; }
+        for (i, earlier) in rows[..k].iter().enumerate().filter(|(_, r)| r.on) {
+            let from = start.min_r.max(row.min_r).max(earlier.min_r);
+            let to = row.max_r.min(earlier.max_r);
+            if from < to {
+                notes.push(format!("Rows {} and {} overlap from {} to below {}. Row {} takes priority.", i + 1, k + 1, unit.len(from, 3), unit.len(to, 3), i + 1));
+                overlap = true;
+                break;
+            }
+        }
+    }
+    notes
+}
+
 /// A size band's upper end at or above this is "no upper end" (the machine
 /// files write 99999).
 const OPEN_END: f64 = 9999.0;
@@ -287,6 +315,26 @@ mod tests {
 
     fn q(n: usize) -> CutQuality {
         CutQuality::new(n).unwrap()
+    }
+
+    #[test]
+    fn size_warnings_follow_the_first_enabled_row_and_exclusive_upper_radius() {
+        use crate::nest::{CutRange, quality_for_radius};
+        let row = |from, to, n| CutRange { on: true, min_r: from, max_r: to, quality: q(n) };
+        let mut rows = [CutRange::default(), row(25.4, 50.8, 1), row(50.8, 75.0, 2)];
+        assert!(range_warnings(&rows, LenUnit::Inch).is_empty());
+        assert_eq!(quality_for_radius(&rows, 50.8, 0.0), Some(q(2)));
+        rows[2].min_r = 0.0;
+        let notes = range_warnings(&rows, LenUnit::Inch);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("below 1 in"));
+        assert!(notes[1].contains("Row 2 takes priority"));
+        assert_eq!(quality_for_radius(&rows, 1.0, 0.0), None);
+        assert_eq!(quality_for_radius(&rows, 27.0, 0.0), Some(q(1)));
+        rows[2].max_r = 0.0;
+        assert_eq!(range_warnings(&rows, LenUnit::Mm).len(), 1);
+        rows[2].on = false;
+        assert!(range_warnings(&rows, LenUnit::Mm).is_empty());
     }
 
     /// A 3 mm mild steel sheet.

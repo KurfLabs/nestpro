@@ -88,32 +88,33 @@ impl App {
             return;
         }
         let most = d.limit.most().max(d.limit.now);
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "sheet_cycles");
         let (mut ok, mut cancel) = (false, false);
         let title = format!("Cycles — sheet {}", d.sheet + 1);
-        egui::Window::new(RichText::new(title).strong())
-            .id(egui::Id::unique("sheet_cycles"))
-            .collapsible(false)
+        use crate::design;
+        design::window(ctx, "sheet_cycles", title, [392.0, 354.0], [320.0, 240.0])
             .resizable(false)
             .open(&mut open)
-            .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 120.0))
             .show(ctx, |ui| {
-                ui.label(format!("{}W {}", d.sheet + 1, self.sheet_label(d.sheet, 0)));
-                ui.label(RichText::new("The same layout cut several times: its parts and its stock sheets count once for every cycle, and a change to the sheet changes every cycle.").size(11.5).color(th().text_dim));
-                ui.add_space(4.0);
-                egui::Grid::new("cycles_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                    if let Some(free) = d.in_stock {
-                        grid_row(ui, RichText::new("Free in stock").color(th().text_dim), |ui| ui.label(format!("{free}")));
-                    }
-                    grid_row(ui, RichText::new("Cut now").color(th().text_dim), |ui| ui.label(format!("{}", d.limit.now)));
-                    grid_row(ui, RichText::new("Most").color(th().text_dim), |ui| ui.label(format!("{most}")).on_hover_text(self.cycles_most_why(&d.limit)));
-                    // SR7: more than the most can't be typed.
-                    grid_row(ui, RichText::new("Cut").strong(), |ui| ui.add(egui::DragValue::new(&mut d.n).range(1..=most).speed(0.1).suffix(" time(s)")));
+                design::window_body(ui);
+                design::form_spacing(ui);
+                ui.set_width(392.0);
+                let sheet = format!("{}W {}", d.sheet + 1, self.sheet_label(d.sheet, 0));
+                ui.label(design::secondary("Each cycle uses one stock sheet and repeats all its parts. Changes to the layout apply to every cycle."));
+                design::inset(ui, &sheet, |ui| {
+                    egui::Grid::new("cycles_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        if let Some(free) = d.in_stock {
+                            grid_row(ui, RichText::new("Free in stock").color(th().text_dim), |ui| ui.label(format!("{free}")));
+                        }
+                        grid_row(ui, RichText::new("Cut now").color(th().text_dim), |ui| ui.label(format!("{}", d.limit.now)));
+                        grid_row(ui, RichText::new("Maximum").color(th().text_dim), |ui| ui.label(format!("{most}")).on_hover_text(self.cycles_most_why(&d.limit)));
+                        // SR7: more than the most can't be typed.
+                        grid_row(ui, design::heading(ui, "Cycles", 14.0), |ui| ui.add(egui::DragValue::new(&mut d.n).range(1..=most).speed(0.1)));
+                    });
                 });
-                ui.label(RichText::new(self.cycles_most_why(&d.limit)).size(11.5).color(th().text_dim));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ok |= ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                ui.label(design::secondary(self.cycles_most_why(&d.limit)));
+                design::actions(ui, |ui| {
+                    ok |= design::primary(ui, "Apply cycles", true).clicked() || (design::window_keys(ctx, "sheet_cycles") && ui.input(|i| i.key_pressed(Key::Enter)));
                     cancel |= ui.button("Cancel").clicked();
                 });
             });
@@ -121,7 +122,7 @@ impl App {
             let n = d.n.clamp(1, most);
             self.cycles_dlg = None;
             self.set_sheet_cycles(d.sheet, n);
-        } else if !open || cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        } else if !open || cancel {
             self.cycles_dlg = None;
         } else {
             self.cycles_dlg = Some(d);

@@ -454,7 +454,7 @@ pub fn canvas<T: PaintTarget>(
     names: &CutQualities,
 ) {
     let Some(row) = panel.row else { return };
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         end_painting(t, panel, names);
         return;
     }
@@ -502,21 +502,23 @@ pub struct Explain<'a> {
 /// nothing can be painted (the rows can't be chosen then). True when a row
 /// was chosen or let go.
 pub fn rows_ui<B>(ui: &mut egui::Ui, panel: &mut CutPanel<B>, names: &CutQualities, ex: Explain, locked: Option<&str>) -> bool {
+    use crate::design::{self, Tone};
     let editable = locked.is_none();
-    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-        let hint = match locked {
-            Some(why) => why,
-            None if panel.row.is_some() => "Click, box or sweep (drag across) contours: each takes the row at once. Ctrl+Z undoes, Esc ends painting.",
-            None => "Choose a row, then click, box or sweep over contours.",
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
+        let (hint, tone) = match locked {
+            Some(why) => (why, Tone::Warning),
+            None if panel.row.is_some() => ("Click, box or sweep contours to paint. Ctrl+Z undoes the change. Esc ends painting.", Tone::Info),
+            None => ("Choose a row, then click, box or sweep contours.", Tone::Info),
         };
-        ui.label(egui::RichText::new(hint).size(11.5).color(th().text_dim));
-        ui.add_space(4.0);
-        about_qualities(ui, ex, names, "cut_panel_about");
-        if !ex.guide.rows.iter().any(|r| r.name_from != crate::qualities::NameFrom::None || r.note.is_some()) {
-            ui.add(egui::Label::new(egui::RichText::new("The qualities have no names yet. Add them in Settings → Machines → Cut qualities.").size(11.0).color(th().warn_fg)).wrap());
-        }
+        design::message(ui, tone, hint);
+        design::inset(ui, "", |ui| {
+            about_qualities(ui, ex, names, "cut_panel_about");
+            if !ex.guide.rows.iter().any(|r| r.name_from != crate::qualities::NameFrom::None || r.note.is_some()) {
+                ui.label(design::secondary("Name qualities in Settings → Machines → Cut qualities."));
+            }
+        });
     });
-    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
     let mut rows = vec![Row::Cut(None)];
     rows.extend(cut_rows(names, ex));
     rows.extend([Row::Mark, Row::NoCut, Row::BendLine, Row::LeaveOut]);
@@ -528,9 +530,10 @@ pub fn rows_ui<B>(ui: &mut egui::Ui, panel: &mut CutPanel<B>, names: &CutQualiti
     let mut clicked = false;
     for row in rows {
         if row == Row::Mark {
-            ui.add_space(6.0);
+            ui.separator();
+            ui.label(design::caption(ui, "  Other operations"));
         }
-        let r = panel_row(ui, panel.row == Some(row), row, names, ex, editable);
+        let r = panel_row(ui, editable && panel.row == Some(row), row, names, ex, editable);
         if panel.card == Some(row) {
             let at = r.rect.left_top() + egui::Vec2::new(-306.0, 0.0);
             egui::Area::new(egui::Id::unique("cut_panel_card")).order(egui::Order::Tooltip).fixed_pos(at).show(ui.ctx(), |ui| {
@@ -542,7 +545,7 @@ pub fn rows_ui<B>(ui: &mut egui::Ui, panel: &mut CutPanel<B>, names: &CutQualiti
             clicked = true;
         }
     }
-    ui.add_space(10.0);
+    ui.separator();
     ui.horizontal(|ui| {
         ui.add_space(6.0);
         ui.add_enabled(editable, egui::Checkbox::new(&mut panel.same, "All the same contours"))
@@ -564,12 +567,14 @@ pub static ABOUT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// "About cut qualities": the questions a programmer asks about them, each
 /// answered for this machine and sheet (CQ8). Closed until opened.
 pub fn about_qualities(ui: &mut egui::Ui, ex: Explain, names: &CutQualities, id: &str) {
-    ui.label(egui::RichText::new(format!("Qualities for {}", ex.guide.context(ex.unit))).size(11.5).color(th().text));
+    ui.label(crate::design::heading(ui, ex.guide.context(ex.unit), 13.0));
     let open = ABOUT_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-    egui::CollapsingHeader::new(egui::RichText::new("About cut qualities").size(12.0)).id_salt(id).default_open(open).show(ui, |ui| {
+    let title = crate::design::heading(ui, "About cut qualities", 13.0);
+    egui::CollapsingHeader::new(title).id_salt(id).default_open(open).show(ui, |ui| {
+        if open { ui.scroll_to_cursor(Some(egui::Align::Min)); }
         for (q, a) in ex.guide.about(ex.unit, names) {
-            ui.label(egui::RichText::new(q).strong().size(12.0));
-            ui.add(egui::Label::new(egui::RichText::new(a).size(11.5)).wrap());
+            ui.label(crate::design::heading(ui, q, 13.0));
+            ui.add(egui::Label::new(crate::design::secondary(a)).wrap());
             ui.add_space(4.0);
         }
     });
@@ -598,46 +603,37 @@ fn panel_row(ui: &mut egui::Ui, chosen: bool, row: Row, names: &CutQualities, ex
         Row::Cut(Some(q)) => ex.guide.row(q).known(),
         _ => true,
     };
-    let h = if sub.is_some() { 36.0 } else { 24.0 };
+    let h = if sub.is_some() { 40.0 } else { 27.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), h), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let name = row.label(names);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, chosen, &name));
     let p = ui.painter();
-    if chosen {
-        p.rect_filled(rect.shrink2(egui::Vec2::new(3.0, 1.0)), egui::CornerRadius::same(5), th().accent);
-    } else if resp.hovered() && enabled {
-        p.rect_filled(rect.shrink2(egui::Vec2::new(3.0, 1.0)), egui::CornerRadius::same(5), th().hover);
+    let bounds = rect.shrink2(egui::Vec2::new(4.0, 1.0));
+    if chosen || (resp.hovered() && enabled) || resp.has_focus() {
+        p.rect_filled(bounds, 5, if chosen { th().accent_soft } else { th().hover });
+        if chosen || resp.has_focus() {
+            p.rect_stroke(bounds, 5, egui::Stroke::new(1.0, th().accent_fg), egui::StrokeKind::Inside);
+        }
+        if chosen {
+            let at = bounds.right_center() - egui::vec2(15.0, 0.0);
+            crate::controls::Mark::Check.paint(p, egui::Rect::from_center_size(at, egui::Vec2::splat(16.0)), th().accent_fg, th().accent_fg);
+        }
     }
     let name_y = if sub.is_some() { rect.top() + 12.0 } else { rect.center().y };
     let sw = egui::Rect::from_center_size(egui::Pos2::new(rect.left() + indent + 9.0, name_y), egui::Vec2::splat(13.0));
     paint_swatch(p, sw, row, names);
-    let text = if chosen { egui::Color32::WHITE } else if enabled && known { th().text } else { th().text_dim };
-    p.text(egui::Pos2::new(sw.right() + 8.0, name_y), egui::Align2::LEFT_CENTER, row.label(names), egui::FontId::proportional(13.0), text);
+    let text = if chosen { th().accent_fg } else if enabled && known { th().text } else { th().text_dim };
+    let x = sw.right() + 8.0;
+    let room = (bounds.right() - x - if chosen { 26.0 } else { 8.0 }).max(20.0);
+    let font = if chosen { crate::design::weight(ui, 13.0) } else { egui::FontId::proportional(13.0) };
+    let (shown, _) = crate::design::elide(ui, &name, font.clone(), room);
+    p.text(egui::Pos2::new(x, name_y), egui::Align2::LEFT_CENTER, shown, font, text);
     if let Some(sub) = sub {
-        let dim = if chosen { egui::Color32::from_white_alpha(210) } else { th().text_dim };
-        let x = sw.right() + 8.0;
-        let room = (rect.right() - x - 6.0).max(20.0);
-        let shown = clip_text(ui, &sub, room);
-        p.text(egui::Pos2::new(x, rect.top() + 27.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), dim);
+        let font = egui::FontId::proportional(11.5);
+        let (shown, _) = crate::design::elide(ui, &sub, font.clone(), room);
+        p.text(egui::Pos2::new(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, shown, font, th().text_dim);
     }
     resp.on_hover_ui(|ui| row_card(ui, row, names, ex))
-}
-
-/// `s` as it fits `room` points at the sub line's size: whole, or cut
-/// short with "…" (the hover card has all of it).
-fn clip_text(ui: &egui::Ui, s: &str, room: f32) -> String {
-    let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(11.0), Color32::WHITE).size().x <= room;
-    if fits(s) {
-        return s.to_string();
-    }
-    let chars: Vec<char> = s.chars().collect();
-    let mut n = chars.len();
-    while n > 0 {
-        let t: String = chars[..n].iter().collect::<String>() + "…";
-        if fits(&t) {
-            return t;
-        }
-        n -= 1;
-    }
-    "…".into()
 }
 
 /// A part of the job painted on its drawing screen (CS6).

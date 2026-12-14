@@ -3,12 +3,14 @@
 //! (the planner's work orders and the work still waiting for one), opening
 //! work as a job, and sending the nest back. The talking is in integrations/.
 
+use crate::design::ChoiceList;
 use crate::engine::workorder::{fetch, fetch_step, Imported};
 use crate::integrations::{self as erp, Connector, ErpJob, Group, GroupFilter, ImportPart, Integration, Provider, SendResult, StationInfo, Task, Units, WorkOrderRef, WorkOrders};
-use crate::settings_ui::{card, row, tile};
+use crate::settings_ui::{card, row};
+use crate::design::{self, Tone};
 use crate::theme::th;
 use crate::ui_parts::*;
-use crate::widgets::{clip, grid_head, hrow, pick_list};
+use crate::widgets::{grid_head, pick_list};
 use crate::{App, Job};
 use eframe::egui;
 use egui::RichText;
@@ -32,6 +34,31 @@ pub enum ErpTab {
     Waiting,
 }
 
+/// UX9: the Jobs switch and the source of a token say nothing about
+/// whether the current address and credentials passed a connection test.
+#[derive(Default)]
+enum ConnectionState {
+    #[default]
+    Untested,
+    Testing,
+    Passed(String),
+    Failed(String),
+    TokenNote(String),
+    TokenError(String),
+}
+
+impl ConnectionState {
+    fn finish(&mut self, result: Result<String, String>) {
+        // A change while a test was in flight invalidates its answer.
+        if matches!(self, Self::Testing) {
+            *self = match result {
+                Ok(msg) => Self::Passed(msg),
+                Err(msg) => Self::Failed(msg),
+            };
+        }
+    }
+}
+
 pub struct ErpUi {
     pub open: bool,
     pub provider: Provider,
@@ -49,7 +76,7 @@ pub struct ErpUi {
     /// The settings page's token box.
     pub token_input: String,
     pub check: Option<Task<String>>,
-    pub check_msg: String,
+    connection: ConnectionState,
     pub filter: GroupFilter,
     pub groups: Vec<Group>,
     pub loaded: bool,
@@ -61,6 +88,8 @@ pub struct ErpUi {
     send: Option<(Task<SendResult>, SendFor)>,
     pub msg: String,
     pub msg_ok: bool,
+    /// A successful import or send may still need a drawing check.
+    attention: bool,
     /// Details of the last import or send.
     pub notes: Vec<String>,
 }
@@ -79,7 +108,7 @@ impl Default for ErpUi {
             session_token: String::new(),
             token_input: String::new(),
             check: None,
-            check_msg: String::new(),
+            connection: ConnectionState::Untested,
             // Everything on sheet and plate: each tab picks what it lists.
             filter: GroupFilter { need_nesting: false, flat_only: true, search: String::new() },
             groups: vec![],
@@ -91,6 +120,7 @@ impl Default for ErpUi {
             send: None,
             msg: String::new(),
             msg_ok: true,
+            attention: false,
             notes: vec![],
         }
     }
@@ -137,6 +167,7 @@ impl App {
     fn erp_say(&mut self, msg: String, ok: bool) {
         self.erp.msg = msg;
         self.erp.msg_ok = ok;
+        self.erp.attention = false;
     }
 
     /// The job already open for a work-order step's material, if any (F35:
@@ -166,7 +197,8 @@ impl App {
         let Some(n) = g.nests.get(nest).cloned() else { return };
         if let Some(i) = self.erp_job_for_step(&n.op_id, &g.material.id) {
             self.open_job(i);
-            self.erp_say(format!("Work order {} is open already as {} — switched to it.", n.work_order.name, self.job_name), true);
+            self.erp_say(format!("Switched to the open job for work order {}.", n.work_order.name), true);
+            self.erp.notes.clear();
             return;
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
@@ -176,7 +208,7 @@ impl App {
 
     fn erp_test(&mut self) {
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
-        self.erp.check_msg = "Testing…".into();
+        self.erp.connection = ConnectionState::Testing;
         self.erp.check = Some(Task::spawn("test", move || Self::connector_for(&integ, &session)?.check()));
     }
 
@@ -188,7 +220,7 @@ impl App {
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
         let n = ops.len();
-        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {n} job operation(s)…"), move || fetch(&*Self::connector_for(&integ, &session)?, g, ops)));
+        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {}…", design::count(n, "job operation")), move || fetch(&*Self::connector_for(&integ, &session)?, g, ops)));
     }
 
     /// Make a job from an import and open it. A work-order step's parts make
@@ -256,18 +288,19 @@ impl App {
         self.erp.picked.clear();
         let from = im.work_order.as_ref().map_or(String::new(), |w| format!(" from work order {}", w.name));
         if expected.len() > 1 {
-            let names: Vec<String> = made.iter().map(|&i| if i == self.cur_job { self.job_name.clone() } else { self.jobs[i].name.clone() }).collect();
-            self.erp.msg = format!(
-                "Work order {} is cut from {} materials: made {} job(s) in folder {week}, one per material ({}). Opened {}.{machine_note} Nest each one; Send nest sends every material together.",
-                im.work_order.as_ref().map_or("", |w| w.name.as_str()),
-                expected.len(),
-                made.len(),
-                names.join(", "),
-                self.job_name
-            );
+            // UX9: the queue keeps the outcome and next step at the top.
+            // Long folder and job references remain available together.
+            self.erp.msg = format!("Work order {} is cut from {} materials. Created {}.{machine_note} Nest each job before sending them together.",
+                im.work_order.as_ref().map_or("", |w| w.name.as_str()), expected.len(), design::count(made.len(), "job"));
+            notes.push(format!("Folder · {week}"));
+            for i in made {
+                let name = if i == self.cur_job { &self.job_name } else { &self.jobs[i].name };
+                notes.push(format!("Job · {name}"));
+            }
         } else {
-            let (n, qty): (usize, u32) = (self.parts.len(), self.parts.iter().map(|p| p.qty).sum());
-            self.erp.msg = format!("Made job {}{from}: {n} part kind(s), {qty} parts, {} {} mm.{machine_note} Set the sheet size, then Nest all.", self.job_name, crate::engine::material::name_or(self.spec.material, ""), self.spec.thickness);
+            let qty = crate::engine::ordered_pieces(&self.parts);
+            self.erp.msg = format!("Imported {}{from} · {} · {}.{machine_note} Set the sheet size and nest the job.",
+                design::count(self.parts.len(), "part type"), design::count(qty, "piece"), self.mat_thk(self.spec.material, self.spec.thickness));
         }
         // IM14: a drawing whose outline was closed across a gap is named here,
         // not only in the details.
@@ -275,6 +308,7 @@ impl App {
             self.erp.msg.push_str(&format!(" Check {} against the drawing: its outline was open and was closed with a straight line (where: see the details).", check.join(", ")));
         }
         self.erp.msg_ok = true;
+        self.erp.attention = !check.is_empty() || have.len() < expected.len();
         self.erp.notes = notes;
         self.status = self.erp.msg.clone();
     }
@@ -401,7 +435,7 @@ impl App {
         if together {
             self.erp.notes.insert(0, format!("Sent together, one nest for the work-order step: {}.", shares.iter().map(|s| s.job.as_str()).collect::<Vec<_>>().join(", ")));
         }
-        let what = format!("Sending {} sheet(s) to {}…", report.sheets.iter().map(|s| s.count).sum::<u32>(), provider.name());
+        let what = format!("Sending {} to {}…", design::count(report.sheets.iter().map(|s| u64::from(s.count)).sum::<u64>(), "sheet"), provider.name());
         let planner = integ.work_orders == WorkOrders::Planner;
         let task = Task::spawn(what, move || {
             let c = Self::connector_for(&integ, &session)?;
@@ -459,11 +493,12 @@ impl App {
                 let wo = r.work_order.as_ref().map_or(String::new(), |w| if w.name.is_empty() { w.id.clone() } else { w.name.clone() });
                 match &r.error {
                     None => {
-                        let whose = if to.also.is_empty() { format!("{}'s nest", to.name) } else { format!("one nest for {} materials ({}, {})", to.also.len() + 1, to.name, to.also.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")) };
-                        self.erp_say(format!("{} {whose} on work order {wo}{}.", if r.created { "Made a work order and stored" } else { "Stored" }, if r.issues.is_empty() { String::new() } else { format!(" — {} remark(s)", r.issues.len()) }), true);
+                        let whose = if to.also.is_empty() { format!("{}'s nest", to.name) } else { format!("one nest for {} materials", to.also.len() + 1) };
+                        self.erp_say(format!("{} {whose} on work order {wo}{}.", if r.created { "Made a work order and stored" } else { "Stored" }, if r.issues.is_empty() { String::new() } else { format!(" · {}", design::count(r.issues.len(), "remark")) }), true);
                     }
                     Some(e) => self.erp_say(e.clone(), false),
                 }
+                self.erp.attention = !r.issues.is_empty();
                 self.erp.notes.extend(r.issues);
                 self.status = self.erp.msg.clone();
                 // The group list changes once work is nested.
@@ -480,15 +515,12 @@ impl App {
     fn erp_poll(&mut self, ctx: &egui::Context) {
         let mut busy = false;
         if let Some(r) = Task::done(&mut self.erp.check, &mut busy) {
-            self.erp.check_msg = match r {
-                Ok(s) => format!("✔ {s}"),
-                Err(e) => format!("✖ {e}"),
-            };
+            self.erp.connection.finish(r);
         }
         if let Some(r) = Task::done(&mut self.erp.stations_task, &mut busy) {
             match r {
                 Ok(v) => {
-                    self.erp.stations_msg = format!("✔ {} operation(s), {} marked nestable.", v.len(), v.iter().filter(|s| s.nestable).count());
+                    self.erp.stations_msg = format!("✔ {} · {} marked nestable", design::count(v.len(), "operation"), v.iter().filter(|s| s.nestable).count());
                     self.erp.station_info = v;
                 }
                 Err(e) => self.erp.stations_msg = format!("✖ {e}"),
@@ -505,6 +537,7 @@ impl App {
                 }
                 Err(e) => {
                     self.erp_say(e, false);
+                    self.erp.notes.clear();
                     self.erp.loaded = true;
                 }
             }
@@ -512,7 +545,10 @@ impl App {
         if let Some(r) = Task::done(&mut self.erp.import, &mut busy) {
             match r {
                 Ok(im) => self.erp_make_job(im),
-                Err(e) => self.erp_say(e, false),
+                Err(e) => {
+                    self.erp_say(e, false);
+                    self.erp.notes.clear();
+                }
             }
         }
         if let Some((t, _)) = &self.erp.send {
@@ -539,7 +575,7 @@ impl App {
         }
         ribbon_group(ui, "ERP / MES", |ui| {
             for p in on {
-                if ribbon_button(ui, Icon::WorkOrders, &format!("{}\njobs", p.name()), self.erp.open && self.erp.provider == p, true).on_hover_text(format!("Work waiting to be nested in {} — import it as a job", p.name())).clicked() {
+                if ribbon_button(ui, Icon::WorkOrders, &format!("{}\njobs", p.name()), self.erp.open && self.erp.provider == p, true, format!("Work waiting to be nested in {} — import it as a job", p.name())).clicked() {
                     if self.erp.open && self.erp.provider == p {
                         self.erp.open = false;
                     } else {
@@ -548,7 +584,7 @@ impl App {
                 }
             }
             let tip = if self.erp_can_send() { "Store the open job's nest on its work order (made the first time)" } else { "Import a job from the ERP and nest it first" };
-            if ribbon_button(ui, Icon::Export, "Send\nnest", false, self.erp_can_send() && self.erp.send.is_none()).on_hover_text(tip).clicked() {
+            if ribbon_button(ui, Icon::Export, "Send\nnest", false, self.erp_can_send() && self.erp.send.is_none(), tip).clicked() {
                 self.erp_send();
                 self.erp.open = true;
             }
@@ -560,17 +596,15 @@ impl App {
         if !self.erp.open {
             return;
         }
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "erp_window");
         let name = self.erp.provider.name();
-        egui::Window::new(RichText::new(format!("{name} — work to nest")).size(16.0).strong())
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(crate::ui_parts::dialog_pos(ctx))
-            .id(egui::Id::unique("erp_window"))
+        design::window(ctx, "erp_window", format!("{name} · Work to nest"), [1100.0, 730.0], [665.0, 370.0])
             .open(&mut open)
-            .default_size([1080.0, 640.0])
-            .min_size([760.0, 420.0])
-            .collapsible(false)
-            .show(ctx, |ui| self.erp_window_body(ui));
+            .vscroll(true)
+            .show(ctx, |ui| {
+                design::window_body(ui);
+                self.erp_window_body(ui);
+            });
         if !open {
             self.erp.open = false;
         }
@@ -610,38 +644,43 @@ impl App {
         let rows = self.erp_wo_rows(&integ);
         let waiting = self.erp_waiting_groups(&integ);
         let n_wait: usize = waiting.iter().map(|&k| self.erp.groups[k].open.len()).sum();
-        // Tabs, machine, filters.
+        // F20: changing the selected machine filters the loaded list.
+        // Only a server filter, Enter or Refresh requests new work.
         let mut refresh = false;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.erp.tab, ErpTab::WorkOrders, RichText::new(format!("Work orders ({})", rows.len())).strong());
-            ui.selectable_value(&mut self.erp.tab, ErpTab::Waiting, RichText::new(format!("Waiting for a work order ({n_wait})")).strong());
+        design::form_spacing(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.erp.tab, ErpTab::WorkOrders, design::heading(ui, format!("Work orders  {}", rows.len()), 14.0));
+            ui.selectable_value(&mut self.erp.tab, ErpTab::Waiting, design::heading(ui, format!("Waiting for a work order  {n_wait}"), 14.0));
             ui.separator();
-            let mut machines: Vec<String> = integ.stations.iter().chain(integ.equipment.iter()).map(|s| s.machine.clone()).collect();
-            machines.sort();
-            machines.dedup();
-            if !machines.is_empty() {
-                let shown = if self.erp.machine_filter.is_empty() { "All my machines".to_string() } else { self.erp.machine_filter.clone() };
-                egui::ComboBox::from_id_salt("erp_machine").selected_text(shown).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.erp.machine_filter, String::new(), "All my machines");
-                    for m in &machines {
-                        ui.selectable_value(&mut self.erp.machine_filter, m.clone(), m);
-                    }
-                });
-            }
-            let r = ui.add(egui::TextEdit::singleline(&mut self.erp.filter.search).desired_width(220.0).hint_text("Search job, customer, item, work order…"));
-            refresh |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            refresh |= ui.checkbox(&mut self.erp.filter.flat_only, "Sheet & plate").changed();
-            if self.erp.tab == ErpTab::WorkOrders {
-                ui.checkbox(&mut self.erp.show_finished, "Finished too");
-            }
             refresh |= ui.add_enabled_ui(self.erp.load.is_none(), |ui| action_button(ui, "Refresh", Icon::Refresh).clicked()).inner;
-            if ui.button("Settings…").on_hover_text("Settings → ERP / MES: token, work stations, units").clicked() {
+            if ui.button("Settings…").on_hover_text("Connector, work stations, reporting and units").clicked() {
                 self.open_settings(crate::settings_ui::Section::Integrations);
             }
         });
+        design::surface().inner_margin(9).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let w = (ui.available_width() * 0.36).clamp(218.0, 340.0);
+                refresh |= design::search(ui, &mut self.erp.filter.search, "Job, customer, item or work order", w);
+                let mut machines: Vec<&str> = integ.stations.iter().chain(&integ.equipment).map(|s| s.machine.as_str()).collect();
+                machines.sort_unstable();
+                machines.dedup();
+                if !machines.is_empty() || !self.erp.machine_filter.is_empty() {
+                    let shown = if self.erp.machine_filter.is_empty() { "All my machines" } else { &self.erp.machine_filter };
+                    egui::ComboBox::from_id_salt("erp_machine").width(166.0).truncate().selected_text(shown.to_string()).show_choices(ui, |ui| {
+                        ui.selectable_value(&mut self.erp.machine_filter, String::new(), "All my machines");
+                        for m in machines { ui.selectable_value(&mut self.erp.machine_filter, m.into(), m); }
+                    }).response.accessible_name("Filter by machine");
+                }
+                refresh |= ui.checkbox(&mut self.erp.filter.flat_only, "Sheet & plate").changed();
+                if self.erp.tab == ErpTab::WorkOrders {
+                    ui.checkbox(&mut self.erp.show_finished, "Finished too");
+                }
+            });
+        });
         let tasks: Vec<&String> = [self.erp.load.as_ref().map(|t| &t.what), self.erp.import.as_ref().map(|t| &t.what), self.erp.send.as_ref().map(|t| &t.0.what)].into_iter().flatten().collect();
         if !tasks.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for task in tasks {
                     ui.add(egui::Spinner::new());
                     ui.label(RichText::new(task).color(t.text_dim));
@@ -652,23 +691,25 @@ impl App {
             self.erp_refresh();
         }
         if !integ.is_mapped() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Showing every operation in {name}. Map the operations your machines run (lasers…) to see only their work.")).size(11.5).color(t.text_dim));
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Map work stations…").clicked() {
-                    self.open_settings(crate::settings_ui::Section::Integrations);
+                    self.open_settings_at(crate::settings_ui::Section::Integrations, "Work stations");
                 }
+                ui.label(design::secondary(format!("Showing all {name} operations. Map machines to narrow the queue.")));
             });
         }
         if !self.erp.msg.is_empty() {
             ui.add_space(4.0);
-            let (bg, fg) = if self.erp.msg_ok { (t.ok_bg, t.ok_fg) } else { (t.warn_bg, t.warn_fg) };
+            let tone = if !self.erp.msg_ok || self.erp.attention { Tone::Warning } else { Tone::Good };
+            let (bg, fg) = tone.colors();
             egui::Frame::new().fill(bg).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(&self.erp.msg).color(fg));
+                ui.add(egui::Label::new(design::heading(ui, &self.erp.msg, 13.0).color(fg)).wrap());
                 if !self.erp.notes.is_empty() {
-                    egui::CollapsingHeader::new(RichText::new(format!("{} detail(s)", self.erp.notes.len())).size(11.5).color(fg)).id_salt("erp_notes").show(ui, |ui| {
+                    egui::CollapsingHeader::new(design::secondary(design::count(self.erp.notes.len(), "detail")).color(fg))
+                        .id_salt(("erp_notes", &self.erp.msg)).show(ui, |ui| {
                         for n in &self.erp.notes {
-                            ui.label(RichText::new(format!("• {n}")).size(11.5).color(fg));
+                            ui.add(egui::Label::new(design::secondary(format!("• {n}")).color(fg)).wrap());
                         }
                     });
                 }
@@ -678,7 +719,9 @@ impl App {
         self.erp_job_card(ui);
         ui.add_space(6.0);
         if self.erp.groups.is_empty() && (self.erp.load.is_some() || !self.erp.loaded) {
-            ui.label(RichText::new(format!("Loading from {name}…")).color(t.text_dim));
+            if self.erp.load.is_none() {
+                design::message(ui, Tone::Info, "Check the connector in Settings, then refresh to load work.");
+            }
             return;
         }
         match self.erp.tab {
@@ -689,40 +732,64 @@ impl App {
 
     /// The planner's work orders on this shop's operations.
     fn erp_work_orders(&mut self, ui: &mut egui::Ui, integ: &Integration, rows: &[(usize, usize)]) {
-        let t = th();
         if rows.is_empty() {
             let who = if integ.work_orders == WorkOrders::Planner { format!(" The planner makes them in {}.", integ.provider.name()) } else { String::new() };
-            ui.label(RichText::new(format!("No work orders on these operations yet.{who}")).color(t.text_dim));
+            design::message(ui, Tone::Info, &format!("No work orders match these filters.{who} Check the waiting list or change the filters."));
             return;
         }
         let mut open: Option<(usize, usize)> = None;
-        egui::ScrollArea::vertical().id_salt("erp_wos").auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("erp_wo_grid").striped(true).spacing([16.0, 7.0]).show(ui, |ui| {
-                grid_head(ui, ["Work order", "Status", "Step", "Material", "Operation", "Machine", "Nest", ""], |c| RichText::new(c).size(11.5).strong().color(t.text_dim));
-                for &(gi, ni) in rows {
-                    let g = &self.erp.groups[gi];
-                    let n = &g.nests[ni];
-                    ui.label(RichText::new(&n.work_order.name).strong());
-                    ui.label(status_label(&n.status));
-                    ui.label(&n.op_status);
-                    ui.label(&g.material.name);
-                    ui.label(&g.operation.name);
-                    ui.label(integ.station_machine(&g.operation.id).unwrap_or("—"));
-                    if n.nested {
-                        ui.label(format!("{} sheet(s), {} parts, {}:{:02}", n.sheets, n.parts, (n.machine_s / 60.0) as u64, (n.machine_s % 60.0) as u64));
-                    } else {
-                        chip(ui, "to nest", t.accent_soft, t.accent_fg);
-                    }
-                    let is_open = self.erp_job_for_step(&n.op_id, &g.material.id).is_some();
-                    let label = if is_open { "Switch to it" } else if n.nested { "Open (renest)" } else { "Open as job" };
-                    let tip = if n.nested && !is_open { "It has a nest already: sending again replaces it" } else { "Fetch its parts and drawings and make a job of them" };
-                    if ui.add_enabled(self.erp.import.is_none(), egui::Button::new(label)).on_hover_text(tip).clicked() {
+        // Keep the order, material, state and action together. Long names
+        // wrap within their column without moving the action off screen.
+        let can_open = self.erp.import.is_none();
+        for &(gi, ni) in rows {
+            let g = &self.erp.groups[gi];
+            let n = &g.nests[ni];
+            let is_open = self.erp_job_for_step(&n.op_id, &g.material.id).is_some();
+            let (label, tip) = if is_open {
+                ("Switch to it", "Show the open job for this work order")
+            } else if n.nested {
+                ("Open (renest)", "Sending a new nest replaces the existing nest on this work order")
+            } else {
+                ("Open as job", "Fetch the parts and drawings into a new job")
+            };
+            design::surface().inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let w = ui.available_width() - 24.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(w * 0.21);
+                        ui.add(egui::Label::new(design::heading(ui, &n.work_order.name, 15.0)).wrap());
+                        let tone = match n.status.as_str() {
+                            "needsReview" => Tone::Warning,
+                            "cancelled" => Tone::Danger,
+                            "complete" | "approved" => Tone::Good,
+                            _ => Tone::Info,
+                        };
+                        design::badge(ui, tone, status_label(&n.status));
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(w * 0.36);
+                        ui.add(egui::Label::new(design::heading(ui, &g.material.name, 14.0)).wrap());
+                        let machine = integ.station_machine(&g.operation.id).unwrap_or("No machine mapped");
+                        ui.add(egui::Label::new(design::secondary(format!("{}  ·  {machine}", g.operation.name))).wrap());
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width((w * 0.43 - 126.0).max(95.0));
+                        if n.nested {
+                            ui.label(format!("{}  ·  {}", design::count(n.sheets, "sheet"), design::count(n.parts, "part")));
+                            ui.label(design::secondary(format!("{}  ·  {}:{:02}", n.op_status, (n.machine_s / 60.0) as u64, (n.machine_s % 60.0) as u64)));
+                        } else {
+                            ui.label(design::heading(ui, "To nest", 13.5));
+                            ui.label(design::secondary(&n.op_status));
+                        }
+                    });
+                    if design::named_button_sized(ui, "Open work order", label, can_open, egui::vec2(118.0, design::ACTION))
+                        .on_hover_text(tip).on_disabled_hover_text("An import is in progress.").clicked() {
                         open = Some((gi, ni));
                     }
-                    ui.end_row();
-                }
+                });
             });
-        });
+        }
         if let Some((gi, ni)) = open {
             self.erp_open_step(gi, ni);
         }
@@ -730,9 +797,8 @@ impl App {
 
     /// Job operations not on a work order yet, by material and operation.
     fn erp_waiting(&mut self, ui: &mut egui::Ui, integ: &Integration, waiting: &[usize]) {
-        let t = th();
         if waiting.is_empty() {
-            ui.label(RichText::new("Nothing waiting for a work order on these operations.").color(t.text_dim));
+            design::message(ui, Tone::Info, "No operations are waiting for a work order. Check the filters or refresh the queue.");
             return;
         }
         if !waiting.contains(&self.erp.sel_group) {
@@ -740,20 +806,21 @@ impl App {
             self.erp.picked.clear();
         }
         if integ.work_orders == WorkOrders::Planner {
-            ui.label(RichText::new(format!("Not on a work order yet. You can import it to plan a nest; Send nest stores it on the work order once the planner makes it in {}.", integ.provider.name())).size(11.5).color(t.text_dim));
+            ui.label(design::secondary(format!("Import work to plan a nest now. Use Send nest once the planner creates the work order in {}.", integ.provider.name())));
         }
-        let h = ui.available_height();
+        let h = (ui.clip_rect().bottom() - ui.cursor().top() - 12.0).max(230.0);
+        let rail = (ui.available_width() * 0.3).clamp(190.0, 294.0);
         ui.horizontal_top(|ui| {
             // Groups: one material on one operation.
             ui.vertical(|ui| {
-                ui.set_width(290.0);
-                ui.label(RichText::new(format!("{} group(s) · material + operation", waiting.len())).size(11.0).color(t.text_dim));
+                ui.set_width(rail);
+                ui.label(design::caption(ui, format!("Material and operation  ·  {}", waiting.len())));
                 egui::ScrollArea::vertical().id_salt("erp_groups").max_height(h - 20.0).show(ui, |ui| {
                     for &k in waiting {
                         let g = &self.erp.groups[k];
                         let sel = k == self.erp.sel_group;
                         let sub = format!("{} · {} waiting{}", g.operation.name, g.open.len(), if g.earliest_start.is_empty() { String::new() } else { format!(" · from {}", erp::day(&g.earliest_start)) });
-                        if group_tile(ui, sel, &g.material.name, &sub) && !sel {
+                        if design::record(ui, &g.material.name, &sub, "", None, sel).clicked() && !sel {
                             self.erp.sel_group = k;
                             self.erp.picked.clear();
                         }
@@ -761,123 +828,183 @@ impl App {
                 });
             });
             ui.separator();
-            ui.vertical(|ui| self.erp_group_detail(ui, h));
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                self.erp_group_detail(ui, h);
+            });
         });
     }
 
     fn erp_group_detail(&mut self, ui: &mut egui::Ui, h: f32) {
-        let t = th();
-        let Some(g) = self.erp.groups.get(self.erp.sel_group).cloned() else { return };
-        hrow(ui, RichText::new(&g.material.name).size(15.0).strong().color(t.text_strong), |ui| ui.label(RichText::new(format!("on {}", g.operation.name)).color(t.text_dim)));
-        let keys: Vec<(String, String)> = g.open.iter().map(|o| (o.job.id.clone(), o.op_id.clone())).collect();
-        let n = keys.iter().filter(|k| self.erp.picked.contains(*k)).count();
-        ui.horizontal(|ui| {
-            if ui.small_button("Select all").clicked() {
-                self.erp.picked.extend(keys.iter().cloned());
-            }
-            if ui.small_button("Clear").clicked() {
-                self.erp.picked.clear();
-            }
-            let can = n > 0 && self.erp.import.is_none();
-            if ui.add_enabled(can, egui::Button::new(RichText::new(format!("Import {n} into a new job")).strong())).on_hover_text("Fetches the cut list and DXF drawings and makes a job of them; each part remembers the orders it is for").clicked() {
-                self.erp_import();
-            }
+        let Some(g) = self.erp.groups.get(self.erp.sel_group) else { return };
+        let top = ui.cursor().top();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(design::heading(ui, &g.material.name, 15.0));
+            ui.label(design::secondary(&g.operation.name));
         });
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().id_salt("erp_ops").max_height((h - 150.0).max(120.0)).show(ui, |ui| {
-            egui::Grid::new("erp_ops_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
-                grid_head(ui, ["", "Job", "Item", "Qty", "Customer", "Sales order", "Due", "Start", ""], |c| RichText::new(c).size(11.5).strong().color(t.text_dim));
-                for o in &g.open {
-                    let key = (o.job.id.clone(), o.op_id.clone());
-                    let mut on = self.erp.picked.contains(&key);
-                    if ui.checkbox(&mut on, "").changed() {
-                        if on {
-                            self.erp.picked.insert(key);
-                        } else {
-                            self.erp.picked.remove(&key);
-                        }
+        let keys: Vec<_> = g.open.iter().map(|o| (o.job.id.clone(), o.op_id.clone())).collect();
+        let picked = &mut self.erp.picked;
+        let mut import = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Select all").on_hover_text("Select every operation in this material group").clicked() {
+                picked.extend(keys.iter().cloned());
+            }
+            if ui.button("Clear").on_hover_text("Clear the selection in this group").clicked() { picked.clear(); }
+            let n = keys.iter().filter(|k| picked.contains(*k)).count();
+            let can = n > 0 && self.erp.import.is_none();
+            let label = if n == 0 { "Import into a new job".into() } else { format!("Import {n} into a new job") };
+            import = design::named_primary(ui, "Import into a new job", &label, can)
+                .on_hover_text("Fetch the cut list and DXF drawings. Each part keeps its order details.")
+                .on_disabled_hover_text(if n == 0 { "Select at least one job operation." } else { "An import is in progress." })
+                .clicked();
+        });
+        // UX9: keep customer, item, quantity and both dates together. A
+        // full record is one selection, even on a compact shop display.
+        let height = (h - (ui.cursor().top() - top)).max(100.0);
+        let list = egui::ScrollArea::vertical().id_salt(("erp_ops", self.erp.sel_group)).max_height(height)
+            .auto_shrink([false, true]).show(ui, |ui| {
+                for (o, key) in g.open.iter().zip(keys) {
+                    let on = picked.contains(&key);
+                    if ui.push_id(&key, |ui| waiting_pick(ui, o, on)).inner.clicked() {
+                        if on { picked.remove(&key); } else { picked.insert(key); }
                     }
-                    ui.label(&o.job.name);
-                    ui.label(&o.item.name);
-                    ui.label(if o.qty.fract() == 0.0 { format!("{}", o.qty) } else { format!("{:.2}", o.qty) });
-                    ui.label(&o.customer);
-                    ui.label(&o.sales_order);
-                    ui.label(erp::day(&o.due));
-                    ui.label(erp::day(&o.start));
-                    ui.horizontal(|ui| {
-                        if o.rework {
-                            chip(ui, "rework", t.warn_bg, t.warn_fg);
-                        }
-                        if o.multi_material {
-                            chip(ui, "several materials", t.warn_bg, t.warn_fg);
-                        }
-                    });
-                    ui.end_row();
                 }
             });
-        });
+        fade_if_more(ui, &list);
+        if import { self.erp_import(); }
+    }
+
+    /// UX9: this is a navigator for open jobs. It cannot import, nest
+    /// or change which jobs make up the step in the send report (F36).
+    fn erp_material_jobs(&self) -> Vec<usize> {
+        let Some(active) = &self.erp_job else { return Vec::new() };
+        let Some(step) = &active.work_order else { return Vec::new() };
+        if active.past || step.id.is_empty() || step.op_id.is_empty() { return Vec::new(); }
+        self.jobs.iter().enumerate().filter_map(|(i, job)| {
+            let link = if i == self.cur_job { active } else { job.erp.as_ref()? };
+            let other = link.work_order.as_ref()?;
+            (!link.past && link.provider == active.provider && other.id == step.id && other.op_id == step.op_id).then_some(i)
+        }).collect()
+    }
+
+    fn erp_sheet_setup(&mut self) {
+        self.switch_workspace(crate::Workspace::Cutting2D);
+        self.screen = crate::Screen::Nesting;
+        self.tab = crate::Tab::Sheet;
+        self.erp.open = false;
     }
 
     /// The open job's link: where it came from, its work order, Send nest.
     fn erp_job_card(&mut self, ui: &mut egui::Ui) {
-        let t = th();
         let from_erp = self.parts.iter().filter(|p| !p.erp.is_empty()).count();
         let planner = self.integ().work_orders == WorkOrders::Planner;
+        let order = self.erp_job.as_ref().and_then(|l| l.work_order.clone());
+        let related = self.erp_material_jobs();
+        let materials = self.erp_job.as_ref().filter(|l| l.work_order.is_some()).map_or(0, |l| l.step_materials.len());
+        let busy = self.erp.send.is_some();
+        let can_send = self.erp_can_send();
+        let mut show_job = None;
+        let mut setup = false;
         let mut send = false;
         let mut forget = false;
-        egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        design::surface().inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Open job: {}", self.job_name)).strong().color(t.text_strong));
+                let short = order.as_ref().and_then(|w| self.job_name.strip_prefix(&w.name))
+                    .map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.job_name);
+                ui.label(design::heading(ui, format!("Open job  ·  {short}"), 14.0)).on_hover_text(&self.job_name);
                 if from_erp == 0 {
-                    ui.label(RichText::new(if planner { "— not from the ERP. Open a work order below to make one." } else { "— not from the ERP. Tick job operations below and import them to make one." }).color(t.text_dim));
-                    return;
-                }
-                let placed = self.total_placed();
-                ui.label(RichText::new(format!("· {from_erp} ERP part kind(s) · {} sheet(s), {placed} placed", self.sheets_cut())).color(t.text_dim));
-                if let Some(l) = &self.erp_job {
-                    if !l.material_name.is_empty() {
-                        ui.label(RichText::new(format!("· {} on {}", l.material_name, l.operation_name)).color(t.text_dim));
-                    }
-                    match &l.work_order {
-                        Some(w) => chip(ui, &format!("work order {}", if w.name.is_empty() { &w.id } else { &w.name }), t.ok_bg, t.ok_fg),
-                        None if planner => chip(ui, "waiting for the planner's work order", t.accent_soft, t.accent_fg),
-                        None => chip(ui, "no work order yet", t.accent_soft, t.accent_fg),
+                    let next = match self.erp.tab {
+                        ErpTab::WorkOrders => "Open a work order below to start a linked job.",
+                        ErpTab::Waiting => "Select operations below and import them to start a linked job.",
                     };
+                    ui.label(design::secondary(format!("No ERP parts. {next}")));
+                } else if let Some(w) = &order {
+                    let name = if w.name.is_empty() { &w.id } else { &w.name };
+                    design::badge(ui, Tone::Info, &format!("Work order {name}"));
+                } else {
+                    design::badge(ui, Tone::Neutral, if planner { "Waiting for planner" } else { "No work order yet" });
                 }
             });
-            if from_erp == 0 {
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.label("Sheet stock item");
-                let mut item = self.erp_job.as_ref().map_or(String::new(), |l| l.sheet_item.clone());
-                if ui.add(egui::TextEdit::singleline(&mut item).desired_width(160.0).hint_text("item number (optional)")).on_hover_text("The ERP's item number for the sheets cut, so it knows what stock the nest uses").changed() {
-                    if let Some(l) = self.erp_job.as_mut() {
-                        l.sheet_item = item;
+            if from_erp == 0 { return; }
+            ui.horizontal_wrapped(|ui| {
+                let placed = self.total_placed();
+                let mut line = format!("{}  ·  {}  ·  {placed} placed", design::count(from_erp, "ERP part type"), design::count(self.sheets_cut(), "sheet"));
+                if let Some(l) = &self.erp_job {
+                    for detail in [&l.material_name, &l.operation_name] {
+                        if !detail.is_empty() && !self.job_name.contains(detail) { line.push_str(&format!("  ·  {detail}")); }
                     }
                 }
-                let busy = self.erp.send.is_some();
-                let has_wo = self.erp_job.as_ref().is_some_and(|l| l.work_order.is_some());
+                ui.label(design::secondary(line));
+                if !can_send {
+                    design::badge(ui, Tone::Warning, "Needs nesting");
+                } else if self.stale {
+                    design::badge(ui, Tone::Warning, "Check nests").on_hover_text("Parts changed since nesting. Sending uses the sheets as they are now.");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if related.len() > 1 {
+                    design::menu(ui, "Material jobs", |ui| {
+                        ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(260.0, 396.0));
+                        design::menu_header(ui, "Open materials on this step");
+                        egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.42).min(400.0)).show(ui, |ui| {
+                            for &i in &related {
+                                let job = &self.jobs[i];
+                                let (link, name, result, stale) = if i == self.cur_job {
+                                    (&self.erp_job, &self.job_name, &self.result, self.stale)
+                                } else {
+                                    (&job.erp, &job.name, &job.result, job.stale)
+                                };
+                                let material = link.as_ref().map_or("", |l| l.material_name.as_str());
+                                let count = crate::nest::sheets_cut(&result.formats, result.sheets.len());
+                                let state = if count == 0 { "Needs nesting".into() } else if stale { "Check nests".into() } else { design::count(count, "sheet") };
+                                if design::record(ui, material, name, &state, None, i == self.cur_job).clicked() {
+                                    show_job = Some(i);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }).response.on_hover_text("Switch to another open job on this work-order step.");
+                }
+                setup = ui.button("Open sheet nests").on_hover_text("Set the sheet size and review nesting for this job.").clicked();
+                if self.erp_job.is_some() {
+                    ui.label("Sheet stock item");
+                    let mut item = self.erp_job.as_ref().map_or(String::new(), |l| l.sheet_item.clone());
+                    if ui.add(egui::TextEdit::singleline(&mut item).id_salt(("stock_item", self.cur_job)).desired_width(160.0).hint_text("Item number (optional)"))
+                        .on_hover_text("The ERP item number for the sheets used on this job.").changed()
+                        && let Some(link) = self.erp_job.as_mut()
+                    {
+                        link.sheet_item = item;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
                 // F36: a step cut from several materials is sent whole.
-                let materials = self.erp_job.as_ref().filter(|l| l.work_order.is_some()).map_or(0, |l| l.step_materials.len());
-                let label = if has_wo && materials > 1 { format!("Send all {materials} materials' nests to its work order") } else if has_wo { "Send nest to its work order".into() } else if planner { "Send nest — find the planner's work order".into() } else { "Send nest — make work order".into() };
-                send |= ui.add_enabled(self.erp_can_send() && !busy, egui::Button::new(RichText::new(label).strong())).on_hover_text(if self.result.sheets.is_empty() { "Nest the job first" } else { "Stores the sheets, the parts on each and how many go to each job operation" }).clicked();
-                let forget_tip = if planner { "The next send looks for the planner's work order again (use if it was replaced in the ERP)" } else { "The next send makes a new work order (use if it was deleted in the ERP)" };
-                if has_wo && materials > 1 {
-                    ui.add_enabled(false, egui::Button::new("Forget work order").small()).on_disabled_hover_text("This work order's step is cut from several materials, one job each, sent together. If the planner replaced it, open the new work order from the list instead");
-                } else if has_wo && ui.small_button("Forget work order").on_hover_text(forget_tip).clicked() {
-                    forget = true;
+                let label = if materials > 1 { format!("Send {materials} materials together") }
+                    else if order.is_some() { "Send to work order".into() }
+                    else if planner { "Find work order and send".into() }
+                    else { "Create work order and send".into() };
+                send = design::named_primary(ui, "Send nest", &label, can_send && !busy)
+                    .on_hover_text("Send the sheets, parts and quantities for each job operation to the work order.")
+                    .on_disabled_hover_text(if busy { "Sending the nest…" } else { "Nest the imported job first." }).clicked();
+                let forget_tip = if planner { "The next send looks for the planner's work order again. Use this if it was replaced in the ERP." }
+                    else { "The next send creates a new work order. Use this if it was deleted in the ERP." };
+                if order.is_some() {
+                    forget = ui.add_enabled(materials <= 1 && !busy, egui::Button::new("Forget work order").small())
+                        .on_hover_text(forget_tip).on_disabled_hover_text(if busy { "Wait for the current send to finish." }
+                        else { "These materials must be sent together. If the planner replaced this order, open the new work order from the list." }).clicked();
                 }
                 if let Some(s) = self.erp_job.as_ref().and_then(|l| l.sent) {
                     let ago = crate::shared::now_secs().saturating_sub(s);
-                    ui.label(RichText::new(format!("last sent {} ago", if ago < 3600 { format!("{} min", ago / 60) } else if ago < 86400 { format!("{} h", ago / 3600) } else { format!("{} days", ago / 86400) })).size(11.5).color(t.text_dim));
+                    let time = if ago < 60 { "just now".into() } else if ago < 3600 { format!("{} min ago", ago / 60) }
+                        else if ago < 86400 { format!("{} h ago", ago / 3600) } else { format!("{} ago", design::count(ago / 86400, "day")) };
+                    ui.label(design::secondary(format!("Last sent {time}")));
                 }
             });
         });
-        if send {
-            self.erp_send();
-        }
+        if let Some(i) = show_job { self.open_job(i); }
+        if setup { self.erp_sheet_setup(); }
+        if send { self.erp_send(); }
         if forget {
             if let Some(l) = self.erp_job.as_mut() {
                 l.work_order = None;
@@ -889,39 +1016,34 @@ impl App {
 
     /// Settings → ERP / MES.
     pub fn settings_integrations(&mut self, ui: &mut egui::Ui) {
-        let t = th();
-        ui.label(RichText::new("ERP / MES").size(18.0).strong().color(t.text_strong));
-        ui.label(RichText::new("Systems the shop runs its orders in. Pull the work waiting to be nested, nest it here, send the sheets back.").size(11.5).color(t.text_dim));
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for p in Provider::ALL {
-                let i = self.cfg.integration(p);
-                let sub = if !i.enabled { "off".to_string() } else if !i.token_enc.is_empty() || !self.erp.session_token.is_empty() || std::env::var(p.token_env()).is_ok_and(|v| !v.trim().is_empty()) { "token set".into() } else { "needs a token".into() };
-                if tile(ui, self.erp.provider == p, i.enabled, p.name(), &sub) {
-                    self.erp.provider = p;
-                    self.erp.check_msg.clear();
-                    self.erp.token_input.clear();
+        // Provider selection only takes a row when there is a choice.
+        if Provider::ALL.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for provider in Provider::ALL {
+                    if ui.selectable_value(&mut self.erp.provider, provider, provider.name()).changed() {
+                        self.erp.connection = ConnectionState::Untested;
+                        self.erp.token_input.clear();
+                    }
                 }
-            }
-            ui.add_enabled_ui(false, |ui| {
-                tile(ui, false, false, "More systems", "added as connectors");
             });
-        });
-        ui.add_space(10.0);
+        }
         let p = self.erp.provider;
         let env = p.token_env();
-        let env_set = std::env::var(env).is_ok_and(|v| !v.trim().is_empty());
+        let env_val = std::env::var(env).ok();
+        let env_set = env_val.as_deref().is_some_and(|v| !v.trim().is_empty());
         let mut test = false;
-        card(ui, p.name(), p.about(), |ui| {
+        card(ui, &format!("{} connector", p.name()), p.about(), |ui| {
             let i = self.cfg.integration_mut(p);
-            row(ui, "Use it", |ui| {
+            row(ui, "Availability", |ui| {
                 ui.checkbox(&mut i.enabled, "Show in the Jobs ribbon");
             });
             row(ui, "API address", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut i.base_url).desired_width(320.0).hint_text(p.default_url()));
+                let url = egui::TextEdit::singleline(&mut i.base_url).desired_width(380.0).hint_text(p.default_url());
+                if ui.add(url).accessible_name("API address").changed() { self.erp.connection = ConnectionState::Untested; }
             });
             row(ui, "API token", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.erp.token_input).password(true).desired_width(240.0).hint_text(if i.token_enc.is_empty() { "paste the token" } else { "remembered — paste to change" }));
+                let hint = if i.token_enc.is_empty() { "Paste a token" } else { "Paste a replacement token" };
+                ui.add(egui::TextEdit::singleline(&mut self.erp.token_input).password(true).desired_width(240.0).hint_text(hint)).accessible_name("API token");
                 let has = !self.erp.token_input.trim().is_empty();
                 if cfg!(windows) {
                     if ui.add_enabled(has, egui::Button::new("Remember")).on_hover_text("Saved encrypted for your Windows account on this PC").clicked() {
@@ -931,62 +1053,79 @@ impl App {
                                 // F37: the remembered token is the one used from now on.
                                 self.erp.session_token.clear();
                                 self.erp.token_input.clear();
-                                self.erp.check_msg = "Token remembered (encrypted for your Windows account).".into();
+                                self.erp.connection = ConnectionState::TokenNote("Token encrypted for this Windows account.".into());
                             }
-                            Err(e) => self.erp.check_msg = format!("✖ {e}"),
+                            Err(e) => self.erp.connection = ConnectionState::TokenError(e),
                         }
                     }
                 }
                 if ui.add_enabled(has, egui::Button::new("Use this session")).on_hover_text("Kept in memory until the app closes").clicked() {
                     self.erp.session_token = self.erp.token_input.trim().to_string();
                     self.erp.token_input.clear();
-                    self.erp.check_msg = "Token in use until the app closes.".into();
+                    self.erp.connection = ConnectionState::TokenNote("This token stays in memory until the app closes.".into());
                 }
             });
-            row(ui, "", |ui| {
-                // F37: the token in use is marked; one it comes before is greyed.
-                let env_val = std::env::var(env).ok();
-                let used = erp::token_from(i, &self.erp.session_token, env_val.as_deref());
+            let used = erp::token_from(i, &self.erp.session_token, env_val.as_deref());
+            row(ui, "Token source", |ui| {
+                // F37: show every source and the order in which they take precedence.
                 let source = |ui: &mut egui::Ui, from: erp::TokenFrom, name: &str| {
                     if used == Some(from) {
-                        chip(ui, &format!("{name} · in use"), t.ok_bg, t.ok_fg);
+                        design::badge(ui, Tone::Info, &format!("{name} · in use"));
                     } else {
-                        chip(ui, name, t.hover, t.text_dim).on_hover_text("Not used: the token marked \"in use\" comes first (typed this session, then remembered, then the environment)");
+                        design::badge(ui, Tone::Neutral, name).on_hover_text("Session tokens take precedence, then remembered tokens, then the environment.");
                     }
                 };
-                if !self.erp.session_token.is_empty() {
-                    source(ui, erp::TokenFrom::Session, "this session");
-                }
-                if !i.token_enc.is_empty() {
-                    source(ui, erp::TokenFrom::Remembered, "remembered");
-                }
-                if env_set {
-                    source(ui, erp::TokenFrom::Env, &format!("from {env}"));
-                }
-                if (!i.token_enc.is_empty() || !self.erp.session_token.is_empty()) && ui.small_button("Forget").clicked() {
+                if used.is_none() { design::badge(ui, Tone::Warning, "Token required"); }
+                if !self.erp.session_token.is_empty() { source(ui, erp::TokenFrom::Session, "This session"); }
+                if !i.token_enc.is_empty() { source(ui, erp::TokenFrom::Remembered, "Remembered"); }
+                if env_set { source(ui, erp::TokenFrom::Env, env); }
+                if (!i.token_enc.is_empty() || !self.erp.session_token.is_empty())
+                    && ui.small_button("Forget").on_hover_text("Remove the session and saved tokens. An environment token can still be used.").clicked()
+                {
                     i.token_enc.clear();
                     self.erp.session_token.clear();
+                    self.erp.connection = ConnectionState::Untested;
                 }
             });
-            ui.label(RichText::new(format!("{} Or set {env} in the environment{}.", p.token_hint(), if cfg!(windows) { "" } else { " (tokens are only remembered on Windows)" })).size(11.0).color(t.text_dim));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                test |= ui.add_enabled(self.erp.check.is_none(), egui::Button::new("Test connection")).clicked();
-                if !self.erp.check_msg.is_empty() {
-                    let col = if self.erp.check_msg.starts_with('✖') { t.warn_fg } else { t.ok_fg };
-                    ui.label(RichText::new(&self.erp.check_msg).color(col));
-                }
-            });
+            ui.label(design::secondary(format!("{} You can also set {env} in the environment.{}", p.token_hint(),
+                if cfg!(windows) { "" } else { " Only Windows can remember tokens." })));
         });
-        ui.add_space(10.0);
-        card(ui, "Work orders", "Who groups the work and makes the work orders the nests go on.", |ui| {
+        ui.add_space(6.0);
+        card(ui, "Connection test", "", |ui| {
+            let used = erp::token_from(&self.integ(), &self.erp.session_token, env_val.as_deref());
+            let draft = !self.erp.token_input.trim().is_empty();
+            let ready = used.is_some() && !draft && self.erp.check.is_none();
+            design::actions(ui, |ui| {
+                test |= design::primary(ui, "Test connection", ready)
+                    .on_disabled_hover_text(if draft { "Choose how to use the pasted token first." } else if used.is_none() { "Supply a token first." } else { "A test is running." }).clicked();
+                if draft {
+                    ui.label(design::secondary("Choose how to use the pasted token before testing."));
+                } else {
+                    match &self.erp.connection {
+                        ConnectionState::Testing => { ui.spinner(); ui.label("Testing connection…"); }
+                        ConnectionState::Passed(_) => { design::badge(ui, Tone::Good, "Test passed"); }
+                        ConnectionState::Failed(_) => { design::badge(ui, Tone::Danger, "Test failed"); }
+                        _ => { ui.label(design::secondary("Connection untested")); }
+                    }
+                }
+            });
+            if !draft || matches!(self.erp.connection, ConnectionState::TokenError(_)) {
+                match &self.erp.connection {
+                    ConnectionState::Passed(msg) | ConnectionState::TokenNote(msg) => { ui.label(design::secondary(msg)); }
+                    ConnectionState::Failed(msg) | ConnectionState::TokenError(msg) => design::message(ui, Tone::Danger, msg),
+                    _ => {}
+                }
+            }
+        });
+        ui.add_space(6.0);
+        card(ui, "Work orders", "Choose who creates the work order that receives the nest.", |ui| {
             let i = self.cfg.integration_mut(p);
             row(ui, "Made by", |ui| {
                 ui.radio_value(&mut i.work_orders, WorkOrders::Planner, format!("The planner, in {}", p.name()));
                 ui.radio_value(&mut i.work_orders, WorkOrders::App, "This app, when a nest is sent");
             });
             if i.work_orders == WorkOrders::Planner {
-                ui.label(RichText::new("Open a work order from the list and nest it; Send nest stores the nest on that work order. Work imported before the planner made one goes to it once it exists. The app never makes work orders.").size(11.0).color(t.text_dim));
+                ui.label(design::secondary("Send nest updates the planner’s work order. For work imported early, it finds the order once the planner creates it."));
             } else {
                 row(ui, "New work orders", |ui| {
                     ui.radio_value(&mut i.approve, false, "Need review");
@@ -997,7 +1136,7 @@ impl App {
         ui.add_space(10.0);
         self.settings_stations(ui, p);
         ui.add_space(10.0);
-        card(ui, "What is sent back", "With each nest: the sheets, the parts on each, how many go to each job operation, and what didn't fit.", |ui| {
+        card(ui, "Nest reporting", "Each report includes sheets, parts, quantities by job operation and anything left unplaced.", |ui| {
             let i = self.cfg.integration_mut(p);
             row(ui, "Sizes in", |ui| {
                 ui.radio_value(&mut i.units, Units::Inch, "inches");
@@ -1011,7 +1150,7 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        card(ui, "Drawings", "Units of a DXF that doesn't say ($INSUNITS). Marking layers (MARK, ETCH…) are marked and drafting layers (DIM, TEXT, TITLE…) left out.", |ui| {
+        card(ui, "Drawing import", "Use this unit when a DXF omits $INSUNITS. Marking layers (MARK, ETCH…) are marked and drafting layers (DIM, TEXT, TITLE…) left out.", |ui| {
             let i = self.cfg.integration_mut(p);
             row(ui, "Unitless drawings", |ui| {
                 ui.radio_value(&mut i.drawing_units, Units::Inch, "inches");
@@ -1040,37 +1179,42 @@ impl App {
             }
         }
         let mut changes: Vec<(bool, erp::Ref, String)> = vec![];
-        card(ui, "Work stations", "Which of the shop's operations run on which of this app's machines. Only work on mapped operations is listed, and a job opened from it gets that machine.", |ui| {
-            ui.horizontal(|ui| {
-                load |= ui.add_enabled(self.erp.stations_task.is_none(), egui::Button::new(format!("Load operations from {}", p.name()))).clicked();
-                if !self.erp.stations_msg.is_empty() {
-                    let col = if self.erp.stations_msg.starts_with('✖') { t.warn_fg } else { t.text_dim };
-                    ui.label(RichText::new(&self.erp.stations_msg).size(11.5).color(col));
-                }
+        card(ui, "Work stations", "Map an operation to a machine. The queue then shows mapped operations only. Equipment can override the machine for a scheduled step.", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                load |= design::named_button_sized(ui, "Load operations", &format!("Load operations from {}", p.name()), self.erp.stations_task.is_none(), egui::Vec2::ZERO).clicked();
+                if self.erp.stations_task.is_some() { ui.spinner(); }
+                design::badge(ui, Tone::Info, &format!("{} mapped", integ.stations.len()));
             });
-            if ops.is_empty() {
-                ui.label(RichText::new("Nothing mapped yet: every operation's work is listed.").size(11.5).color(t.text_dim));
-                return;
+            if let Some(err) = self.erp.stations_msg.strip_prefix('✖') {
+                design::message(ui, Tone::Danger, err.trim());
+            } else if !self.erp.stations_msg.is_empty() {
+                ui.label(design::secondary(&self.erp.stations_msg));
             }
+            if !integ.is_mapped() {
+                design::message(ui, Tone::Info, "All operations are visible until the first mapping is set.");
+            }
+            if ops.is_empty() { return; }
             ui.add_space(4.0);
-            let pick = |ui: &mut egui::Ui, salt: String, cur: &str, none: &str| -> Option<String> {
+            let pick = |ui: &mut egui::Ui, salt: String, cur: &str, none: &str, name: String| -> Option<String> {
                 let mut v = cur.to_string();
                 let shown = if v.is_empty() { none.to_string() } else { v.clone() };
-                egui::ComboBox::from_id_salt(salt).width(170.0).selected_text(shown).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(salt).width(180.0).truncate().selected_text(shown).show_choices(ui, |ui| {
                     ui.selectable_value(&mut v, String::new(), none);
                     for m in &machines {
                         ui.selectable_value(&mut v, m.clone(), m);
                     }
-                });
+                }).response.accessible_name(name);
                 (v != cur).then_some(v)
             };
-            egui::Grid::new("erp_stations").striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                grid_head(ui, [format!("{} operation", p.name()), "Runs on (its machines)".into(), "This app's machine".into()], |c| RichText::new(c).size(11.5).strong().color(t.text_dim));
+            let column = ((ui.available_width() - 210.0) / 2.0).clamp(115.0, 300.0);
+            egui::Grid::new("erp_stations").striped(true).max_col_width(column).spacing([12.0, 7.0]).show(ui, |ui| {
+                let font = design::weight(ui, 12.0);
+                grid_head(ui, [format!("{} operation", p.name()), "Equipment".into(), "Nest on".into()], |c| RichText::new(c).font(font.clone()).color(t.text_dim));
                 for o in &ops {
-                    ui.label(RichText::new(&o.op.name).strong());
+                    ui.label(design::heading(ui, &o.op.name, 13.5));
                     let wh: Vec<&str> = o.equipment.iter().chain(o.work_centers.iter()).map(|r| r.name.as_str()).collect();
                     ui.label(RichText::new(if wh.is_empty() { "—".to_string() } else { wh.join(", ") }).size(11.5).color(t.text_dim));
-                    if let Some(m) = pick(ui, format!("st_{}", o.op.id), integ.station_machine(&o.op.id).unwrap_or(""), "— not ours —") {
+                    if let Some(m) = pick(ui, format!("st_{}", o.op.id), integ.station_machine(&o.op.id).unwrap_or(""), "— not ours —", format!("Machine for {}", o.op.name)) {
                         changes.push((false, o.op.clone(), m));
                     }
                     ui.end_row();
@@ -1078,9 +1222,9 @@ impl App {
                     if integ.station_machine(&o.op.id).is_some() {
                         for e in &o.equipment {
                             ui.label(RichText::new(format!("    ↳ {}", e.name)).size(12.0));
-                            ui.label(RichText::new("when scheduled on this machine").size(11.0).color(t.text_dim));
+                            ui.label(design::secondary("Scheduled equipment"));
                             let cur = integ.equipment.iter().find(|x| x.id == e.id).map_or("", |x| x.machine.as_str());
-                            if let Some(m) = pick(ui, format!("eq_{}_{}", o.op.id, e.id), cur, "same as the operation") {
+                            if let Some(m) = pick(ui, format!("eq_{}_{}", o.op.id, e.id), cur, "same as the operation", format!("Machine for {} on {}", o.op.name, e.name)) {
                                 changes.push((true, e.clone(), m));
                             }
                             ui.end_row();
@@ -1095,6 +1239,34 @@ impl App {
         }
         if load {
             self.erp_load_stations();
+        }
+    }
+
+    /// Synthetic connector states for screenshots. No service call,
+    /// stored password, credential read or real work order is involved.
+    pub(crate) fn preview_connector(&mut self, view: &str) {
+        match view {
+            "app" => self.cfg.integration_mut(self.erp.provider).work_orders = WorkOrders::App,
+            "draft" => self.erp.token_input = "sample".into(),
+            "passed" | "failed" => {
+                self.erp.session_token = "sample".into();
+                self.erp.connection = if view == "passed" {
+                    ConnectionState::Passed("The connection to the demo account is working.".into())
+                } else {
+                    ConnectionState::Failed("Could not reach the service. Check the API address and try again.".into())
+                };
+            }
+            "waiting" => {
+                self.erp.tab = ErpTab::Waiting;
+                if let Some(op) = self.erp.groups.first().and_then(|g| g.open.first()) {
+                    self.erp.picked.insert((op.job.id.clone(), op.op_id.clone()));
+                }
+            }
+            "none" => {
+                self.erp.groups.clear();
+                self.erp.filter.search = "DEMO-000".into();
+            }
+            _ => {}
         }
     }
 
@@ -1129,7 +1301,7 @@ impl App {
             StationInfo { op: laser, nestable: true, work_centers: vec![r("wc1", "Laser cell")], equipment: vec![r("eq1", "Fiber 6 kW"), r("eq2", "Fiber 3 kW")] },
             StationInfo { op: thin, nestable: true, work_centers: vec![r("wc1", "Laser cell")], equipment: vec![r("eq2", "Fiber 3 kW")] },
         ];
-        self.erp.stations_msg = "✔ 6 operation(s), 2 marked nestable.".into();
+        self.erp.stations_msg = "✔ 6 operations · 2 marked nestable".into();
         self.erp.loaded = true;
         self.erp.open = true;
         self.erp.tab = ErpTab::WorkOrders;
@@ -1149,16 +1321,18 @@ fn status_label(s: &str) -> &str {
     }
 }
 
-/// A group in the list: material (title) and what waits (sub).
-fn group_tile(ui: &mut egui::Ui, selected: bool, title: &str, sub: &str) -> bool {
-    let t = th();
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(282.0, 50.0), egui::Sense::click());
-    let fill = if selected { t.accent_soft } else if resp.hovered() { t.hover } else { t.card };
-    ui.painter().rect(r, 8, fill, egui::Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { t.accent } else { t.border }), egui::StrokeKind::Inside);
-    ui.painter().text(r.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, clip(title, 34), egui::FontId::proportional(13.0), if selected { t.accent_fg } else { t.text_strong });
-    ui.painter().text(r.left_top() + egui::vec2(10.0, 28.0), egui::Align2::LEFT_TOP, clip(sub, 44), egui::FontId::proportional(11.0), t.text_dim);
-    ui.add_space(3.0);
-    resp.on_hover_text(format!("{title}\n{sub}")).clicked()
+fn waiting_pick(ui: &mut egui::Ui, op: &erp::OpenOp, selected: bool) -> egui::Response {
+    let qty = if op.qty.fract() == 0.0 { op.qty.to_string() } else { format!("{:.2}", op.qty) };
+    let title = format!("{}  ·  {}  ·  Qty {qty}", op.job.name, op.item.name);
+    let mut details = vec![];
+    if !op.customer.is_empty() { details.push(op.customer.clone()); }
+    if !op.sales_order.is_empty() { details.push(format!("Sales order {}", op.sales_order)); }
+    if !op.due.is_empty() { details.push(format!("Due {}", erp::day(&op.due))); }
+    if !op.start.is_empty() { details.push(format!("Start {}", erp::day(&op.start))); }
+    let mut warnings = vec![];
+    if op.rework { warnings.push("Rework"); }
+    if op.multi_material { warnings.push("Several materials"); }
+    design::check_record(ui, &title, &details.join("  ·  "), &warnings.join("  ·  "), selected)
 }
 
 #[cfg(test)]
@@ -1166,6 +1340,100 @@ mod tests {
     use super::*;
     use crate::engine::workorder::{guess_role, part_from};
     use crate::dxf::LayerRole;
+
+    #[test]
+    fn material_navigation_stays_on_the_open_step_and_leaves_the_nests_alone() {
+        let mut a = App::new(Some("demo.png".into()));
+        a.demo_erp_two_materials();
+        let ids = a.erp_material_jobs();
+        assert_eq!(ids.len(), 2);
+        let current = a.cur_job;
+        let next = *ids.iter().find(|&&id| id != current).unwrap();
+        assert!(a.erp.notes.iter().any(|n| n.contains(&a.jobs[next].name)));
+        a.erp_job.as_mut().unwrap().sheet_item = "DEMO-PLATE".into();
+        a.open_job(next);
+        assert_eq!(a.jobs[current].erp.as_ref().unwrap().sheet_item, "DEMO-PLATE");
+        assert_eq!(a.erp_material_jobs(), ids);
+        a.jobs[current].erp.as_mut().unwrap().past = true;
+        assert_eq!(a.erp_material_jobs(), [next]);
+        a.jobs[current].erp.as_mut().unwrap().past = false;
+        let step = a.erp_job.as_mut().unwrap().work_order.as_mut().unwrap();
+        step.id = "DEMO-OTHER".into();
+        assert_eq!(a.erp_material_jobs(), [next]);
+        a.erp_job.as_mut().unwrap().work_order.as_mut().unwrap().op_id.clear();
+        assert!(a.erp_material_jobs().is_empty());
+        a.switch_workspace(crate::Workspace::Tube);
+        a.erp_sheet_setup();
+        assert!(!a.erp.open && !a.in_tube() && a.screen == crate::Screen::Nesting && a.tab == crate::Tab::Sheet);
+        assert!(a.erp.send.is_none() && a.erp.import.is_none() && a.erp.load.is_none());
+        assert_eq!(a.sheets_cut(), 0);
+    }
+
+    #[test]
+    fn waiting_pick_keeps_order_data_and_warnings_inside_the_keyboard_target() {
+        let ctx = egui::Context::default();
+        let op = erp::OpenOp {
+            job: erp::Ref { name: "DEMO-001".into(), ..Default::default() },
+            item: erp::Ref { name: "A long item reference to wrap".into(), ..Default::default() },
+            qty: 1.25, rework: true, multi_material: true, sales_order: "SO-001".into(),
+            due: "2026-12-28".into(), start: "2026-12-16".into(), ..Default::default()
+        };
+        let mut active = false;
+        for key in [false, true] {
+            let mut raw = egui::RawInput::default();
+            if key {
+                raw.events.push(egui::Event::Key { key: egui::Key::Space, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_width(312.0);
+                let row = waiting_pick(ui, &op, active);
+                assert!(row.rect.width() <= 312.0 && row.rect.height() > 60.0);
+                if !key { row.request_focus(); }
+                if row.clicked() { active = !active; }
+            });
+            out.textures_delta.clear();
+            let text = crate::ui_parts::shown_text(&out);
+            for want in ["DEMO-001", "Qty 1.25", "SO-001", "2026-12-28", "2026-12-16", "Rework", "Several materials"] {
+                assert!(text.contains(want), "{want} missing in {text}");
+            }
+        }
+        assert!(active);
+    }
+
+    #[test]
+    fn old_test_results_cannot_validate_new_connector_settings() {
+        let mut state = ConnectionState::Testing;
+        state.finish(Ok("Checked".into()));
+        assert!(matches!(state, ConnectionState::Passed(_)));
+        state = ConnectionState::Untested;
+        state.finish(Ok("Old address".into()));
+        assert!(matches!(state, ConnectionState::Untested));
+        state = ConnectionState::TokenNote("New session".into());
+        state.finish(Err("Old token".into()));
+        assert!(matches!(state, ConnectionState::TokenNote(_)));
+    }
+
+    #[test]
+    fn both_work_lists_fit_a_small_screen_without_contacting_the_server() {
+        let mut app = App::new(Some("demo.png".into()));
+        app.erp_demo();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 680.0));
+        for (tab, expected) in [(ErpTab::WorkOrders, "Open as job"), (ErpTab::Waiting, "Select all")] {
+            app.erp.tab = tab;
+            let mut text = String::new();
+            for _ in 0..5 {
+                let mut out = ctx.run_pass(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |c| app.erp_window(c));
+                out.textures_delta.clear();
+                text = crate::ui_parts::shown_text(&out);
+            }
+            let area = ctx.memory(|m| m.area_rect(egui::Id::unique("erp_window")).unwrap());
+            assert!(screen.expand(1.0).contains_rect(area), "{tab:?} {area:?}");
+            assert!(text.contains(expected) && text.contains("Settings…"), "{text}");
+            assert!(app.erp.load.is_none() && app.erp.import.is_none() && app.erp.send.is_none());
+        }
+    }
 
     #[test]
     fn layer_names_pick_their_role() {

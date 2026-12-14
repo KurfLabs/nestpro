@@ -54,7 +54,8 @@ pub fn verify_message(code: u8) -> &'static str {
         OWN_PART => "A part's drawing would be cut wrong (this rebuild)",
         // VM3: the no-problem result, in words that can't be read as "the
         // sheet has been cut".
-        _ => "No problems found — all machining is in place",
+        VERIFY_OK => "No problems found — all machining is in place",
+        _ => verify_message(VERIFY_OK),
     }
 }
 
@@ -82,6 +83,50 @@ pub struct NestVerify {
     pub value: f64,
     /// One entry per sheet checked: (sheet index, issues).
     pub sheets: Vec<(usize, Vec<Issue>)>,
+    pub(crate) checked: Option<Verification>,
+    pub(crate) revision: u64,
+}
+
+impl NestVerify {
+    fn summary(&self) -> String {
+        let res = &self.sheets;
+        let bad = res.iter().filter(|r| !r.1.is_empty()).count();
+        if res.is_empty() {
+            "Verify Machining: no sheets to check.".into()
+        } else if res.len() == 1 {
+            if bad == 0 { format!("Verify Machining: sheet {} is correct.", res[0].0 + 1) } else { format!("Verify Machining: sheet {} has {}.", res[0].0 + 1, crate::design::count(res[0].1.len(), "problem")) }
+        } else {
+            format!("Verify Machining: {} correct, {bad} incorrect.", crate::design::count(res.len() - bad, "sheet"))
+        }
+    }
+}
+
+/// UX10: retain the inputs of the displayed result independently of the
+/// editable controls and of any subsequent export checks. Plans are immutable.
+/// Weak references identify them without keeping old machining data alive.
+#[derive(Clone, Debug)]
+pub(crate) struct Verification {
+    job: usize,
+    all: bool,
+    safe: Option<f64>,
+    spec: nest::SheetSpec,
+    layouts: Vec<CheckedLayout>,
+}
+
+#[derive(Clone, Debug)]
+struct CheckedLayout {
+    sheet: usize,
+    size: [f64; 2],
+    plan: std::sync::Weak<crate::cnc::SheetPlan>,
+    cuts: Vec<crate::cutoff::CutLine>,
+}
+
+impl Verification {
+    fn summary(&self, unit: crate::units::LenUnit) -> String {
+        let scope = if self.all { "All sheets".into() } else { format!("Sheet {}", self.layouts[0].sheet + 1) };
+        let gap = self.safe.map_or_else(|| "Spacing not checked".to_string(), |v| format!("Minimum {}", unit.len(v, 3)));
+        format!("Last check  ·  {scope}  ·  {gap}")
+    }
 }
 
 fn closest_on_seg(a: P, b: P, q: P) -> P {
@@ -336,6 +381,36 @@ impl App {
         }
     }
 
+    fn checked_size(&self, k: usize) -> [f64; 2] {
+        self.result.formats.get(k).map_or([self.spec.w, self.spec.h], |f| [f.w, f.h])
+    }
+
+    /// UX10: the same inputs used by sheet_issues. Do not show a passing
+    /// check (or markers in the drawing) for a different sheet or clearance.
+    pub(crate) fn verification_change(&self) -> Option<&'static str> {
+        let v = &self.nverify;
+        let Some(check) = &v.checked else { return Some("No sheets checked."); };
+        if check.job != self.cur_job {
+            return Some("The job changed.");
+        }
+        if check.all != v.all_sheets || (!check.all && check.layouts[0].sheet != self.cur_sheet) {
+            return Some("The sheet selection changed.");
+        }
+        if check.safe != v.check_safe.then(|| self.safe_need()) {
+            return Some("Clearance changed.");
+        }
+        if self.plans_behind || check.spec != self.spec || (check.all && check.layouts.len() != self.result.sheets.len())
+            || check.layouts.iter().any(|l| {
+                let k = l.sheet;
+                k >= self.result.sheets.len() || l.size != self.checked_size(k)
+                    || self.plans.get(k).is_none_or(|p| std::sync::Arc::as_ptr(p) != l.plan.as_ptr())
+                    || l.cuts != self.cut_lines.get(k).map_or(&[][..], Vec::as_slice)
+            }) {
+            return Some("The layout or machining changed.");
+        }
+        None
+    }
+
     /// Run Verify Machining on the current sheet or on every sheet.
     pub fn verify_nest(&mut self) {
         self.refresh();
@@ -345,15 +420,24 @@ impl App {
         // Sheets with a plan; a sheet checked on the same plan before (Export's
         // review) gives what it found then.
         let idx: Vec<usize> = idx.into_iter().filter(|&k| k < self.result.sheets.len() && k < self.plans.len()).collect();
-        let found = self.sheet_issues(&idx, self.nverify.check_safe.then_some(need));
+        let safe = self.nverify.check_safe.then_some(need);
+        let found = self.sheet_issues(&idx, safe);
+        self.nverify.checked = (!idx.is_empty()).then(|| Verification {
+            job: self.cur_job,
+            all,
+            safe,
+            spec: self.spec.clone(),
+            layouts: idx.iter().map(|&sheet| CheckedLayout {
+                sheet,
+                size: self.checked_size(sheet),
+                plan: std::sync::Arc::downgrade(&self.plans[sheet]),
+                cuts: self.cut_lines.get(sheet).cloned().unwrap_or_default(),
+            }).collect(),
+        });
         let res: Vec<(usize, Vec<Issue>)> = idx.into_iter().zip(found).collect();
-        let bad = res.iter().filter(|r| !r.1.is_empty()).count();
-        self.status = if res.len() == 1 {
-            if bad == 0 { format!("Verify Machining: sheet {} is correct.", res[0].0 + 1) } else { format!("Verify Machining: sheet {} has {} problem(s).", res[0].0 + 1, res[0].1.len()) }
-        } else {
-            format!("Verify Machining: {} sheet(s) correct, {} incorrect.", res.len() - bad, bad)
-        };
+        self.nverify.revision = self.nverify.revision.wrapping_add(1);
         self.nverify.sheets = res;
+        self.status = self.nverify.summary();
         self.nverify.open = true;
     }
 
@@ -361,8 +445,8 @@ impl App {
     pub fn ribbon_verify(&mut self, ui: &mut egui::Ui) {
         let has = !self.result.sheets.is_empty();
         ribbon_group(ui, "Check", |ui| {
-            let r = crate::drawing::dropdown(ui, Icon::Verify, "Verify\nmachining", has).on_hover_text("Check the machining of this sheet or of every sheet: pierces in the scrap, holes first, safe distance between parts");
-            egui::Popup::menu(&r).show(|ui| {
+            let r = crate::drawing::dropdown(ui, Icon::Verify, "Verify\nmachining", has, "Check the machining of this sheet or of every sheet: pierces in the scrap, holes first, safe distance between parts");
+            crate::design::command_menu(&r, |ui| {
                 if ui.button("Verify machining in current sheet").clicked() {
                     self.nverify.all_sheets = false;
                     self.verify_nest();
@@ -375,7 +459,8 @@ impl App {
         });
     }
 
-    /// Verify Machining side panel: result at the top, then the settings.
+    /// UX10: keep the controls still while the results change, even when
+    /// several hundred problems are replaced by a single warning.
     pub fn nest_verify_window(&mut self, ctx: &egui::Context) {
         if !self.nverify.open {
             return;
@@ -383,78 +468,120 @@ impl App {
         let mut open = true;
         let mut rerun = false;
         let mut goto = None;
-        egui::Window::new("Verify Machining").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-16.0, 140.0]).default_width(330.0).collapsible(false).show(ctx, |ui| {
-            let v = &self.nverify;
-            let bad = v.sheets.iter().filter(|s| !s.1.is_empty()).count();
-            // VM4/VM5: totals whenever all sheets were checked (even if there is
-            // only one), "Current sheet" when only the shown sheet was.
-            if v.sheets.len() > 1 || v.all_sheets {
-                // The original's totals (rule VM4).
-                ui.horizontal(|ui| {
-                    chip(ui, &format!("Correct sheets: {}", v.sheets.len() - bad), th().ok_bg, th().ok_fg);
-                    chip(ui, &format!("Incorrect sheets: {bad}"), if bad > 0 { th().warn_bg } else { th().hover }, if bad > 0 { th().warn_fg } else { th().text_dim });
-                });
-            } else {
-                ui.label(RichText::new("Current sheet").strong());
-            }
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for (k, issues) in &v.sheets {
-                    ui.horizontal(|ui| {
-                        let (mark, col) = if issues.is_empty() { ("✔", th().ok_fg) } else { ("⚠", th().warn_fg) };
-                        ui.label(RichText::new(mark).color(col));
-                        if ui.link(format!("Sheet {}", k + 1)).clicked() {
-                            goto = Some(*k);
-                        }
-                        ui.label(RichText::new(if issues.is_empty() { verify_message(VERIFY_OK).to_string() } else { format!("{} problem(s)", issues.len()) }).color(th().text_dim));
+        use crate::design::{self, Tone};
+        let has_sheets = !self.result.sheets.is_empty();
+        design::inspector(ctx, "Verify Machining", 382.0, 506.0).vscroll(false).open(&mut open).show(ctx, |ui| {
+            let height = ui.available_height();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                let v = &mut self.nverify;
+                design::inset(ui, "", |ui| {
+                    ui.checkbox(&mut v.check_safe, "Check safe distance")
+                        .on_hover_text("Also check the clearance between parts against the minimum distance.");
+                    ui.add_enabled_ui(v.check_safe, |ui| {
+                        crate::widgets::picker_row(ui, "Rule", |ui| {
+                            // VM2: "Value", then "The separation of parts".
+                            crate::widgets::pick_list(ui, "safe_kind", Some(170.0), if v.by_value { "Value" } else { "The separation of parts" }, &mut v.by_value, [true, false], |&b| if b { "Value" } else { "The separation of parts" })
+                        });
+                        // "Minimum distance": typed for Value; for the separation of
+                        // parts it shows that separation and can't be edited
+                        // (rule VM2).
+                        ui.horizontal(|ui| {
+                            let label = ui.label("Minimum distance");
+                            if v.by_value {
+                                crate::units::drag_len_in(ui, &mut v.value, self.cfg.nesting.units, 0.0, MIN_DIST_MAX).labelled_by(label.id);
+                            } else {
+                                let mut sep = self.spec.gap;
+                                ui.add_enabled_ui(false, |ui| crate::units::drag_len_in(ui, &mut sep, self.cfg.nesting.units, 0.0, f64::MAX).labelled_by(label.id));
+                            }
+                        });
                     });
-                    // Grouped by the original's result code, its message first.
-                    let mut codes: Vec<u8> = issues.iter().map(|i| i.code).collect();
-                    codes.sort_unstable();
-                    codes.dedup();
-                    for c in codes {
-                        ui.label(RichText::new(format!("  ⚠ {}", verify_message(c))).size(11.5).color(th().warn_fg));
-                        for i in issues.iter().filter(|i| i.code == c) {
-                            ui.label(RichText::new(format!("      • {}", i.text)).size(11.0));
+                });
+                design::actions(ui, |ui| {
+                    ui.radio_value(&mut self.nverify.all_sheets, false, "Current sheet");
+                    ui.radio_value(&mut self.nverify.all_sheets, true, "All sheets");
+                    rerun |= design::primary(ui, "Verify", has_sheets).clicked();
+                });
+                ui.add_space(5.0);
+                let v = &self.nverify;
+                let change = self.verification_change();
+                let checked = v.checked.as_ref().filter(|c| c.job == self.cur_job);
+                if let Some(reason) = change {
+                    if !has_sheets {
+                        design::message(ui, Tone::Info, "Nest a sheet to check its machining.");
+                    } else {
+                        design::message(ui, Tone::Warning, &format!("{reason} Choose Verify to update the results."));
+                        if let Some(c) = checked {
+                            ui.label(design::secondary(c.summary(self.cfg.nesting.units)));
                         }
                     }
+                } else if let Some(c) = checked {
+                    let bad = v.sheets.iter().filter(|s| !s.1.is_empty()).count();
+                    // VM4/VM5: show totals even for an all-sheets run on a single sheet.
+                    if c.all {
+                        ui.horizontal_wrapped(|ui| {
+                            design::badge(ui, if bad == v.sheets.len() { Tone::Neutral } else { Tone::Good }, &format!("Correct sheets · {}", v.sheets.len() - bad));
+                            design::badge(ui, if bad > 0 { Tone::Warning } else { Tone::Neutral }, &format!("Incorrect sheets · {bad}"));
+                        });
+                    } else {
+                        ui.label(design::heading(ui, "Current sheet", 14.0));
+                    }
+                    design::inset(ui, &c.summary(self.cfg.nesting.units), |ui| {
+                        let mut selected = self.cur_sheet;
+                        if v.sheets.len() > 3 || (v.sheets.len() > 1 && bad != 0) {
+                            if crate::widgets::picker_row(ui, "Jump to sheet", |ui| {
+                                let name = |&k: &usize| {
+                                    let n = v.sheets[k].1.len();
+                                    if n == 0 { format!("Sheet {} · Correct", k + 1) }
+                                    else { format!("Sheet {} · {}", k + 1, design::count(n, "problem")) }
+                                };
+                                selected = selected.min(v.sheets.len() - 1);
+                                let width = ui.available_width().min(205.0);
+                                crate::widgets::pick_list(ui, "result_sheet", Some(width), name(&selected), &mut selected, 0..v.sheets.len(), name)
+                            }).changed() {
+                                goto = Some(selected);
+                            }
+                        }
+                        let cap = (height - if bad > 0 && c.all { 328.0 } else { 296.0 }).clamp(88.0, 480.0);
+                        egui::ScrollArea::vertical().id_salt("findings").max_height(cap).show(ui, |ui| {
+                            let reveal = design::reveal_selection(ui, (v.revision, selected));
+                            for (k, issues) in &v.sheets {
+                                let sheet = ui.horizontal_wrapped(|ui| {
+                                    let (mark, col) = if issues.is_empty() { ("✔", th().ok_fg) } else { ("⚠", th().warn_fg) };
+                                    ui.label(RichText::new(mark).color(col));
+                                    if ui.link(format!("Sheet {}", k + 1)).on_hover_text("Show this sheet in the drawing").clicked() {
+                                        goto = Some(*k);
+                                    }
+                                    let result = if issues.is_empty() { "No problems found".into() } else { design::count(issues.len(), "problem") };
+                                    ui.label(RichText::new(result).color(th().text_dim));
+                                });
+                                if reveal && selected == *k { sheet.response.scroll_to_me(Some(egui::Align::Min)); }
+                                // VM3: group by result code, with the message first.
+                                let mut codes: Vec<u8> = issues.iter().map(|i| i.code).collect();
+                                codes.sort_unstable();
+                                codes.dedup();
+                                for code in codes {
+                                    ui.label(design::heading(ui, verify_message(code), 13.0).color(th().warn_fg));
+                                    for i in issues.iter().filter(|i| i.code == code) {
+                                        ui.label(design::secondary(format!("• {}", i.text)));
+                                    }
+                                }
+                            }
+                        });
+                        ui.label(design::secondary("Checks include touching or overlapping parts, sheet boundaries and missing lead-ins."));
+                    });
                 }
             });
-            // VM3: say what was checked, so "no problems" isn't read as more.
-            ui.label(RichText::new("Checked: parts touching, overlapping or closer than the minimum distance; parts reaching outside the sheet; cut contours without lead-ins.").size(11.0).color(th().text_dim));
-            ui.separator();
-            let v = &mut self.nverify;
-            ui.label(RichText::new("Sheet").strong());
-            ui.checkbox(&mut v.check_safe, "Check safe distance");
-            ui.add_enabled_ui(v.check_safe, |ui| {
-                ui.horizontal(|ui| {
-                    // The original's list: "Value", then "The separation of parts".
-                    crate::widgets::pick_list(ui, "safe_kind", Some(170.0), if v.by_value { "Value" } else { "The separation of parts" }, &mut v.by_value, [true, false], |&b| if b { "Value" } else { "The separation of parts" });
-                });
-                // "Minimum distance": typed for Value; for the separation of
-                // parts it shows that separation and can't be edited
-                // (rule VM2).
-                ui.horizontal(|ui| {
-                    ui.label("Minimum distance");
-                    if v.by_value {
-                        crate::units::drag_len_in(ui, &mut v.value, self.cfg.nesting.units, 0.0, MIN_DIST_MAX);
-                    } else {
-                        let mut sep = self.spec.gap;
-                        ui.add_enabled_ui(false, |ui| crate::units::drag_len_in(ui, &mut sep, self.cfg.nesting.units, 0.0, f64::MAX));
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.nverify.all_sheets, false, "Current sheet");
-                ui.radio_value(&mut self.nverify.all_sheets, true, "All sheets");
-                rerun |= ui.button("Verify").clicked();
-            });
         });
-        if let Some(k) = goto {
-            self.cur_sheet = k;
-            self.refresh();
-        }
         if rerun {
             self.verify_nest();
+        } else if let Some(reason) = self.verification_change() {
+            if self.status.starts_with("Verify Machining:") {
+                self.status = if has_sheets { format!("Verify Machining: {reason} Verify again.") } else { "Verify Machining: no sheets to check.".into() };
+            }
+        } else if let Some(k) = goto {
+            self.select_sheet(k);
+        } else if self.status.starts_with("Verify Machining:") && self.status.ends_with("Verify again.") {
+            self.status = self.nverify.summary();
         }
         if !open {
             self.nverify.open = false;
@@ -463,7 +590,7 @@ impl App {
 
     /// Red marks between parts that are too close, on the shown sheet.
     pub fn verify_canvas(&self, painter: &egui::Painter, map: &crate::view::Map) {
-        if !self.nverify.open {
+        if !self.nverify.open || self.verification_change().is_some() {
             return;
         }
         let Some((_, issues)) = self.nverify.sheets.iter().find(|s| s.0 == self.cur_sheet) else { return };

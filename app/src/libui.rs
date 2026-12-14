@@ -2,6 +2,7 @@
 //! app's own library (library.rs), browse and search it, open jobs and add
 //! stored products to the open job.
 
+use crate::design::{self, Tone};
 use crate::engine::folderops::Stage;
 use crate::library::{Changed, Entry, Kind, Library, Record, Refused, SaveTo};
 use crate::libtree::{TreeAct, TreeLook};
@@ -18,6 +19,8 @@ pub struct LibUi {
     pub tab: usize,
     pub search: String,
     pub entries: Vec<Entry>,
+    /// The exact record and Library shown when the operator chose Delete.
+    removal: Option<(std::path::PathBuf, Entry)>,
     pub loaded: bool,
     /// Library products with their parts, for the Add product menu.
     pub products: Vec<(Entry, crate::nest::Part)>,
@@ -58,34 +61,44 @@ pub struct LibUi {
 #[derive(Default)]
 pub struct RecentLook {
     paths: Vec<String>,
-    there: Vec<bool>,
+    modified: Vec<Option<u64>>,
     at: Option<std::time::Instant>,
-    looking: Option<(Vec<String>, std::thread::JoinHandle<Vec<bool>>)>,
+    looking: Option<(Vec<String>, std::thread::JoinHandle<Vec<Option<u64>>>)>,
 }
 
 /// How long a look at the recent job files is kept before the next.
 const RECENT_LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn recent_there(paths: &[String]) -> Vec<bool> {
-    paths.iter().map(|r| std::path::Path::new(r).exists()).collect()
+/// One lookup per path supplies both its availability and the file date
+/// used by Open job. A file with no modification date still opens.
+fn recent_times(paths: &[String]) -> Vec<Option<u64>> {
+    paths.iter().map(|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(stamp.map_or(0, |t| t.as_secs()))
+    }).collect()
 }
 
 impl RecentLook {
     /// Is each of `paths` there? A look in the background asks `wake` for
     /// a new frame when it's done, so what it found is shown at once.
     pub fn there(&mut self, paths: &[String], wake: Option<&egui::Context>) -> Vec<bool> {
+        self.modified(paths, wake).iter().map(Option::is_some).collect()
+    }
+
+    pub fn modified(&mut self, paths: &[String], wake: Option<&egui::Context>) -> &[Option<u64>] {
         if self.looking.as_ref().is_some_and(|(_, h)| h.is_finished()) {
             let (asked, h) = self.looking.take().unwrap();
             if let Ok(there) = h.join()
                 && asked == paths
                 && self.paths == paths
             {
-                self.there = there;
+                self.modified = there;
             }
         }
         if self.paths != paths || self.at.is_none() {
             self.paths = paths.to_vec();
-            self.there = recent_there(paths);
+            self.modified = recent_times(paths);
             self.at = Some(std::time::Instant::now());
             self.looking = None;
         } else if self.looking.is_none() && self.at.is_some_and(|t| t.elapsed() >= RECENT_LOOK_AGAIN) {
@@ -95,7 +108,7 @@ impl RecentLook {
             self.looking = Some((
                 asked,
                 std::thread::spawn(move || {
-                    let there = recent_there(&p);
+                    let there = recent_times(&p);
                     if let Some(ctx) = wake {
                         ctx.request_repaint();
                     }
@@ -104,8 +117,14 @@ impl RecentLook {
             ));
             self.at = Some(std::time::Instant::now());
         }
-        self.there.clone()
+        &self.modified
     }
+}
+
+/// Job files saved on a different platform keep their path separators.
+pub(crate) fn recent_name(path: &str) -> (&str, &str) {
+    let (dir, file) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
+    (dir, std::path::Path::new(file).file_stem().and_then(|n| n.to_str()).unwrap_or(file))
 }
 
 /// What an open job read from the Library (LB7): the revision of its
@@ -116,6 +135,20 @@ pub struct LibRead {
     /// BK12: the shop's restore generation the job was read or saved in.
     pub restore: u64,
     pub parts: std::collections::BTreeMap<String, Record>,
+}
+
+/// One of the decisions available for a specific Library conflict.
+struct SaveChoice {
+    label: &'static str,
+    detail: &'static str,
+    tone: Tone,
+    apply: fn(&mut App),
+}
+
+impl SaveChoice {
+    fn new(label: &'static str, detail: &'static str, tone: Tone, apply: fn(&mut App)) -> Self {
+        Self { label, detail, tone, apply }
+    }
 }
 
 /// A save someone else's newer save stopped (LB7), and what it asks (LB9).
@@ -194,13 +227,10 @@ impl LibUi {
 /// then Try again and the Settings page. Returns (Try again, Settings) clicks.
 pub fn unreachable_note(ui: &mut egui::Ui, msg: &str) -> (bool, bool) {
     let mut out = (false, false);
-    egui::Frame::new().fill(th().warn_bg).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-        ui.label(RichText::new(format!("⚠ {msg}")).color(th().warn_fg));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            out.0 = ui.button("Try again").on_hover_text("Look for the Library again").clicked();
-            out.1 = ui.button("Library folder…").on_hover_text("Settings → Folders: where the Library is").clicked();
-        });
+    design::message(ui, Tone::Warning, msg);
+    ui.horizontal_wrapped(|ui| {
+        out.0 = ui.button("Try again").on_hover_text("Look for the Library again").clicked();
+        out.1 = ui.button("Library folder…").on_hover_text("Settings → Folders: where the Library is").clicked();
     });
     out
 }
@@ -460,7 +490,7 @@ impl App {
             // A material that can't be told (MA31): adding one by
             // that name wouldn't say which; pick one instead.
             if !name.is_empty() && !crate::engine::material::cant_tell(id, &name) {
-                add = ui.button(format!("Add {name} to the list")).on_hover_text("Adds it to the material list, based on mild steel (0010) until you set its standard and values in Settings → Materials").clicked();
+                add = design::named_button(ui, "Add material", &format!("Add {name} to the list")).on_hover_text("Adds it to the material list, based on mild steel (0010) until you set its standard and values in Settings → Materials").clicked();
             }
         });
         if add {
@@ -766,8 +796,8 @@ impl App {
     pub fn save_mine_as_copy(&mut self) {
         let Some(c) = self.job_question() else { return };
         let theirs = self.job_name.clone();
-        if self.save_copy() {
-            self.status = format!("{} {theirs} stays as {} saved it.", self.status, c.saved_by(&self.clock));
+        if self.save_copy() && !c.gone {
+            self.status = format!("{} The original job {theirs} is unchanged.", self.status);
         }
     }
 
@@ -821,11 +851,7 @@ impl App {
     /// ask (LB9).
     fn ask_about_job(&mut self, c: Changed) {
         self.libui.overwrite = None;
-        self.status = if c.gone {
-            format!("{} was taken out of the library by a restore of the shop ({}) since you opened it — nothing was saved. Save yours as a copy, or save it again.", self.job_name, c.saved_by(&self.clock))
-        } else {
-            format!("{} was saved by {} since you opened it — nothing was saved. Reload theirs, save yours as a copy, or overwrite theirs.", self.job_name, c.saved_by(&self.clock))
-        };
+        self.status = job_changed(&self.job_name, &c, &self.clock);
         self.libui.question = Some(SaveQuestion::Job(c));
     }
 
@@ -928,9 +954,12 @@ impl App {
                     self.part_place_words(rec.id)
                 );
             }
-            Err(Refused::Changed(c)) => {
+            Err(Refused::Changed(mut c)) => {
+                // BK12: a removed record only supplies its Library number.
+                // Keep the drawing reference that this question must still match.
+                if c.gone { c.name = p.name.clone(); }
                 let added = !matches!(to, SaveTo::Unread(_));
-                self.status = format!("{} — nothing was saved. Keep theirs, overwrite it, or save yours under a new name.", part_changed(&c, added, &self.clock));
+                self.status = part_changed(&c, added, &self.clock);
                 self.libui.question = Some(SaveQuestion::Part { part: i, changed: c, added });
             }
             Err(Refused::Failed(e)) => self.status = format!("Couldn't save to the library: {e}"),
@@ -955,7 +984,7 @@ impl App {
     /// is; saving it again asks again.
     pub fn keep_theirs(&mut self) {
         if let Some((_, c)) = self.part_question() {
-            self.status = format!("Kept {} as {} saved it; yours wasn't saved.", c.name, c.saved_by(&self.clock));
+            self.status = format!("Kept {} in this job. The Library is unchanged.", c.name);
         }
     }
 
@@ -1044,7 +1073,7 @@ impl App {
                     self.lib_read.parts.insert(name.clone(), Record { id, revision: pf.revision, restore: generation });
                 }
                 self.parts.push(p);
-                self.sel_part = Some(self.parts.len() - 1);
+                self.follow_product(self.parts.len().checked_sub(1));
                 self.stale = true;
                 self.status = format!("Added {name} from the library — nest to place it.{newer}");
             }
@@ -1055,7 +1084,7 @@ impl App {
     /// Ribbon group (Jobs screen): Library.
     pub fn ribbon_library(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Library", |ui| {
-            if ribbon_button(ui, Icon::Library, "Library", self.libui.open, true).on_hover_text("This app's own product and job database — a folder you can share").clicked() {
+            if ribbon_button(ui, Icon::Library, "Library", self.libui.open, true, "This app's own product and job database — a folder you can share").clicked() {
                 self.libui.open = !self.libui.open;
                 if self.libui.open {
                     self.lib_refresh();
@@ -1065,7 +1094,7 @@ impl App {
                 Some(id) => format!("Save the open job over library job {id}"),
                 None => "Save the open job into the library".into(),
             };
-            if ribbon_button(ui, Icon::LibrarySave, "Save to\nlibrary", false, true).on_hover_text(tip).clicked() {
+            if ribbon_button(ui, Icon::LibrarySave, "Save to\nlibrary", false, true, tip).clicked() {
                 self.save_job_to_library();
             }
         });
@@ -1073,31 +1102,35 @@ impl App {
 
     pub fn library_window(&mut self, ctx: &egui::Context) {
         if !self.libui.open {
+            self.libui.removal = None;
             return;
         }
         if !self.libui.loaded {
             self.lib_refresh();
         }
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "library_window");
         // What a row or a part folder's menu asked for, and in which tab.
         let mut acted: Option<(Kind, TreeAct)> = None;
         // What a button asked for, done after the window.
         let mut action: Option<fn(&mut App)> = None;
-        let folders: fn(&mut App) = |a| a.open_settings(crate::settings_ui::Section::Folders);
+        let folders: fn(&mut App) = |a| a.open_settings_at(crate::settings_ui::Section::Folders, "Library folder");
         let dir = self.library_dir();
         let error = self.libui.error.clone();
-        egui::Window::new(RichText::new("Library").size(16.0).strong()).id(egui::Id::unique("library_window")).pivot(egui::Align2::CENTER_TOP).default_pos(dialog_pos(ctx)).open(&mut open).default_size([980.0, 460.0]).collapsible(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // The folder's own name (the full path on hover): where saved jobs go.
+        design::window(ctx, "library_window", "Library", [970.0, 574.0], [604.0, 340.0]).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
+            ui.horizontal_wrapped(|ui| {
                 let short = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().to_string());
-                ui.label(RichText::new(format!("Library folder: {short}")).size(11.5).color(th().text_dim)).on_hover_text(dir.display().to_string());
+                ui.label(design::caption(ui, "Library folder"));
+                let font = design::weight(ui, 13.5);
+                let (title, _) = design::elide(ui, &short, font.clone(), (ui.available_width() - 215.0).max(100.0));
+                ui.label(RichText::new(title).font(font).color(th().text_strong)).on_hover_text(dir.display().to_string());
                 if error.is_some() {
                     return;
                 }
-                if ui.small_button("Folder…").on_hover_text("Settings → Folders: put the library on a shared drive for the whole shop").clicked() {
+                if ui.button("Folder…").on_hover_text("Settings → Folders: put the library on a shared drive for the whole shop").clicked() {
                     action = Some(folders);
                 }
-                if ui.small_button("Rescan").on_hover_text("Rebuild the list from the record files").clicked() {
+                if ui.button("Rescan").on_hover_text("Rebuild the list from the record files").clicked() {
                     action = Some(|a| {
                         match a.library().and_then(|l| l.rebuild_index()) {
                             Ok(n) => a.status = format!("Library rescanned: {n} record(s)."),
@@ -1111,7 +1144,6 @@ impl App {
             // Unreachable, not empty (LB11): the message instead of the lists.
             if let Some(e) = &error {
                 ui.add_space(12.0);
-                ui.set_max_width(640.0);
                 match unreachable_note(ui, e) {
                     (true, _) => action = Some(App::lib_retry),
                     (_, true) => action = Some(folders),
@@ -1121,61 +1153,56 @@ impl App {
                 ui.label(RichText::new("Open jobs stay open. Save job keeps a copy of a job in a file on this PC until the Library can be reached again.").size(11.5).color(th().text_dim));
                 return;
             }
-            ui.horizontal(|ui| {
+            design::strip(ui, "", |ui| {
                 let nj = self.libui.entries.iter().filter(|e| e.kind == Kind::Job).count();
                 let np = self.libui.entries.len() - nj;
                 let tube = self.in_tube();
                 if tube {
                     self.libui.tab = 0;
                 }
-                for (k, n) in [format!("Jobs ({nj})"), format!("Products ({np})")].iter().enumerate() {
-                    if tube && k == 1 {
-                        continue;
-                    }
-                    if ui.selectable_label(self.libui.tab == k, RichText::new(n).strong()).clicked() {
-                        self.libui.tab = k;
-                    }
+                if design::tab(ui, "Jobs", self.libui.tab == 0).clicked() {
+                    self.libui.tab = 0;
                 }
-                ui.add_space(12.0);
-                ui.add(egui::TextEdit::singleline(&mut self.libui.search).hint_text("🔍 Search name or folder").desired_width(240.0));
-                ui.add_space(12.0);
+                design::badge(ui, Tone::Neutral, &nj.to_string());
+                if !tube {
+                    if design::tab(ui, "Products", self.libui.tab == 1).clicked() {
+                        self.libui.tab = 1;
+                    }
+                    design::badge(ui, Tone::Neutral, &np.to_string());
+                }
+                ui.separator();
+                design::search(ui, &mut self.libui.search, "Name, reference or folder", 242.0);
                 // An empty list offers this itself, in the middle of the window.
                 let empty = !self.libui.entries.iter().any(|e| e.kind == if self.libui.tab == 0 { Kind::Job } else { Kind::Product });
                 if !empty {
                     if self.libui.tab == 0 {
-                        if ui.button("Save open job").clicked() {
+                        if design::primary(ui, "Save open job", true).clicked() {
                             action = Some(App::save_job_to_library);
                         }
-                    } else if ui.button("Add open job's products").clicked() {
+                    } else if design::primary(ui, "Add open job's products", true).clicked() {
                         action = Some(App::add_products_to_library);
                     }
                 }
             });
-            ui.separator();
             let kind = if self.libui.tab == 0 { Kind::Job } else { Kind::Product };
-            let needle = self.libui.search.to_lowercase();
+            let needle = self.libui.search.trim().to_lowercase();
             let un = self.unit();
             if !self.libui.entries.iter().any(|e| e.kind == kind) {
                 // Empty: say what the library is for and offer the next step.
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    let (msg, btn) = if kind == Kind::Job {
-                        ("No jobs in the Library yet — it holds jobs saved with \"Save to library\", for every PC that shares this folder. Jobs saved with Save job are files: find them under Open job ▾ (recent jobs) or browse for one.", "Save open job to the Library")
-                    } else {
-                        ("No products yet. Products can be added to any job from here.", "Add open job's products")
-                    };
-                    ui.set_max_width(560.0);
-                    ui.label(RichText::new(msg).color(th().text));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new(btn).color(egui::Color32::WHITE)).fill(th().accent).min_size(egui::Vec2::new(0.0, 30.0))).clicked() {
+                let (title, msg, btn) = if kind == Kind::Job {
+                    ("No jobs in the Library yet", "Jobs saved to this Library are available on every PC that shares the folder. Use Open job for jobs saved to individual files.", "Save open job to the Library")
+                } else {
+                    ("No products in the Library yet", "Save the open job’s products to reuse them in other jobs.", "Add open job's products")
+                };
+                design::section(ui, title, msg, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if design::named_primary(ui, "Save to empty Library", btn, true).clicked() {
                             action = Some(if kind == Kind::Job { App::save_job_to_library } else { App::add_products_to_library });
                         }
-                        if kind == Kind::Job && ui.add(egui::Button::new("Open a job file…").min_size(egui::Vec2::new(0.0, 30.0))).clicked() {
+                        if kind == Kind::Job && ui.button("Open a job file…").clicked() {
                             action = Some(App::open_job_dialog);
                         }
                     });
-                    ui.add_space(12.0);
                 });
             }
             if kind == Kind::Product {
@@ -1189,12 +1216,21 @@ impl App {
                 };
                 let look = TreeLook {
                     title: format!("📦 Library parts ({parts})"),
-                    tip: "Library parts, filed in the Library's part folders: the same on every PC that shares it. Right-click: New ▸ Folder, Paste, Refresh".into(),
+                    tip: "Library parts, filed in the Library's part folders: the same on every PC that shares it. Right-click: New → Folder, Paste, Refresh".into(),
                     empty: "📦 Part folders — none yet".into(),
-                    empty_tip: "Library parts go into the part folder named like their job's folder. Right-click here for New ▸ Folder.".into(),
+                    empty_tip: "Library parts go into the part folder named like their job's folder. Right-click here for New → Folder.".into(),
                     salt: "lib_parts_root",
                 };
-                egui::ScrollArea::vertical().id_salt("lib_parts").auto_shrink([false, false]).show(ui, |ui| {
+                if needle.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.libui.parts.tree.folders.is_empty() && ui.button("Expand folders").clicked() {
+                            let parts = &mut self.libui.parts;
+                            parts.reveal.extend(parts.tree.folders.iter().map(|f| f.id));
+                        }
+                        ui.label(design::secondary("Right-click a folder to create, rename or move it."));
+                    });
+                }
+                egui::ScrollArea::vertical().id_salt(("lib_parts", needle.is_empty())).auto_shrink([false, false]).show(ui, |ui| {
                     if let Some(a) = self.lib_tree(ui, Kind::Product, &needle, &look, &row) {
                         acted = Some((Kind::Product, a));
                     }
@@ -1205,19 +1241,23 @@ impl App {
             // Library's job folders (JX10).
             let tree = &self.libui.jobs.tree;
             let folder = |e: &Entry| tree.path(tree.folder_of(e.id));
-            let mut rows: Vec<&Entry> = self.libui.entries.iter().filter(|e| e.kind == Kind::Job && (needle.is_empty() || e.name.to_lowercase().contains(&needle) || folder(e).to_lowercase().contains(&needle))).collect();
+            let mut rows: Vec<&Entry> = self.libui.entries.iter().filter(|e| {
+                e.kind == Kind::Job && (needle.is_empty() || e.name.to_lowercase().contains(&needle)
+                    || folder(e).to_lowercase().contains(&needle)
+                    || crate::library::auto_ref(e.kind, e.id).to_lowercase().contains(&needle))
+            }).collect();
             rows.sort_by(|a, b| b.updated.cmp(&a.updated));
             if rows.is_empty() && self.libui.entries.iter().any(|e| e.kind == Kind::Job) {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(RichText::new("Nothing matches the search.").color(th().text));
-                });
+                design::message(ui, Tone::Neutral, "No jobs match. Clear the search to see all Library jobs.");
+            } else if !rows.is_empty() {
+                let count = crate::folders::noun(Kind::Job, rows.len());
+                ui.label(design::secondary(format!("{count} · Most recently saved first")));
             }
             // Jobs that share their name with another job: Libraries saved
             // before names were unique (JX17). Marked so one can be renamed.
             let twins = crate::library::shared_job_names(&self.libui.entries);
             let mut act = None;
-            egui::ScrollArea::vertical().id_salt("lib_rows").auto_shrink([false, false]).show_rows(ui, 30.0, rows.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt(("lib_rows", needle.is_empty())).auto_shrink([false, false]).show_rows(ui, RECORD_HEIGHT, rows.len(), |ui, range| {
                 for e in &rows[range] {
                     let same = twins.get(&e.id).map(|others| {
                         let which: Vec<String> = others
@@ -1251,22 +1291,43 @@ impl App {
         match acted {
             Some((Kind::Job, TreeAct::Open(id))) => self.open_library_job(id),
             Some((Kind::Product, TreeAct::Open(id))) => self.add_library_product(id),
-            // A job someone else has in use is refused, naming them (CU11).
-            Some((k, TreeAct::Remove(id))) => {
-                if self.delete_from_library(k, id) {
-                    let v = self.libui.view(k);
-                    if v.cut == Some(LibItem::record(k, id)) {
-                        v.cut = None;
-                    }
-                }
+            Some((kind, TreeAct::Remove(id))) => {
+                self.libui.removal = self.libui.entries.iter().find(|e| e.kind == kind && e.id == id).cloned().map(|e| (dir, e));
             }
             _ => {}
         }
+        self.library_removal(ctx);
     }
 
-    /// Delete a record from the Library (the Library window's 🗑). A job
-    /// someone else has in use is refused, naming who and since when
-    /// (CU11). Deleted or not.
+    /// Keep Delete separate from opening a record or adding one to the job.
+    /// If the folder changes, or a refresh replaces the row, ask again on it.
+    fn library_removal(&mut self, ctx: &egui::Context) {
+        let Some((dir, entry)) = self.libui.removal.take() else { return };
+        if !self.libui.open || dir != self.library_dir() || !self.libui.entries.contains(&entry) {
+            return;
+        }
+        let (kind, id) = (entry.kind, entry.id);
+        let noun = if kind == Kind::Job { "job" } else { "product" };
+        let answer = design::removal(ctx, "delete_library_record",
+            &format!("Delete this {noun} from the Library?"), &entry.name, &crate::library::auto_ref(kind, id),
+            "This removes the record for every PC sharing this Library. You cannot undo this here.",
+            |ui| design::danger(ui, "Delete from the library"));
+        if answer == Some(true) {
+            // CU11 still applies when another PC holds the job.
+            if self.delete_from_library(kind, id) {
+                let v = self.libui.view(kind);
+                if v.cut == Some(LibItem::record(kind, id)) {
+                    v.cut = None;
+                }
+                self.status = format!("Deleted {} from the Library.", entry.name);
+            }
+        } else if answer.is_none() {
+            self.libui.removal = Some((dir, entry));
+        }
+    }
+
+    /// Delete a record from the Library. A job someone else has in use
+    /// is refused, naming who and since when (CU11). Deleted or not.
     pub fn delete_from_library(&mut self, k: Kind, id: u64) -> bool {
         let done = match self.library().and_then(|l| l.delete(k, id)) {
             Err(e) => {
@@ -1288,73 +1349,75 @@ impl App {
     /// part since it was read (LB9): who and when, and the choices.
     pub fn save_question_window(&mut self, ctx: &egui::Context) {
         let Some(q) = self.libui.question.clone() else { return };
-        let (title, text, choices): (&str, String, Vec<(&str, &str, fn(&mut App))>) = match &q {
-            // BK12: taken out by a restore: there's no save of theirs to
-            // reload or give sheets back from.
+        // UX11: distinguish edits still in the job from the Library version.
+        // A copy uses its own stock. After a restore there may be no original.
+        let reload = "Open the saved version and discard your edits to this job.";
+        let copy = "Create a separate job with its own sheets. The original stays unchanged.";
+        let part_copy = "Rename the part in this job and save it as a new Library part.";
+        let (title, text, choices) = match &q {
             SaveQuestion::Job(c) if c.gone => (
-                "A restore took this job out",
-                format!("{} was taken out of the library by a restore of the shop from a backup ({}) since you opened it. Nothing was saved.", self.job_name, c.saved_by(&self.clock)),
+                "Job missing after restore",
+                job_changed(&self.job_name, c, &self.clock),
                 vec![
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Its sheets are taken from the stock as restored.", App::save_mine_as_copy),
-                    ("Save it again", "Put yours back under its own number. Its sheets are taken from the stock as restored, not from what it held before the restore.", App::overwrite_theirs),
+                    SaveChoice::new("Save mine as a copy", "Create a new job and book its sheets from the restored stock.", Tone::Info, App::save_mine_as_copy),
+                    SaveChoice::new("Save it again", "Use the original job number and book its sheets from the restored stock.", Tone::Danger, App::overwrite_theirs),
                 ],
             ),
             SaveQuestion::Job(c) => (
                 "Someone else saved this job",
-                format!("{} was saved by {} since you opened it. Nothing was saved.", self.job_name, c.saved_by(&self.clock)),
+                job_changed(&self.job_name, c, &self.clock),
                 vec![
-                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped.", App::reload_theirs),
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it.", App::save_mine_as_copy),
-                    ("Overwrite", "Yours replaces theirs. Their sheets go back to stock; yours are taken.", App::overwrite_theirs),
+                    SaveChoice::new("Reload theirs", reload, Tone::Warning, App::reload_theirs),
+                    SaveChoice::new("Save mine as a copy", copy, Tone::Info, App::save_mine_as_copy),
+                    SaveChoice::new("Overwrite", "Replace the saved job. Return its sheets to stock and book yours.", Tone::Danger, App::overwrite_theirs),
                 ],
             ),
             SaveQuestion::Theirs(c) => (
-                "Someone else saved a job you've changed",
-                format!(
-                    "{} was saved by {} since you opened it. Your changes to it here aren't saved.",
-                    self.jobs.iter().find(|j| j.lib_id == Some(c.id)).map_or(c.name.as_str(), |j| j.name.as_str()),
-                    c.saved_by(&self.clock)
-                ),
+                "Someone else saved a job you edited",
+                job_changed(self.jobs.iter().find(|j| j.lib_id == Some(c.id)).map_or(&c.name, |j| &j.name), c, &self.clock),
                 vec![
-                    ("Reload theirs", "Open the job as they saved it. Your changes are dropped.", App::refresh_reload_theirs),
-                    ("Keep mine", "Keep working on yours. Saving it asks first, as theirs is newer.", App::keep_mine),
-                    ("Save mine as a copy", "Save yours as a new job under a free name. Theirs stays as they saved it.", App::refresh_copy_mine),
+                    SaveChoice::new("Reload theirs", reload, Tone::Warning, App::refresh_reload_theirs),
+                    SaveChoice::new("Keep mine", "Continue editing. You’ll be asked again before saving over their work.", Tone::Neutral, App::keep_mine),
+                    SaveChoice::new("Save mine as a copy", copy, Tone::Info, App::refresh_copy_mine),
+                ],
+            ),
+            SaveQuestion::Part { changed: c, added, .. } if c.gone => (
+                "Part missing after restore",
+                part_changed(c, *added, &self.clock),
+                vec![
+                    SaveChoice::new("Keep in job only", "Leave the restored Library unchanged.", Tone::Neutral, App::keep_theirs),
+                    SaveChoice::new("Save it again", "Put this part back in the Library under its original number.", Tone::Warning, App::overwrite_part),
+                    SaveChoice::new("Save mine under a new name", part_copy, Tone::Info, App::save_part_under_new_name),
                 ],
             ),
             SaveQuestion::Part { changed: c, added, .. } => (
-                "Someone else saved this library part",
-                format!("{}. Nothing was saved.", part_changed(c, *added, &self.clock)),
+                if *added { "Someone else saved this Library part" } else { "Part reference already in use" },
+                part_changed(c, *added, &self.clock),
                 vec![
-                    ("Keep theirs", "Save nothing. The part in this job stays as it is.", App::keep_theirs),
-                    ("Overwrite", "Yours replaces theirs in the library.", App::overwrite_part),
-                    ("Save mine under a new name", "This job's part takes a free name and is saved as a new library part.", App::save_part_under_new_name),
+                    SaveChoice::new("Keep theirs", "Keep the Library version and leave the part in this job unchanged.", Tone::Neutral, App::keep_theirs),
+                    SaveChoice::new("Overwrite", "Replace the Library part with the version in this job.", Tone::Danger, App::overwrite_part),
+                    SaveChoice::new("Save mine under a new name", part_copy, Tone::Info, App::save_part_under_new_name),
                 ],
             ),
         };
         let mut pick: Option<fn(&mut App)> = None;
-        let mut cancel = false;
-        egui::Window::new(RichText::new(title).size(15.0).strong()).id(egui::Id::unique("save_question")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(520.0);
-            egui::Frame::new().fill(th().warn_bg).corner_radius(4.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(text).color(th().warn_fg));
-            });
-            ui.add_space(8.0);
-            for (label, what, act) in &choices {
-                ui.horizontal(|ui| {
-                    let b = egui::Button::new(RichText::new(*label).strong()).min_size(egui::vec2(200.0, 28.0));
-                    if ui.add(b).clicked() {
-                        pick = Some(*act);
+        let can_cancel = matches!(q, SaveQuestion::Job(_));
+        let mut cancel = can_cancel && design::escape(ctx, "save_question");
+        design::prompt(ctx, "save_question", title, 554.0).show(ctx, |ui| {
+            design::window_body(ui);
+            let reserved = if can_cancel { 162.0 } else { 101.0 };
+            egui::ScrollArea::vertical().id_salt("save_choices").auto_shrink([false, true])
+                .max_height((ctx.content_rect().height() - reserved).max(120.0)).show(ui, |ui| {
+                    design::message(ui, Tone::Warning, &text);
+                    for choice in &choices {
+                        if design::choice(ui, choice.label, choice.detail, choice.tone).clicked() {
+                            pick = Some(choice.apply);
+                        }
                     }
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(*what).size(12.0).color(th().text_dim)).wrap());
                 });
-                ui.add_space(2.0);
-            }
-            if matches!(q, SaveQuestion::Job(_)) {
-                ui.add_space(4.0);
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    cancel |= ui.button("Cancel").on_hover_text("Close this and keep working; nothing is saved").clicked();
+            if can_cancel {
+                design::actions(ui, |ui| {
+                    cancel |= ui.button("Cancel").on_hover_text("Keep working without saving").clicked();
                 });
             }
         });
@@ -1362,20 +1425,17 @@ impl App {
             f(self);
         } else if cancel {
             self.libui.question = None;
-            self.status = match &q {
-                SaveQuestion::Job(c) if c.gone => format!("Not saved: a restore of the shop took {} out of the library.", self.job_name),
-                _ => format!("Not saved: {} has someone else's newer save.", self.job_name),
-            };
+            self.status = format!("{} is still open with unsaved edits. The Library is unchanged.", self.job_name);
         }
     }
 
     /// Recent files are shortcuts, separate from the shared job counts.
     /// An open file is already in the explorer. Never offer it twice.
     fn recent_job_files(&mut self, ui: &mut egui::Ui, needle: &str, act: &mut Option<crate::jobs::Act>) {
-        let recent: Vec<_> = self.cfg.recent_jobs.iter().filter(|r| {
+        let recent: Vec<_> = self.cfg.recent_jobs.iter().enumerate().filter(|(_, r)| {
             let p = std::path::Path::new(r);
             (needle.is_empty() || r.to_lowercase().contains(needle)) && self.open_file_index(p).is_none()
-        }).cloned().collect();
+        }).collect();
         if recent.is_empty() {
             return;
         }
@@ -1384,11 +1444,13 @@ impl App {
             h = h.open(Some(true));
         }
         h.show(ui, |ui| {
-            let there = self.libui.recent.there(&recent, Some(ui.ctx()));
-            for (r, ok) in recent.iter().zip(there) {
+            // Share one snapshot with Open job even as the explorer filter changes.
+            let there = self.libui.recent.there(&self.cfg.recent_jobs, Some(ui.ctx()));
+            for (i, r) in recent {
                 let p = std::path::PathBuf::from(r);
-                let name = p.file_stem().map_or(r.clone(), |n| n.to_string_lossy().to_string());
-                if ui.add_enabled(ok, egui::Button::new(name).frame(false)).on_hover_text(if ok { r.clone() } else { format!("{r}\n(moved or deleted)") }).clicked() {
+                let (_, name) = recent_name(r);
+                let row = ui.add_enabled_ui(there[i], |ui| action_button(ui, name, Icon::Folder)).inner;
+                if row.on_hover_text(r).on_disabled_hover_text(format!("{r}\nFile moved or unavailable")).clicked() {
                     *act = Some(crate::jobs::Act::OpenFile(p));
                 }
             }
@@ -1403,7 +1465,7 @@ impl App {
                 self.lib_retry();
             }
             if folder {
-                self.open_settings(crate::settings_ui::Section::Folders);
+                self.open_settings_at(crate::settings_ui::Section::Folders, "Library folder");
             }
         } else if self.job_stage == Stage::Saved || list.wip > list.local.len() {
             if let Some(a) = self.library_folder_tree(ui, list) {
@@ -1437,16 +1499,20 @@ fn record_info(e: &Entry, un: crate::units::LenUnit, base: &crate::blm::BlmSetti
     let mat = crate::engine::material::name_or(e.material, "");
     if e.kind == Kind::Job {
         let gas = crate::gas::JobGas::of(e.gas, base.gas_id, &base.gas_name).shown();
-        let sheet = format!("{mat} {} · {gas} · {} · {} products · {} sheets", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a, e.count_b);
+        let products = design::count(e.count_a, "product");
+        let sheets = design::count(e.count_b, "sheet");
+        let sheet = format!("{mat} {} · {gas} · {} · {products} · {sheets}", un.thickness(e.thickness), un.size(e.w, e.h, 0));
         match e.tube_parts {
-            Some(n) if n > 0 && e.count_a == 0 && e.count_b == 0 => format!("Tube · {n} tube parts"),
-            Some(n) if n > 0 => format!("Sheet + Tube · {n} tube parts · {sheet}"),
+            Some(n) if n > 0 && e.count_a == 0 && e.count_b == 0 => format!("Tube · {}", design::count(n, "tube part")),
+            Some(n) if n > 0 => format!("Sheet + Tube · {} · {sheet}", design::count(n, "tube part")),
             _ => sheet,
         }
     } else {
         format!("{mat} {} · {} · qty {}", un.thickness(e.thickness), un.size(e.w, e.h, 0), e.count_a)
     }
 }
+
+const RECORD_HEIGHT: f32 = 68.0;
 
 /// One record's row in the Library window: its reference, name and chips
 /// ("same name", JX17, with `same_name` on hover; a job another PC has in
@@ -1457,45 +1523,67 @@ fn record_info(e: &Entry, un: crate::units::LenUnit, base: &crate::blm::BlmSetti
 #[allow(clippy::too_many_arguments)]
 fn lib_row(ui: &mut egui::Ui, e: &Entry, folder: Option<&str>, same_name: Option<&str>, in_use: Option<&str>, info: &str, saved: &str, cut: bool, act: &mut Option<TreeAct>) {
     let part = e.kind == Kind::Product;
-    ui.horizontal(|ui| {
-        ui.set_min_height(28.0);
-        ui.label(RichText::new(crate::library::auto_ref(e.kind, e.id)).monospace().size(11.0).color(th().text_dim));
-        let name = if cut { RichText::new(format!("✂ {}", e.name)).strong().color(th().text_dim) } else { RichText::new(&e.name).strong() };
-        let r = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+    let reference = crate::library::auto_ref(e.kind, e.id);
+    let name = if cut { format!("✂ {}", e.name) } else { e.name.clone() };
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), RECORD_HEIGHT), egui::Sense::click());
+    if !ui.is_rect_visible(rect) { return; }
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    let t = th();
+    let edge = if row.has_focus() { t.accent } else { t.border };
+    ui.painter().rect(rect, 6, if row.hovered() { t.hover } else { t.card }, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if row.double_clicked() {
+        *act = Some(TreeAct::Open(e.id));
+    }
+    let tip = format!("{name}  ·  {reference}\n{info}\n{saved}");
+    row.on_hover_text(&tip).context_menu(|ui| {
+        design::menu_header(ui, &name);
         if part {
-            r.on_hover_text("Right-click: Add to job, Cut, Delete from the library").context_menu(|ui| {
-                menu_pick(ui.button("Add to job").clicked(), ui, act, || TreeAct::Open(e.id));
-                menu_pick(ui.button("Cut").on_hover_text("Then right-click a folder (or Library parts) and Paste to move the part there").clicked(), ui, act, || TreeAct::Cut(LibItem::Part(e.id)));
-                menu_pick(ui.button("Delete from the library").clicked(), ui, act, || TreeAct::Remove(e.id));
-            });
+            menu_pick(action_button(ui, "Add to job", Icon::AddPart).clicked(), ui, act, || TreeAct::Open(e.id));
+            menu_pick(action_button(ui, "Cut", Icon::Cut).on_hover_text("Then right-click a folder and Paste to move this product").clicked(), ui, act, || TreeAct::Cut(LibItem::Part(e.id)));
+        } else {
+            menu_pick(action_button(ui, "Open", Icon::Folder).clicked(), ui, act, || TreeAct::Open(e.id));
         }
-        if e.tech {
-            chip(ui, "technology", th().accent_soft, th().accent_fg);
-        }
-        if let Some(words) = same_name {
-            chip(ui, "same name", th().warn_bg, th().warn_fg).on_hover_text(words);
-        }
-        if let Some(note) = in_use {
-            crate::inuseui::in_use_chip(ui, note);
-        }
-        if let Some(f) = folder.filter(|f| !f.is_empty()) {
-            ui.label(RichText::new(f).size(11.5).color(th().accent_fg));
-        }
-        ui.label(RichText::new(info).size(11.5).color(th().text_dim));
+        ui.separator();
+        menu_pick(action_button(ui, "Delete from the library", Icon::Remove).clicked(), ui, act, || TreeAct::Remove(e.id));
+    });
+    let body = rect.shrink2(egui::vec2(11.0, 5.0));
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    // Labels must leave double-click and secondary click to the row.
+    line.style_mut().interaction.selectable_labels = false;
+    line.spacing_mut().item_spacing.y = 3.0;
+    line.horizontal(|ui| {
+        let reserve = if part { 184.0 } else { 150.0 }
+            + if same_name.is_some() { 95.0 } else { 0.0 }
+            + if in_use.is_some() { 65.0 } else { 0.0 }
+            + if e.tech { 90.0 } else { 0.0 };
+        ui.label(design::caption(ui, reference));
+        let font = design::weight(ui, 14.0);
+        let (short, _) = design::elide(ui, &name, font.clone(), (ui.available_width() - reserve).max(34.0));
+        ui.label(RichText::new(short).font(font).color(if cut { t.text_dim } else { t.text_strong })).on_hover_text(&tip);
+        if e.tech { design::badge(ui, Tone::Info, "Technology"); }
+        if let Some(words) = same_name { design::badge(ui, Tone::Warning, "Same name").on_hover_text(words); }
+        if let Some(note) = in_use { design::badge(ui, Tone::Warning, "In use").on_hover_text(note); }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("🗑").on_hover_text("Delete from the library").clicked() {
+            if design::danger(ui, "Delete…").on_hover_text("Review deletion from the shared Library").clicked() {
                 *act = Some(TreeAct::Remove(e.id));
             }
-            if !part {
-                if ui.button("Open").clicked() {
-                    *act = Some(TreeAct::Open(e.id));
-                }
-            } else if ui.button("Add to job").clicked() {
-                *act = Some(TreeAct::Open(e.id));
-            }
-            // Who last saved it, and when (LB6).
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(saved).size(11.5).color(th().text_dim)).truncate());
+            let open = if part { ui.button("Add to job") } else { ui.button("Open") };
+            if open.clicked() { *act = Some(TreeAct::Open(e.id)); }
+        });
+    });
+    line.horizontal(|ui| {
+        let font = egui::FontId::proportional(12.5);
+        let measured = ui.painter().layout_no_wrap(saved.to_owned(), font.clone(), t.text_dim).size().x;
+        let limit = (ui.available_width() * 0.35).min(measured.ceil() + 2.0);
+        let (when, _) = design::elide(ui, saved, font.clone(), limit);
+        let details = match folder.filter(|f| !f.is_empty()) {
+            Some(path) => format!("{path}  ·  {info}"),
+            None => info.to_owned(),
+        };
+        let (label, _) = design::elide(ui, &details, font, ui.available_width() - limit - 16.0);
+        ui.label(design::secondary(label)).on_hover_text(details);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(design::secondary(when)).on_hover_text(saved);
         });
     });
 }
@@ -1552,15 +1640,26 @@ impl App {
     }
 }
 
-/// "DEMO-P1 in the library was saved by sam on PROG-1, 9 Nov 09:30 since it
-/// was added to this job" (LB7); for a part that wasn't added from it, that
-/// this job's part isn't that one.
-fn part_changed(c: &Changed, added: bool, clock: &crate::shared::Clock) -> String {
+/// UX11, LB9: make clear whose changes reached the Library.
+fn job_changed(name: &str, c: &Changed, clock: &crate::shared::Clock) -> String {
+    let by = c.saved_by(clock);
     if c.gone {
-        return format!("{} was taken out of the library by a restore of the shop from a backup ({})", c.name, c.saved_by(clock));
+        format!("{name} was taken out of the library by a restore ({by}). Your edits are unsaved.")
+    } else {
+        format!("{name} has a newer version in the Library ({by}). Your edits are unsaved.")
     }
-    let why = if added { "since it was added to this job" } else { "and this job's part of that name didn't come from it" };
-    format!("{} in the library was saved by {} {why}", c.name, c.saved_by(clock))
+}
+
+fn part_changed(c: &Changed, added: bool, clock: &crate::shared::Clock) -> String {
+    let by = c.saved_by(clock);
+    let name = &c.name;
+    if c.gone {
+        format!("A restore removed {name} from the Library ({by}). The part is still in this job.")
+    } else if added {
+        format!("{name} changed in the Library after you added it to this job ({by}). Your edits are still in this job only.")
+    } else {
+        format!("The Library already has a part named {name} ({by}). This job uses a different part with that reference.")
+    }
 }
 
 /// Where library job `id` sits in the job folders `tree`: its folder, and
@@ -1729,6 +1828,68 @@ pub(crate) mod libui_tests {
     /// remnant sheets aside).
     pub(crate) fn holds(a: &App) -> i32 {
         a.held.get("S3000").copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn escape_from_the_save_review_keeps_my_edits_and_the_other_pcs_stock() {
+        let Refusal { dir, mut prog2, stock, record, id, .. } = refusal("conflict_escape");
+        let qty = prog2.parts[0].qty;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(692.0, 461.0));
+        let mut frame = |events| {
+            let raw = egui::RawInput { events, screen_rect: Some(bounds), ..Default::default() };
+            let mut out = ctx.run_pass(raw, |c| prog2.save_question_window(c));
+            out.textures_delta.clear();
+            shown_text(&out)
+        };
+        for _ in 0..4 { frame(vec![]); }
+        let text = frame(vec![]);
+        for hint in ["DEMO-7", "sam on PROG-1", "Your edits are unsaved", "discard your edits", "its own sheets", "Return its sheets", "Cancel"] {
+            assert!(text.contains(hint), "{text}");
+        }
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(prog2.libui.question.is_none());
+        assert_eq!(prog2.parts[0].qty, qty);
+        assert_eq!(stock_file(&dir), stock);
+        assert_eq!(std::fs::read(prog2.library().unwrap().path(Kind::Job, id)).unwrap(), record);
+    }
+
+    #[test]
+    fn a_restore_during_a_part_save_keeps_the_reference_for_review() {
+        let dir = new_library("restore_part_prompt");
+        let clock = Clock::at(NOV_9_0920);
+        let sam = Who::new("sam", "PROG-1");
+        crate::engine::shop::start(&dir, "Acme", &sam, &clock, crate::updates::VERSION).unwrap();
+        let backup = crate::engine::shop::backup_now(&dir, &Default::default(), &sam, &clock).unwrap().entry.name;
+        let mut app = window(&dir, "kim", "PROG-2", &clock);
+        app.open_job(0);
+        app.parts[0].name = "DEMO-P1".into();
+        app.save_part_to_library(0);
+        let read = app.lib_read.parts["DEMO-P1"];
+        clock.advance(Duration::from_secs(60));
+        crate::engine::shop::restore(&dir, &backup, &sam, &clock, crate::updates::VERSION).unwrap();
+        // The restore landed between finding the part and taking the write lock.
+        let lib = app.library().unwrap();
+        app.save_part_over(&lib, 0, library::SaveTo::Read(read));
+        assert!(matches!(&app.libui.question, Some(SaveQuestion::Part { changed, .. })
+            if changed.gone && changed.name == "DEMO-P1"));
+        assert!(!lib.path(Kind::Product, read.id).exists());
+        let ctx = egui::Context::default();
+        for _ in 0..3 { ctx.run_pass(Default::default(), |c| app.save_question_window(c)).textures_delta.clear(); }
+        let mut out = ctx.run_pass(Default::default(), |c| app.save_question_window(c));
+        let text = shown_text(&out);
+        out.textures_delta.clear();
+        assert!(text.contains("Keep in job only") && text.contains("Save it again") && !text.contains("Overwrite"), "{text}");
+        let review = app.libui.question.clone();
+        app.keep_theirs();
+        assert!(app.libui.question.is_none() && !lib.path(Kind::Product, read.id).exists());
+        app.libui.question = review;
+        app.overwrite_part();
+        assert!(app.libui.question.is_none(), "{}", app.status);
+        assert_eq!(app.library().unwrap().load_product(read.id).unwrap().part.name, "DEMO-P1");
     }
 
     /// LB7, LB8: PROG-1 and PROG-2 open library job DEMO-7; PROG-1 saves;
@@ -1999,6 +2160,13 @@ pub(crate) mod libui_tests {
         prog2.overwrite_part();
         prog1.lib_refresh();
         assert!(listed(&prog1, Kind::Product).contains(&(first, "Saved by kim on PROG-2, 9 Nov 09:31".to_string())), "{:?}", listed(&prog1, Kind::Product));
+    }
+
+    #[test]
+    fn recent_job_titles_use_either_style_of_folder_separator() {
+        assert_eq!(super::recent_name(r"C:\Jobs\DEMO.v2.snjob"), (r"C:\Jobs", "DEMO.v2"));
+        assert_eq!(super::recent_name("Samples/DEMO.snjob"), ("Samples", "DEMO"));
+        assert_eq!(super::recent_name("DEMO"), ("", "DEMO"));
     }
 
     /// Recent job files: a new list is looked at at once; the same list is

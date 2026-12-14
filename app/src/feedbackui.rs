@@ -2,6 +2,7 @@
 //! `engine::feedback`, which the agents' `feedback` operation calls too.
 
 use crate::engine::feedback::{self, Crash, Kind, Note};
+use crate::design::{self, Tone};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
@@ -150,104 +151,90 @@ impl App {
             return;
         }
         let (target, in_library) = feedback::target(&self.library_dir());
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "feedback");
         let (mut save, mut post, mut show) = (false, false, false);
-        let has_job = !self.parts.is_empty();
-        // Screenshots show what gets saved opened out.
+        let has_job = !self.parts.is_empty() || !self.result.sheets.is_empty() || !self.tube_parts().is_empty();
         let shot = self.shot.is_some();
-        egui::Window::new("Feedback").open(&mut open).collapsible(false).resizable(false).default_width(480.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
+        design::prompt(ctx, "feedback", "Feedback", 592.0).order(egui::Order::Middle).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
             let f = &mut self.feedback;
-            ui.set_width(480.0);
-            let where_to = if in_library {
-                "It's saved in the Library's Feedback folder, where whoever looks after the program in your shop reads it."
-            } else {
-                "The Library can't be reached, so it's saved on this PC, in Documents › Sheet Nesting › Feedback."
-            };
-            ui.label(RichText::new(format!("Tell us about a problem, an idea or a question. {where_to}")).color(th().text_dim));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for k in Kind::ALL {
-                    ui.selectable_value(&mut f.kind, k, k.label()).on_hover_text(k.hint());
+                    if design::tab(ui, k.label(), f.kind == k).on_hover_text(k.hint()).clicked() {
+                        f.kind = k;
+                    }
                 }
             });
-            ui.add_space(4.0);
             let hint = match f.kind {
                 Kind::Problem => "What were you doing, what happened, and what did you expect?",
                 Kind::Idea => "What should the program do, and what would it save you?",
                 Kind::Question => "What are you trying to do?",
             };
-            ui.add(egui::TextEdit::multiline(&mut f.text).hint_text(hint).desired_rows(7).desired_width(f32::INFINITY));
-            if let Some(c) = &f.crash {
-                ui.label(RichText::new(format!("Goes with it: {}", c.text(&self.clock))).size(11.5).color(th().text_dim));
-            }
-            ui.add_space(4.0);
-            ui.add_enabled_ui(f.picture.is_some(), |ui| {
-                ui.checkbox(&mut f.with_picture, "Attach a picture of the window")
-                    .on_hover_text("The window as it was when you pressed Feedback")
-                    .on_disabled_hover_text("No picture of the window could be taken");
-            });
-            ui.add_enabled_ui(has_job, |ui| {
-                ui.checkbox(&mut f.with_job, "Attach the open job")
-                    .on_hover_text("A copy of the job as it is now, changes not yet saved included, so the problem can be repeated")
-                    .on_disabled_hover_text("No job is open");
-            });
-            if !has_job {
-                f.with_job = false;
-            }
-            egui::CollapsingHeader::new(RichText::new("What gets saved").size(12.0)).id_salt("feedback_saved").default_open(shot).show(ui, |ui| {
-                let mut lines = vec![
-                    format!("Your text, and that it's a {}", f.kind.label().to_lowercase()),
-                    format!("{}, {}", self.who.label(), "and the date and time"),
-                    format!("Version {} ({})", crate::updates::VERSION, feedback::system()),
-                    format!("The screen: {}", f.screen),
-                    format!("The machine: {}", self.cfg.machines.get(self.cfg.active_machine).map_or_else(|| self.spec.machine.label().to_string(), |m| m.name.clone())),
-                ];
-                if !self.job_name.is_empty() {
-                    lines.push(format!("The open job's name: {}", self.job_name));
+            design::prompt_body(ui, |ui| {
+                let rows = if ui.ctx().content_rect().height() < 760.0 { 4 } else { 6 };
+                let label = ui.label(design::heading(ui, "Your note", 14.0));
+                ui.add(egui::TextEdit::multiline(&mut f.text).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY)).labelled_by(label.id);
+                if let Some(c) = &f.crash {
+                    design::message(ui, Tone::Warning, &format!("Error details included with the saved note\n{}", c.text(&self.clock)));
                 }
-                if f.with_picture {
-                    lines.push("The picture of the window".into());
-                }
-                if f.with_job {
-                    lines.push("A copy of the open job".into());
-                }
-                if f.crash.is_some() {
-                    lines.push("The error's details".into());
-                }
-                for l in lines {
-                    ui.label(RichText::new(format!("• {l}")).size(12.0).color(th().text));
-                }
-                ui.label(RichText::new(format!("In {}", target.display())).size(11.5).color(th().text_dim));
-            });
-            if let Some(said) = &f.said {
                 ui.add_space(4.0);
-                match said {
-                    Ok(m) => ui.label(RichText::new(m).color(th().ok_fg)),
-                    Err(m) => ui.label(RichText::new(m).color(th().warn_fg)),
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::heading(ui, "Attachments", 14.0));
+                    ui.label(design::secondary("Optional · saved with the note only"));
+                });
+                ui.add_enabled_ui(f.picture.is_some(), |ui| {
+                    ui.checkbox(&mut f.with_picture, "Attach a picture of the window")
+                        .on_hover_text("The window as it was when you pressed Feedback")
+                        .on_disabled_hover_text(if f.picture_rx.is_some() { "Capturing the window…" } else { "No picture of the window could be taken" });
+                });
+                ui.add_enabled_ui(has_job, |ui| {
+                    ui.checkbox(&mut f.with_job, "Attach the open job")
+                        .on_hover_text("Includes sheet and tube work and any unsaved changes")
+                        .on_disabled_hover_text("Open a job first");
+                });
+                if !has_job { f.with_job = false; }
+                let (tone, destination) = if in_library {
+                    (Tone::Info, "Save note writes to the shop’s Library › Feedback folder.")
+                } else {
+                    (Tone::Warning, "Library unavailable. Save note writes to Documents › Sheet Nesting › Feedback on this PC.")
                 };
-            }
-            ui.add_space(8.0);
-            let typed = !f.text.trim().is_empty() || f.crash.is_some();
-            ui.horizontal(|ui| {
-                save = ui
-                    .add_enabled_ui(typed, |ui| {
-                        ui.button("Save note")
-                            .on_hover_text(if in_library { "Save it in the Library's Feedback folder" } else { "Save it on this PC (the Library can't be reached)" })
-                            .on_disabled_hover_text("Write something first")
-                            .clicked()
-                    })
-                    .inner;
-                post = ui
-                    .add_enabled_ui(!f.text.trim().is_empty(), |ui| {
-                        ui.button("Post on GitHub…")
-                            .on_hover_text("Opens a new public issue in your web browser with only the kind, your text and the version: no names, PC, job or picture. Anyone can read it, so leave out customer names, part numbers and drawings. Needs a free GitHub account.")
-                            .on_disabled_hover_text("Write something first")
-                            .clicked()
-                    })
-                    .inner;
-                if f.saved_folder.is_some() {
-                    show = ui.button("Show folder").on_hover_text("Open the saved note's folder").clicked();
+                design::message(ui, tone, destination);
+                egui::CollapsingHeader::new(design::heading(ui, "What gets saved", 13.0)).id_salt("feedback_saved").default_open(shot).show(ui, |ui| {
+                    let machine = self.cfg.machines.get(self.cfg.active_machine).map_or_else(|| self.spec.machine.label().to_string(), |m| m.name.clone());
+                    let who = if shot { "Demo on PC-A".to_owned() } else { self.who.label() };
+                    let mut lines = vec![
+                        format!("{} · your text, date and time, {who}", f.kind.label()),
+                        format!("Version {} · {} · {} · {machine}", crate::updates::VERSION, feedback::system(), f.screen),
+                    ];
+                    if !self.job_name.is_empty() { lines.push(format!("Job name · {}", self.job_name)); }
+                    if f.with_picture { lines.push("Window picture".into()); }
+                    if f.with_job { lines.push("Copy of the open job".into()); }
+                    if f.crash.is_some() { lines.push("Error details".into()); }
+                    for line in lines { ui.label(design::secondary(format!("• {line}"))); }
+                    ui.add(egui::Label::new(design::secondary(target.display().to_string())).wrap());
+                });
+                if let Some(said) = &f.said {
+                    match said {
+                        Ok(m) => design::message(ui, Tone::Good, m),
+                        Err(m) => design::message(ui, Tone::Warning, m),
+                    }
                 }
+            });
+            ui.add_space(4.0);
+            ui.label(design::secondary("GitHub is public. It receives your text, category and version. Leave out customer names and job details."));
+            design::actions(ui, |ui| {
+                let typed = !f.text.trim().is_empty();
+                save = design::primary(ui, "Save note", typed || f.crash.is_some())
+                    .on_hover_text(if in_library { "Save in the Library’s Feedback folder" } else { "Save on this PC" })
+                    .on_disabled_hover_text("Write a note first").clicked();
+                if f.saved_folder.is_some() {
+                    show = ui.button("Show folder").on_hover_text("Open the saved note’s folder").clicked();
+                }
+                post = ui.add_enabled_ui(typed, |ui| {
+                    ui.button("Post on GitHub…")
+                        .on_hover_text("Review a public issue in your browser. Posting requires a GitHub account. Attachments stay here.")
+                        .on_disabled_hover_text("Write a note first").clicked()
+                }).inner;
             });
         });
         if save {
@@ -306,11 +293,12 @@ impl App {
 
     /// Screenshots (`--feedback`): the window open on made-up text.
     pub fn demo_feedback(&mut self) {
+        let has_job = !self.parts.is_empty() || !self.result.sheets.is_empty() || !self.tube_parts().is_empty();
         let f = &mut self.feedback;
         f.open = true;
         f.kind = Kind::Problem;
         f.text = "Nest all put two DEMO-001 brackets on top of each other on sheet 2.\nI expected them side by side.".into();
-        f.with_job = !self.parts.is_empty();
+        f.with_job = has_job;
         self.feedback.screen = self.screen_name();
     }
 

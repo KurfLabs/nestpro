@@ -433,7 +433,7 @@ impl App {
         self.libui.question = None;
         self.autorefresh.kept.insert(c.id, c.revision);
         let name = self.jobs.iter().find(|j| j.lib_id == Some(c.id)).map_or_else(|| c.name.clone(), |j| j.name.clone());
-        self.status = format!("Kept your changes to {name}. {} saved it since you opened it, so saving it asks first.", c.saved_by(&self.clock));
+        self.status = format!("Kept your edits to {name}. You’ll be asked before replacing the Library version ({}).", c.saved_by(&self.clock));
     }
 
     /// The note on the job in front when it reloaded by itself (LB15), until
@@ -445,8 +445,8 @@ impl App {
             self.autorefresh.notes.remove(&id);
             return;
         }
-        // Below the note of a restore (BK13) when there is one.
-        let top = 70.0 + crate::ui_parts::RIBBON_H + if self.autorefresh.restore_note.is_some() { 44.0 } else { 0.0 };
+        // The shared notice stack keeps the restore note above this one (BK13).
+        let top = 70.0 + crate::ui_parts::RIBBON_H;
         if crate::widgets::top_note(ctx, "reload_note", top, th().accent_soft, th().accent_border, RichText::new(format!("↻ {} was reloaded", self.job_name)).strong().color(th().text_strong), RichText::new(format!("{note}.")).color(th().text), "Close this note", |_| {}) {
             self.autorefresh.notes.remove(&id);
         }

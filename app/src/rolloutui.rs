@@ -9,6 +9,7 @@
 use crate::engine::rollout::{self, TrialNow};
 use crate::engine::updates::{FromShop, Offer, Release};
 use crate::settings_ui::{card, page_button, row, Fetch};
+use crate::design::{self, Tone};
 use crate::theme::th;
 use crate::updates::{self, Chosen, Source, Why};
 use crate::widgets::ask;
@@ -650,18 +651,25 @@ impl App {
                 .frame(egui::Frame::new().fill(t.warn_bg).stroke(Stroke::new(1.0, t.border)).inner_margin(egui::Margin::symmetric(10, 5)))
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("🧪 Trying {} on a copy of the shop. Nothing you save here reaches the shop.", m.version)).strong().color(t.warn_fg))
-                            .on_hover_text(format!("This PC works on a copy of shop folder {} made from a fresh backup. The other PCs keep the shop version.", m.shop_folder));
+                    ui.horizontal_wrapped(|ui| {
+                        let compact = ui.available_width() < 800.0;
+                        design::badge(ui, Tone::Warning, &format!("Trial · {}", m.version))
+                            .on_hover_text(format!("This PC uses a copy of the shop in {} made from a fresh backup. The other PCs keep the shop version.", m.shop_folder));
+                        ui.label(design::heading(ui, if compact { "Changes stay on this copy." } else { "Changes stay on this trial copy." }, 13.0));
                         if updates::VERSION != m.version {
                             if let Some((ok, l)) = fetch_line(&self.rollout.fetch) {
-                                ui.label(RichText::new(l).color(if ok { t.text } else { t.warn_fg }));
+                                let short = match (compact, &self.rollout.fetch) {
+                                    (true, Fetch::Ready(_)) => "Installs on close.",
+                                    _ => &l,
+                                };
+                                ui.add(egui::Label::new(RichText::new(short).color(if ok { t.text } else { t.warn_fg })).wrap()).on_hover_text(l);
                             }
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            stop = ui.button("Stop trying").on_hover_text("Back to the shop folder and the shop version (it installs when the program closes). The trial copy stays on this PC.").clicked();
-                        });
+                        stop = ui.button("Stop trying").on_hover_text("Return to the shop folder and install the shop version when the program closes. The trial copy stays on this PC.").clicked();
                     });
+                    if let Some((false, why)) = &self.rollout.note {
+                        ui.add(egui::Label::new(RichText::new(why).color(t.warn_fg)).wrap());
+                    }
                 });
             if stop {
                 self.stop_trying();
@@ -670,7 +678,7 @@ impl App {
         }
         let Some(Ok(from)) = self.rollout.from.clone() else { return };
         let (text, good) = match (&from, &self.rollout.fetch) {
-            (FromShop::Update { version, back: false, .. }, Fetch::Ready(_)) => (format!("✔ {}: version {version} installs from the shop folder when you close the program.", crate::engine::updates::UPDATE_READY), true),
+            (FromShop::Update { version, back: false, .. }, Fetch::Ready(_)) => (format!("{}  ·  Shop version {version} installs on close.", crate::engine::updates::UPDATE_READY), true),
             (FromShop::Update { version, back: true, .. }, f) => {
                 let more = if matches!(f, Fetch::Ready(_)) { " It installs from the shop folder when you close the program." } else { "" };
                 (format!("This PC runs {}, newer than the shop version {version}: the shop is read-only here. Restart to go back to {version}.{more}", updates::VERSION), false)
@@ -688,11 +696,11 @@ impl App {
             _ => return,
         };
         egui::Panel::top("shop_update_banner")
-            .frame(egui::Frame::new().fill(if good { t.accent_soft } else { t.warn_bg }).stroke(Stroke::new(1.0, t.accent_border)).inner_margin(egui::Margin::symmetric(10, 5)))
+            .frame(egui::Frame::new().fill(if good { t.ok_bg } else { t.warn_bg }).stroke(Stroke::new(1.0, t.accent_border)).inner_margin(egui::Margin::symmetric(10, 5)))
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(text).strong().color(if good { t.ok_fg } else { t.warn_fg }))
+                    ui.add(egui::Label::new(design::heading(ui, text, 13.0).color(if good { t.ok_fg } else { t.warn_fg })).wrap())
                         .on_hover_text("The admin PC rolled this version out to the shop. It installs only when you close the program, never while a job is open, and the program never closes by itself.");
                 });
             });
@@ -716,6 +724,9 @@ impl App {
             self.rollout.show_card = self.shot_mode_now();
         }
         card(ui, "Updates", "The shop version, rolled out from the admin PC.", |ui| {
+            if let Some((ok, n)) = &self.rollout.note {
+                design::message(ui, if *ok { Tone::Good } else { Tone::Warning }, n);
+            }
             row(ui, "Shop version", |ui| {
                 match &sv {
                     Some(v) => ui.label(RichText::new(v).strong()),
@@ -777,7 +788,7 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let can_check = matches!(self.setui.upd.source, Some(Source::Github | Source::Fake(_)));
                 if can_check {
                     check = page_button(ui, "Shop", "Check GitHub", self.rollout.checking.is_none()).on_hover_text("Looks for the newest published release, to try it on this PC first.").clicked();
@@ -809,10 +820,7 @@ impl App {
             // S8: the shop version's package needs copying again.
             if sv.as_deref() == Some(this) && self.repair_needed() {
                 let why = self.rollout.repair.clone().unwrap_or_default();
-                ui.label(RichText::new(format!("⚠ The shop version's package in the shop folder is missing or damaged: Roll out to the shop copies it again. {why}")).size(11.5).color(t.warn_fg));
-            }
-            if let Some((ok, n)) = &self.rollout.note {
-                ui.label(RichText::new(n).size(11.5).color(if *ok { t.ok_fg } else { t.warn_fg }));
+                design::message(ui, Tone::Warning, &format!("The release package in the shop folder is missing or damaged. Use Roll out to the shop to copy it again. {why}"));
             }
         });
         if check {
@@ -841,13 +849,11 @@ impl App {
         let Some(w) = self.rollout.warn.clone() else { return };
         let t = th();
         let yes = ask(ctx, "rollout_question", format!("Roll out {} to the shop?", w.version), 540.0, "Roll out to the shop", "Cancel — keep the shop version", |ui| {
-            ui.label(RichText::new(format!("{} becomes the shop version of {}. Every PC installs it from the shop folder when its program closes, never while a job is open.", w.version, w.name)).color(t.text_strong));
-            ui.add_space(6.0);
-            for l in &w.lines {
-                ui.label(RichText::new(format!("• {l}")).size(12.5).color(t.text));
+            ui.label(design::heading(ui, format!("{}   ·   Version {}", w.name, w.version), 15.0));
+            design::message(ui, Tone::Warning, "Every PC will install this version from the shop folder after its program closes. The previous release stays available for rollback.");
+            for line in &w.lines {
+                ui.add(egui::Label::new(RichText::new(format!("• {line}")).size(13.0).color(t.text)).wrap());
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new("The previous release stays in the shop folder for roll back.").size(11.5).color(t.text_dim));
         });
         if let Some(yes) = yes {
             self.rollout.warn = None;
@@ -862,12 +868,13 @@ impl App {
         let Some((shop, a)) = self.rollout.back.clone() else { return };
         let t = th();
         let yes = ask(ctx, "rollback_question", format!("Roll the shop back to {}?", a.to), 540.0, &format!("Roll back to {}", a.to), &format!("Cancel — keep {}", a.from), |ui| {
-            ui.label(RichText::new(format!("{} becomes the shop version again, in place of {}. Every PC goes back to it from the shop folder when its program closes, never while a job is open.", a.to, a.from)).color(t.text_strong));
-            ui.add_space(6.0);
-            for (i, l) in a.lines.iter().enumerate() {
-                // The first line is what may be lost: it stands out.
-                let (size, colour) = if i == 0 { (13.0, t.warn_fg) } else { (12.5, t.text) };
-                ui.label(RichText::new(format!("• {l}")).size(size).color(colour));
+            ui.label(design::heading(ui, format!("Shop version   ·   {} → {}", a.from, a.to), 15.0));
+            ui.label("Every PC will return to this version after its program closes.");
+            if let Some((loss, rest)) = a.lines.split_first() {
+                design::message(ui, Tone::Warning, loss);
+                for line in rest {
+                    ui.add(egui::Label::new(RichText::new(format!("• {line}")).size(13.0).color(t.text)).wrap());
+                }
             }
         });
         if let Some(yes) = yes {

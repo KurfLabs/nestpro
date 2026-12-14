@@ -214,6 +214,34 @@ fn an_agent_programs_a_job_from_parts_to_cnc() {
 }
 
 #[test]
+fn order_and_work_totals_agree_for_large_quantities_without_nesting() {
+    let (_dir, _file, mut session) = made_job("order-count", "Demo.snjob", json!({}));
+    for (width, qty) in [(100, u32::MAX), (110, 8)] {
+        call(&mut session, "add-shape", None, json!({"shape":"disc", "w":width, "qty":qty}));
+    }
+    let report = call(&mut session, "info", None, json!({}));
+    assert_eq!(report["data"]["work"]["sheet_pieces"], 4_294_967_303_u64);
+    assert_eq!(report["data"]["totals"]["ordered"], 4_294_967_303_u64);
+    assert_eq!(report["data"]["totals"]["nested"], 0);
+}
+
+#[test]
+fn part_quality_ranges_report_conflicts_without_changing_the_entered_limits() {
+    let (_dir, job, mut s) = made_job("quality_ranges", "demo.snjob", json!({}));
+    call(&mut s, "add-shape", None, json!({"shape":"disc", "w":80, "qty":1}));
+    let rows = |s: &mut Session, ranges: &str| call(s, "cut-tech", None, json!({"mode":"ranges", "parts":"1", "ranges":ranges}));
+    let r = rows(&mut s, "0-5:1,3-12:2,15-15:3");
+    let warnings = r["data"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(r["message"].as_str().unwrap().contains("Row 1 takes priority"));
+    assert!(warnings[1].as_str().unwrap().contains("Row 3 matches no sizes"));
+    let ranges = jobfile::load(&job).unwrap().parts[0].tech.unwrap().cut_ranges;
+    assert_eq!((ranges[1].min_r, ranges[2].max_r), (3.0, 15.0));
+    let clear = rows(&mut s, "0-5:1,5-12:2");
+    assert!(clear["data"].is_null());
+}
+
+#[test]
 fn refusals_say_what_to_do() {
     let (_d, job, mut s) = made_job("refuse", "j.snjob", json!({}));
     assert!(s.call("new", Some(job.to_str().unwrap()), &json!({})).is_err(), "no silent overwrite");

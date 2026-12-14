@@ -6,6 +6,7 @@
 //! are `engine::sheetlist`, which the agents' `sheet-add` and `sheet-list`
 //! operations call too.
 
+use crate::design::{self, Tone};
 use crate::engine::sheetlist;
 use crate::nest::ListSheet;
 use crate::stock::{Item, Stock};
@@ -32,6 +33,25 @@ enum Filter {
     All,
     Remnants,
     Sheets,
+}
+
+impl Filter {
+    fn includes(self, item: &Item) -> bool {
+        match self {
+            Self::All => true,
+            Self::Remnants => item.kind.is_remnant(),
+            Self::Sheets => !item.kind.is_remnant(),
+        }
+    }
+}
+
+impl SheetListUi {
+    /// A hidden card can be restored by going back to its filter, but can
+    /// never silently be added to the job from a different list.
+    fn picked_stock(&self) -> Option<&Item> {
+        let reference = self.pick_ref.as_ref()?;
+        self.items.iter().find(|it| &it.reference == reference && self.filter.includes(it))
+    }
 }
 
 /// What the Add sheets window holds between frames.
@@ -91,7 +111,7 @@ fn line_texts(l: &ListSheet, u: crate::units::LenUnit) -> (String, String, Color
         (u.size(l.w, l.h, 0), "Size of its own".into(), th().text_dim)
     } else if l.remnant {
         // Amber like its edge says remnant; the menu and tooltip say it in words.
-        (l.stock_ref.clone(), u.size(l.w, l.h, 0), stockpics::remnant_edge())
+        (l.stock_ref.clone(), u.size(l.w, l.h, 0), th().warn_fg)
     } else {
         (l.stock_ref.clone(), u.size(l.w, l.h, 0), th().text_dim)
     }
@@ -126,11 +146,15 @@ fn plan_chip(ui: &mut egui::Ui, n: usize, text: &str, click: bool, warn: bool) -
     let width = (ui.max_rect().width() - 34.0).max(32.0);
     let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), fg, width);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, (g.size().y + 6.0).max(22.0)), if click { Sense::click() } else { Sense::hover() });
+    if click {
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    }
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let open = click && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
-        let fill = if open || (click && r.hovered()) { th().hover } else { th().field };
-        let edge = if click && r.hovered() { th().accent_border } else { th().border };
+        let hot = click && (r.hovered() || r.has_focus());
+        let fill = if open || hot { th().accent_soft } else if warn { th().warn_bg } else { th().field };
+        let edge = if open || hot { th().accent_border } else { th().border };
         p.rect(rect, 5.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         let c = pos2(rect.left() + 12.0, rect.center().y);
         p.circle_filled(c, 7.5, if warn { th().warn_bg } else { th().accent_soft });
@@ -160,15 +184,14 @@ fn plan_arrow(ui: &mut egui::Ui) {
 /// The line's menu: how many, move, remove.
 fn line_menu(ui: &mut egui::Ui, i: usize, n: usize, l: &ListSheet, u: crate::units::LenUnit) -> Option<Act> {
     let mut act = None;
-    ui.set_min_width(220.0);
     let (a, b, bc) = line_texts(l, u);
-    ui.label(RichText::new(a).strong().color(th().text_strong));
+    ui.label(design::heading(ui, a, 14.0));
     let kind = match (l.stock_ref.is_empty(), l.remnant) {
         (true, _) => String::new(),
         (false, true) => "Remnant from stock · ".into(),
         (false, false) => "Stock sheet · ".into(),
     };
-    ui.label(RichText::new(if l.stock_ref.is_empty() { b } else { format!("{kind}{b}") }).size(11.0).color(bc));
+    ui.label(design::secondary(if l.stock_ref.is_empty() { b } else { format!("{kind}{b}") }).color(bc));
     ui.add_space(4.0);
     let mut as_needed = l.qty.is_none();
     let mut q = l.qty.unwrap_or(1);
@@ -202,11 +225,11 @@ fn stepper(ui: &mut egui::Ui, q: &mut u32, top: u32) -> Option<u32> {
     *q = (*q).clamp(1, top);
     let before = *q;
     ui.spacing_mut().item_spacing.x = 2.0;
-    if ui.add_enabled(*q > 1, egui::Button::new("−").min_size(vec2(24.0, 22.0))).on_hover_text("One sheet fewer").clicked() {
+    if ui.add_enabled(*q > 1, egui::Button::new("−").min_size(vec2(24.0, 22.0))).accessible_name("One sheet fewer").on_hover_text("One sheet fewer").clicked() {
         *q -= 1;
     }
-    ui.add(egui::DragValue::new(q).range(1..=top).speed(0.2));
-    if ui.add_enabled(*q < top, egui::Button::new("+").min_size(vec2(24.0, 22.0))).on_hover_text("One sheet more").clicked() {
+    ui.add(egui::DragValue::new(q).range(1..=top).speed(0.2)).accessible_name("Number of sheets");
+    if ui.add_enabled(*q < top, egui::Button::new("+").min_size(vec2(24.0, 22.0))).accessible_name("One sheet more").on_hover_text("One sheet more").clicked() {
         *q += 1;
     }
     (*q != before).then_some(*q)
@@ -215,9 +238,10 @@ fn stepper(ui: &mut egui::Ui, q: &mut u32, top: u32) -> Option<u32> {
 /// A stock item as a card to pick: the sheet drawn to a shared scale, its
 /// reference, kind, size, what is free and what the list already asks of it.
 fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option<Option<u32>>, u: crate::units::LenUnit) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(170.0, 122.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(200.0, 122.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &it.reference));
     let p = ui.painter();
-    p.rect_filled(rect, 7.0, if on { th().accent_soft } else if r.hovered() { th().hover } else { th().card });
+    p.rect_filled(rect, 7.0, if on { th().accent_soft } else if r.hovered() || r.has_focus() { th().hover } else { th().card });
     let edge = if on { Stroke::new(2.0, th().accent) } else if r.hovered() { Stroke::new(1.0, th().accent_border) } else { Stroke::new(1.0, th().border) };
     p.rect_stroke(rect, 7.0, edge, egui::StrokeKind::Inside);
     let band = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 54.0));
@@ -227,8 +251,10 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option
     pill(p, pos2(band.right(), band.top() + 9.0), &format!("{} free", it.qty), Color32::from_black_alpha(170), Color32::WHITE, 11.0);
     let x = rect.left() + 10.0;
     let mut y = band.bottom() + 8.0;
-    p.text(pos2(x, y), Align2::LEFT_TOP, &it.reference, FontId::proportional(13.5), th().text_strong);
-    let (kind, kc) = if it.kind.is_remnant() { ("Remnant", stockpics::remnant_edge()) } else { ("Sheet", th().text_dim) };
+    let font = design::weight(ui, 13.5);
+    let (name, _) = design::elide(ui, &it.reference, font.clone(), rect.width() - 80.0);
+    p.text(pos2(x, y), Align2::LEFT_TOP, name, font, th().text_strong);
+    let (kind, kc) = if it.kind.is_remnant() { ("Remnant", th().warn_fg) } else { ("Sheet", th().text_dim) };
     p.text(pos2(rect.right() - 10.0, y + 1.0), Align2::RIGHT_TOP, kind, FontId::proportional(11.0), kc);
     y += 19.0;
     p.text(pos2(x, y), Align2::LEFT_TOP, u.size(it.length, it.width, 0), FontId::proportional(11.5), th().text);
@@ -239,7 +265,8 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option
         p.circle_filled(rect.left_top() + vec2(12.0, 12.0), 8.0, th().accent);
         p.text(rect.left_top() + vec2(12.0, 12.0), Align2::CENTER_CENTER, "✔", FontId::proportional(10.0), Color32::WHITE);
     }
-    r.on_hover_text("Click to pick it, double-click to add it straight away")
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{} · {}\nClick to select or double-click to add directly.", it.reference, u.size(it.length, it.width, 0)))
 }
 
 /// A size to pick in one click: "1524 × 1219".
@@ -249,33 +276,16 @@ fn size_chip(ui: &mut egui::Ui, on: bool, text: String) -> egui::Response {
     let fg = if on { th().accent_fg } else { th().text };
     // Painted rather than framed: a Frame claims its rect directly, so a row
     // of them never wraps in `horizontal_wrapped` and pushes the window wide.
-    let g = ui.painter().layout_no_wrap(text, FontId::proportional(12.0), fg);
-    let pad = vec2(10.0, 3.0);
+    let g = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(12.5), fg);
+    let pad = vec2(8.0, 4.0);
     let (rect, r) = ui.allocate_exact_size(g.size() + pad * 2.0, Sense::click());
     if ui.is_rect_visible(rect) {
-        let edge = if r.hovered() && !on { th().text_dim } else { edge };
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &text));
+        let edge = if r.hovered() || r.has_focus() { th().accent } else { edge };
         ui.painter().rect(rect, 12.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         ui.painter().galley(rect.min + pad, g, fg);
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A tab of the window: label and a count beside it.
-fn tab(ui: &mut egui::Ui, on: bool, label: &str, count: Option<usize>) -> egui::Response {
-    let text = match count {
-        Some(n) => format!("{label}  {n}"),
-        None => label.to_string(),
-    };
-    let fill = if on { th().accent } else { th().card };
-    let fg = if on { Color32::WHITE } else { th().text };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, if on { th().accent } else { th().border }))
-        .corner_radius(14)
-        .inner_margin(egui::Margin::symmetric(14, 5))
-        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(13.0).strong().color(fg)).extend()))
-        .response
-        .interact(Sense::click())
 }
 
 impl App {
@@ -470,7 +480,7 @@ impl App {
     /// list (click one for how many, move or remove), then the stock and
     /// the job's sheet size as the Do All options say. "+ Sheet" opens Add
     /// sheets.
-    pub(crate) fn nest_plan_bar(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn nest_plan_bar(&mut self, ui: &mut egui::Ui, pane_height: f32) {
         let u = self.unit();
         let on = self.nest_on(ui.ctx());
         // JS13: as the nesting was made, else as the tick says.
@@ -486,10 +496,13 @@ impl App {
         let used = (nested && !self.stale && !grouped).then(|| sheetlist::usage(&self.spec, &self.result.formats, &self.result.sheets));
         let mut act: Option<(usize, Act)> = None;
         let mut add = false;
-        egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(6).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+        let compact = pane_height < 205.0;
+        crate::design::surface().inner_margin(if compact { 3 } else { 7 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("NEST ALL WILL USE").size(10.5).color(th().text_dim))
+                ui.label(crate::design::caption(ui, "Nest all will use"))
                     .on_hover_text("Where Nest all puts the parts that aren't on a sheet you added, in this order: the sheets this job has (each line's number is all you have of that sheet, and Nest all takes them in the order that wastes least), then the rest. Sheets you added that have parts stay as they are.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.visuals_mut().button_frame = false;
@@ -497,54 +510,63 @@ impl App {
                     add |= b.on_hover_text("Add the sheets this job has: a size, stock sheet, remnant or drop, and how many. Nest all nests on them first. To place parts by hand, tick \"Empty in the job\" in the window.").clicked();
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                let mut n = 0;
-                let mut step = |ui: &mut egui::Ui| {
-                    if n > 0 {
-                        plan_arrow(ui);
-                    }
-                    n += 1;
-                    n
-                };
-                if !grouped {
-                    if !empty.is_empty() {
-                        let k = step(ui);
-                        let nos: Vec<String> = empty.iter().map(|i| (i + 1).to_string()).collect();
-                        let text = match (empty.len(), empty_runs) {
-                            (1, 1) => format!("Empty sheet {}", nos[0]),
-                            (1, r) => format!("Empty sheet {} ×{r}", nos[0]),
-                            (_, r) => format!("{r} empty sheets"),
-                        };
-                        plan_chip(ui, k, &text, false, false).on_hover_text(format!("Sheet {} in the tree above: you added {}, and Nest all fills {} first.", nos.join(", "), if empty.len() == 1 { "it" } else { "them" }, if empty.len() == 1 { "it" } else { "them" }));
-                    }
-                    for (i, l) in list.iter().enumerate() {
-                        let k = step(ui);
-                        let (a, _, _) = line_texts(l, u);
-                        let n = used.as_ref().map(|u| u.lines.get(i).copied().unwrap_or(0));
-                        let (text, said) = line_use(&a, l.qty, n);
-                        let r = plan_chip(ui, k, &text, true, false).on_hover_text(format!("{}{said}\nClick to change how many, move or remove it.", describe_u(l, u)));
-                        egui::Popup::menu(&r).show(|ui| {
-                            if let Some(a) = line_menu(ui, i, list.len(), l, u) {
-                                act = Some((i, a));
-                            }
-                        });
-                    }
-                }
-                let steps = on.steps(&u.dims(self.spec.w, self.spec.h, 0));
-                let last = steps.len().saturating_sub(1);
-                for (j, t) in steps.into_iter().enumerate() {
-                    let k = step(ui);
-                    // The stock is the first step when Nest all takes from
-                    // it; the last one is the job's sheet size.
-                    let n = match (used.as_ref(), on.from_stock() && j == 0, j == last) {
-                        (Some(u), true, _) => u.stock,
-                        (Some(u), false, true) => u.other,
-                        _ => 0,
+            // A long sheet list must not take the whole pane away from
+            // the sheet tree. These entries have their own scroll area.
+            let limit = if compact { 42.0 } else { (pane_height * 0.38).clamp(65.0, 180.0) };
+            egui::ScrollArea::vertical().id_salt("sheet_plan").max_height(limit)
+                .min_scrolled_height(limit).auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    let mut n = 0;
+                    let mut step = |ui: &mut egui::Ui| {
+                        if n > 0 {
+                            plan_arrow(ui);
+                        }
+                        n += 1;
+                        n
                     };
-                    let t = if n > 0 { format!("{t} · {n} used") } else { t };
-                    plan_chip(ui, k, &t, false, on.warn()).on_hover_text(if grouped { "Groups nest in their own zones on the job's sheet size; the sheets you added and the sheet list aren't used." } else { "Set on the Sheet tab: Nest on" });
-                }
+                    if !grouped {
+                        if !empty.is_empty() {
+                            let k = step(ui);
+                            let nos: Vec<String> = empty.iter().map(|i| (i + 1).to_string()).collect();
+                            let text = match (empty.len(), empty_runs) {
+                                (1, 1) => format!("Empty sheet {}", nos[0]),
+                                (1, r) => format!("Empty sheet {} ×{r}", nos[0]),
+                                (_, r) => format!("{r} empty sheets"),
+                            };
+                            plan_chip(ui, k, &text, false, false).on_hover_text(format!("Sheet {} in the tree above: you added {}, and Nest all fills {} first.", nos.join(", "), if empty.len() == 1 { "it" } else { "them" }, if empty.len() == 1 { "it" } else { "them" }));
+                        }
+                        for (i, l) in list.iter().enumerate() {
+                            let k = step(ui);
+                            let (a, _, _) = line_texts(l, u);
+                            let n = used.as_ref().map(|u| u.lines.get(i).copied().unwrap_or(0));
+                            let (text, said) = line_use(&a, l.qty, n);
+                            let r = plan_chip(ui, k, &text, true, false).on_hover_text(format!("{}{said}\nClick to change how many, move or remove it.", describe_u(l, u)));
+                            if r.secondary_clicked() {
+                                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&r));
+                            }
+                            design::form_popup(&r, 242.0, |ui| {
+                                if let Some(a) = line_menu(ui, i, list.len(), l, u) {
+                                    act = Some((i, a));
+                                }
+                            });
+                        }
+                    }
+                    let steps = on.steps(&u.dims(self.spec.w, self.spec.h, 0));
+                    let last = steps.len().saturating_sub(1);
+                    for (j, t) in steps.into_iter().enumerate() {
+                        let k = step(ui);
+                        // The stock is the first step when Nest all takes from
+                        // it; the last one is the job's sheet size.
+                        let n = match (used.as_ref(), on.from_stock() && j == 0, j == last) {
+                            (Some(u), true, _) => u.stock,
+                            (Some(u), false, true) => u.other,
+                            _ => 0,
+                        };
+                        let t = if n > 0 { format!("{t} · {n} used") } else { t };
+                        plan_chip(ui, k, &t, false, on.warn()).on_hover_text(if grouped { "Groups nest in their own zones on the job's sheet size; the sheets you added and the sheet list aren't used." } else { "Set on the Sheet tab: Nest on" });
+                    }
+                });
             });
         });
         match act {
@@ -583,7 +605,7 @@ impl App {
             return;
         }
         let u = self.unit();
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "sheet_list");
         let mut add: Option<ListSheet> = None;
         let mut close = false;
         let mat = self.mat_thk(self.spec.material, self.spec.thickness);
@@ -603,38 +625,35 @@ impl App {
             Some(l) => Some(l.qty),
             None => Some(in_tree(r)).filter(|&n| n > 0).map(Some),
         };
-        egui::Window::new("Add sheets").open(&mut open).collapsible(false).resizable(false).min_width(580.0).max_width(580.0).anchor(Align2::CENTER_TOP, [0.0, 110.0]).show(ctx, |ui| {
+        design::window(ctx, "sheet_list", "Add sheets", [740.0, 566.0], [554.0, 430.0]).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
             ui.spacing_mut().item_spacing.y = 6.0;
-            // What the sheets are for: the job's material, and the rule.
-            ui.horizontal(|ui| {
-                stockpics::swatch(ui, material, vec2(18.0, 18.0));
-                ui.label(RichText::new(&mat).strong().color(th().text_strong));
-                let what = if s.by_hand { "· They go in the job empty: place parts on them by hand, or Nest all fills them first" } else { "· The sheets this job has: Nest all nests on them first" };
-                ui.label(RichText::new(what).color(th().text_dim));
+            ui.horizontal_wrapped(|ui| {
+                stockpics::swatch(ui, material, vec2(20.0, 20.0));
+                ui.label(design::heading(ui, &mat, 14.0));
+                let what = if s.by_hand { "Add empty sheets for manual placement. Nest all fills these first." } else { "Nest all uses the sheets on this job’s list first." };
+                ui.label(design::secondary(what));
             });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if tab(ui, s.tab == Tab::Stock, "From stock", Some(s.items.len())).on_hover_text("Sheets, remnants and drops in stock for this material and thickness").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if design::tab(ui, "From stock", s.tab == Tab::Stock).on_hover_text("Available sheets, remnants and drops in this material and thickness").clicked() {
                     s.tab = Tab::Stock;
                 }
-                if tab(ui, s.tab == Tab::Size, "Size of its own", None).on_hover_text("Type a size, or pick one of your standard drops or a common sheet size").clicked() {
+                if design::tab(ui, "Enter a size", s.tab == Tab::Size).on_hover_text("Use a standard drop, a common sheet size or your own dimensions").clicked() {
                     s.tab = Tab::Size;
                 }
             });
-            ui.separator();
-            // The body keeps one height, so switching halves doesn't make the window jump.
-            let body_h = 290.0;
-            ui.allocate_ui(vec2(ui.available_width(), body_h), |ui| {
-                ui.set_min_height(body_h);
+            // Keep Add and Done visible after a result, and while scrolling
+            // through a long list of standard drops or stock.
+            let extra = if s.said.is_some() { 66.0 } else { 0.0 } + if ui.available_width() < 665.0 { 34.0 } else { 0.0 };
+            let body_h = (ui.available_height() - 188.0 - extra).clamp(115.0, 322.0);
+            design::inset(ui, "", |ui| {
                 match s.tab {
                     Tab::Stock => {
                         if let Some(n) = &s.stock_note {
-                            ui.label(RichText::new(n).color(th().warn_fg));
+                            design::message(ui, Tone::Warning, n);
                             return;
                         }
                         if s.items.is_empty() {
-                            ui.add_space(60.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new("Nothing in stock for this material and thickness.").color(th().text_dim));
                                 if ui.button("Type a size instead").clicked() {
@@ -656,16 +675,13 @@ impl App {
                         let shown: Vec<&Item> = s
                             .items
                             .iter()
-                            .filter(|i| match s.filter {
-                                Filter::All => true,
-                                Filter::Remnants => i.kind.is_remnant(),
-                                Filter::Sheets => !i.kind.is_remnant(),
-                            })
+                            .filter(|i| s.filter.includes(i))
                             .collect();
-                        let scale = stockpics::common_scale(shown.iter().copied(), vec2(150.0, 54.0));
+                        let scale = stockpics::common_scale(shown.iter().copied(), vec2(180.0, 54.0));
                         let mut pick = None;
                         let mut quick = None;
-                        egui::ScrollArea::vertical().max_height(body_h - 30.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(("sheet_options", s.filter as u8)).max_height(body_h - 30.0).auto_shrink([false, true]).show(ui, |ui| {
+                            let columns = ((ui.available_width() + 10.0) / 210.0).floor().max(1.0) as usize;
                             egui::Grid::new("sheet_list_cards").spacing([10.0, 10.0]).show(ui, |ui| {
                                 for (k, it) in shown.iter().enumerate() {
                                     let on = s.pick_ref.as_deref() == Some(it.reference.as_str());
@@ -676,7 +692,7 @@ impl App {
                                     if r.double_clicked() {
                                         quick = Some((*it).clone());
                                     }
-                                    if k % 3 == 2 {
+                                    if (k + 1) % columns == 0 {
                                         ui.end_row();
                                     }
                                 }
@@ -690,64 +706,65 @@ impl App {
                         }
                     }
                     Tab::Size => {
-                        // The preview's width on the right; the size fields and
-                        // chips take the rest, so the window keeps its width.
-                        let pic = vec2(230.0, 190.0);
-                        let left_w = ui.available_width() - pic.x - 16.0;
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(left_w);
-                                egui::Grid::new("sheet_list_size").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                                    grid_row(ui, "Length X", |ui| crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0));
-                                    grid_row(ui, "Width Y", |ui| ui.horizontal(|ui| {
-                                        crate::units::drag_len_in(ui, &mut s.h, u, 1.0, 20000.0);
-                                        if crate::controls::mark_button(ui, "Swap length and width", crate::controls::Mark::Swap, true, 24.0).on_hover_text("Swap length and width").clicked() {
-                                            std::mem::swap(&mut s.w, &mut s.h);
-                                        }
-                                    }));
-                                });
-                                ui.add_space(6.0);
-                                let mut chips = |ui: &mut egui::Ui, title: &str, sizes: Vec<(f64, f64)>| {
-                                    if sizes.is_empty() {
-                                        return;
-                                    }
-                                    ui.label(RichText::new(title).size(11.5).color(th().text_dim));
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                                        for (w, h) in sizes {
-                                            let on = (s.w - w).abs() < crate::nest::SIZE_TOL && (s.h - h).abs() < crate::nest::SIZE_TOL;
-                                            if size_chip(ui, on, u.dims(w, h, 0)).clicked() {
-                                                s.w = w;
-                                                s.h = h;
+                        egui::ScrollArea::vertical().id_salt("sheet_size_options").max_height(body_h)
+                            .auto_shrink([false, true]).show(ui, |ui| {
+                            // The preview's width on the right; the size fields and
+                            // chips take the rest, so the window keeps its width.
+                            let pic = vec2((ui.available_width() * 0.32).clamp(146.0, 252.0), 178.0);
+                            let left_w = ui.available_width() - pic.x - 16.0;
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(left_w);
+                                    egui::Grid::new("sheet_list_size").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                                        grid_row(ui, "Length X", |ui| crate::units::drag_len_in(ui, &mut s.w, u, 1.0, 20000.0));
+                                        grid_row(ui, "Width Y", |ui| ui.horizontal(|ui| {
+                                            crate::units::drag_len_in(ui, &mut s.h, u, 1.0, 20000.0);
+                                            if crate::controls::mark_button(ui, "Swap length and width", crate::controls::Mark::Swap, true, 24.0).on_hover_text("Swap length and width").clicked() {
+                                                std::mem::swap(&mut s.w, &mut s.h);
                                             }
-                                        }
+                                        }));
                                     });
-                                    ui.add_space(4.0);
-                                };
-                                chips(ui, "Your standard drops", drops.iter().map(|d| (d[0].max(d[1]), d[0].min(d[1]))).collect());
-                                chips(ui, "Common sheet sizes", u.sheet_presets().to_vec());
-                                chips(ui, "This job's sheet", vec![job_size]);
-                            });
-                            // 16 between the columns, item spacing included.
-                            ui.add_space(16.0 - ui.spacing().item_spacing.x);
-                            // The size drawn with its dimensions, in the job's material.
-                            let it = Item::sheet("size", material, thickness, s.w.max(1.0), s.h.max(1.0), 1);
-                            ui.vertical(|ui| {
-                                ui.add_space(14.0);
-                                stockpics::item_dimensioned(ui, &it, pic, u);
+                                    let mut chips = |ui: &mut egui::Ui, title: &str, sizes: Vec<(f64, f64)>| {
+                                        if sizes.is_empty() {
+                                            return;
+                                        }
+                                        ui.label(design::caption(ui, title));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                            for (w, h) in sizes {
+                                                let on = (s.w - w).abs() < crate::nest::SIZE_TOL && (s.h - h).abs() < crate::nest::SIZE_TOL;
+                                                if size_chip(ui, on, u.dims(w, h, 0)).clicked() {
+                                                    s.w = w;
+                                                    s.h = h;
+                                                }
+                                            }
+                                        });
+                                    };
+                                    chips(ui, "Your standard drops", drops.iter().map(|d| (d[0].max(d[1]), d[0].min(d[1]))).collect());
+                                    chips(ui, "Common sheet sizes", u.sheet_presets().to_vec());
+                                    chips(ui, "This job's sheet", vec![job_size]);
+                                });
+                                // 16 between the columns, item spacing included.
+                                ui.add_space(16.0 - ui.spacing().item_spacing.x);
+                                // The size drawn with its dimensions, in the job's material.
+                                let it = Item::sheet("size", material, thickness, s.w.max(1.0), s.h.max(1.0), 1);
+                                ui.vertical(|ui| {
+                                    ui.label(design::caption(ui, "Sheet preview"));
+                                    stockpics::item_dimensioned(ui, &it, pic, u);
+                                    ui.label(design::secondary(format!("{} · ≈ {:.1} kg each", u.area(it.area_m2() * 1e6), it.weight_kg())));
+                                });
                             });
                         });
                     }
                 }
             });
-            ui.separator();
             // How many, then Add. A stock item: at most what is free of it
             // for the job (the card's "free") less what the job already asks
             // of it (its line on the list, or its sheets in the tree when
             // they go in empty), unless sheets with too little stock may be
             // used.
             let picked_item = match s.tab {
-                Tab::Stock => s.pick_ref.as_ref().and_then(|r| s.items.iter().find(|i| &i.reference == r)).cloned(),
+                Tab::Stock => s.picked_stock().cloned(),
                 Tab::Size => None,
             };
             let picked_line = match &picked_item {
@@ -762,47 +779,41 @@ impl App {
                 }
                 _ => sheetlist::MAX_QTY,
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("How many").strong().color(th().text_strong));
-                ui.add_enabled_ui(!s.as_needed, |ui| {
-                    stepper(ui, &mut s.qty, top);
-                });
-                ui.add_space(6.0);
-                let tip = if s.by_hand { "One empty sheet now; Nest all adds more of it as long as parts need them" } else { "Nest all uses as many of it as the parts need" };
-                ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text(tip);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close |= ui.button("Done").clicked();
-                    let q = (!s.as_needed).then_some(s.qty.clamp(1, top));
-                    let picked = match s.tab {
-                        Tab::Stock => picked_item.as_ref().map(|it| ListSheet::stock(it, q)),
-                        Tab::Size => Some(ListSheet::size(s.w, s.h, q)),
-                    };
-                    let text = match &picked {
-                        Some(l) => format!("Add {} {}", line_texts(l, u).0, qty_pill(q)),
-                        None => "Pick a sheet".to_string(),
-                    };
-                    let b = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(th().accent).min_size(vec2(150.0, 30.0)).corner_radius(6);
-                    if ui.add_enabled(picked.is_some(), b).clicked() {
-                        add = picked;
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.by_hand, "Empty in the job, to place parts by hand").on_hover_text("Add puts that many empty sheets in the job's tree, pinned: drag parts onto them, or Nest all fills them first and then keeps them as they are");
-                // The sheet is on the job's sheet list already: Add adds to its line (JS1).
-                if let Some(l) = picked_line.filter(|_| !s.by_hand) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("On the job's sheet list {}: Add adds to it", qty_pill(l.qty))).size(11.5).color(th().ok_fg));
+            design::inset(ui, "", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::heading(ui, "Quantity", 13.5));
+                    ui.add_enabled_ui(!s.as_needed, |ui| {
+                        stepper(ui, &mut s.qty, top);
                     });
+                    let tip = if s.by_hand { "One empty sheet now. Nest all adds more as long as parts need them." } else { "Nest all uses as many of these sheets as the parts need." };
+                    ui.checkbox(&mut s.as_needed, "As many as needed").on_hover_text(tip);
+                    ui.checkbox(&mut s.by_hand, "Add empty sheets for manual placement").on_hover_text("Add pinned sheets to the job. Drag parts onto them or let Nest all fill them first.");
+                });
+                if let Some(l) = picked_line.filter(|_| !s.by_hand) {
+                    ui.label(design::secondary(format!("Already on the job’s sheet list ({}). Adding increases this line.", qty_pill(l.qty))));
                 }
             });
             if let Some((m, ok)) = &s.said {
-                let (bg, fg, icon) = if *ok { (th().ok_bg, th().ok_fg, "✔") } else { (th().warn_bg, th().warn_fg, "⚠") };
-                egui::Frame::new().fill(bg).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(format!("{icon}  {m}")).color(fg));
-                });
+                design::message(ui, if *ok { Tone::Good } else { Tone::Warning }, m);
             }
+            let q = (!s.as_needed).then_some(s.qty.clamp(1, top));
+            let picked = match s.tab {
+                Tab::Stock => picked_item.as_ref().map(|it| ListSheet::stock(it, q)),
+                Tab::Size => Some(ListSheet::size(s.w, s.h, q)),
+            };
+            ui.horizontal_wrapped(|ui| {
+                let text = match &picked {
+                    Some(l) => format!("Add {}  {}", line_texts(l, u).0, qty_pill(q)),
+                    None => "Add sheet".to_string(),
+                };
+                if design::named_primary(ui, "Add sheet", &text, picked.is_some()).on_disabled_hover_text("Pick a visible sheet or enter a size first.").clicked() {
+                    add = picked;
+                }
+                close |= ui.button("Done").clicked();
+                if s.tab == Tab::Stock && picked_item.is_none() && !s.items.is_empty() {
+                    ui.label(design::secondary("Choose a sheet above."));
+                }
+            });
         });
         if let Some(l) = add {
             let r = if self.sheet_list_ui.by_hand { self.add_job_sheets(l) } else { self.add_job_sheet_line(l) };
@@ -823,6 +834,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filtered_out_sheet_cannot_be_added_by_accident() {
+        let mut picker = SheetListUi {
+            items: vec![Item::sheet("DEMO-S1", 0, 3.0, 2000.0, 1000.0, 5)],
+            pick_ref: Some("DEMO-S1".into()),
+            ..Default::default()
+        };
+        assert!(picker.picked_stock().is_some());
+        picker.filter = Filter::Remnants;
+        assert!(picker.picked_stock().is_none());
+        picker.filter = Filter::Sheets;
+        assert_eq!(picker.picked_stock().unwrap().reference, "DEMO-S1");
+    }
 
     #[test]
     fn add_puts_the_count_on_the_list_and_the_tick_puts_empty_sheets() {

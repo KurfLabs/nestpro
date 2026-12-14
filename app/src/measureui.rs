@@ -13,7 +13,7 @@ use crate::ui_parts::*;
 use crate::units::LenUnit;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use std::sync::Arc;
 
 /// What a measuring click is for (one tool at a time).
@@ -186,7 +186,7 @@ impl Measurer {
         if !self.on {
             return None;
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.stop();
             return Some(String::new());
         }
@@ -195,7 +195,7 @@ impl Measurer {
         let cleared = gone.then(String::new);
         let tol = (SNAP_PX / scale.max(1e-6)) as f64;
         let need = self.kind.need();
-        let space = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_down(egui::Key::Space));
+        let space = crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_down(egui::Key::Space));
         let at = resp.hover_pos().filter(|_| !space).map(|hp| {
             let w = to_w(hp);
             let (mut q, kind) = measure::snap(&feats, w, tol, self.snap);
@@ -242,31 +242,23 @@ impl Measurer {
         }
     }
 
-    /// The points picked so far, the line or angle to where the next click
-    /// lands, the snap marker there, and the readout in the window's unit;
-    /// drawn over the part.
-    pub fn paint(&self, painter: &egui::Painter, map: &crate::view::Map, unit: LenUnit) {
-        let to_s = |p: P| map.pt(p);
-        if !self.on {
-            return;
-        }
-        let col = Color32::from_rgb(56, 220, 230);
-        // A card beside the point, on the side that keeps it on the drawing
-        // (clear of the zoom buttons on the right).
-        let clip = painter.clip_rect();
-        let card = |at: Pos2, txt: String| {
-            let g = painter.layout_no_wrap(txt, FontId::proportional(12.5), Color32::WHITE);
+    /// Use the same points, snap marker and readout in both drawings.
+    /// The part view has room for a label beside the pointer. In a small
+    /// import preview, show the numbers just below the drawing instead.
+    pub fn paint_within(&self, painter: &egui::Painter, map: &crate::view::Map, unit: LenUnit, bounds: Rect) {
+        self.paint_markers(painter, map, unit, |at, txt| {
+            let g = painter.layout(txt, FontId::proportional(12.5), Color32::WHITE, (bounds.width() - 14.0).max(60.0));
             let size = g.size() + Vec2::new(14.0, 8.0);
-            let mut min = at + Vec2::new(14.0, -26.0);
-            if min.x + size.x > clip.right() - 72.0 {
-                min.x = at.x - 14.0 - size.x;
-            }
-            min.x = min.x.max(clip.left() + 6.0);
-            min.y = min.y.clamp(clip.top() + 6.0, (clip.bottom() - size.y - 6.0).max(clip.top() + 6.0));
-            let r = Rect::from_min_size(min, size);
+            let r = crate::controls::near_pointer(bounds, at, size);
             painter.rect_filled(r, CornerRadius::same(6), th().overlay);
             painter.galley(r.min + Vec2::new(7.0, 4.0), g, Color32::WHITE);
-        };
+        });
+    }
+
+    pub fn paint_markers(&self, painter: &egui::Painter, map: &crate::view::Map, unit: LenUnit, mut card: impl FnMut(Pos2, String)) {
+        if !self.on { return; }
+        let to_s = |p: P| map.pt(p);
+        let col = Color32::from_rgb(56, 220, 230);
         let feats = self.feats.as_ref().map(|f| f.1.clone()).unwrap_or_default();
         if self.kind == MeasureKind::Radius {
             // The one kept by a click, then the one under the pointer.
@@ -306,7 +298,7 @@ impl Measurer {
         } else if self.kind == MeasureKind::Distance && all.len() == 2 {
             let (d, dx, dy, ang) = measure::distance(all[0], all[1]);
             let l = |v: f64| len_text(unit, v);
-            card(to_s(all[1]), format!("D {} {}   dX {}   dY {}   A {ang:.p$}°", l(d), unit.suffix(), l(dx), l(dy)));
+            card(to_s(all[1]), format!("D\u{a0}{}\u{a0}{}   dX\u{a0}{}   dY\u{a0}{}   A\u{a0}{ang:.p$}°", l(d), unit.suffix(), l(dx), l(dy)));
         }
         if let (Some((q, kind)), true) = (self.snap_at, self.pts.len() < need) {
             paint_snap_marker(painter, to_s(q), kind);
@@ -315,7 +307,7 @@ impl Measurer {
 
     /// The snap modes as a menu (Access to points).
     pub(crate) fn snap_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Access to points").strong().color(th().text_strong));
+        crate::design::menu_header(ui, "Access to points");
         for m in Snap::ALL {
             if ui.selectable_label(self.snap == m, m.label()).clicked() {
                 self.snap = m;
@@ -332,7 +324,12 @@ impl Measurer {
         ui.horizontal_wrapped(|ui| {
             // Each tool stays whole and moves down; its words don't break.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.label(RichText::new("Measure").size(11.5).color(th().text_dim));
+            if ui.available_width() < 520.0 {
+                ui.spacing_mut().button_padding.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+            } else {
+                ui.label(crate::design::caption(ui, "Measure"));
+            }
             for (k, label, tip) in [
                 (MeasureKind::Distance, "Distance", "Distance and angle: click two points (they snap as Points says)"),
                 (MeasureKind::Angle3, "Angle", "Angle between three points: a point, the corner, another point"),
@@ -342,8 +339,8 @@ impl Measurer {
                     out = Some(self.toggle(k));
                 }
             }
-            let r = ui.button(format!("Points: {} ⏷", self.snap.label())).on_hover_text("Access to points: what each measuring click snaps to");
-            egui::Popup::menu(&r).show(|ui| self.snap_menu(ui));
+            let r = crate::design::named_button(ui, "Points", &format!("Points: {} ⏷", self.snap.label())).on_hover_text("Access to points: what each measuring click snaps to");
+            crate::design::command_menu(&r, |ui| self.snap_menu(ui));
             self.ortho ^= ui.selectable_label(self.ortho, "Orthogonal").on_hover_text("A point that doesn't snap goes straight across or straight up from the last").clicked();
         });
         out
@@ -403,10 +400,10 @@ impl App {
                 }
             }
             if points {
-                let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.meas.snap.label()));
-                egui::Popup::menu(&r).show(|ui| self.dv.meas.snap_menu(ui));
+                let r = dropdown(ui, Icon::Points, "Points", true, format!("Access to points — snap: {}", self.dv.meas.snap.label()));
+                crate::design::command_menu(&r, |ui| self.dv.meas.snap_menu(ui));
             }
-            self.dv.meas.ortho ^= ribbon_button(ui, Icon::Ortho, "Orthogonal", self.dv.meas.ortho, true).on_hover_text("Orthogonal: a measured point that doesn't snap goes straight across or straight up").clicked();
+            self.dv.meas.ortho ^= ribbon_button(ui, Icon::Ortho, "Orthogonal", self.dv.meas.ortho, true, "Orthogonal: a measured point that doesn't snap goes straight across or straight up").clicked();
         });
     }
 }

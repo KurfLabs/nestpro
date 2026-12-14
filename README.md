@@ -33,6 +33,19 @@ tools/check.sh --boat                  # the same, with the tests on a boat.dev 
 Linux needs GTK 3 for file dialogs (`libgtk-3-dev` on Debian/Ubuntu). To read an existing
 Lantek install, set `LANTEK_DIR` to its folder (default `C:\Lantek\Expert`).
 
+## Finding tools
+
+Choose **2D cutting** or **Tube cutting** in the top bar. The next row selects
+the work area and its tools. On smaller screens, open a group by name or use
+the arrows at the ends of the ribbon. **Ctrl+F1** hides or shows the ribbon.
+
+Press **Ctrl+,** to open Settings. Search for a task such as `quality`, `DXF`
+or `equipment` and press **Enter**. Use **On this page** to jump to a section.
+**Ctrl+F** finds a drawing, a tube or a position on a bar. In a stock list it
+finds sheet references. Press Enter to select a match. **Shortcuts** lists
+keys and mouse gestures. The [desktop interface guide](docs/interface.md)
+covers the layout, interaction rules and visual checks.
+
 ## Programming jobs
 
 In **Jobs → Job Explorer**, start a job in **WIP**. Use **To Saved** or drag

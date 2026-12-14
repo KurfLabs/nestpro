@@ -96,23 +96,23 @@ impl App {
         let has = !self.result.sheets.is_empty();
         let picks = self.manual_cuts.get(self.cur_sheet).map_or(0, |v| v.len());
         ribbon_group(ui, "Manual cutting", |ui| {
-            if ribbon_button(ui, Icon::PickOrder, "Pick\ncontours", self.manual_mode, has)
-                .on_hover_text("Click contours on the sheet in the order they should be cut; the cut starts where you click. Drag across parts to take them whole in the order you pass them, or draw a box round parts from open space. Holes of a part are always cut before its outside, and parts sitting in a hole before that hole.")
+            if ribbon_button(ui, Icon::PickOrder, "Pick\ncontours", self.manual_mode, has,
+                "Click contours on the sheet in the order they should be cut; the cut starts where you click. Drag across parts to take them whole in the order you pass them, or draw a box round parts from open space. Holes of a part are always cut before its outside, and parts sitting in a hole before that hole.")
                 .clicked()
             {
                 self.manual_mode = !self.manual_mode;
                 self.status = if self.manual_mode { "Manual cutting: click contours in cutting order, or drag across parts (or box them) to take them whole (Esc to stop).".into() } else { String::new() };
             }
-            if ribbon_button(ui, Icon::Reverse, "Reverse\ndirection", self.manual_reverse, has)
-                .on_hover_text("Cut the next picked contours the other way round (Shift+click does it for one pick)")
+            if ribbon_button(ui, Icon::Reverse, "Reverse\ndirection", self.manual_reverse, has,
+                "Cut the next picked contours the other way round (Shift+click does it for one pick)")
                 .clicked()
             {
                 self.manual_reverse = !self.manual_reverse;
             }
-            if ribbon_button(ui, Icon::Undo, "Undo\npick", false, picks > 0).on_hover_text("Take back the last pick: one contour, or every part of the last sweep or box").clicked() {
+            if ribbon_button(ui, Icon::Undo, "Undo\npick", false, picks > 0, "Take back the last pick: one contour, or every part of the last sweep or box").clicked() {
                 self.manual_undo();
             }
-            if ribbon_button(ui, Icon::Remove, "Clear", false, picks > 0).on_hover_text("Back to fully automatic cutting").clicked() {
+            if ribbon_button(ui, Icon::Remove, "Clear", false, picks > 0, "Back to fully automatic cutting").clicked() {
                 self.manual_clear();
             }
             ui.vertical(|ui| {
@@ -134,7 +134,7 @@ impl App {
             self.manual_sweep = None;
             self.manual_box = None;
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // A sweep still held goes in first, as on the part screen (CO11).
             self.manual_sweep_end();
             self.manual_box = None;

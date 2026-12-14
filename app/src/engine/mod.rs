@@ -87,11 +87,17 @@ pub fn work_kind(sheet_parts: usize, sheets: usize, tube_parts: usize) -> &'stat
     }
 }
 
+/// UX10: the order total can exceed any individual part's quantity.
+/// Count the selected designs directly, without expanding their copies.
+pub fn ordered_pieces<'a>(parts: impl IntoIterator<Item = &'a Part>) -> u64 {
+    parts.into_iter().map(|part| u64::from(part.qty)).sum()
+}
+
 pub fn job_work(parts: &[Part], sheets: usize, tubes: &[tube::TubePart]) -> JobWork {
     JobWork {
         kind: work_kind(parts.len(), sheets, tubes.len()),
         sheet_parts: parts.len(),
-        sheet_pieces: parts.iter().map(|p| u64::from(p.qty)).sum(),
+        sheet_pieces: ordered_pieces(parts),
         sheets,
         tube_parts: tubes.len(),
         tube_pieces: tubes.iter().map(|p| u64::from(p.qty)).sum(),
@@ -2348,6 +2354,13 @@ pub fn format_at(formats: &[SheetFormat], spec: &SheetSpec, k: usize) -> SheetFo
 /// another stock size is a different sheet), each sheet as often as it is
 /// cut (SR1). Returns (first sheet index, number of identical sheets).
 pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(usize, usize)> {
+    sheet_rows(result, spec, None)
+}
+
+/// UX10: Jobs represents a repeated layout by its open copy. Keep the
+/// first occurrence's row and quantity so revealing it never reorders
+/// the job. Reports with no selection always use the first copy.
+pub fn sheet_rows(result: &crate::nest::NestResult, spec: &SheetSpec, selected: Option<usize>) -> Vec<(usize, usize)> {
     let fmt = |i: usize| {
         let f = result.format(i, spec);
         ((f.w * 10.0).round() as i64, (f.h * 10.0).round() as i64, f.stock_ref)
@@ -2358,6 +2371,7 @@ pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(
         let runs = nest::runs_at(&result.formats, i);
         if let Some(e) = groups.iter_mut().find(|e| e.2 == g && fmt(e.0) == fmt(i)) {
             e.1 += runs;
+            if selected == Some(i) { e.0 = i; }
         } else {
             groups.push((i, runs, g));
         }

@@ -4,7 +4,7 @@
 //! pp. 535–539, with the Do All and Sheet Remnants options, pp. 209–213, 556).
 
 use crate::engine::material::nearest_name;
-use crate::engine::stockflow::{self, StockUse};
+use crate::engine::stockflow::{self, InventoryEdit, StockUse};
 use crate::nest::{self, SheetFormat};
 use crate::stock::{self, Criteria, EffMode, Item, Order, Stock};
 use crate::stockpics;
@@ -12,8 +12,21 @@ use crate::theme::th;
 use crate::widgets::{grid_head, grid_row, hrow, pick_list};
 use std::collections::BTreeMap;
 use crate::App;
+use crate::design::{self, Tone};
 use eframe::egui;
 use egui::{Color32, RichText, Stroke};
+
+/// Options are separate destinations, so Remnant options and Drop sizes
+/// can open the controls they name without searching a long form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StockPage {
+    #[default]
+    Stock,
+    Nesting,
+    Remnants,
+    Line,
+    Drops,
+}
 
 /// The Sheet stock window's state.
 pub struct StockUi {
@@ -30,10 +43,11 @@ pub struct StockUi {
     pub crit: Criteria,
     pub sel: Option<String>,
     pub qty_step: i32,
+    removal: Option<(Item, InventoryEdit)>,
     pub new_item: Item,
     pub creating: bool,
     pub msg: String,
-    pub show_options: bool,
+    pub page: StockPage,
     /// What the last "use" did (text, went well), shown under the buttons.
     pub note: Option<(String, bool)>,
     /// Why the stock can't be listed: the Library can't be reached or holds
@@ -53,13 +67,25 @@ impl Default for StockUi {
             crit: Criteria::everything(),
             sel: None,
             qty_step: 1,
+            removal: None,
             new_item: Item::sheet("", 0, 3.0, 3000.0, 1500.0, 1),
             creating: false,
             msg: String::new(),
-            show_options: false,
+            page: StockPage::Stock,
             note: None,
             unreachable: None,
         }
+    }
+}
+
+impl StockUi {
+    // UX11: reset both the reference and material searches. The previous
+    // selection is still useful after it becomes visible again.
+    fn show_everything(&mut self, ctx: &egui::Context) {
+        self.shelf = Some(Shelf::All);
+        self.find.clear();
+        self.crit = Criteria::everything();
+        crate::matpick::set_find_text(ctx, "shelf", "");
     }
 }
 
@@ -211,10 +237,10 @@ impl App {
         let misfits = self.result.sheets[i].iter().filter(|p| !self.fits_sheet(p, i)).count();
         self.mark_cam_changed();
         self.refresh();
-        self.status = if misfits > 0 { format!("Sheet {i1} is now {reference}; {misfits} part(s) no longer fit — move them or nest again.", i1 = i + 1) } else { format!("Sheet {} is now {reference}.", i + 1) };
+        self.status = if misfits > 0 { format!("Sheet {} is now {reference}. Outside the sheet · {}. Move the selection or nest again.", i + 1, crate::design::count(misfits, "part")) } else { format!("Sheet {} is now {reference}.", i + 1) };
         if picked {
             let size = self.unit().size(self.spec.w, self.spec.h, 0);
-            self.status += &format!(" Nest all now nests on {size} sheets (to let it take any size in stock again: Sheet tab, size list ▾ → Any size in stock).");
+            self.status += &format!(" Nest all now nests on {size} sheets (to let it take any size in stock again: Sheet tab, size list → Any size in stock).");
         }
         self.stockui.note = Some((self.status.clone(), misfits == 0));
     }
@@ -322,17 +348,67 @@ impl App {
         }
     }
 
+    /// UX11: ordinary adjustments stay one click. A removal names the
+    /// actual sheet or remnant, including one reached by reducing to zero.
+    pub(crate) fn edit_inventory(&mut self, item: Item, change: InventoryEdit) {
+        if change.removes(&item) {
+            self.stockui.removal = Some((item, change));
+        } else {
+            self.apply_inventory(&item, change);
+        }
+    }
+
+    fn apply_inventory(&mut self, item: &Item, change: InventoryEdit) {
+        let result = Stock::update(&self.library_at(), |stock| change.apply(stock, item));
+        self.stock_reload();
+        let su = &mut self.stockui;
+        su.note = None;
+        if su.unreachable.is_none() && su.msg.is_empty() && su.stock.get(&item.reference).is_none() {
+            su.sel = None;
+        }
+        match result {
+            Ok(()) if change.removes(item) => self.status = format!("Removed {} from stock.", item.reference),
+            Ok(()) => self.status = format!("Updated the stock count for {}.", item.reference),
+            Err(e) if su.msg.is_empty() => su.msg = e,
+            Err(_) => {}
+        }
+    }
+
+    fn confirm_inventory(&mut self, ctx: &egui::Context, using: &BTreeMap<String, i32>) {
+        let Some((it, edit)) = &self.stockui.removal else { return };
+        let u = self.unit();
+        let mut detail = format!("{}  ·  {} {}  ·  {}  ·  {} on hand",
+            it.kind.label(), nearest_name(it.material), u.thickness(it.thickness), u.size(it.length, it.width, 0), it.qty);
+        let used = using.get(&it.reference).copied().unwrap_or(0);
+        let booked = self.held.get(&it.reference).copied().unwrap_or(0);
+        if used > 0 || booked > 0 {
+            detail.push_str(&format!("\nThis job · {used} in the layout · {booked} booked from stock"));
+        }
+        let effect = match edit {
+            InventoryEdit::Adjust(n) => format!("The new quantity would be {}. This removes the stock record from the Library for everyone.", it.qty.saturating_add(*n)),
+            InventoryEdit::Remove => "This removes the entire stock record from the Library for everyone.".into(),
+        };
+        if let Some(remove) = design::removal(ctx, "remove_stock", "Remove this stock item?", &it.reference, &detail, &effect,
+            |ui| design::danger(ui, "Remove from stock"))
+        {
+            if let Some((item, edit)) = self.stockui.removal.take() && remove {
+                self.apply_inventory(&item, edit);
+            }
+        }
+    }
+
     pub fn stock_window(&mut self, ctx: &egui::Context) {
         if !self.stockui.open {
             // Closed (its X or the ribbon): it opens on the job's material
             // and thickness again next time.
             self.stockui.shelf = None;
+            self.stockui.removal = None;
             return;
         }
         if !self.stockui.loaded {
             self.stock_reload();
         }
-        let mut open = true;
+        let mut open = self.stockui.removal.is_some() || self.stockui.creating || !design::escape(ctx, "sheet_stock");
         let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
         let (mat, thk) = (self.spec.material, self.spec.thickness);
         let u = self.cfg.nesting.units;
@@ -341,19 +417,24 @@ impl App {
         let using = stockflow::sheets_used(&self.result.formats, self.result.sheets.len());
         let held = self.held.clone();
         let clock = self.clock.clone();
-        egui::Window::new(RichText::new("Sheet stock").size(16.0).strong()).id(egui::Id::unique("sheet_stock")).pivot(egui::Align2::CENTER_TOP).default_pos(crate::ui_parts::dialog_pos(ctx)).open(&mut open).default_size([1080.0, 600.0]).collapsible(false).show(ctx, |ui| {
-            // Two tabs: the stock itself, and how automatic nesting uses it.
-            ui.horizontal(|ui| {
-                for (opts, name) in [(false, "Stock"), (true, "Nesting options")] {
-                    if ui.selectable_label(self.stockui.show_options == opts, RichText::new(name).size(13.5).strong()).clicked() {
-                        self.stockui.show_options = opts;
-                    }
-                }
+        design::window(ctx, "sheet_stock", "Sheet stock", [1160.0, 720.0], [730.0, 408.0]).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
+            ui.horizontal_wrapped(|ui| {
+                let page = &mut self.stockui.page;
+                if design::tab(ui, "Stock", *page == StockPage::Stock).clicked() { *page = StockPage::Stock; }
+                if design::tab(ui, "Nesting options", *page == StockPage::Nesting).clicked() { *page = StockPage::Nesting; }
+                if design::tab(ui, "Sheet remnants", *page == StockPage::Remnants).clicked() { *page = StockPage::Remnants; }
+                if design::tab(ui, "Cutting line", *page == StockPage::Line).clicked() { *page = StockPage::Line; }
+                if design::tab(ui, "Standard drops", *page == StockPage::Drops).clicked() { *page = StockPage::Drops; }
+                ui.separator();
+                ui.label(design::secondary(format!("Job · {job_mat}"))).on_hover_text(Stock::file(&self.library_dir()).display().to_string());
             });
             ui.separator();
-            if self.stockui.show_options {
-                let out = egui::ScrollArea::vertical().id_salt("stock_opts").auto_shrink([false, false]).show(ui, |ui| {
-                    stock_options(ui, &mut self.cfg.stock, u);
+            let page = self.stockui.page;
+            if page != StockPage::Stock {
+                let out = egui::ScrollArea::vertical().id_salt(("stock_opts", page)).auto_shrink([false, false]).show(ui, |ui| {
+                    design::form_spacing(ui);
+                    stock_options(ui, &mut self.cfg.stock, u, page);
                 });
                 crate::ui_parts::fade_if_more(ui, &out);
                 return;
@@ -370,11 +451,14 @@ impl App {
                     }));
                 }
                 if folder {
-                    action = Some(Box::new(|app: &mut App| app.open_settings(crate::settings_ui::Section::Folders)));
+                    action = Some(Box::new(|app: &mut App| app.open_settings_at(crate::settings_ui::Section::Folders, "Library folder")));
                 }
                 return;
             }
             let su = &mut self.stockui;
+            if !su.msg.is_empty() && !su.creating {
+                design::message(ui, Tone::Danger, &su.msg);
+            }
             let shelf = *su.shelf.get_or_insert(Shelf::Thickness(mat, thk));
             let cur = self.cur_sheet;
             let allow_empty = self.cfg.stock.allow_no_stock;
@@ -382,357 +466,375 @@ impl App {
             let on_cur: &[crate::nest::Placed] = self.result.sheets.get(cur).map_or(&[][..], |v| &v[..]);
             let (formats, n_sheets) = (&self.result.formats, self.result.sheets.len());
             let spec = &self.spec;
+            let find_reference = !su.stock.items.is_empty() && design::find_requested(ui);
+            let height = ui.available_height().max(220.0);
             ui.horizontal_top(|ui| {
-                // Left: the material shelf picks what the list shows.
-                let left = ui.vertical(|ui| {
-                    ui.set_width(SHELF_W);
-                    material_shelf(ui, su, mat, thk, u);
-                });
-                ui.add_space(14.0);
-                // Right: the list (or cards) of what's picked, then what to do with it.
-                let right = ui.vertical(|ui| {
-                    let rows = shelf_rows(&su.stock, &su.crit, shelf, &su.find);
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 28.0), egui::Sense::hover());
-                        match shelf {
-                            Shelf::All => stockpics::paint_all_swatch(ui.painter(), r),
-                            Shelf::Material(m) | Shelf::Thickness(m, _) => stockpics::paint_swatch(ui.painter(), r, m),
-                        }
-                        let title = match shelf {
-                            Shelf::All => "All materials".to_string(),
-                            Shelf::Material(m) => format!("{} · every thickness", nearest_name(m)),
-                            Shelf::Thickness(m, t) => format!("{} {}{}", nearest_name(m), u.thickness(t), if m == mat && (t - thk).abs() <= stock::TOL { "  (this job)" } else { "" }),
-                        };
-                        let plates: i32 = rows.iter().map(|i| i.qty.max(0)).sum();
-                        let kg: f64 = rows.iter().map(|i| i.weight_kg() * i.qty.max(0) as f64).sum();
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(title).size(14.5).strong().color(th().text_strong));
-                            ui.label(RichText::new(format!("{} listed · {plates} on hand · ≈ {kg:.0} kg", rows.len())).size(11.5).color(th().text_dim));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("+ New sheet").color(Color32::WHITE).strong()).fill(th().accent)).on_hover_text("Add a sheet to stock, set to the material and thickness picked on the left").clicked() {
-                                start_new(su, shelf, mat, thk);
-                            }
-                            ui.add_space(6.0);
-                            use crate::controls::{Mark, view_button};
-                            // Right-to-left layout places List before Tiles on screen.
-                            if view_button(ui, "Tiles", Mark::Tiles, su.cards).on_hover_text("Each sheet and remnant at the same scale").clicked() {
-                                su.cards = true;
-                            }
-                            if view_button(ui, "List", Mark::List, !su.cards).on_hover_text("The table, one row per item").clicked() {
-                                su.cards = false;
-                            }
-                            ui.add_space(6.0);
-                            ui.add(egui::TextEdit::singleline(&mut su.find).hint_text("🔍 Find reference").desired_width(130.0));
-                        });
+                ui.vertical(|ui| {
+                    ui.set_width(SHELF_W + 18.0);
+                    design::inset(ui, "Materials", |ui| {
+                        egui::ScrollArea::vertical().id_salt("stock_filters").max_height((height - 50.0).max(132.0))
+                            .auto_shrink([false, true]).show(ui, |ui| material_shelf(ui, su, mat, thk, u));
                     });
-                    ui.add_space(2.0);
-                    let ctrl = ui.input(|i| i.modifiers.command);
-                    let list_h = 290.0;
-                    // A click picks an item; a double-click puts it on the sheet.
-                    let mut picked: Option<String> = None;
-                    let mut use_now: Option<String> = None;
-                    let hint = "Click to pick; double-click to put it on the sheet you're looking at";
-                    let job_txt = |r: &str| match (using.get(r).copied().unwrap_or(0), held.get(r).copied().unwrap_or(0)) {
-                        (0, 0) => String::new(),
-                        (u, h) if u == h => format!("{u}"),
-                        (u, h) => format!("{u} (saved {h})"),
-                    };
-                    egui::ScrollArea::new([!su.cards, true]).id_salt(("stock_list", su.cards)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                        if su.cards {
-                            let scale = stockpics::common_scale(&rows, egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                for it in &rows {
-                                    let on = su.sel.as_deref() == Some(it.reference.as_str());
-                                    let r = stock_card(ui, it, scale, on, shelf, &job_txt(&it.reference), u);
-                                    let who = if r.hovered() { it.changed_note(&clock) } else { String::new() };
-                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
-                                    if r.clicked() {
-                                        picked = Some(it.reference.clone());
-                                    }
-                                    if r.double_clicked() {
-                                        use_now = Some(it.reference.clone());
-                                    }
+                });
+                ui.vertical(|ui| {
+                    // A new shelf starts with the shelf name and filters in view.
+                    let mut workspace = egui::ScrollArea::vertical().id_salt("stock_workspace").auto_shrink([false, false]);
+                    if su.shelf != Some(shelf) { workspace = workspace.vertical_scroll_offset(0.0); }
+                    let shelf = su.shelf.unwrap_or(shelf);
+                    workspace.show(ui, |ui| {
+                        let top = ui.next_widget_position();
+                        let prior = su.find.clone();
+                        let mut rows = shelf_rows(&su.stock, &su.crit, shelf, &su.find);
+                        let mut enter = false;
+                        let mut inventory = false;
+                        let compact = height < 560.0;
+                        let jump = compact && su.sel.as_deref().is_some_and(|r| su.stock.get(r).is_some());
+                        let job_txt = |r: &str| match (using.get(r).copied().unwrap_or(0), held.get(r).copied().unwrap_or(0)) {
+                            (0, 0) => String::new(),
+                            (u, h) if u == h => format!("{u}"),
+                            (u, h) => format!("{u} (saved {h})"),
+                        };
+                        let narrow = ui.available_width() < if compact { 830.0 } else { 752.0 };
+                        design::inset(ui, "", |ui| {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 28.0), egui::Sense::hover());
+                                match shelf {
+                                    Shelf::All => stockpics::paint_all_swatch(ui.painter(), r),
+                                    Shelf::Material(m) | Shelf::Thickness(m, _) => stockpics::paint_swatch(ui.painter(), r, m),
                                 }
-                                if !rows.is_empty() && new_card(ui).on_hover_text("Add a sheet to stock, set to the material and thickness picked on the left").clicked() {
-                                    start_new(su, shelf, mat, thk);
-                                }
+                                let title = match shelf {
+                                    Shelf::All => "All materials".to_string(),
+                                    Shelf::Material(m) => format!("{} · every thickness", nearest_name(m)),
+                                    Shelf::Thickness(m, t) => format!("{} {}{}", nearest_name(m), u.thickness(t), if m == mat && (t - thk).abs() <= stock::TOL { "  (this job)" } else { "" }),
+                                };
+                                let plates: i64 = rows.iter().map(|i| i64::from(i.qty.max(0))).sum();
+                                let kg: f64 = rows.iter().map(|i| i.weight_kg() * i.qty.max(0) as f64).fold(0.0, |kg, item| kg + item);
+                                ui.vertical(|ui| {
+                                    let room = (ui.available_width() - if narrow { 130.0 } else { 410.0 }).max(175.0);
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Label::new(design::heading(ui, &title, 15.0)).truncate());
+                                    if rows.is_empty() {
+                                        ui.label(design::secondary(if su.stock.items.is_empty() { "No stock in this Library" } else { "No matching stock" }));
+                                    } else {
+                                        ui.label(design::secondary(format!("{} listed · {plates} on hand · ≈ {kg:.0} kg", rows.len())));
+                                    }
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !rows.is_empty() && design::primary(ui, "+ New sheet", true).on_hover_text("Add a sheet with the material and thickness picked on the left").clicked() {
+                                        start_new(su, shelf, mat, thk);
+                                    }
+                                    if !narrow && !su.stock.items.is_empty() {
+                                        (enter, inventory) = stock_views(ui, su, find_reference, jump);
+                                    }
+                                });
                             });
-                        } else {
-                            // The picked row is highlighted across the whole row (row 0 is the heading).
-                            let sel_row = rows.iter().position(|i| su.sel.as_deref() == Some(i.reference.as_str())).map(|k| k + 1);
-                            let sel_bg = th().accent_soft;
-                            let scale = stockpics::common_scale(&rows, egui::vec2(THUMB.x - 2.0, THUMB.y - 2.0));
-                            // The shelf already says the material (and thickness); they
-                            // get a column only when the list mixes them.
-                            let (show_mat, show_thk) = match shelf {
-                                Shelf::All => (true, true),
-                                Shelf::Material(_) => (false, true),
-                                Shelf::Thickness(..) => (false, false),
-                            };
-                            let grid = egui::Grid::new("stock_grid").min_col_width(30.0).spacing([16.0, 6.0]).with_row_color(move |row, style| {
-                                if Some(row) == sel_row {
-                                    Some(sel_bg)
+                            if narrow && !su.stock.items.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        (enter, inventory) = stock_views(ui, su, find_reference, jump);
+                                    });
+                                });
+                            }
+                            if prior != su.find {
+                                rows = shelf_rows(&su.stock, &su.crit, shelf, &su.find);
+                            }
+                            // Enter selects a match for review. Applying it remains explicit.
+                            if enter && !su.find.trim().is_empty() {
+                                let reference = su.find.trim().to_lowercase();
+                                let exact = rows.iter().find(|it| it.reference.to_lowercase() == reference);
+                                if let Some(it) = exact.or_else(|| rows.first()) {
+                                    su.sel = Some(it.reference.clone());
+                                    su.note = None;
+                                }
+                            }
+                            ui.separator();
+                            if rows.is_empty() {
+                                let total = su.stock.items.len();
+                                if total == 0 {
+                                    ui.add_space(6.0);
+                                    ui.label(design::heading(ui, "Add your first sheet", 16.0));
+                                    ui.add(egui::Label::new(design::secondary("Choose a material and thickness on the left. Set the size and quantity when you create the sheet.")).wrap());
                                 } else {
-                                    (row % 2 == 1).then_some(style.visuals.faint_bg_color)
+                                    // UX11: leave room to see which selection survived the search.
+                                    ui.label(design::secondary("Try another reference, material or thickness."));
                                 }
-                            });
-                            let width_id = ui.scope_id().with("stock_grid_width");
-                            let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
-                            let table = grid.show(ui, |ui| {
-                                let (len_h, wid_h, thk_h, area_h) = (format!("Length {}", u.suffix()), format!("Width {}", u.suffix()), format!("Thk {}", u.suffix()), format!("Area {}", u.area_suffix()));
-                                let mut heads = vec!["", "Reference", "Kind"];
-                                if show_mat {
-                                    heads.push("Material");
-                                }
-                                if show_thk {
-                                    heads.push(thk_h.as_str());
-                                }
-                                heads.extend([len_h.as_str(), wid_h.as_str(), area_h.as_str(), "Qty", "This job", "Priority", "Locked", "From", "User data", "Added"]);
-                                grid_head(ui, heads, |h| RichText::new(h).strong().size(12.0));
-                                let cell = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).sense(egui::Sense::click()).selectable(false));
-                                for it in &rows {
-                                    // Handle gaps under the cells. The lock checkbox gets its own clicks.
-                                    let across = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, THUMB.y)).expand2(egui::vec2(0.0, 3.0));
-                                    let mut r = ui.interact(across, ui.scope_id().with(("stock_row", &it.reference)), egui::Sense::click());
-                                    r |= stockpics::item_scaled(ui, it, THUMB, scale);
-                                    r |= cell(ui, RichText::new(&it.reference).strong());
-                                    let kind_col = if it.kind.is_remnant() { stockpics::remnant_edge() } else { th().text };
-                                    r |= cell(ui, RichText::new(it.kind.label()).color(kind_col));
-                                    if show_mat {
-                                        r |= cell(ui, RichText::new(nearest_name(it.material)));
+                                design::actions(ui, |ui| {
+                                    let create = if total == 0 {
+                                        design::primary(ui, "Create sheet…", true)
+                                    } else {
+                                        if design::primary(ui, "Show everything", true).on_hover_text("Clear both searches and show all sheets and remnants, including empty and locked stock.").clicked() {
+                                            su.show_everything(ui.ctx());
+                                        }
+                                        ui.button("Create sheet…")
+                                    };
+                                    if create.clicked() {
+                                        start_new(su, shelf, mat, thk);
                                     }
-                                    if show_thk {
-                                        r |= cell(ui, RichText::new(u.num(it.thickness)));
-                                    }
-                                    r |= cell(ui, RichText::new(u.num_dp(it.length, 0)));
-                                    r |= cell(ui, RichText::new(u.num_dp(it.width, 0)));
-                                    r |= cell(ui, RichText::new(u.area_num(it.area_m2() * 1e6)));
-                                    let q = cell(ui, RichText::new(format!("{}", it.qty)).color(if it.qty > 0 { th().text } else { th().text_dim }));
-                                    // On the quantity: who changed it last, and who took
-                                    // the last ones (SV9), above the row's own hint.
-                                    let who = if q.hovered() { it.changed_note(&clock) } else { String::new() };
-                                    r |= q;
-                                    r |= cell(ui, RichText::new(job_txt(&it.reference)).color(th().accent))
-                                        .on_hover_text("Sheets of this item the open job uses. Stock changes when the job is saved.");
-                                    r |= cell(ui, RichText::new(format!("{}", it.priority)));
-                                    let mut locked = it.locked;
-                                    if ui.checkbox(&mut locked, "").on_hover_text("Locked sheets are never used by automatic nesting. Ctrl + click: lock or unlock all listed").changed() {
-                                        let r = it.reference.clone();
-                                        let all: Vec<String> = rows.iter().map(|i| i.reference.clone()).collect();
+                                });
+                                return;
+                            }
+                            let ctrl = ui.input(|i| i.modifiers.command);
+                            let list_h = (height - if narrow { 342.0 } else { 260.0 }).clamp(if su.cards { CARD_H + 4.0 } else { 116.0 }, 470.0);
+                            // A click picks an item; a double-click puts it on the sheet.
+                            let mut picked: Option<String> = None;
+                            let mut use_now: Option<String> = None;
+                            let hint = "Click to pick; double-click to put it on the sheet you're looking at";
+                            if su.cards {
+                                egui::ScrollArea::vertical().id_salt("stock_cards").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                                    let reveal = design::reveal_selection(ui, (&su.sel, &su.find, rows.len()));
+                                    let scale = stockpics::common_scale(&rows, egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                        for it in &rows {
+                                            let on = su.sel.as_deref() == Some(it.reference.as_str());
+                                            let r = stock_card(ui, it, scale, on, shelf, &job_txt(&it.reference), u);
+                                            if on && reveal { design::reveal_row(ui, &r); }
+                                            let who = if r.hovered() { it.changed_note(&clock) } else { String::new() };
+                                            let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
+                                            if r.clicked() {
+                                                picked = Some(it.reference.clone());
+                                            }
+                                            if r.double_clicked() {
+                                                use_now = Some(it.reference.clone());
+                                            }
+                                        }
+                                        if new_card(ui).on_hover_text("Add a sheet to stock, set to the material and thickness picked on the left").clicked() {
+                                            start_new(su, shelf, mat, thk);
+                                        }
+                                    });
+                                });
+                            } else {
+                                let size = egui::vec2(ui.available_width(), if height < 360.0 { 110.0 } else { list_h.max(124.0) });
+                                let choice = ui.allocate_ui(size, |ui| {
+                                    ui.set_height(size.y);
+                                    stock_table(ui, &rows, su.sel.as_deref(), shelf, u, job_txt, &clock)
+                                }).inner;
+                                match choice {
+                                    Some(StockRow::Select(r)) => picked = Some(r),
+                                    Some(StockRow::Use(r)) => use_now = Some(r),
+                                    Some(StockRow::Lock(reference, locked)) => {
+                                        let listed: Vec<_> = if ctrl { rows.iter().map(|it| it.reference.clone()).collect() }
+                                            else { vec![reference] };
                                         action = Some(Box::new(move |app: &mut App| {
                                             app.stock_change(|s| {
-                                                if ctrl {
-                                                    for x in &all {
-                                                        s.set_locked(x, locked);
-                                                    }
-                                                } else {
-                                                    s.set_locked(&r, locked);
-                                                }
+                                                for r in &listed { s.set_locked(r, locked); }
                                                 Ok(())
                                             })
                                         }));
                                     }
-                                    r |= cell(ui, RichText::new(if it.origin.is_empty() { it.from_job.clone() } else { format!("{} {}", it.origin, it.from_job) }));
-                                    r |= cell(ui, RichText::new(it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / ")));
-                                    r |= cell(ui, RichText::new(&it.created).size(11.0).color(th().text_dim));
-                                    let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
-                                    if r.clicked() {
-                                        picked = Some(it.reference.clone());
-                                    }
-                                    if r.double_clicked() {
-                                        use_now = Some(it.reference.clone());
-                                    }
-                                    ui.end_row();
+                                    None => {}
                                 }
-                            });
-                            ui.data_mut(|d| d.insert_temp(width_id, table.response.rect.width()));
-                        }
-                        if rows.is_empty() {
-                            // Empty: say so and offer the next step right here.
-                            // Empty stock and stock hidden by the filters read differently.
-                            ui.add_space(10.0);
-                            let total = su.stock.items.len();
-                            let msg = if total == 0 {
-                                "The stock is empty — create the first sheet or remnant.".to_string()
-                            } else {
-                                format!("Nothing here matches. {total} sheet(s) and remnant(s) are in stock under other materials, thicknesses or filters.")
-                            };
-                            ui.label(RichText::new(msg).color(th().text));
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::Button::new(RichText::new("Create sheet…").color(Color32::WHITE)).fill(th().accent)).clicked() {
-                                    start_new(su, shelf, mat, thk);
-                                }
-                                if total > 0 && ui.button("Show everything").on_hover_text("Clear the filters: every material, sheets and remnants, empty and locked ones too").clicked() {
-                                    su.shelf = Some(Shelf::All);
-                                    su.find.clear();
-                                    su.crit = Criteria::everything();
-                                }
-                            });
-                        }
-                    });
-                    if let Some(r) = picked {
-                        su.sel = Some(r);
-                        su.note = None;
-                    }
-                    if let Some(rf) = use_now {
-                        // The same as the main button below: when parts would
-                        // no longer fit, it re-nests (all or nothing).
-                        action = Some(Box::new(move |app: &mut App| app.use_stock_default(&rf)));
-                    }
-                    ui.separator();
-                    let selected = su.sel.clone().and_then(|r| su.stock.get(&r).cloned());
-                    // The picked item: its picture and what it is.
-                    if let Some(it) = &selected {
-                        ui.horizontal(|ui| {
-                            stockpics::item_fit(ui, it, egui::vec2(120.0, 44.0));
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(format!("{}  ·  {}  ·  {} on hand", it.reference, u.size(it.length, it.width, 0), it.qty)).strong().color(th().text_strong));
-                                let jt = job_txt(&it.reference);
-                                let on_job = if jt.is_empty() { String::new() } else { format!(" · on {jt} of this job's sheets") };
-                                ui.label(RichText::new(format!("{} {} · {} · ≈ {:.1} kg each{on_job}", nearest_name(it.material), u.thickness(it.thickness), u.area(it.area_m2() * 1e6), it.weight_kg())).size(11.5).color(th().text_dim));
-                            });
+                            }
+                            if let Some(r) = picked {
+                                su.sel = Some(r);
+                                su.note = None;
+                            }
+                            if let Some(rf) = use_now {
+                                // The same as the main button below: when parts would
+                                // no longer fit, it re-nests (all or nothing).
+                                action = Some(Box::new(move |app: &mut App| app.use_stock_default(&rf)));
+                            }
                         });
-                    }
-                    // 1. Put the picked item on the sheet you're looking at.
-                    // A sheet of another material or thickness can't go on this job's
-                    // sheets; it offers to switch the job to it instead (ST16).
-                    let other = selected.as_ref().filter(|i| i.material != mat || (i.thickness - thk).abs() > stock::TOL).map(|i| format!("{} {}", nearest_name(i.material), u.thickness(i.thickness)));
-                    let why = match &selected {
-                        None => Some("Pick a sheet or remnant in the list (double-click puts it on straight away).".to_string()),
-                        Some(i) if other.is_some() => Some(format!("{} is {}; this job is {job_mat}.", i.reference, other.as_deref().unwrap_or(""))),
-                        // SR4: what the job holds counts as free; one for every cycle.
-                        Some(i) if !allow_empty && { let (free, need) = stockflow::free_for_sheet(i, &held, formats, n_sheets, cur); free < need } => Some("Not enough of it left in stock for this sheet.".to_string()),
-                        _ => None,
-                    };
-                    let placed_n = on_cur.len();
-                    let off = selected.as_ref().map_or(0, |it| misfits(on_cur, spec, it));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("Put on sheet {}", cur + 1)).strong().color(th().text_strong));
-                        ui.add_space(6.0);
-                        if let Some(w) = &why {
-                            if let (Some(o), Some(it), Some(r)) = (&other, &selected, su.sel.clone()) {
-                                // The change as a picture: the job's material → the sheet's.
-                                stockpics::swatch(ui, mat, egui::vec2(18.0, 18.0));
-                                ui.label(RichText::new(u.num(thk)).color(th().text_dim));
-                                ui.label(RichText::new("→").strong().color(th().warn_fg));
-                                stockpics::swatch(ui, it.material, egui::vec2(18.0, 18.0));
-                                ui.label(RichText::new(u.num(it.thickness)).strong().color(th().warn_fg));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(w).size(12.5).color(th().text_dim));
-                                let b = egui::Button::new(RichText::new(format!("Switch the job to {o} and use it")).color(Color32::WHITE).strong()).fill(th().accent);
-                                if ui.add(b).on_hover_text("Change the job's material and thickness to this sheet's, then put it on the sheet you're looking at (with parts already nested, you're asked first). Ctrl + Z undoes it.").clicked() {
-                                    action = Some(Box::new(move |app: &mut App| app.use_stock_switching(&r)));
-                                }
-                            } else {
-                                ui.label(RichText::new(w).size(12.5).color(th().text_dim));
+                        let selected = su.sel.as_deref().and_then(|r| su.stock.get(r).cloned());
+                        if rows.is_empty() && selected.is_none() {
+                            if let Some((text, ok)) = &su.note {
+                                design::message(ui, if *ok { Tone::Good } else { Tone::Warning }, text);
                             }
                             return;
                         }
-                        let r = su.sel.clone().unwrap_or_default();
-                        let primary = |t: String| egui::Button::new(RichText::new(t).color(Color32::WHITE).strong()).fill(th().accent);
-                        if off == 0 {
-                            if ui.add(primary(format!("Use on sheet {}", cur + 1))).on_hover_text("Put the selected sheet or remnant on the sheet you're looking at. A whole sheet also becomes the job's sheet: Nest all nests on its size from then on (Ctrl + Z undoes it)").clicked() {
-                                action = Some(Box::new(move |app: &mut App| app.use_stock_item_on_sheet(&r)));
+                        design::inset(ui, "", |ui| {
+                            // UX11: keep a filtered selection available, but give clearing
+                            // the filter priority over putting a hidden item on the job.
+                            let listed = selected.as_ref().is_some_and(|it| rows.iter().any(|other| it.reference == other.reference));
+                            if let Some(it) = selected.as_ref().filter(|_| !listed) {
+                                let note = format!("Selected outside these filters · {}", it.reference);
+                                let (short, _) = design::elide(ui, &note, design::weight(ui, 13.0), ui.available_width() - 24.0);
+                                design::badge(ui, Tone::Warning, &short).on_hover_text(note);
                             }
-                            let ok = if placed_n == 0 { "The sheet is empty — drag parts onto it from Parts View.".to_string() } else { format!("✔ All {placed_n} parts on sheet {} still fit on it.", cur + 1) };
-                            ui.label(RichText::new(ok).size(12.5).color(if placed_n == 0 { th().text_dim } else { th().ok_fg }));
-                        } else {
-                            if ui.add(primary(format!("Use it and re-nest sheet {}", cur + 1))).on_hover_text("Put it on the sheet and nest that sheet's parts on it again — all or nothing: if they can't all fit, nothing changes and this line says so. Ctrl + Z undoes it.").clicked() {
-                                let r = r.clone();
-                                action = Some(Box::new(move |app: &mut App| app.use_stock_and_renest(&r)));
-                            }
-                            if ui.button("Use anyway — parts stay over the edge").on_hover_text("Put it on the sheet and leave every part where it is: the parts that no longer fit stay over the edge, marked red, until you move them or nest again. Ctrl + Z undoes it.").clicked() {
-                                action = Some(Box::new(move |app: &mut App| app.use_stock_item_on_sheet(&r)));
-                            }
-                        }
-                    });
-                    if why.is_none() && off > 0 {
-                        ui.label(RichText::new(format!("⚠ {off} of the {placed_n} parts on sheet {} won't fit on it — re-nest them onto it (all or nothing), or leave them over the edge.", cur + 1)).size(12.5).color(th().warn_fg)).on_hover_text("Use it and re-nest: the sheet takes the item and its parts are nested on it again; if they can't all fit, nothing changes and this dialog says so.\nUse anyway: the parts stay where they are; those past the new edge are marked red until you move them or nest again.");
-                    }
-                    // What the last "use" did, kept in view here (not only in the status bar).
-                    if let Some((text, ok)) = &su.note {
-                        ui.label(RichText::new(text).size(12.5).color(if *ok { th().ok_fg } else { th().warn_fg }));
-                    }
-                    ui.separator();
-                    // 2. Look after the stock itself (the job is not changed).
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Stock").strong().color(th().text_strong)).on_hover_text("These change the stock list only — the open job is not changed");
-                        ui.add_space(6.0);
-                        ui.add(egui::DragValue::new(&mut su.qty_step).range(1..=stock::MAX_QTY).prefix("Qty ")).on_hover_text("How many sheets the two buttons beside it add to or take from stock");
-                        let has = selected.is_some();
-                        if ui.add_enabled(has, egui::Button::new("Add to stock")).on_hover_text("Put this many more of the selected sheet in stock (the job is not changed)").clicked() {
-                            let (r, n) = (su.sel.clone().unwrap_or_default(), su.qty_step);
-                            action = Some(Box::new(move |app: &mut App| app.stock_change(|s| s.change_qty(&r, n))));
-                        }
-                        if ui.add_enabled(has, egui::Button::new("Reduce stock")).on_hover_text("Lower the stock count by this many; at 0 the sheet is deleted").clicked() {
-                            let (r, n) = (su.sel.clone().unwrap_or_default(), su.qty_step);
-                            action = Some(Box::new(move |app: &mut App| app.stock_change(|s| s.change_qty(&r, -n))));
-                        }
-                        if let Some(it) = &selected {
-                            let mut p = it.priority;
-                            ui.label("Priority");
-                            if ui.add(egui::DragValue::new(&mut p).range(1..=999)).on_hover_text("1 is used first when nesting by priority").changed() {
-                                let r = it.reference.clone();
-                                action = Some(Box::new(move |app: &mut App| {
-                                    app.stock_change(|s| {
-                                        if let Some(x) = s.items.iter_mut().find(|i| i.reference == r) {
-                                            x.priority = p;
-                                        }
-                                        Ok(())
-                                    })
-                                }));
-                            }
-                        }
-                        ui.add_space(12.0);
-                        if ui.add_enabled(has, egui::Button::new(RichText::new("Delete sheet").color(if has { th().warn_fg } else { th().text_dim }))).on_hover_text("Remove the selected sheet or remnant from stock altogether").clicked() {
-                            let r = su.sel.clone().unwrap_or_default();
-                            action = Some(Box::new(move |app: &mut App| {
-                                app.stock_change(|s| {
-                                    s.delete(&r);
-                                    Ok(())
+                            if let Some(it) = &selected {
+                                let title = format!("{}  ·  {}  ·  {} on hand", it.reference, u.size(it.length, it.width, 0), it.qty);
+                                let jt = job_txt(&it.reference);
+                                let on_job = if jt.is_empty() { String::new() } else { format!(" · used by this job  {jt}") };
+                                let details = format!("{} {} · {} · ≈ {:.1} kg each{on_job}", nearest_name(it.material), u.thickness(it.thickness), u.area(it.area_m2() * 1e6), it.weight_kg());
+                                let tiny = height < 408.0;
+                                ui.horizontal(|ui| {
+                                    let size = if tiny { egui::vec2(42.0, 24.0) } else { egui::vec2(if narrow { 78.0 } else { 116.0 }, 44.0) };
+                                    stockpics::item_fit(ui, it, size);
+                                    ui.vertical(|ui| {
+                                        let label = egui::Label::new(design::heading(ui, &title, 14.0)).truncate().show_tooltip_when_elided(false);
+                                        ui.add(label).on_hover_text(format!("{title}\n{details}"));
+                                        if !tiny { ui.label(design::secondary(details)); }
+                                    });
                                 });
-                                app.stockui.sel = None;
-                            }));
-                        }
-                    });
-                    if su.creating {
-                        ui.separator();
-                        if let Some(add) = new_sheet_form(ui, su, mat, thk, u) {
-                            let mut item = add;
-                            item.created = stock::today();
-                            action = Some(Box::new(move |app: &mut App| {
-                                let mut made = String::new();
-                                app.stock_change(|s| {
-                                    made = s.add_sheet(item, refs)?;
-                                    Ok(())
-                                });
-                                if !made.is_empty() {
-                                    app.stockui.sel = Some(made.clone());
-                                    app.stockui.creating = false;
-                                    app.status = format!("Sheet {made} added to stock.");
+                            }
+                            // 1. Put the picked item on the sheet you're looking at.
+                            // A sheet of another material or thickness can't go on this job's
+                            // sheets; it offers to switch the job to it instead (ST16).
+                            let other = selected.as_ref().filter(|i| i.material != mat || (i.thickness - thk).abs() > stock::TOL).map(|i| format!("{} {}", nearest_name(i.material), u.thickness(i.thickness)));
+                            let why = match &selected {
+                                None => Some("Pick a sheet or remnant in the list (double-click puts it on straight away).".to_string()),
+                                Some(i) if other.is_some() => Some(format!("{} is {}; this job is {job_mat}.", i.reference, other.as_deref().unwrap_or(""))),
+                                // SR4: what the job holds counts as free; one for every cycle.
+                                Some(i) if !allow_empty && { let (free, need) = stockflow::free_for_sheet(i, &held, formats, n_sheets, cur); free < need } => Some("Not enough of it left in stock for this sheet.".to_string()),
+                                _ => None,
+                            };
+                            let placed_n = on_cur.len();
+                            let off = selected.as_ref().map_or(0, |it| misfits(on_cur, spec, it));
+                            // The consequence belongs above both choices, even
+                            // when the lower half of the shelf needs to scroll.
+                            if why.is_none() && off > 0 {
+                                let text = format!("⚠  {off} of {placed_n} parts would cross the edge of sheet {}", cur + 1);
+                                ui.label(design::heading(ui, text, 13.0).color(th().warn_fg))
+                                    .on_hover_text("Re-nesting changes the sheet only if every part fits. Keeping the layout marks parts beyond the edge in red.");
+                            }
+                            if let Some(w) = &why {
+                                if let (Some(o), Some(it)) = (&other, &selected) {
+                                    let r = it.reference.clone();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(design::caption(ui, "Job"));
+                                        stockpics::swatch(ui, mat, egui::vec2(18.0, 18.0));
+                                        ui.label(&job_mat);
+                                        ui.label(design::heading(ui, "→", 15.0).color(th().warn_fg));
+                                        stockpics::swatch(ui, it.material, egui::vec2(18.0, 18.0));
+                                        ui.label(design::heading(ui, o, 13.5).color(th().warn_fg));
+                                    }).response.on_hover_text(w);
+                                    if design::named_action(ui, "Switch job and use", &format!("Switch job and use on sheet {}", cur + 1), listed).on_hover_text("Change the job's material and thickness to this sheet's, then use it on the current sheet. If parts are nested, review the change first. Ctrl + Z undoes it.").clicked() {
+                                        action = Some(Box::new(move |app: &mut App| app.use_stock_switching(&r)));
+                                    }
+                                } else {
+                                    ui.label(RichText::new(w).size(12.5).color(th().text_dim));
                                 }
-                            }));
-                        }
-                    }
-                    if !su.msg.is_empty() {
-                        ui.colored_label(Color32::from_rgb(220, 90, 70), &su.msg);
-                    }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    let r = su.sel.clone().unwrap_or_default();
+                                    if off == 0 {
+                                        if design::named_action(ui, "Use on sheet", &format!("Use on sheet {}", cur + 1), listed).on_hover_text("Put the selected sheet or remnant on the sheet you're looking at. A whole sheet also becomes the job's sheet: Nest all nests on its size from then on (Ctrl + Z undoes it)").clicked() {
+                                            action = Some(Box::new(move |app: &mut App| app.use_stock_item_on_sheet(&r)));
+                                        }
+                                        let ok = if placed_n == 0 { "The sheet is empty — drag parts onto it from Parts View.".to_string() } else { format!("✔ Sheet {} still fits {}.", cur + 1, design::count(placed_n, "part")) };
+                                        ui.label(RichText::new(ok).size(12.5).color(if placed_n == 0 { th().text_dim } else { th().ok_fg }));
+                                    } else {
+                                        if design::named_action(ui, "Re-nest sheet", &format!("Re-nest sheet {}", cur + 1), listed).on_hover_text("Put it on the sheet and nest that sheet's parts on it again — all or nothing: if they can't all fit, nothing changes and this line says so. Ctrl + Z undoes it.").clicked() {
+                                            let r = r.clone();
+                                            action = Some(Box::new(move |app: &mut App| app.use_stock_and_renest(&r)));
+                                        }
+                                        if design::danger(ui, "Keep parts over the edge").on_hover_text("Put it on the sheet and leave every part where it is: the parts that no longer fit stay over the edge, marked red, until you move them or nest again. Ctrl + Z undoes it.").clicked() {
+                                            action = Some(Box::new(move |app: &mut App| app.use_stock_item_on_sheet(&r)));
+                                        }
+                                    }
+                                });
+                            }
+                            // What the last "use" did, kept in view here (not only in the status bar).
+                            if let Some((text, ok)) = &su.note {
+                                design::message(ui, if *ok { Tone::Good } else { Tone::Warning }, text);
+                            }
+                        });
+                        let Some(item) = selected else { return };
+                        // Keep stock adjustments separate from job changes.
+                        if inventory { ui.scroll_to_cursor(Some(egui::Align::TOP)); }
+                        design::inset(ui, "", |ui| {
+                            ui.horizontal(|ui| {
+                                let title = format!("Inventory  ·  {}", item.reference);
+                                let room = (ui.available_width() - if compact { 90.0 } else { 0.0 }).max(80.0);
+                                ui.horizontal(|ui| {
+                                    ui.set_width(room);
+                                    ui.add(egui::Label::new(design::heading(ui, &title, 13.0)).truncate().show_tooltip_when_elided(false))
+                                        .on_hover_text(format!("{title}\nThese controls change stock only. The open job stays as it is."));
+                                });
+                                if compact {
+                                    let back = design::action_link(ui, "Back to list").on_hover_text("Show stock and reference filters");
+                                    if inventory && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                                        back.request_focus();
+                                    }
+                                    if back.clicked() {
+                                        ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::Vec2::splat(1.0)), Some(egui::Align::TOP));
+                                        ui.memory_mut(|m| m.request_focus(egui::Id::unique("stock_reference_search")));
+                                    }
+                                }
+                            });
+                            let notes = stock_notes(&item);
+                            // Keep the labels visible while typing and leave the two
+                            // stock actions in place as the quantity gains focus.
+                            let stacked = ui.available_width() < 620.0;
+                            ui.horizontal_wrapped(|ui| {
+                                let qty = ui.label("Quantity");
+                                ui.add_sized([64.0, 26.0], egui::DragValue::new(&mut su.qty_step).range(1..=stock::MAX_QTY))
+                                    .labelled_by(qty.id).on_hover_text("How many sheets the two buttons beside it add to or take from stock");
+                                let more = ui.button("Add to stock")
+                                    .on_hover_text("Increase the inventory count. This leaves the open job unchanged.").clicked();
+                                let fewer = ui.button("Reduce stock")
+                                    .on_hover_text("Decrease the count. Removing the last sheet asks for confirmation.").clicked();
+                                if more || fewer {
+                                    let delta = if more { su.qty_step } else { -su.qty_step };
+                                    let shown = item.clone();
+                                    action = Some(Box::new(move |app: &mut App| app.edit_inventory(shown, InventoryEdit::Adjust(delta))));
+                                }
+                                if stacked { ui.end_row(); } else { ui.add_space(12.0); }
+                                let priority = ui.label("Priority");
+                                if stacked { ui.add_space((qty.rect.width() - priority.rect.width()).max(0.0)); }
+                                let mut p = item.priority;
+                                if ui.add_sized([64.0, 26.0], egui::DragValue::new(&mut p).range(1..=999))
+                                    .labelled_by(priority.id).on_hover_text("1 is used first when nesting by priority").changed() {
+                                    let r = item.reference.clone();
+                                    action = Some(Box::new(move |app: &mut App| {
+                                        app.stock_change(|s| {
+                                            if let Some(x) = s.items.iter_mut().find(|i| i.reference == r) {
+                                                x.priority = p;
+                                            }
+                                            Ok(())
+                                        })
+                                    }));
+                                }
+                                ui.add_space(12.0);
+                                if design::danger(ui, "Delete sheet…")
+                                    .on_hover_text("Review removing this sheet or remnant from stock, including its full quantity.").clicked()
+                                {
+                                    action = Some(Box::new(move |app: &mut App| app.edit_inventory(item, InventoryEdit::Remove)));
+                                }
+                            });
+                            if !notes.is_empty() { ui.add(egui::Label::new(design::secondary(notes)).wrap()); }
+                        });
+                    });
                 });
-                // The line between the shelf and the list, as tall as the taller
-                // side (a separator here would stretch the window to the screen).
-                let (l, r) = (left.response.rect, right.response.rect);
-                ui.painter().vline(l.right() + 7.0, l.top()..=l.bottom().max(r.bottom()), ui.visuals().widgets.noninteractive.bg_stroke);
             });
-            ui.label(RichText::new("Stock file").size(11.0).color(th().text_dim)).on_hover_text(Stock::file(&self.library_dir()).display().to_string());
+            if su.creating {
+                let mut form_open = !design::escape(ctx, "stock_create");
+                let mut add = None;
+                design::window(ctx, "stock_create", "New sheet", [824.0, 458.0], [696.0, 318.0]).order(egui::Order::Foreground)
+                    .open(&mut form_open).vscroll(true).show(ctx, |ui| {
+                        design::window_body(ui);
+                        if !su.msg.is_empty() { design::message(ui, Tone::Danger, &su.msg); }
+                        let fields = self.shot.is_some() && std::env::args().any(|a| a == "--stock-fields");
+                        add = new_sheet_form(ui, su, mat, thk, u, fields);
+                    });
+                if !form_open { su.creating = false; }
+                if let Some(add) = add {
+                    let mut item = add;
+                    item.created = stock::today();
+                    action = Some(Box::new(move |app: &mut App| {
+                        let mut made = String::new();
+                        app.stock_change(|s| {
+                            made = s.add_sheet(item, refs)?;
+                            Ok(())
+                        });
+                        if !made.is_empty() {
+                            app.stockui.sel = Some(made.clone());
+                            app.stockui.creating = false;
+                            app.status = format!("Sheet {made} added to stock.");
+                        }
+                    }));
+                }
+            }
         });
         if let Some(a) = action {
             a(self);
         }
-        if !open {
+        if open {
+            self.confirm_inventory(ctx, &using);
+        } else {
             self.stockui.open = false;
+            self.stockui.creating = false;
+            self.stockui.removal = None;
             let _ = self.cfg.save();
         }
     }
@@ -767,7 +869,7 @@ impl App {
         if rows.is_empty() {
             return true;
         }
-        self.status = format!("Name the {} new remnant(s) to finish saving.", rows.len());
+        self.status = format!("Name {} to finish saving.", crate::design::count(rows.len(), "new remnant"));
         self.naming = Some(RemnantNaming { target, rows });
         false
     }
@@ -780,45 +882,62 @@ impl App {
         let nm_unit = self.cfg.nesting.units;
         let Some(nm) = self.naming.as_mut() else { return };
         let mut done: Option<bool> = None;
-        egui::Window::new(RichText::new("New remnants").size(15.0).strong()).id(egui::Id::unique("remnant_naming")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label("Give each new remnant its reference (at most 40 characters).");
-            ui.add_space(4.0);
-            let mut errors = vec![];
-            egui::Grid::new("naming_grid").striped(true).show(ui, |ui| {
-                grid_head(ui, ["Sheet", "Size", "Area", "Reference"], |h| RichText::new(h).strong());
-                let refs: Vec<String> = nm.rows.iter().map(|r| r.reference.trim().to_string()).collect();
-                for (k, r) in nm.rows.iter_mut().enumerate() {
-                    ui.label(format!("{}", r.sheet + 1));
-                    ui.label(nm_unit.size(r.w, r.h, 0));
-                    ui.label(nm_unit.area(r.area_m2 * 1e6));
-                    let resp = ui.add(egui::TextEdit::singleline(&mut r.reference).char_limit(stock::MAX_REF).desired_width(180.0));
-                    let t = r.reference.trim();
-                    let bad = if t.is_empty() {
-                        Some("empty")
-                    } else if taken.get(t).is_some() {
-                        Some("already in stock")
-                    } else if taken.reserved(t) {
-                        Some("kept for undo — a replaced remnant had this name")
-                    } else if refs.iter().enumerate().any(|(j, o)| j != k && o == t) {
-                        Some("used twice")
-                    } else {
-                        None
-                    };
-                    if let Some(b) = bad {
-                        resp.on_hover_text(b);
-                        errors.push(format!("{}: {b}", if t.is_empty() { "(empty)" } else { t }));
-                    }
-                    ui.end_row();
-                }
+        design::prompt(ctx, "remnant_naming", "New remnants", 580.0).show(ctx, |ui| {
+            design::window_body(ui);
+            ui.label(design::secondary(format!("Give each remnant a unique stock reference, up to {} characters.", stock::MAX_REF)));
+            let mut fields = vec![];
+            design::prompt_body(ui, |ui| {
+                design::overflow(ui, "remnant_names", |ui| {
+                    egui::Grid::new("naming_grid").striped(true).spacing([16.0, 8.0]).show(ui, |ui| {
+                        let font = design::weight(ui, 12.0);
+                        grid_head(ui, ["Sheet", "Size", "Area", "Reference"], |h| RichText::new(h).font(font.clone()).color(th().text_dim));
+                        for r in &mut nm.rows {
+                            ui.label(format!("{}", r.sheet + 1));
+                            ui.label(nm_unit.size(r.w, r.h, 0));
+                            ui.label(nm_unit.area(r.area_m2 * 1e6));
+                            fields.push(ui.add(egui::TextEdit::singleline(&mut r.reference).char_limit(stock::MAX_REF).min_size(egui::vec2(232.0, 26.0)))
+                                .accessible_name(format!("Remnant reference for sheet {}", r.sheet + 1)));
+                            ui.end_row();
+                        }
+                    });
+                });
             });
-            if !errors.is_empty() {
-                ui.colored_label(Color32::from_rgb(220, 90, 70), errors.join(" · "));
+            // Validate what is in the fields now, including the last keystroke.
+            let mut counts = BTreeMap::new();
+            for r in &nm.rows {
+                *counts.entry(r.reference.trim()).or_insert(0) += 1;
             }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(errors.is_empty(), egui::Button::new(RichText::new("OK").strong())).clicked() {
+            let mut errors = vec![];
+            for (r, resp) in nm.rows.iter().zip(fields) {
+                let t = r.reference.trim();
+                let issue = if t.is_empty() {
+                    Some("enter a reference")
+                } else if taken.get(t).is_some() {
+                    Some("already in stock")
+                } else if taken.reserved(t) {
+                    Some("reserved for undo")
+                } else if counts[t] > 1 {
+                    Some("used more than once")
+                } else {
+                    None
+                };
+                if let Some(msg) = issue {
+                    if resp.rect.intersects(resp.interact_rect) {
+                        ui.painter().with_clip_rect(resp.interact_rect).rect_stroke(resp.rect, 4, egui::Stroke::new(1.5, th().danger_fg), egui::StrokeKind::Inside);
+                    }
+                    resp.on_hover_text(msg);
+                    errors.push(format!("Sheet {} · {t}  {msg}", r.sheet + 1));
+                }
+            }
+            if let Some(first) = errors.first() {
+                let rest = if errors.len() > 1 { format!(" (+{} more)", errors.len() - 1) } else { String::new() };
+                design::message(ui, Tone::Danger, &format!("{first}{rest}"));
+            }
+            design::actions(ui, |ui| {
+                if design::primary(ui, "Save with remnants", errors.is_empty()).on_disabled_hover_text("Resolve the marked references before saving these remnants").clicked() {
                     done = Some(true);
                 }
-                if ui.button("Cancel").on_hover_text("Save without storing these remnants").clicked() {
+                if ui.button("Save without remnants").on_hover_text("Save the job and skip these remnants this time only").clicked() {
                     done = Some(false);
                 }
             });
@@ -828,7 +947,7 @@ impl App {
             let names: BTreeMap<(usize, usize), String> = if ok { nm.rows.iter().map(|r| ((r.sheet, r.piece), r.reference.trim().to_string())).collect() } else { BTreeMap::new() };
             let keep = self.cfg.stock.clone();
             if !ok {
-                // Cancel: this save stores no remnants.
+                // Skip storage for this save only.
                 self.cfg.stock.remnants_on_save = false;
                 self.cfg.stock.keep_completed = false;
             }
@@ -843,165 +962,314 @@ impl App {
     }
 }
 
-/// The Do All and Sheet Remnants options.
-pub fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate::units::LenUnit) {
-    // Two cards, like Settings: what Nest all takes from stock, and what goes back.
-    crate::settings_ui::card(ui, "Automatic nesting (Nest all)", "Which sheets from stock Nest all uses, and in what order.", |ui| {
+/// Preferences for this PC. As before, closing the stock window saves them.
+fn stock_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate::units::LenUnit, page: StockPage) {
+    match page {
+        StockPage::Stock => {}
+        StockPage::Nesting => design::split_form(ui, st, nesting_options, |ui, st| {
+            design::section(ui, "Sheet source", st.mode().help(), |ui| {
+                if st.use_stock {
+                    let order = if st.remnants_first { "Remnants first" } else { "Sheets and remnants together" };
+                    ui.label(design::caption(ui, format!("{order}  ·  {}", st.order.label())));
+                }
+            });
+            design::section(ui, "Minimum sheet efficiency", "Set to 0% to keep a sheet regardless of how much is used.", |ui| {
+                ui.add_enabled_ui(st.use_stock, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Minimum");
+                        let mut pct = st.min_efficiency * 100.0;
+                        if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).accessible_name("Minimum efficiency to keep a sheet")
+                            .on_hover_text("Below this percentage, try nesting the parts on another sheet.").changed() {
+                            st.min_efficiency = pct / 100.0;
+                        }
+                        pick_list(ui, "eff_mode", Some(184.0), st.eff_mode.label(), &mut st.eff_mode, EffMode::ALL, |m| m.label()).accessible_name("How to measure efficiency");
+                    });
+                });
+                ui.separator();
+                ui.label(design::caption(ui, "Example sheet"));
+                stockpics::efficiency(ui, st, u);
+            });
+        }),
+        StockPage::Remnants => design::split_form(ui, st, |ui, st| remnant_options(ui, st, u), |ui, st| reference_guide(ui, st)),
+        StockPage::Line => design::split_form(ui, st, |ui, st| line_options(ui, st, u), |ui, st| {
+            design::section(ui, "Cutting line example", "", |ui| stockpics::cutting_line(ui, &st.line, u));
+        }),
+        StockPage::Drops => crate::settings_ui::card(ui, "Standard drops", "Keep offcuts in the sizes you use. The largest sizes that fit are cut first, in either orientation.", |ui| {
+            standard_drops(ui, st, u);
+        }),
+    }
+}
+
+fn nesting_options(ui: &mut egui::Ui, st: &mut stock::StockSettings) {
+    use crate::settings_ui::card;
+    card(ui, "Automatic nesting", "These settings apply to Nest all on this PC.", |ui| {
         ui.checkbox(&mut st.use_stock, "Nest on sheets from stock");
-        // SR13: on whether or not the stock is used.
-        ui.checkbox(&mut st.equal_sheets, "Deal with equal sheets").on_hover_text("When the parts left fill a sheet's layout again, cut that sheet several times (one nesting, its cycles) instead of nesting the next sheet; identical sheets, the ones you added too, show as one sheet cut several times");
-        // JS12: on whether or not the stock is used.
-        ui.checkbox(&mut st.best_list_order, "Use the job's sheets in the order that wastes least").on_hover_text("Nest all tries the counted lines of the job's sheet list in other orders and keeps the one that places the most parts with the least sheet left over; off, it takes them top to bottom");
+        // SR13, JS12: available whether or not stock is used.
+        ui.checkbox(&mut st.equal_sheets, "Repeat identical layouts as sheet cycles")
+            .on_hover_text("When enough parts remain to repeat the layout, cut the same sheet layout several times.");
+        ui.checkbox(&mut st.best_list_order, "Use the job's sheets in the order that wastes least")
+            .on_hover_text("Try different orders for the job’s counted sheets. When off, use the list from top to bottom.");
+        ui.checkbox(&mut st.with_references, "Work with sheet references")
+            .on_hover_text("When off, a new sheet of the same size, material and thickness increases the existing quantity.");
+    });
+    card(ui, "Stock selection", "Choose which stock to try before moving to another size.", |ui| {
         ui.add_enabled_ui(st.use_stock, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Order of sheets");
-                pick_list(ui, "stock_order", None, st.order.label(), &mut st.order, Order::ALL, |o| o.label());
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Order of sheets");
+                pick_list(ui, "stock_order", Some(165.0), st.order.label(), &mut st.order, Order::ALL, |o| o.label()).labelled_by(label.id);
                 ui.checkbox(&mut st.remnants_first, "Remnants before sheets");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut st.criteria.nest_remnants, "Use remnants from nesting");
-                ui.checkbox(&mut st.criteria.user_remnants, "Use remnants by user");
-                ui.checkbox(&mut st.allow_no_stock, "Use sheets with no stock left");
+                ui.checkbox(&mut st.criteria.user_remnants, "Use manually added remnants");
             });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.fallback_job_size, "When stock runs out, use the job's sheet size");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.best_format, "Look for the best sheet format");
+            ui.checkbox(&mut st.allow_no_stock, "Use sheets with no stock left");
+            ui.checkbox(&mut st.fallback_job_size, "When stock runs out, use the job's sheet size");
+        });
+    });
+    card(ui, "Sheet search", "", |ui| {
+        ui.add_enabled_ui(st.use_stock, |ui| {
+            ui.checkbox(&mut st.best_format, "Look for the best sheet format")
+                .on_hover_text("Try nesting the whole job on each sheet size.");
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut st.best_combination, "Search for the best sheet combination");
                 ui.add_enabled_ui(st.best_combination, |ui| {
                     let mut pct = st.combination_min * 100.0;
-                    if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).on_hover_text("Minimum efficiency: a sheet used less than this is tried in the other sizes").changed() {
+                    ui.label("Minimum");
+                    if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).accessible_name("Minimum efficiency for combinations")
+                        .on_hover_text("Try a different size for sheets used less than this.").changed() {
                         st.combination_min = pct / 100.0;
                     }
                 });
             });
-            hrow(ui, "Maximum time to look for the best sheets", |ui| ui.add(egui::DragValue::new(&mut st.max_seconds).range(1.0..=3600.0).suffix(" s")));
-            ui.horizontal(|ui| {
-                ui.label("Minimum efficiency to keep a sheet");
-                let mut pct = st.min_efficiency * 100.0;
-                if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).on_hover_text("0 = off. A stock sheet used less than this is dropped and the parts nested on another").changed() {
-                    st.min_efficiency = pct / 100.0;
-                }
-                pick_list(ui, "eff_mode", None, st.eff_mode.label(), &mut st.eff_mode, EffMode::ALL, |m| m.label());
-            });
+            hrow(ui, "Maximum search time", |ui| ui.add(egui::DragValue::new(&mut st.max_seconds).range(1.0..=3600.0).suffix(" s")).accessible_name("Maximum sheet search time"));
         });
-        ui.checkbox(&mut st.with_references, "Work with sheet references").on_hover_text("Off: a new sheet of the same material, thickness and size just adds to the existing one");
     });
-    ui.add_space(10.0);
-    crate::settings_ui::card(ui, "Sheet remnants", "What goes back into stock when a job is saved or cut.", |ui| {
-        ui.checkbox(&mut st.remnants_on_save, "Generate remnants when you save").on_hover_text("Each sheet's remnant line turns what's beyond it into a remnant in stock");
-        ui.checkbox(&mut st.keep_completed, "Generate remnants with the completed sheets").on_hover_text("Keep the whole used sheet (less the parts) in stock to nest more on later");
+}
+
+fn remnant_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate::units::LenUnit) {
+    use crate::settings_ui::card;
+    card(ui, "Sheet remnants", "What goes back into stock when a job is saved or cut.", |ui| {
+        ui.checkbox(&mut st.remnants_on_save, "Generate remnants when you save").on_hover_text("Keep the material beyond each sheet’s remnant line in stock.");
+        ui.checkbox(&mut st.keep_completed, "Generate remnants with the completed sheets").on_hover_text("Keep the whole used sheet, less the cut parts, for a later layout.");
         ui.checkbox(&mut st.prompt_remnant_ref, "Prompt for references when generating remnants");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut st.auto_sheet_ref, "Automatic sheet references");
-            ui.add_enabled(st.auto_sheet_ref, egui::TextEdit::singleline(&mut st.sheet_ref_format).hint_text("[MAT]_[LNG]x[WDT]x[THK]").desired_width(200.0));
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut st.auto_remnant_ref, "Automatic remnant references");
-            ui.add_enabled(st.auto_remnant_ref, egui::TextEdit::singleline(&mut st.remnant_ref_format).hint_text("[SHT]-[AUT]").desired_width(200.0));
-        })
-        .response
-        .on_hover_text("[MAT] material, [UD1]–[UD3] user data, [SHT] origin sheet, [AUT] next number, [LNG] [WDT] [THK] sizes (add 1 = ÷10, 2 = ÷100; a third character = decimals)");
-        let m = &mut st.mark;
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut m.on, "Automatic mark");
-            ui.add_enabled(m.on, egui::TextEdit::singleline(&mut m.text).desired_width(140.0)).on_hover_text("#300 reference, #301 length, #302 width, #303 area, #304 weight, #200 sheet, #400 material, #401 thickness, #104 date; #N.d = d decimals");
-            ui.add_enabled_ui(m.on, |ui| {
-                ui.label("H");
-                crate::units::drag_len_in(ui, &mut m.height, u, 1.0, 200.0);
-                let shown = if m.position == 0 { "Find room".to_string() } else { format!("Position {}", m.position) };
-                pick_list(ui, "mark_pos", Some(110.0), shown, &mut m.position, 0..=9u8, |&k| if k == 0 { "Find room".to_string() } else { format!("Position {k} (keypad)") });
-            });
-        });
-        hrow(ui, "Minimum area of remnants", |ui| ui.add(egui::DragValue::new(&mut st.min_remnant_m2).range(0.0..=100.0).speed(0.01).max_decimals(3).suffix(" m²")));
-        ui.checkbox(&mut st.lines_after_nesting, "Create the remnant line automatically after nesting");
-        ui.horizontal(|ui| {
-            ui.label("Remnants can be rotated");
-            pick_list(ui, "rem_rot", None, st.remnant_rotation.label(), &mut st.remnant_rotation, stock::RemnantRotation::ALL, |r| r.label());
+        hrow(ui, "Minimum area of remnants", |ui| ui.add(egui::DragValue::new(&mut st.min_remnant_m2).range(0.0..=100.0).speed(0.01).max_decimals(3).suffix(" m²")).accessible_name("Minimum remnant area"));
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Remnants can be rotated");
+            pick_list(ui, "rem_rot", Some(160.0), st.remnant_rotation.label(), &mut st.remnant_rotation, stock::RemnantRotation::ALL, |r| r.label()).labelled_by(label.id);
             if st.remnant_rotation != stock::RemnantRotation::NotAllowed {
                 ui.checkbox(&mut st.turn_over, "Allow turning over the remnant");
             }
         });
+    });
+    card(ui, "Reference patterns", "Leave the pattern blank to use the counter.", |ui| {
+        const HELP: &str = "[MAT] material, [UD1]–[UD3] user data, [SHT] origin sheet, [AUT] next number, [LNG] [WDT] [THK] sizes. Add 1 to divide by 10 or 2 to divide by 100. A third digit sets the decimal places.";
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut st.auto_remnant_ref, "Automatic remnant references");
+            ui.add_enabled(st.auto_remnant_ref, egui::TextEdit::singleline(&mut st.remnant_ref_format).hint_text("e.g. [SHT]-[AUT]").desired_width(230.0))
+                .accessible_name("Remnant reference pattern").on_hover_text(HELP);
+        });
+        // STK-5: new sheets still take the entered reference or the counter.
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut st.auto_sheet_ref, "Preview a sheet reference pattern");
+            ui.add_enabled(st.auto_sheet_ref, egui::TextEdit::singleline(&mut st.sheet_ref_format).hint_text("e.g. [MAT]_[LNG]x[WDT]x[THK]").desired_width(230.0))
+                .accessible_name("Sheet reference pattern").on_hover_text(HELP);
+        });
+        if st.auto_sheet_ref {
+            ui.label(design::secondary("Preview only. New sheets use the reference you enter or the next number."));
+        }
+    });
+    card(ui, "Remnant marking", "", |ui| {
+        let mark = &mut st.mark;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut mark.on, "Automatic mark");
+            ui.add_enabled(mark.on, egui::TextEdit::singleline(&mut mark.text).desired_width(230.0))
+                .accessible_name("Remnant mark pattern").on_hover_text("#300 reference, #301 length, #302 width, #303 area, #304 weight, #200 sheet, #400 material, #401 thickness, #104 date. Add a decimal count, e.g. #301.2.");
+        });
+        ui.add_enabled_ui(mark.on, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let height = ui.label("Height");
+                crate::units::drag_len_in(ui, &mut mark.height, u, 1.0, 200.0).labelled_by(height.id);
+                ui.add_space(6.0);
+                let pos = ui.label("Position");
+                let label = |n: u8| {
+                    let places = ["Find room", "1 · Lower left", "2 · Lower centre", "3 · Lower right",
+                        "4 · Middle left", "5 · Centre", "6 · Middle right", "7 · Upper left", "8 · Upper centre", "9 · Upper right"];
+                    places.get(n as usize).copied().unwrap_or(places[0])
+                };
+                pick_list(ui, "mark_pos", Some(154.0), label(mark.position), &mut mark.position, 0..=9u8, |&k| label(k))
+                    .labelled_by(pos.id).on_hover_text("The numbers follow the numeric keypad. Find room can turn or shrink the text to fit.");
+            });
+        });
+    });
+}
+
+/// RF4–RF6, RF9: resolve the examples against disposable counters. Showing
+/// settings never reserves a reference in the shop's Library.
+fn reference_examples(st: &stock::StockSettings) -> [String; 3] {
+    let mut sample = Stock::default();
+    let mut fields = stock::RefValues { material: "S235".into(), length: 2000.0, width: 1000.0, thickness: 3.0,
+        user_data: ["A".into(), "B".into(), "C".into()], ..Default::default() };
+    let sheet = if st.auto_sheet_ref { sample.sheet_ref_from(&st.sheet_ref_format, &fields) } else { "DEMO-S1".into() };
+    fields.sheet = "DEMO-S1".into();
+    fields.length = 500.0;
+    let remnant = sample.remnant_ref_from(if st.auto_remnant_ref { &st.remnant_ref_format } else { "" }, &fields);
+    let mark = if st.mark.on {
+        crate::remmark::expand_text(&st.mark.text, &crate::remmark::MarkValues {
+            reference: remnant.clone(), length: fields.length, width: fields.width, area_m2: 0.5, weight_kg: 11.775,
+            sheet: fields.sheet, material: fields.material, thickness: fields.thickness, date: "2026-01-01".into(), ..Default::default()
+        })
+    } else {
+        "Off".into()
+    };
+    [sheet, remnant, mark]
+}
+
+fn reference_guide(ui: &mut egui::Ui, st: &stock::StockSettings) {
+    design::section(ui, "Reference examples", "S235, 3 mm  ·  Sheet 2000 × 1000 mm and a 500 × 1000 mm remnant from DEMO-S1.", |ui| {
+        let [sheet, remnant, mark] = reference_examples(st);
+        egui::Grid::new("stock_reference_examples").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            for (name, value) in [("Sheet", &sheet), ("Remnant", &remnant), ("Mark", &mark)] {
+                ui.label(design::caption(ui, name));
+                ui.add(egui::Label::new(RichText::new(value).monospace().color(th().text_strong)).truncate());
+                ui.end_row();
+            }
+        });
+        if st.mark.on {
+            ui.separator();
+            stockpics::mark_example(ui, &st.mark, &mark);
+        }
+    });
+    design::section(ui, "Fields in a pattern", "", |ui| {
+        for (title, rows) in [
+            ("References", [("[MAT]", "Material"), ("[LNG]  [WDT]  [THK]", "Length, width, thickness"), ("[SHT]  [AUT]", "Origin sheet, next number"), ("[UD1] – [UD3]", "User data")]),
+            ("Marks", [("#300  #200", "Remnant, origin sheet"), ("#301  #302", "Length, width"), ("#303  #304", "Area, weight"), ("#400  #401", "Material, thickness")]),
+        ] {
+            ui.label(design::caption(ui, title));
+            egui::Grid::new(("reference_fields", title)).spacing([14.0, 6.0]).show(ui, |ui| {
+                for (token, label) in rows {
+                    ui.label(RichText::new(token).monospace().size(12.0).color(th().accent_fg));
+                    ui.label(design::secondary(label));
+                    ui.end_row();
+                }
+            });
+            if title == "References" { ui.separator(); }
+        }
+        ui.label(design::secondary("Use #104 for the date or #301.2 for a length such as 500.00. Missing mark values print as ?."));
+    });
+}
+
+
+fn line_options(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate::units::LenUnit) {
+    crate::settings_ui::card(ui, "Remnant cutting line", "Choose the shape and clearance that separate the remnant from the parts.", |ui| {
+        ui.checkbox(&mut st.lines_after_nesting, "Create the remnant line automatically after nesting");
         let l = &mut st.line;
-        egui::Grid::new("remline_opts").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
-            ui.label("Cutting line shape");
-            pick_list(ui, "remline_shape_opts", Some(170.0), l.shape.label(), &mut l.shape, crate::remline::LineShape::ALL, |s| s.label());
+        egui::Grid::new("remline_opts").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+            let label = ui.label("Cutting line shape");
+            pick_list(ui, "remline_shape_opts", Some(210.0), l.shape.label(), &mut l.shape, crate::remline::LineShape::ALL, |s| s.label()).labelled_by(label.id);
             // The exact line follows the cut: no rounding (UI2).
             if l.shape == crate::remline::LineShape::Exact {
                 l.round = false;
             }
-            ui.label("Offset between the parts and the line");
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!l.cutter_radius, |ui| crate::units::drag_len_in(ui, &mut l.offset, u, 0.0, 500.0));
+            ui.end_row();
+            ui.label("Part clearance");
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!l.cutter_radius, |ui| crate::units::drag_len_in(ui, &mut l.offset, u, 0.0, 500.0).accessible_name("Offset between parts and the remnant line"));
                 ui.checkbox(&mut l.cutter_radius, "Cutter radius");
             });
             ui.end_row();
             ui.label("Minimum width");
-            crate::units::drag_len_in(ui, &mut l.min_width, u, 0.0, 5000.0).on_hover_text("A remnant strip narrower than this isn't made");
-            ui.label("Offset in the sheet edge");
-            crate::units::drag_len_in(ui, &mut l.edge_offset, u, 0.0, 100.0).on_hover_text("Leave this much uncut where the line meets the sheet edge, so the remnant stays held");
+            crate::units::drag_len_in(ui, &mut l.min_width, u, 0.0, 5000.0).accessible_name("Minimum remnant width").on_hover_text("A remnant strip narrower than this isn't made");
+            ui.end_row();
+            ui.label("Uncut at sheet edge");
+            crate::units::drag_len_in(ui, &mut l.edge_offset, u, 0.0, 100.0).accessible_name("Offset from sheet edge").on_hover_text("Leave this much uncut where the line meets the sheet edge, so the remnant stays held");
             ui.end_row();
             let xy = l.shape.uses_min_xy();
-            ui.label("Minimum X / Y");
+            ui.label("Minimum parts side");
             ui.add_enabled_ui(xy, |ui| {
-                ui.horizontal(|ui| {
-                    crate::units::drag_len_in(ui, &mut l.min_x, u, 0.0, 20000.0);
-                    crate::units::drag_len_in(ui, &mut l.min_y, u, 0.0, 6000.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("X");
+                    crate::units::drag_len_in(ui, &mut l.min_x, u, 0.0, 20000.0).accessible_name("Minimum X");
+                    ui.label("Y");
+                    crate::units::drag_len_in(ui, &mut l.min_y, u, 0.0, 6000.0).accessible_name("Minimum Y");
                 });
             })
             .response
-            .on_hover_text("The parts side is at least this long from where nesting starts (first six shapes)");
-            ui.checkbox(&mut l.round, "Round the remnant line");
+            .on_hover_text("Minimum extent of the parts side, measured from the nesting origin.")
+            .on_disabled_hover_text("Only strips, L shapes and the one-step shape use these limits.");
+            ui.end_row();
+            ui.add_enabled_ui(l.shape != crate::remline::LineShape::Exact, |ui| ui.checkbox(&mut l.round, "Round the remnant line")).inner
+                .on_disabled_hover_text("A line at the cut follows the exact profile.");
             ui.add_enabled_ui(l.round, |ui| {
-                hrow(ui, "R", |ui| crate::units::drag_len_in(ui, &mut l.radius, u, 0.5, 500.0));
+                hrow(ui, "Radius", |ui| crate::units::drag_len_in(ui, &mut l.radius, u, 0.5, 500.0).accessible_name("Remnant corner radius"));
             });
             ui.end_row();
         });
-        standard_drops(ui, st, u);
     });
 }
 
 /// The shop's standard drop sizes (SD1): Cut off leftover cuts the leftover
 /// into these, biggest first.
 fn standard_drops(ui: &mut egui::Ui, st: &mut stock::StockSettings, u: crate::units::LenUnit) {
-    ui.add_space(6.0);
-    ui.separator();
     let min_m2 = st.min_remnant_m2;
     let strip = st.line.shape.uses_min_xy() && st.line.shape != crate::remline::LineShape::OneStep;
     let d = &mut st.drops;
-    ui.checkbox(&mut d.on, "Cut the leftover into standard drops")
-        .on_hover_text("Cut off leftover cuts the biggest standard drop that fits first, then smaller ones, each to its exact size; what no drop takes goes with the skeleton. Drop layouts (Sheet tab) shows the other ways to cut it.");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut d.on, "Cut the leftover into standard drops")
+            .on_hover_text("Cut off leftover starts with the biggest size that fits. Drop layouts on the Sheet tab shows other ways to cut it.");
+        if ui.button("+ Add a size").on_hover_text("Start with the previous size, then adjust its length and width.").clicked() {
+            let next = d.sizes.last().copied().unwrap_or(match u {
+                crate::units::LenUnit::Inch => [1219.2, 609.6],
+                crate::units::LenUnit::Mm => [1000.0, 500.0],
+            });
+            d.sizes.push(next);
+        }
+    });
+    ui.checkbox(&mut d.keep_odd, "When no standard drop fits, keep the leftover as one remnant").on_hover_text("Off: it goes with the skeleton");
     if d.on && !strip {
-        ui.label(RichText::new(format!("Standard drops work with the strip and L line shapes; with {} the usual line is made.", st.line.shape.label())).size(11.5).color(th().warn_fg));
+        design::message(ui, Tone::Warning, &format!("{} uses the usual remnant line. Choose a strip or L shape on Cutting line to cut standard drops.", st.line.shape.label()));
     }
-    ui.label(RichText::new("Standard drop sizes (length × width, either way round)").size(12.0).color(th().text_dim));
+    ui.separator();
+    if d.sizes.is_empty() {
+        design::message(ui, Tone::Info, "No standard sizes yet. Add a size and set its length and width.");
+        return;
+    }
+    let minimum = min_m2 * 1e6;
+    ui.label(design::secondary(format!("Minimum area  ·  {}  ·  Change this in Sheet remnants.", u.area(minimum))));
+    let scale = d.sizes.iter().map(|[x, y]| (60.0 / x.max(*y)).min(32.0 / x.min(*y)) as f32).fold(f32::INFINITY, f32::min);
     let mut remove = None;
-    for (i, z) in d.sizes.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            crate::units::drag_len_in(ui, &mut z[0], u, 1.0, 20000.0);
-            ui.label("×");
-            crate::units::drag_len_in(ui, &mut z[1], u, 1.0, 20000.0);
-            if ui.small_button("✕").on_hover_text("Take this size off the list").clicked() {
+    egui::Grid::new("drop_sizes").num_columns(6).spacing([16.0, 6.0]).striped(true).show(ui, |ui| {
+        let font = design::weight(ui, 12.0);
+        grid_head(ui, ["Scale", "Length", "Width", "Area", "Size check", ""], |h| RichText::new(h).font(font.clone()).color(th().text_dim));
+        for (i, z) in d.sizes.iter_mut().enumerate() {
+            let (r, sample) = ui.allocate_exact_size(egui::vec2(64.0, 36.0), egui::Sense::hover());
+            crate::units::drag_len_in(ui, &mut z[0], u, 1.0, 20000.0).accessible_name(format!("Drop {} length", i + 1));
+            crate::units::drag_len_in(ui, &mut z[1], u, 1.0, 20000.0).accessible_name(format!("Drop {} width", i + 1));
+            let area = z[0] * z[1];
+            let t = th();
+            let w = z[0].max(z[1]) as f32;
+            let h = z[0].min(z[1]) as f32;
+            let scale = scale.min(60.0 / w).min(32.0 / h);
+            let size = egui::vec2(w * scale, h * scale).max(egui::Vec2::splat(1.0));
+            let rect = egui::Rect::from_center_size(r.center(), size);
+            ui.painter_at(r).rect(rect, 1, t.accent_soft, Stroke::new(1.0, t.accent_fg), egui::StrokeKind::Inside);
+            ui.label(u.area(area));
+            if area < minimum {
+                design::badge(ui, Tone::Warning, "Too small");
+            } else {
+                design::badge(ui, Tone::Good, "Meets minimum");
+            }
+            if design::danger(ui, "Remove").accessible_name(format!("Remove drop size {}", i + 1))
+                .on_hover_text(format!("Take {} off the list", u.size(z[0], z[1], 1))).clicked() {
                 remove = Some(i);
             }
-            if z[0] * z[1] < min_m2 * 1e6 {
-                ui.label(RichText::new("under the minimum area of remnants — left out").size(11.0).color(th().warn_fg));
-            }
-        });
-    }
-    if let Some(i) = remove {
-        d.sizes.remove(i);
-    }
-    if ui.small_button("+ Add a size").clicked() {
-        let next = d.sizes.last().copied().unwrap_or(match u {
-            crate::units::LenUnit::Inch => [1219.2, 609.6],
-            crate::units::LenUnit::Mm => [1000.0, 500.0],
-        });
-        d.sizes.push(next);
-    }
-    ui.checkbox(&mut d.keep_odd, "When no standard drop fits, keep the leftover as one remnant").on_hover_text("Off: it goes with the skeleton");
+            sample.on_hover_text("The longest edge is horizontal. All sizes use the same scale.");
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove { d.sizes.remove(i); }
 }
+
 
 /// What the material shelf on the left of the Sheet stock window picks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1021,6 +1289,123 @@ const CARD_H: f32 = 132.0;
 const CARD_DRAW_H: f32 = 60.0;
 /// The drawing at the start of each table row.
 const THUMB: egui::Vec2 = egui::vec2(48.0, 20.0);
+
+enum StockRow {
+    Select(String),
+    Use(String),
+    Lock(String, bool),
+}
+
+fn stock_notes(it: &Item) -> String {
+    let data = it.user_data.iter().filter(|u| !u.is_empty()).cloned().collect::<Vec<_>>().join(" / ");
+    let mut notes = Vec::new();
+    if !it.origin.is_empty() { notes.push(format!("From sheet {}", it.origin)); }
+    if !it.from_job.is_empty() { notes.push(format!("Job {}", it.from_job)); }
+    if !data.is_empty() { notes.push(format!("User data  {data}")); }
+    if !it.created.is_empty() { notes.push(format!("Added {}", it.created)); }
+    notes.join("  ·  ")
+}
+
+/// UX10: stock identity, quantity, both dimensions and locking stay in
+/// reach together. Keep the drawing scale common to the whole result.
+fn stock_table(
+    ui: &mut egui::Ui, rows: &[Item], selected: Option<&str>, shelf: Shelf, u: crate::units::LenUnit,
+    job_text: impl Fn(&str) -> String, clock: &crate::shared::Clock,
+) -> Option<StockRow> {
+    use design::column;
+    use egui::{Align2, FontId, Sense, pos2, vec2};
+    let wide = ui.available_width() >= 810.0;
+    let compact = ui.available_width() < 570.0;
+    let mut columns = vec![
+        column("", 58.0), column("Reference", 94.0).grow(1.0),
+        column("Qty", 54.0).number().hint("Sheets or remnants on hand in the Library."), column("Size", 120.0).grow(0.5).number(),
+    ];
+    if wide { columns.extend([column("Kind", 125.0).grow(0.5), column("Area", 86.0).number()]); }
+    let job = columns.len();
+    if !compact {
+        columns.extend([
+            column("This job", 105.0).number().hint("Count used on this job. A saved count shows what was booked at the last save."),
+            column("Priority", 62.0).number().hint("When nesting by priority, 1 is used first."),
+        ]);
+    }
+    let lock = columns.len();
+    columns.push(column("Locked", 60.0).hint("Keep the item out of automatic nesting. Ctrl+click a lock to change all listed items."));
+    let index = rows.iter().position(|it| selected == Some(&it.reference));
+    let scale = stockpics::common_scale(rows, THUMB - vec2(2.0, 2.0));
+    let mut choice = None;
+    let short = ui.available_height() < 120.0;
+    design::table("stock_list", columns, if short { 40.0 } else { 46.0 }).show(ui, rows.len(), index, |ui, i, mut cells| {
+        let t = th();
+        let it = &rows[i];
+        let on = index == Some(i);
+        let reference = &it.reference;
+        let qty = it.qty.to_string();
+        let size = u.size(it.length, it.width, 0);
+        let kind = it.kind.label();
+        let area = u.area(it.area_m2() * 1e6);
+        let metal = format!("{} {}", nearest_name(it.material), u.thickness(it.thickness));
+        let usage = job_text(reference);
+        let priority = format!("Priority {}", it.priority);
+        let allocation = if usage.is_empty() { priority } else { format!("This job  {usage}  ·  {priority}") };
+        let notes = stock_notes(it);
+        let info = format!("{reference}  ·  {qty} on hand  ·  {size}\n{kind}  ·  {metal}  ·  {area}\n{allocation}\n{notes}");
+        let row = ui.interact(cells.rect, ui.scope_id().with(("stock_row", reference)), Sense::click());
+        row.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, info.trim()));
+        design::table_row(ui, &row, on, i % 2 == 0);
+        stockpics::paint_scaled(ui, it, cells.cell(0), scale);
+        cells.y = cells.rect.top() + if short { 10.0 } else { 13.0 };
+        let font = FontId::proportional(13.0);
+        cells.text(ui, 1, reference, design::weight(ui, 13.0), t.text_strong);
+        cells.text(ui, 2, &qty, font.clone(), if it.qty > 0 { t.text } else { t.text_dim });
+        cells.text(ui, 3, &size, font.clone(), t.text);
+        let ink = if it.kind.is_remnant() { t.warn_fg } else { t.text_dim };
+        if wide {
+            cells.text(ui, 4, kind, font.clone(), ink);
+            cells.text(ui, 5, &area, font.clone(), t.text);
+        }
+        if !compact {
+            cells.text(ui, job, &usage, font.clone(), t.accent_fg);
+            cells.text(ui, job + 1, &it.priority.to_string(), font, t.text);
+        }
+        let sub = if wide && notes.is_empty() { metal }
+            else if wide { format!("{metal}  ·  {notes}") }
+            else if compact && matches!(shelf, Shelf::Thickness(..)) { format!("{kind}  ·  {area}") }
+            else if compact { format!("{kind}  ·  {metal}") }
+            else { format!("{kind}  ·  {metal}  ·  {area}") };
+        let y = cells.rect.bottom() - if short { 10.0 } else { 12.0 };
+        let face = FontId::proportional(12.0);
+        let mut end = cells.cell(lock).left() - 4.0;
+        if compact {
+            let limit = (end - cells.cell(1).left()) * 0.56;
+            let (tag, _) = design::elide(ui, &allocation, face.clone(), limit);
+            let at = ui.painter().text(pos2(end, y), Align2::RIGHT_CENTER, tag, face.clone(),
+                if usage.is_empty() { t.text_dim } else { t.accent_fg });
+            end = at.left() - 10.0;
+        }
+        design::row_label(ui, pos2(cells.cell(1).left(), y), end, &sub, face, if wide { t.text_dim } else { ink });
+
+        // The lock owns its click. It cannot also pick or apply the sheet.
+        let mut locked = it.locked;
+        let lock_box = egui::Rect::from_center_size(cells.cell(lock).center(), vec2(30.0, 30.0));
+        let toggle = ui.place(lock_box, egui::Checkbox::without_text(&mut locked))
+            .accessible_name(format!("Lock {reference}"))
+            .on_hover_text(format!("Lock {reference} to exclude it from automatic nesting.\nCtrl + click to lock or unlock all listed stock."));
+        if toggle.changed() { choice = Some(StockRow::Lock(reference.clone(), locked)); }
+        else if !toggle.contains_pointer() {
+            if row.double_clicked() { choice = Some(StockRow::Use(reference.clone())); }
+            else if row.clicked() { choice = Some(StockRow::Select(reference.clone())); }
+            row.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+                ui.label(info.trim());
+                // SV9: identify the last stock change or withdrawal.
+                let who = it.changed_note(clock);
+                if !who.is_empty() { ui.label(who); }
+                if !usage.is_empty() { ui.label("Stock changes when this job is saved."); }
+                ui.label(design::secondary("Double-click to use on the current sheet."));
+            });
+        }
+    });
+    choice
+}
 
 /// The stock items the shelf picks, that the filters let through and whose
 /// reference holds `find` (any case): one thickness in reference order, or a
@@ -1102,7 +1487,7 @@ fn shelf_row(ui: &mut egui::Ui, on: bool, swatch: Option<&dyn Fn(&egui::Painter,
     if on {
         p.rect_filled(rect, 4.0, th().accent_soft);
         p.rect_stroke(rect, 4.0, Stroke::new(1.0, th().accent_border), egui::StrokeKind::Inside);
-    } else if r.hovered() {
+    } else if r.hovered() || r.has_focus() {
         p.rect_filled(rect, 4.0, th().hover);
     }
     let mut x = rect.left() + 6.0;
@@ -1124,10 +1509,29 @@ fn shelf_row(ui: &mut egui::Ui, on: bool, swatch: Option<&dyn Fn(&egui::Painter,
         end -= 38.0;
     }
     let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(end, rect.bottom()));
-    let g = p.with_clip_rect(clip).text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, name, font, col);
-    let r = if g.right() > clip.right() { r.on_hover_text(name) } else { r };
+    let (short, cut) = design::elide(ui, name, font.clone(), clip.width());
+    p.with_clip_rect(clip).text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, short, font, col);
+    let r = if cut { r.on_hover_text(name) } else { r };
     p.text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), egui::FontId::proportional(11.5), if n == 0 { th().text_dim } else { th().text });
     r
+}
+
+/// Same order at both widths, on its own line when the selection is narrow.
+fn stock_views(ui: &mut egui::Ui, su: &mut StockUi, find: bool, jump: bool) -> (bool, bool) {
+    use crate::controls::{Mark, view_button};
+    if view_button(ui, "Tiles", Mark::Tiles, su.cards).on_hover_text("Compare sheets and remnants at the same scale").clicked() {
+        su.cards = true;
+    }
+    if view_button(ui, "List", Mark::List, !su.cards).on_hover_text("One row per stock item").clicked() {
+        su.cards = false;
+    }
+    let id = egui::Id::unique("stock_reference_search");
+    let reserve = if jump { 80.0 } else { 0.0 };
+    let width = (ui.available_width() - reserve).clamp(100.0, 158.0);
+    let enter = design::search_input(ui, &mut su.find, "Find reference", width, id, false, find);
+    let inventory = jump && ui.available_width() >= 66.0 && design::action_link(ui, "Inventory")
+        .on_hover_text(format!("Adjust stock quantity or priority for {}", su.sel.as_deref().unwrap_or_default())).clicked();
+    (enter, inventory)
 }
 
 /// The material shelf: every material with its swatch and how many items
@@ -1149,7 +1553,7 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
     if groups.is_empty() {
         crate::matpick::none_match(ui, &text);
     }
-    egui::ScrollArea::vertical().id_salt("shelf_materials").max_height((ui.ctx().content_rect().height() - 510.0).clamp(120.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("shelf_materials").max_height((ui.available_height() - 230.0).clamp(105.0, 430.0)).auto_shrink([false, true]).show(ui, |ui| {
         for g in &groups {
             crate::matpick::group_heading(ui, g);
             for c in &g.choices {
@@ -1179,12 +1583,12 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
     }
     ui.add_space(6.0);
     ui.separator();
-    ui.label(RichText::new("Show").size(11.5).color(th().text_dim));
+    ui.label(design::caption(ui, "Show"));
     ui.checkbox(&mut su.crit.sheets, "Sheets");
     ui.checkbox(&mut su.crit.nest_remnants, "Remnants from nesting");
     ui.checkbox(&mut su.crit.user_remnants, "Remnants by user");
     ui.add_space(2.0);
-    ui.label(RichText::new("Include").size(11.5).color(th().text_dim));
+    ui.label(design::caption(ui, "Include"));
     ui.checkbox(&mut su.crit.show_zero_qty, "Empty (qty 0)");
     ui.checkbox(&mut su.crit.include_locked, "Locked");
 }
@@ -1193,9 +1597,10 @@ fn material_shelf(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64,
 /// so sizes compare), how many are on hand, and what it is.
 fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, shelf: Shelf, job_txt: &str, u: crate::units::LenUnit) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(CARD_W, CARD_H), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &it.reference));
     let p = ui.painter();
     p.rect_filled(rect, 6.0, if on { th().accent_soft } else { th().card });
-    let edge = if on { Stroke::new(2.0, th().accent) } else if r.hovered() { Stroke::new(1.0, th().accent_border) } else { Stroke::new(1.0, th().border) };
+    let edge = if on { Stroke::new(2.0, th().accent) } else if r.hovered() || r.has_focus() { Stroke::new(1.0, th().accent_border) } else { Stroke::new(1.0, th().border) };
     p.rect_stroke(rect, 6.0, edge, egui::StrokeKind::Inside);
     let band = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
     stockpics::paint_item(&p.with_clip_rect(band.expand(1.0)), band.left_bottom(), scale, it);
@@ -1207,37 +1612,42 @@ fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, shelf: Shelf, 
     p.galley(pill.min + egui::vec2(5.0, 1.0), g, Color32::WHITE);
     let mut y = band.bottom() + 6.0;
     let x = rect.left() + 8.0;
-    p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, &it.reference, egui::FontId::proportional(13.5), th().text_strong);
     let (kind, kc) = match it.kind {
         stock::Kind::Sheet => ("Sheet", th().text_dim),
-        stock::Kind::NestRemnant => ("Remnant", stockpics::remnant_edge()),
-        stock::Kind::UserRemnant => ("Remnant (user)", stockpics::remnant_edge()),
+        stock::Kind::NestRemnant => ("Remnant", th().warn_fg),
+        stock::Kind::UserRemnant => ("Remnant (user)", th().warn_fg),
     };
-    p.text(egui::pos2(rect.right() - 8.0, y + 1.0), egui::Align2::RIGHT_TOP, kind, egui::FontId::proportional(11.0), kc);
+    let kind_rect = p.text(egui::pos2(rect.right() - 8.0, y + 1.0), egui::Align2::RIGHT_TOP, kind, egui::FontId::proportional(11.0), kc);
+    let font = design::weight(ui, 13.0);
+    let (reference, short_ref) = design::elide(ui, &it.reference, font.clone(), kind_rect.left() - x - 4.0);
+    p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, reference, font, th().text_strong);
     y += 19.0;
     let what = match shelf {
         Shelf::Thickness(..) => u.size(it.length, it.width, 0),
         Shelf::Material(_) => format!("{} · {}", u.size(it.length, it.width, 0), u.num(it.thickness)),
         Shelf::All => format!("{} · {} {}", u.dims(it.length, it.width, 0), nearest_name(it.material), u.num(it.thickness)),
     };
-    p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, what, egui::FontId::proportional(11.5), th().text);
+    let font = egui::FontId::proportional(11.5);
+    let (short, cut) = design::elide(ui, &what, font.clone(), rect.width() - 16.0);
+    p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, short, font, th().text);
     y += 16.0;
     let mut more = format!("P{} · {}", it.priority, u.area(it.area_m2() * 1e6));
     if it.locked {
         more.push_str(" · 🔒");
     }
-    let g = p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, more, egui::FontId::proportional(11.0), th().text_dim);
-    if !job_txt.is_empty() {
-        p.text(egui::pos2(g.right() + 6.0, y), egui::Align2::LEFT_TOP, format!("job: {job_txt}"), egui::FontId::proportional(11.0), th().accent_fg);
-    }
-    r
+    if !job_txt.is_empty() { more.push_str(&format!(" · Job {job_txt}")); }
+    let font = egui::FontId::proportional(11.5);
+    let (short, cut_more) = design::elide(ui, &more, font.clone(), rect.width() - 16.0);
+    p.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, short, font, th().text_dim);
+    if short_ref || cut || cut_more { r.on_hover_text(format!("{}\n{what}\n{more}", it.reference)) } else { r }
 }
 
 /// The dashed "+ New sheet" card at the end of the cards.
 fn new_card(ui: &mut egui::Ui) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(CARD_W, CARD_H), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New sheet"));
     let p = ui.painter();
-    if r.hovered() {
+    if r.hovered() || r.has_focus() {
         p.rect_filled(rect, 6.0, th().hover);
     }
     stockpics::dashed_rect(p, rect.shrink(1.0), Stroke::new(1.5, th().accent_border));
@@ -1249,8 +1659,9 @@ fn new_card(ui: &mut egui::Ui) -> egui::Response {
 /// A picture tile to pick: `draw` paints into the top part, `name` below.
 fn tile(ui: &mut egui::Ui, size: egui::Vec2, on: bool, name: &str, draw: impl FnOnce(&egui::Painter, egui::Rect)) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
     let p = ui.painter();
-    p.rect_filled(rect, 5.0, if on { th().accent_soft } else if r.hovered() { th().hover } else { th().card });
+    p.rect_filled(rect, 5.0, if on { th().accent_soft } else if r.hovered() || r.has_focus() { th().hover } else { th().card });
     let pic = egui::Rect::from_min_max(rect.min + egui::vec2(5.0, 5.0), egui::pos2(rect.right() - 5.0, rect.bottom() - 20.0));
     draw(p, pic);
     let size = if name.chars().count() > 11 { 10.5 } else { 12.0 };
@@ -1263,101 +1674,105 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, on: bool, name: &str, draw: impl Fn
 /// The New sheet form: material and size as pictures, the thicknesses in
 /// stock as buttons, and a drawing of the sheet to scale. The item to add
 /// when Add to stock is clicked.
-fn new_sheet_form(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64, u: crate::units::LenUnit) -> Option<Item> {
+fn new_sheet_form(ui: &mut egui::Ui, su: &mut StockUi, job_m: usize, job_t: f64, u: crate::units::LenUnit, show_fields: bool) -> Option<Item> {
     let mut add = None;
     let in_stock = shelf_thicknesses(&su.stock, su.new_item.material, job_m, job_t);
     let sizes = size_tiles(&su.stock, u);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("New sheet").size(14.0).strong().color(th().text_strong));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Cancel").clicked() {
-                su.creating = false;
-            }
-        });
-    });
     let n = &mut su.new_item;
-    let label = |ui: &mut egui::Ui, t: &str| ui.label(RichText::new(t).size(11.5).color(th().text_dim));
+    let label = |ui: &mut egui::Ui, t: &str| ui.label(design::caption(ui, t));
+    let (width, gap) = (ui.available_width(), 10.0);
+    let preview = (width * 0.34).max(205.0);
+    ui.spacing_mut().item_spacing.x = gap;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(500.0);
-            label(ui, "Material");
-            // MA23: the same grouped, searchable Material ▾ as everywhere.
-            ui.horizontal(|ui| {
-                stockpics::swatch(ui, n.material, egui::vec2(26.0, 26.0));
-                crate::matpick::combo(ui, "new_sheet", &mut n.material, 240.0, &[]);
-            });
-            ui.add_space(4.0);
-            label(ui, "Thickness");
-            ui.horizontal_wrapped(|ui| {
-                for &t in &in_stock {
-                    if ui.selectable_label((n.thickness - t).abs() <= stock::TOL, u.num(t)).on_hover_text(format!("{}: already in stock", u.thickness(t))).clicked() {
-                        n.thickness = t;
-                    }
-                }
+            ui.set_width(width - preview - gap);
+            design::inset(ui, "Sheet details", |ui| {
+                label(ui, "Material");
+                // MA23: the same grouped, searchable Material ▾ as everywhere.
+                ui.horizontal(|ui| {
+                    stockpics::swatch(ui, n.material, egui::vec2(26.0, 26.0));
+                    crate::matpick::combo(ui, "new_sheet", &mut n.material, 240.0, &[]);
+                });
                 ui.add_space(4.0);
-                crate::units::thickness_box(ui, "stock_thk", &mut n.thickness, u);
-            });
-            ui.add_space(4.0);
-            label(ui, "Size");
-            ui.horizontal(|ui| {
-                let s = sizes.iter().fold(1.0f64, |a, &(l, w)| a.max(l / 66.0).max(w / 24.0));
-                for &(l, w) in &sizes {
-                    let on = (n.length - l).abs() <= 0.5 && (n.width - w).abs() <= 0.5;
-                    if tile(ui, egui::vec2(78.0, 50.0), on, &u.dims(l, w, 0), |p, r| {
-                        let d = egui::vec2((l / s) as f32, (w / s) as f32);
-                        let b = egui::Rect::from_min_size(egui::pos2(r.center().x - d.x / 2.0, r.bottom() - d.y), d);
-                        p.rect_stroke(b, 0.0, Stroke::new(1.2, if on { th().accent } else { th().text_dim }), egui::StrokeKind::Inside);
-                    })
-                    .clicked()
-                    {
-                        n.length = l;
-                        n.width = w;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Length (X)");
-                crate::units::drag_len_in(ui, &mut n.length, u, 10.0, 20000.0);
-                ui.add_space(8.0);
-                ui.label("Width (Y)");
-                crate::units::drag_len_in(ui, &mut n.width, u, 10.0, 6000.0);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Quantity");
-                ui.add(egui::DragValue::new(&mut n.qty).range(1..=stock::MAX_QTY));
-                ui.add_space(8.0);
-                ui.label("Priority");
-                ui.add(egui::DragValue::new(&mut n.priority).range(1..=999)).on_hover_text("1 is used first when nesting by priority");
-                ui.add_space(8.0);
-                ui.checkbox(&mut n.locked, "Locked").on_hover_text("Locked sheets are never used by automatic nesting");
-            });
-            egui::CollapsingHeader::new(RichText::new("Reference and user data").size(12.0)).id_salt("stock_new_more").show(ui, |ui| {
-                egui::Grid::new("stock_new").num_columns(4).show(ui, |ui| {
-                    grid_row(ui, "Reference", |ui| ui.add(egui::TextEdit::singleline(&mut n.reference).hint_text("automatic").desired_width(120.0)));
-                    for k in 0..3 {
-                        ui.label(format!("User data {}", k + 1));
-                        ui.add(egui::TextEdit::singleline(&mut n.user_data[k]).desired_width(120.0));
-                        if k % 2 == 1 {
-                            ui.end_row();
+                label(ui, "Thickness");
+                ui.horizontal_wrapped(|ui| {
+                    crate::units::thickness_box(ui, "stock_thk", &mut n.thickness, u);
+                    for &t in &in_stock {
+                        if in_stock.len() == 1 && (n.thickness - t).abs() <= stock::TOL { continue; }
+                        let origin = if n.material == job_m && (job_t - t).abs() <= stock::TOL { "current job" } else { "stock list" };
+                        if ui.selectable_label((n.thickness - t).abs() <= stock::TOL, u.num(t)).on_hover_text(format!("{} · {origin}", u.thickness(t))).clicked() {
+                            n.thickness = t;
                         }
                     }
-                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                label(ui, "Size");
+                ui.horizontal_wrapped(|ui| {
+                    let s = sizes.iter().fold(1.0f64, |a, &(l, w)| a.max(l / 66.0).max(w / 24.0));
+                    for &(l, w) in &sizes {
+                        let on = (n.length - l).abs() <= 0.5 && (n.width - w).abs() <= 0.5;
+                        if tile(ui, egui::vec2(78.0, 50.0), on, &u.dims(l, w, 0), |p, r| {
+                            let d = egui::vec2((l / s) as f32, (w / s) as f32);
+                            let b = egui::Rect::from_min_size(egui::pos2(r.center().x - d.x / 2.0, r.bottom() - d.y), d);
+                            p.rect_stroke(b, 0.0, Stroke::new(1.2, if on { th().accent } else { th().text_dim }), egui::StrokeKind::Inside);
+                        })
+                        .clicked()
+                        {
+                            n.length = l;
+                            n.width = w;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Length (X)");
+                    crate::units::drag_len_in(ui, &mut n.length, u, 10.0, 20000.0).accessible_name("Sheet length (X)");
+                    ui.add_space(8.0);
+                    ui.label("Width (Y)");
+                    crate::units::drag_len_in(ui, &mut n.width, u, 10.0, 6000.0).accessible_name("Sheet width (Y)");
+                });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Quantity");
+                    ui.add(egui::DragValue::new(&mut n.qty).range(1..=stock::MAX_QTY)).accessible_name("Stock quantity");
+                    ui.add_space(8.0);
+                    ui.label("Priority");
+                    ui.add(egui::DragValue::new(&mut n.priority).range(1..=999)).accessible_name("Stock priority").on_hover_text("1 is used first when nesting by priority");
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut n.locked, "Locked").on_hover_text("Locked sheets are never used by automatic nesting");
+                });
+                egui::CollapsingHeader::new(design::heading(ui, "Reference and user data", 13.0)).id_salt("stock_new_more").default_open(show_fields).show(ui, |ui| {
+                    let field_w = (ui.available_width() - 106.0).clamp(140.0, 360.0);
+                    egui::Grid::new("stock_new").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                        grid_row(ui, "Reference", |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut n.reference).hint_text("Automatic").desired_width(field_w)).accessible_name("Sheet reference")
+                                .on_hover_text(if n.reference.is_empty() { "Leave blank for an automatic reference" } else { &n.reference })
+                        });
+                        for k in 0..3 {
+                            let label = ui.label(format!("User data {}", k + 1));
+                            let r = ui.add(egui::TextEdit::singleline(&mut n.user_data[k]).desired_width(field_w)).labelled_by(label.id);
+                            if !n.user_data[k].is_empty() { r.on_hover_text(&n.user_data[k]); }
+                            ui.end_row();
+                        }
+                    });
                 });
             });
         });
-        ui.add_space(16.0);
         ui.vertical(|ui| {
-            stockpics::item_dimensioned(ui, n, egui::vec2(270.0, 140.0), u);
-            ui.horizontal(|ui| {
-                stockpics::swatch(ui, n.material, egui::vec2(18.0, 18.0));
-                ui.label(RichText::new(format!("{} {}", nearest_name(n.material), u.thickness(n.thickness))).strong());
+            ui.set_width(preview);
+            design::inset(ui, "Preview", |ui| {
+                stockpics::item_dimensioned(ui, n, egui::vec2(ui.available_width(), 138.0), u);
+                ui.horizontal_wrapped(|ui| {
+                    stockpics::swatch(ui, n.material, egui::vec2(18.0, 18.0));
+                    ui.label(design::heading(ui, format!("{} {}", nearest_name(n.material), u.thickness(n.thickness)), 13.0));
+                });
+                let each = n.weight_kg();
+                ui.label(design::secondary(format!("{} · ≈ {each:.1} kg each", u.area(n.area_m2() * 1e6))));
+                design::badge(ui, Tone::Info, &format!("{} · ≈ {:.1} kg", design::count(n.qty, "sheet"), each * n.qty as f64));
             });
-            let each = n.weight_kg();
-            ui.label(RichText::new(format!("{} · ≈ {each:.1} kg each · {} = ≈ {:.0} kg", u.area(n.area_m2() * 1e6), n.qty, each * n.qty as f64)).size(11.5).color(th().text_dim));
-            ui.add_space(6.0);
-            if ui.add(egui::Button::new(RichText::new("Add to stock").color(Color32::WHITE).strong()).fill(th().accent)).clicked() {
-                add = Some(n.clone());
-            }
+            design::actions(ui, |ui| {
+                if design::primary(ui, "Add to stock", true).clicked() { add = Some(n.clone()); }
+                if ui.button("Cancel").clicked() { su.creating = false; }
+            });
         });
     });
     add
@@ -1388,6 +1803,237 @@ mod tests {
         s.add_remnant(l, &parent, 1, Some("1-1".into()), "old job");
         s.save(&dir).unwrap();
         (a, dir)
+    }
+
+    #[test]
+    fn lock_and_selection_have_separate_hit_targets_at_every_stock_width() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+        use crate::units::LenUnit;
+        let rows = [
+            Item::sheet("DEMO-S1", 0, 3.0, 2000.0, 1000.0, 5),
+            Item::sheet("DEMO-S2", 0, 3.0, 1200.0, 1000.0, 1),
+        ];
+        for (width, unit) in [(404.0, LenUnit::Mm), (628.0, LenUnit::Inch), (930.0, LenUnit::Mm)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let time = std::cell::Cell::new(0.0);
+            let frame = |events| {
+                time.set(time.get() + 0.04);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 155.0))),
+                    events, time: Some(time.get()), ..Default::default()
+                };
+                let mut choice = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    choice = stock_table(ui, &rows, Some("DEMO-S1"), Shelf::All, unit, |_| String::new(), &crate::shared::Clock::pc());
+                });
+                out.textures_delta.clear();
+                (choice, out)
+            };
+            let click = |pos| {
+                frame(vec![Event::PointerMoved(pos)]);
+                let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                frame(vec![press(true)]);
+                frame(vec![press(false)]).0
+            };
+            frame(vec![]);
+            let (_, out) = frame(vec![]);
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let bounds = update.nodes.iter().find(|(_, node)| node.label() == Some("Lock DEMO-S2")).unwrap().1.bounds().unwrap();
+            let lock = pos2((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
+            assert!(lock.x < width && lock.y < 155.0, "{lock:?}");
+            assert!(matches!(click(lock), Some(StockRow::Lock(r, true)) if r == "DEMO-S2"));
+            // Start a new double-click gesture after testing the lock.
+            time.set(time.get() + 1.0);
+            let name = crate::ui_parts::text_center(&out, "DEMO-S2").unwrap();
+            assert!(matches!(click(name), Some(StockRow::Select(r)) if r == "DEMO-S2"));
+            assert!(matches!(click(name), Some(StockRow::Use(r)) if r == "DEMO-S2"));
+        }
+    }
+
+    #[test]
+    fn a_hidden_stock_selection_keeps_the_filter_reset_prominent_on_a_short_screen() {
+        let (mut app, _dir) = app_with_stock("hidden-selection");
+        app.spec.thickness = 3.0;
+        app.stock_reload();
+        app.stockui.open = true;
+        app.stockui.shelf = Some(Shelf::Thickness(0, 10.0));
+        app.stockui.sel = Some("1".into());
+        app.stockui.find = "NO-MATCH".into();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::set_dark(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(692.0, 461.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut App| {
+            time += 0.2;
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            let mut out = ctx.run_pass(raw, |c| app.stock_window(c));
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..4 { frame(&mut app); }
+        let out = frame(&mut app);
+        let prominent = |out: &egui::FullOutput, label: &str| {
+            let at = crate::ui_parts::text_center(out, label).unwrap_or_else(|| panic!("Missing {label}"));
+            fn accent_at(shape: &egui::Shape, at: egui::Pos2) -> bool {
+                match shape {
+                    egui::Shape::Rect(r) => r.rect.contains(at) && r.fill == th().accent,
+                    egui::Shape::Vec(v) => v.iter().any(|s| accent_at(s, at)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|s| accent_at(&s.shape, at))
+        };
+        let use_sheet = "Switch job and use on sheet 1";
+        assert!(crate::ui_parts::shown_text(&out).contains("Selected outside these filters"));
+        assert!(prominent(&out, "Show everything"));
+        assert!(!prominent(&out, use_sheet));
+        let at = crate::ui_parts::text_center(&out, use_sheet).unwrap();
+        assert!(at.y + design::ACTION * 0.5 + 16.0 <= screen.bottom());
+        app.stockui.find.clear();
+        let out = frame(&mut app);
+        assert!(prominent(&out, use_sheet));
+        assert_eq!(app.spec.thickness, 3.0);
+    }
+
+    #[test]
+    fn stock_search_selects_a_record_without_changing_the_sheet_or_stock() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        for cards in [false, true] {
+            let (mut app, dir) = app_with_stock(if cards { "search-tiles" } else { "search-list" });
+            app.stockui.open = true;
+            app.stockui.cards = cards;
+            let ctx = egui::Context::default();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(692.0, 462.0));
+            let before = Stock::load(&dir).unwrap().items;
+            let prior = stockflow::sheets_used(&app.result.formats, app.result.sheets.len());
+            let mut time = 0.0;
+            let mut frame = |app: &mut App, events| {
+                time += 0.15;
+                let input = RawInput { screen_rect: Some(bounds), time: Some(time), events, ..Default::default() };
+                ctx.run_pass(input, |c| app.stock_window(c)).textures_delta.clear();
+            };
+            for _ in 0..4 { frame(&mut app, vec![]); }
+            for (query, expected) in [("-1", "1-1"), (" 1 ", "1"), ("absent", "1")] {
+                let key = |key, modifiers| Event::Key { key, modifiers, physical_key: None, pressed: true, repeat: false };
+                frame(&mut app, vec![Event::ModifiersChanged(Modifiers::COMMAND), key(Key::F, Modifiers::COMMAND)]);
+                frame(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE), Event::Text(query.to_owned())]);
+                frame(&mut app, vec![]);
+                assert_eq!(app.stockui.find, query);
+                frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+                frame(&mut app, vec![]);
+                assert_eq!(app.stockui.sel.as_deref(), Some(expected));
+                assert!(app.stockui.open);
+                assert_eq!(prior, stockflow::sheets_used(&app.result.formats, app.result.sheets.len()));
+            }
+            assert_eq!(before, Stock::load(&dir).unwrap().items);
+        }
+    }
+
+    #[test]
+    fn only_an_adjustment_removing_the_record_waits_for_confirmation() {
+        let (mut a, dir) = app_with_stock("review-last");
+        a.stock_reload();
+        a.stockui.open = true;
+        a.stockui.sel = Some("1".into());
+        let item = a.stockui.stock.get("1").unwrap().clone();
+        a.edit_inventory(item, InventoryEdit::Adjust(-1));
+        assert!(a.stockui.removal.is_none());
+        assert_eq!(Stock::load(&dir).unwrap().get("1").unwrap().qty, 1);
+
+        let last = a.stockui.stock.get("1").unwrap().clone();
+        a.edit_inventory(last.clone(), InventoryEdit::Adjust(-1));
+        assert_eq!(a.stockui.removal.as_ref().unwrap().0, last);
+        assert_eq!(Stock::load(&dir).unwrap().get("1").unwrap().qty, 1);
+
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            ctx.run_pass(Default::default(), |c| a.stock_window(c)).textures_delta.clear();
+        }
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        };
+        ctx.run_pass(input, |c| a.stock_window(c)).textures_delta.clear();
+        assert!(a.stockui.open && a.stockui.removal.is_none());
+        assert_eq!(Stock::load(&dir).unwrap().get("1").unwrap().qty, 1);
+
+        a.edit_inventory(last, InventoryEdit::Remove);
+        let (shown, edit) = a.stockui.removal.take().unwrap();
+        a.apply_inventory(&shown, edit);
+        assert!(Stock::load(&dir).unwrap().get("1").is_none());
+        assert!(a.stockui.sel.is_none());
+    }
+
+    #[test]
+    fn stock_removal_shows_layout_and_booked_counts_for_the_selected_record() {
+        let (mut a, _dir) = app_with_stock("review-usage");
+        a.stock_reload();
+        a.stockui.open = true;
+        a.result = Default::default();
+        a.use_stock_item_on_sheet("1");
+        a.held.insert("1-1".into(), 2);
+        let ctx = egui::Context::default();
+        for (reference, detail) in [("1", "1 in the layout · 0 booked"), ("1-1", "0 in the layout · 2 booked")] {
+            a.stockui.open = true;
+            a.edit_inventory(a.stockui.stock.get(reference).unwrap().clone(), InventoryEdit::Remove);
+            for _ in 0..2 {
+                ctx.run_pass(Default::default(), |c| a.stock_window(c)).textures_delta.clear();
+            }
+            let mut out = ctx.run_pass(Default::default(), |c| a.stock_window(c));
+            let text = crate::ui_parts::shown_text(&out);
+            out.textures_delta.clear();
+            assert!(text.contains(detail), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_stock_confirmation_cannot_remove_a_new_quantity_or_a_different_remnant() {
+        let (mut a, dir) = app_with_stock("review-changed");
+        a.stock_reload();
+        let old = a.stockui.stock.get("1-1").unwrap().clone();
+        a.edit_inventory(old.clone(), InventoryEdit::Remove);
+        Stock::update(&a.library_at(), |s| s.change_qty("1-1", 4)).unwrap();
+        let (shown, edit) = a.stockui.removal.take().unwrap();
+        a.apply_inventory(&shown, edit);
+        assert!(a.stockui.msg.contains("changed in stock"));
+        assert_eq!(a.stockui.stock.get("1-1").unwrap().qty, old.qty + 4);
+        assert_eq!(Stock::load(&dir).unwrap().get("1-1").unwrap().qty, old.qty + 4);
+
+        let shown = a.stockui.stock.get("1").unwrap().clone();
+        Stock::update(&a.library_at(), |s| s.change_qty("1", -1)).unwrap();
+        a.edit_inventory(shown, InventoryEdit::Adjust(-1));
+        assert!(a.stockui.msg.contains("changed in stock"));
+        assert_eq!(a.stockui.stock.get("1").unwrap().qty, 1);
+        let shown = a.stockui.stock.get("1-1").unwrap().clone();
+        Stock::update(&a.library_at(), |s| { s.set_locked("1-1", true); Ok(()) }).unwrap();
+        a.apply_inventory(&shown, InventoryEdit::Remove);
+        assert!(a.stockui.msg.contains("changed in stock"));
+        assert!(Stock::load(&dir).unwrap().get("1-1").unwrap().locked);
+    }
+
+    #[test]
+    fn showing_all_stock_clears_both_searches_and_keeps_the_selection() {
+        let ctx = egui::Context::default();
+        let mut su = StockUi {
+            shelf: Some(Shelf::Thickness(1, 4.0)),
+            find: "other".into(),
+            sel: Some("DEMO-01".into()),
+            crit: Criteria { sheets: false, ..Default::default() },
+            ..Default::default()
+        };
+        crate::matpick::set_find_text(&ctx, "shelf", "alu");
+        crate::matpick::set_find_text(&ctx, "new_sheet", "steel");
+        su.show_everything(&ctx);
+        assert_eq!(su.shelf, Some(Shelf::All));
+        assert_eq!(su.crit, Criteria::everything());
+        assert!(su.find.is_empty());
+        assert_eq!(su.sel.as_deref(), Some("DEMO-01"));
+        ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(crate::matpick::find_box(ui, "shelf", false, 180.0).0, "");
+            assert_eq!(crate::matpick::find_box(ui, "new_sheet", false, 180.0).0, "steel");
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -1449,6 +2095,21 @@ mod tests {
         a.held.insert("Z".into(), 1);
         a.use_stock_default("Z");
         assert_eq!(a.result.sheets.len(), 1, "held: {}", a.status);
+    }
+
+    #[test]
+    fn reference_guide_uses_disposable_counters_and_the_same_fields_as_the_mark() {
+        let mut st = stock::StockSettings::default();
+        assert_eq!(reference_examples(&st), ["DEMO-S1", "DEMO-S1-1", "Off"]);
+        st.auto_sheet_ref = true;
+        st.sheet_ref_format = "[MAT]_[LNG]_[AUT]".into();
+        st.auto_remnant_ref = true;
+        st.remnant_ref_format = "[MAT]-[AUT]".into();
+        st.mark.on = true;
+        st.mark.text = "#300 #301.2".into();
+        for _ in 0..2 {
+            assert_eq!(reference_examples(&st), ["S235_2000_1", "S235-1", "S235-1 500.00"]);
+        }
     }
 
     #[test]

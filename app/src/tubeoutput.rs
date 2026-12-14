@@ -1,6 +1,7 @@
 //! TU32–TU34: save the bar nest with the job and review paths before writing.
 use crate::{App, Screen, Tab, engine::{bars, tube::fmt, tubeplan::{self, Plan, Target}}, theme::th, ui_parts::{Icon, ribbon_button, ribbon_group}};
-use eframe::egui::{self, RichText};
+use crate::design::{self, Tone};
+use eframe::egui;
 use std::path::Path;
 
 pub enum Review {
@@ -50,7 +51,7 @@ impl App {
                 self.tube_review = None;
                 self.bar_error = None;
                 self.bars_ui.selected = 0;
-                self.status = format!("Nested {} pieces on {n} {}.", self.job_work().tube_pieces, if n == 1 { "bar" } else { "bars" });
+                self.status = format!("Nested {} on {}.", design::count(self.job_work().tube_pieces, "piece"), design::count(n, "bar"));
             }
             Err(e) => self.status = e,
         }
@@ -58,17 +59,17 @@ impl App {
 
     pub fn tube_program_buttons(&mut self, ui: &mut egui::Ui, part: Option<usize>) {
         ribbon_group(ui, "Programming", |ui| {
-            if ribbon_button(ui, Icon::Program, "Create part\nprogram", false, part.is_some())
-                .on_hover_text("Review one copy of the selected design without nesting").clicked() {
+            if ribbon_button(ui, Icon::Program, "Create part\nprogram", false, part.is_some(),
+                "Review one copy of the selected design without nesting").clicked() {
                 self.create_tube_program(part, None);
             }
-            if ribbon_button(ui, Icon::NestAll, "Open\nbars", false, true)
-                .on_hover_text("Nest all ordered tube pieces and create bar programs").clicked() {
+            if ribbon_button(ui, Icon::Bars, "Open\nbars", false, true,
+                "Nest all ordered tube pieces and create bar programs").clicked() {
                 self.screen = Screen::Bars;
                 self.tab = Tab::Home;
             }
-            if ribbon_button(ui, Icon::Folder, "LT8 from\nBPF", false, true)
-                .on_hover_text("Regenerate the LT8 main program for review from a separate BPF file with its own CAM and machine settings").clicked()
+            if ribbon_button(ui, Icon::Folder, "LT8 from\nBPF", false, true,
+                "Regenerate the LT8 main program for review from a separate BPF file with its own CAM and machine settings").clicked()
                 && let Some(path) = rfd::FileDialog::new().add_filter("Tube part with LT8 settings", &["bpf","BPF"]).pick_file() {
                 self.status.clear();
                 self.tube_review = Some(tubeplan::lt8_review(&path).map_or_else(Review::Problem, Review::Lt8));
@@ -91,42 +92,50 @@ impl App {
         let Some(mut review) = self.tube_review.take() else { return };
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("tube_program_review")).show(ctx, |ui| {
+            design::window_body(ui);
             let size = ctx.content_rect().size();
             ui.set_width((size.x - 70.0).clamp(260.0, 790.0));
-            let height = (size.y - 285.0).clamp(90.0, 370.0);
+            let height = (size.y - 348.0).clamp(90.0, 402.0);
             match &mut review {
                 Review::Problem(e) => {
-                    ui.heading("Check the tube program");
-                    ui.colored_label(th().warn_fg, e.as_str());
+                    ui.label(design::heading(ui, "Check the tube program", 19.0));
+                    design::message(ui, Tone::Warning, e);
                 }
                 Review::Lt8(p) => {
-                    ui.heading(format!("LT8 main program  /  {}", p.source));
-                    ui.colored_label(th().warn_fg, p.warning);
+                    ui.label(design::heading(ui, format!("LT8 main program  ·  {}", p.source), 19.0));
+                    design::message(ui, Tone::Warning, p.warning);
                     egui::ScrollArea::both().max_height(height).show(ui, |ui| { ui.monospace(&p.main_program); });
                 }
                 Review::Native(r, i) => {
-                    let scope = if let Some(first) = r.first_bar { format!("Bar {}", first + *i) } else { r.programs[0].pieces[0].name.clone() };
                     ui.horizontal_wrapped(|ui| {
-                        ui.heading(format!("Tube program  /  {scope}"));
+                        ui.label(design::heading(ui, "Tube program", 19.0));
+                        design::badge(ui, Tone::Info, "Offline review");
                         if r.programs.len() > 1 {
+                            ui.separator();
                             if ui.add_enabled_ui(*i > 0, |ui| ui.button("Previous bar").clicked()).inner { *i -= 1; }
-                            ui.label(format!("{} of {}", *i + 1, r.programs.len()));
                             if ui.add_enabled_ui(*i + 1 < r.programs.len(), |ui| ui.button("Next bar").clicked()).inner { *i += 1; }
+                            ui.label(design::secondary(format!("{} of {}", *i + 1, r.programs.len())));
                         }
                     });
+                    // Derive the heading and rows from the same selection.
                     let p = &r.programs[*i];
-                    ui.label(format!("{}   ·   {} mm   ·   {}   ·   {} mm", r.job, p.section.label(), p.material, fmt(p.length)));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(p.summary()).strong().color(th().accent_fg));
-                    if r.first_bar.is_none() {
-                        ui.label(format!("One copy of this design. Ordered quantity is {}.", p.pieces[0].ordered));
-                    }
-                    ui.add_space(6.0);
-                    ui.separator();
+                    let scope = if let Some(first) = r.first_bar { format!("Bar {}", first + *i) } else { p.pieces[0].name.clone() };
+                    design::toolbar().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::heading(ui, scope, 15.0));
+                            ui.label(design::secondary(format!("{}  ·  {} mm  ·  {}  ·  {} mm", r.job, p.section.label(), p.material, fmt(p.length))));
+                        });
+                        ui.label(design::heading(ui, p.summary(), 13.5).color(th().accent_fg));
+                        if r.first_bar.is_none() {
+                            ui.label(design::secondary(format!("Reviewing one copy of {} ordered.", p.pieces[0].ordered)));
+                        }
+                    });
+                    ui.add_space(4.0);
                     egui::ScrollArea::both().id_salt(("program_cuts", *i)).max_height(height).show(ui, |ui| {
-                        egui::Grid::new(("cut_order", *i)).striped(true).spacing([20.0, 6.0]).min_row_height(23.0).show(ui, |ui| {
+                        egui::Grid::new(("cut_order", *i)).striped(true).spacing([16.0, 6.0]).min_row_height(23.0).show(ui, |ui| {
                             for label in ["Cut", "Piece", "Reference", "Piece X (mm)", "Cut path", "Start X (mm)", "Cut (mm)", "Points"] {
-                                ui.strong(label);
+                                ui.label(design::caption(ui, label));
                             }
                             ui.end_row();
                             for (k, cut) in p.cuts.iter().enumerate() {
@@ -143,17 +152,15 @@ impl App {
                             }
                         });
                     });
-                    ui.separator();
-                    ui.colored_label(th().warn_fg, p.warning);
+                    design::message(ui, Tone::Warning, p.warning);
                     if r.programs.len() > 1 {
-                        ui.strong(format!("Saving includes all {} bars.", r.programs.len()));
+                        ui.label(design::heading(ui, format!("Saving includes all {} bars.", r.programs.len()), 13.5));
                     }
                 }
             }
-            if self.status.starts_with("Review not saved.") { ui.colored_label(th().warn_fg, &self.status); }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if !matches!(review, Review::Problem(_)) && ui.button("Save review…").clicked() {
+            if self.status.starts_with("Review not saved.") { design::message(ui, Tone::Danger, &self.status); }
+            design::actions(ui, |ui| {
+                if !matches!(review, Review::Problem(_)) && design::primary(ui, "Save review…", true).clicked() {
                     let name = match &review {
                         Review::Native(r, _) if r.first_bar.is_none() => "part-review.json",
                         Review::Native(..) => "bar-review.json",
