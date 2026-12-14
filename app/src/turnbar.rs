@@ -10,7 +10,7 @@ use crate::theme::{icon_button, th};
 use crate::ui_parts::{with_alpha, Icon};
 use crate::App;
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, RichText, Shape as EShape, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, Key, PointerButton, Pos2, Rect, RichText, Shape as EShape, Stroke, Vec2};
 
 /// The steps offered on the turn bar, degrees; 0 = free (HM16).
 pub const STEPS: [f64; 7] = [0.0, 5.0, 10.0, 15.0, 30.0, 45.0, 90.0];
@@ -270,7 +270,7 @@ impl App {
     pub(crate) fn turn_pointer(&mut self, ui: &egui::Ui, resp: &egui::Response, to_w: &dyn Fn(Pos2) -> P, s: f32) -> bool {
         if self.turn_drag.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.cancel_turn_drag();
                 return true;
             }
@@ -333,20 +333,8 @@ impl App {
             if !d.valid {
                 text += if self.collision { "  ·  no room here: it moves to the nearest free spot" } else { "  ·  off the sheet" };
             }
-            let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), Color32::WHITE);
-            let size = galley.size() + Vec2::new(16.0, 8.0);
-            // Up and right of the pointer, kept inside the view.
-            let mut chip = Rect::from_min_size(p + Vec2::new(18.0, -size.y - 14.0), size);
-            let view = painter.clip_rect().shrink(6.0);
-            if chip.top() < view.top() {
-                chip = chip.translate(Vec2::new(0.0, size.y + 32.0));
-            }
-            if chip.right() > view.right() {
-                chip = chip.translate(Vec2::new(-(size.x + 36.0), 0.0));
-            }
-            painter.rect_filled(chip.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(7), Color32::from_black_alpha(70));
-            painter.rect_filled(chip, CornerRadius::same(7), col);
-            painter.galley(chip.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+            let state = if d.valid { crate::design::Tone::Info } else { crate::design::Tone::Danger };
+            crate::controls::sheet_readout(painter, p, text, state);
             return;
         }
         let Some((c, h)) = self.turn_handle(s) else { return };
@@ -381,6 +369,8 @@ impl App {
         let free = sel.iter().all(|&i| nest::free_angles_allowed(&self.parts[sheet[i].part], sheet[i].mirror));
         let angle = self.primary_angle().unwrap_or(0.0);
         let many = sel.len() > 1;
+        let canvas = crate::controls::sheet_overlay(canvas);
+        let compact = canvas.width() < 432.0;
         // Under the parts, or above the handle when there is no room below.
         const BAR_H: f32 = 66.0;
         let (pos, pivot) = if bottom.y + 12.0 + BAR_H <= canvas.bottom() - 4.0 {
@@ -391,8 +381,7 @@ impl App {
         let mut act = None;
         let mut step_changed = false;
         let field = egui::Id::unique("turn_bar_angle");
-        egui::Area::new(egui::Id::unique("turn_bar"))
-            .order(egui::Order::Foreground)
+        crate::design::canvas_area(ui.ctx(), egui::Id::unique("turn_bar"))
             .fixed_pos(pos)
             .pivot(pivot)
             .constrain_to(canvas.shrink(4.0))
@@ -404,11 +393,12 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(80) })
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(if compact { 2.0 } else { 4.0 }, 5.0);
+                        if compact { ui.spacing_mut().button_padding.x = 3.0; }
                         ui.horizontal(|ui| {
                             let what = if many { "the selected parts" } else { "the part" };
                             let tip_l = format!("Turn {what} {} left (Ctrl+Q)", nest::angle_text(step));
-                            if icon_button(ui, Icon::RotateLeft, can_left, 24.0).on_hover_text(tip_l).clicked() {
+                            if icon_button(ui, Icon::RotateLeft, can_left, 24.0, &tip_l).clicked() {
                                 act = Some(BarAct::By(step));
                             }
                             if !ui.memory(|m| m.has_focus(field)) {
@@ -432,18 +422,20 @@ impl App {
                             }
                             ui.label(RichText::new("°").color(t.text_dim));
                             let tip_r = format!("Turn {what} {} right (Ctrl+W)", nest::angle_text(step));
-                            if icon_button(ui, Icon::Rotate, can_right, 24.0).on_hover_text(tip_r).clicked() {
+                            if icon_button(ui, Icon::Rotate, can_right, 24.0, &tip_r).clicked() {
                                 act = Some(BarAct::By(-step));
                             }
                             ui.add_space(4.0);
                             let hint = if free { "or drag the round handle" } else { "may turn by 90° only" };
-                            ui.label(RichText::new(hint).size(11.0).color(t.text_dim));
+                            if canvas.width() >= 320.0 {
+                                ui.label(RichText::new(hint).size(11.0).color(t.text_dim));
+                            }
                             ui.add_space(2.0);
                             if ui.add(egui::Button::new(RichText::new("×").size(14.0).color(t.text_dim)).frame(false)).on_hover_text("Hide the turn bar (Ctrl+T or Settings → Nesting shows it again)").clicked() {
                                 act = Some(BarAct::Hide);
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Snap").size(11.5).color(t.text_dim)).on_hover_text("The step: what the buttons and Ctrl+Q / Ctrl+W turn by, and what a turn by the handle snaps to");
                             let cur = self.cfg.nesting.turn_step;
                             for v in STEPS {

@@ -1278,9 +1278,9 @@ How the rebuild uses them:
   after 0.4 s without scrolling) stores the view first; the last 20 are kept.
 - **Fit** (V4) frames the part *and* its leads, lead-outs, loops and joint leads, with 64 px of
   room for the size labels.
-- Light/dark (V5): with no mode chosen the app follows Windows, live; picking a mode with the
-  switch stops that, and *Options → Follow Windows light / dark* turns it back on. The sheet view's
-  wheel zoom uses the same symmetric factor.
+- Light/dark (V5) follows the desktop until the user picks a theme. To follow the desktop
+  again choose *Options → Appearance → Follow system* (UX8). The sheet view's wheel zoom
+  uses the same symmetric factor.
 
 ## Remnants and free cut lines (cut-offs without a part)
 
@@ -1951,12 +1951,11 @@ lines still lists every machine.
 
 ### Settings area and the Job Explorer's database jobs (rebuild)
 
-- The **Options** menu is short: Settings (Ctrl + ,), Browse database, a Light / Dark / System theme
-  switch, and links to General, Machines & output, Keyboard shortcuts and About.
-- **Settings** is the one place for everything, grouped APP (General, Appearance, Shortcuts),
-  PRODUCTION (Connections, Machines & output, Materials, Folders) and INFO (About). Theme, the
-  part-technology warning, showing unbuilt commands and "load database jobs at start-up" are saved in
-  settings.ini with the rest.
+- **Options** keeps Settings (Ctrl + ,) and Browse database above the same directory as
+  Settings. The title bar has the light and dark switch (UX7–UX8).
+- **Settings** groups its pages under Workspace, Production and Connections & support.
+  The theme, part technology warning, visibility of unbuilt commands and database startup
+  choice are saved in settings.ini.
 - **Job Explorer**: under the local jobs it lists the active connection's jobs in Expert's folder tree
   (DT8–DT9). At start-up they load in the background when the connection can sign in by itself (Windows
   account or remembered password; a SQL login without a password is never tried automatically, so the
@@ -3552,3 +3551,8 @@ TUB-33.
 | UX4 | **Edge tools.** Place lead-in works on the first selected element. Place micro-joint leaves a tab on each selected element. The right-click ring keeps its own Lead here and Joint here commands. | observed in Nestpro |
 | UX5 | **Lead position.** The keypad names the preferred start and marks it on a diagram. Position 5 favors the drawing origin for a loose part. A nested part uses the sheet origin for the first copy cut, then repeats that start on later copies (AL14). Machine settings and usable edges still govern placement. | observed in Nestpro |
 | UX6 | **Shared controls.** List and Tiles use the same marks for parts and sheets. Painted arrows, dropdowns and menu icons work independently of the installed fonts. On narrow windows the title row holds Feedback, Options and theme controls to keep all ribbon tabs accessible. Tube features show their profile, and earlier and later cuts point up and down in list order. On a narrow tube view the timeline moves below the playback buttons to leave the cut list and inspector clear. The sheet simulation panel sits below the drawing. Usage stays in the status bar and pan help appears on hover. Products highlight across the row. Stock rows are selectable across columns, with a separate lock checkbox. Settings navigation scrolls independently. | observed in Nestpro |
+| UX7 | **Workspace and ribbon.** Switch between 2D and Tube above the screen and tool tabs. Ctrl+F1 hides or restores the ribbon. Read Ctrl and Shift at the key press for the ribbon, Settings, Open, Save and Save As. Holding a shortcut does not repeat those commands. Narrow windows fold groups into menus and show arrows to reach more commands. A group stays open for its nested choices. The arrow beside a remnant tool and a right-click on that tool open the same options. Hover explains the command and how to enable it when possible. Tab stays inside a window that covers the workspace. Ctrl+F selects the search text in the front list or picker. In a single-choice list, Enter or Space accepts a highlighted row and Escape cancels. Tab continues from that field. Escape dismisses a child menu before the group or drawing. | observed in Nestpro |
+| UX8 | **Find settings.** Press Ctrl+, to open Settings. Find any of the 13 pages by name or task. Enter opens the first match. Choose Follow system in Appearance to resume matching the desktop after a manual theme change. A specific result such as equipment mapping, quality by size or a supported post switch opens and marks its section. A switch code also filters the list. On this page jumps within the current page and expands Post codes on request. Ordinary page changes start at the top. Links from stock, import, orders and output open the related setting and preserve the starting selection. Materials match aliases and retain edits through filtering. Review the replacement before removing a machine or database connection. | observed in Nestpro |
+| UX9 | **Connector and orders.** ERP / MES groups the connection test, work orders, work stations, reporting and import. Identify the active connection and where its credentials come from. Changing the address or credentials clears the previous test result. Keep order filters and selection actions with the waiting list. Tab reaches the rows and Space toggles a selection. Use Material jobs to switch between jobs on one order step. Opening a selected job for sheet work leaves nesting to the programmer. | observed in Nestpro |
+| UX10 | **Working views.** Jobs separates sheet and tube work. List and Tiles retain the selected sheet. The drawing, bar position and tube selectors support reference searches. Enter opens a match and Escape leaves the selection alone. Show tube orders and pending quantities before nesting. Distinguish the selected feature from the cut playing. Fit reserves room for controls. Cut order labels avoid one another and manual picks have a finish action. Sheet notices stay with their job. Sheet playback has a temporary panel. Show the entire program in a scrolling list. In Verify Machining, keep findings with the checked sheets and request a new check when the plan, scope or clearance changes (VM3). Flag empty, partly unreachable or overlapping quality ranges without changing the order of the rules (CT1). | observed in Nestpro |
+| UX11 | **Desktop components.** Use common type, spacing, light and dark surfaces, status text and focus outlines in both workspaces. Reveal a selection that moves out of view. Bring a newly focused control into view without an animation and let the user scroll away. Keep reviews within the display and show destinations before export. In Sheet stock with items, Ctrl+F finds a reference on the current shelf. Enter selects without applying. Show everything clears both searches and all filters. Keep filtered selections available with a warning and give the reset priority when there are no matches. Short windows link to inventory controls and back. Review deletion of a shared job, product or stock record, including a reduction to zero. Show quantities used on the job and booked in the Library. Identify unsaved edits and the consequences for sheet stock when a Library record changes. A part removed by a restore keeps its drawing reference for review. Before adjusting or removing stock, compare the item with the current record under the write lock. Stop if the record changed. | observed in Nestpro |

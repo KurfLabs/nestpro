@@ -5,6 +5,7 @@
 //! green, red dashed axes through the origin and a full-screen cross cursor.
 //! See MECHANICS.md "Opening a part (Drawing module)".
 
+use crate::design::ChoiceList;
 use crate::nest::{self, Part, TextKind, P};
 use crate::orderpick::ContoursItem;
 use crate::theme::th;
@@ -410,7 +411,17 @@ pub fn minis(ui: &mut egui::Ui, items: &[Mini]) -> Option<usize> {
                         }
                     }
                     p.text(Pos2::new(r.left() + 22.0, r.center().y), egui::Align2::LEFT_CENTER, m.label, font.clone(), col);
-                    let resp = resp.on_hover_text(m.tip.as_str());
+                    let role = if m.radio { egui::Role::RadioButton } else { egui::Role::CheckBox };
+                    if let Some(checked) = m.state {
+                        resp.widget_info(|| egui::WidgetInfo::selected(role, m.enabled, checked, m.label));
+                    } else {
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, m.enabled, m.label));
+                    }
+                    if resp.has_focus() {
+                        p.rect_stroke(r, 4, Stroke::new(1.5, t.accent_fg), egui::StrokeKind::Inside);
+                    }
+                    let icon = m.icon.unwrap_or(if m.state.is_some() { Icon::Preferences } else { Icon::Info });
+                    let resp = crate::ui_parts::command_help(resp, icon, m.label, &m.tip, m.enabled);
                     if resp.clicked() {
                         hit = Some(c * 3 + k);
                     }
@@ -421,33 +432,38 @@ pub fn minis(ui: &mut egui::Ui, items: &[Mini]) -> Option<usize> {
     hit
 }
 
-/// A big ribbon button that opens a menu (small caret under its label).
-pub fn dropdown(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> egui::Response {
-    let r = ribbon_button(ui, icon, label, false, enabled);
-    // Leave both lines of text clear. Longer captions get their caret
-    // beside the icon, shorter ones below the caption.
-    let c = if label.contains('\n') || r.rect.width() >= 80.0 { Pos2::new(r.rect.right() - 7.0, r.rect.top() + 22.0) } else { Pos2::new(r.rect.center().x, r.rect.bottom() - 7.0) };
-    let col = if enabled { th().text_dim } else { with_alpha(th().text_dim, 140) };
-    crate::controls::Mark::Chevron(crate::engine::arrange::Dir::Down).paint(ui.painter(), Rect::from_center_size(c, Vec2::splat(15.0)), col, col);
+/// A big ribbon button that opens a menu (caret beside the icon).
+pub fn dropdown(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, help: impl AsRef<str>) -> egui::Response {
+    let r = ribbon_button(ui, icon, label, false, enabled, help);
+    let c = Pos2::new(r.rect.right() - 7.0, r.rect.top() + 18.0);
+    crate::ui_parts::ribbon_caret(ui, &r, c, enabled);
     r
 }
 
-/// The menu of a dropdown whose commands aren't built yet: listed greyed out,
-/// each with a "not yet" tag, so the original's whole group is visible.
+/// UX7: these optional menus list future commands. State availability
+/// once and keep labels legible, even on the longest shape list.
 pub fn soon_menu(r: &egui::Response, title: &str, items: &[&str]) {
-    egui::Popup::menu(r).show(|ui| {
-        ui.label(RichText::new(title).strong().color(th().text_strong));
-        ui.add_space(2.0);
-        for name in items {
-            ui.horizontal(|ui| {
-                ui.add_enabled(false, egui::Button::new(*name).frame(false)).on_disabled_hover_text(soon(name));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    chip(ui, "not yet", th().hover, th().text_dim);
-                });
-            });
-        }
-        ui.add_space(4.0);
-        ui.label(RichText::new("Not available yet.").size(11.0).color(th().text_dim));
+    crate::design::command_menu(r, |ui| {
+        ui.set_width(256.0);
+        ui.horizontal(|ui| {
+            ui.label(crate::design::heading(ui, title, 13.5));
+            crate::design::badge(ui, crate::design::Tone::Neutral, "Planned");
+        });
+        ui.horizontal(|ui| {
+            ui.label(crate::design::caption(ui, "Not available yet."));
+            // There is no selectable command in this menu. Keep a real
+            // keyboard target here so Tab does not go behind the list.
+            if ui.button("Close list").on_hover_text("Close this list · Esc").clicked() { ui.close(); }
+        });
+        ui.separator();
+        let height = (ui.ctx().content_rect().height() - 228.0).max(115.0);
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for name in items {
+                ui.add_enabled(false, egui::Button::new(*name).frame(false));
+            }
+        });
     });
 }
 
@@ -680,21 +696,21 @@ impl App {
     fn ribbon_draw_home(&mut self, ui: &mut egui::Ui) {
         let many = self.open_set.len() > 1;
         ribbon_group(ui, "Parts", |ui| {
-            if ribbon_button(ui, Icon::Prev, "Back to\nnesting", false, true).clicked() {
+            if ribbon_button(ui, Icon::Prev, "Back to\nnesting", false, true, "Return to the sheet layout for this job.").clicked() {
                 self.screen = Screen::Nesting;
                 self.tab = Tab::Home;
             }
-            if ribbon_button(ui, Icon::Prev, "Previous\npart", false, many).clicked() {
+            if ribbon_button(ui, Icon::Prev, "Previous\npart", false, many, "Open the previous part in this drawing set.").clicked() {
                 self.open_part_step(-1);
             }
-            if ribbon_button(ui, Icon::Next, "Next\npart", false, many).clicked() {
+            if ribbon_button(ui, Icon::Next, "Next\npart", false, many, "Open the next part in this drawing set.").clicked() {
                 self.open_part_step(1);
             }
         });
         self.grain_group(ui);
         ribbon_group(ui, "Draw", |ui| {
-            let r = dropdown(ui, Icon::Points, "Points", true).on_hover_text(format!("Access to points — snap: {}", self.dv.meas.snap.label()));
-            egui::Popup::menu(&r).show(|ui| {
+            let r = dropdown(ui, Icon::Points, "Points", true, format!("Access to points — snap: {}", self.dv.meas.snap.label()));
+            crate::design::command_menu(&r, |ui| {
                 self.dv.meas.snap_menu(ui);
                 let more: &[&str] = if self.dv.show_unbuilt { &["Center point contour", "Intersection point", "Double intersection", "Tangent point", "Projected point"] } else { &[] };
                 if !more.is_empty() {
@@ -707,16 +723,16 @@ impl App {
             if !self.dv.show_unbuilt {
                 return;
             }
-            let r = dropdown(ui, Icon::Shapes, "Shapes", true);
+            let r = dropdown(ui, Icon::Shapes, "Shapes", true, "See the planned shapes commands. These tools are not available yet.");
             soon_menu(&r, "Draw", &["2D points", "Line segments", "Lines", "Continuous line/arc", "Arc segments", "Full circles", "Squares", "Rectangles", "Modified rectangles", "Polygons", "Obround slots", "Radial slots", "Ovals", "Ellipses", "Pulleys"]);
-            ribbon_button(ui, Icon::Remove, "Delete\ngeometry", false, false).on_hover_text(soon("Delete Geometry"));
+            ribbon_button(ui, Icon::Remove, "Delete\ngeometry", false, false, soon("Delete Geometry"));
         });
         self.modify_group(ui);
         self.edit_geometry_group(ui);
         // Kept apart by kind: a check (a command), what is shown (on/off), and
         // the measuring tools (one at a time).
         ribbon_group(ui, "Check", |ui| {
-            if ribbon_button(ui, Icon::CheckDrawing, "Check\ngeometry", false, true).on_hover_text("Check the drawing itself: its contours (closed, not crossing) and texts. To check the machining (lead-ins, pierces, cut order), use Machining → Verify machining.").clicked() {
+            if ribbon_button(ui, Icon::CheckDrawing, "Check\ngeometry", false, true, "Check the drawing itself: its contours (closed, not crossing) and texts. To check the machining (lead-ins, pierces, cut order), use Machining → Verify machining.").clicked() {
                 self.verify_part_now();
             }
         });
@@ -734,7 +750,7 @@ impl App {
         self.measure_group(ui, false);
         if self.dv.show_unbuilt {
             ribbon_group(ui, "Macros", |ui| {
-                let r = dropdown(ui, Icon::Program, "Macros", true);
+                let r = dropdown(ui, Icon::Program, "Macros", true, "See the planned macros commands. These tools are not available yet.");
                 soon_menu(&r, "Macros", &["Macros", "Record a macro"]);
             });
             // "Coming soon" sits with the other unavailable commands, not in
@@ -754,21 +770,21 @@ impl App {
             // The labels are written out (the agent-parity check reads them);
             // a test keeps them the same as Modify::label.
             crate::theme::small_column(ui, |ui| {
-                if ribbon_small(ui, Icon::Trim, "Trim overhang", cur == Some(Modify::Cut1), true).on_hover_text(Modify::Cut1.help()).clicked() {
+                if ribbon_small(ui, Icon::Trim, "Trim overhang", cur == Some(Modify::Cut1), true, Modify::Cut1.help()).clicked() {
                     chose = Some(Modify::Cut1);
                 }
-                if ribbon_small(ui, Icon::TrimMany, "Trim several", cur == Some(Modify::CutSeveral), true).on_hover_text(Modify::CutSeveral.help()).clicked() {
+                if ribbon_small(ui, Icon::TrimMany, "Trim several", cur == Some(Modify::CutSeveral), true, Modify::CutSeveral.help()).clicked() {
                     chose = Some(Modify::CutSeveral);
                 }
-                if ribbon_small(ui, Icon::BreakAt, "Split at point", cur == Some(Modify::Break), true).on_hover_text(Modify::Break.help()).clicked() {
+                if ribbon_small(ui, Icon::BreakAt, "Split at point", cur == Some(Modify::Break), true, Modify::Break.help()).clicked() {
                     chose = Some(Modify::Break);
                 }
             });
             crate::theme::small_column(ui, |ui| {
-                if ribbon_small(ui, Icon::Corner, "Make corner", cur == Some(Modify::Join), true).on_hover_text(Modify::Join.help()).clicked() {
+                if ribbon_small(ui, Icon::Corner, "Make corner", cur == Some(Modify::Join), true, Modify::Join.help()).clicked() {
                     chose = Some(Modify::Join);
                 }
-                if ribbon_small(ui, Icon::Bridge, "Add bridge", cur == Some(Modify::Bridge), true).on_hover_text(Modify::Bridge.help()).clicked() {
+                if ribbon_small(ui, Icon::Bridge, "Add bridge", cur == Some(Modify::Bridge), true, Modify::Bridge.help()).clicked() {
                     chose = Some(Modify::Bridge);
                 }
                 crate::widgets::hrow(ui, RichText::new("Width").size(12.0).color(th().text_dim), |ui| crate::units::drag_len_in(ui, &mut self.dv.bridge_width, unit, 0.1, 1000.0).on_hover_text("The bridge's width (Add bridge keeps it for the next one)"));
@@ -874,8 +890,8 @@ impl App {
     fn missing_group(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Help", |ui| {
             let n: usize = MISSING.iter().map(|g| g.2.len()).sum();
-            if ribbon_button(ui, Icon::Missing, "Coming\nsoon", self.dv.show_missing, true)
-                .on_hover_text(format!("{n} drawing commands that aren't available yet — see the list"))
+            if ribbon_button(ui, Icon::Missing, "Coming\nsoon", self.dv.show_missing, true,
+                format!("{n} drawing commands that aren't available yet — see the list"))
                 .clicked()
             {
                 self.dv.show_missing = !self.dv.show_missing;
@@ -889,32 +905,32 @@ impl App {
         if !self.dv.show_missing {
             return;
         }
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "drawing_missing");
         let total: usize = MISSING.iter().map(|g| g.2.len()).sum();
-        egui::Window::new("Drawing commands coming soon")
+        use crate::design;
+        design::window(ctx, "drawing_missing", "Drawing commands coming soon", [648.0, 640.0], [380.0, 245.0])
             .open(&mut open)
-            .default_size([560.0, 560.0])
-            .collapsible(false)
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("{total} commands of the original aren't built yet.")).color(th().text_dim));
-                ui.checkbox(&mut self.dv.show_unbuilt, "Show them greyed out in the ribbon (the original leaves out commands that aren't available)");
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                design::window_body(ui);
+                design::inset(ui, "Ribbon visibility", |ui| {
+                    ui.checkbox(&mut self.dv.show_unbuilt, "Show unavailable drawing commands on the ribbon");
+                    ui.label(design::secondary(format!("{total} commands are still in development. These appear disabled when shown.")));
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let mut last_tab = "";
-                    for (tab, group, items) in MISSING {
-                        if *tab != last_tab {
-                            ui.add_space(6.0);
-                            let built = BUILT.iter().find(|b| b.0 == *tab).map_or("", |b| b.1);
-                            let n: usize = MISSING.iter().filter(|g| g.0 == *tab).map(|g| g.2.len()).sum();
-                            ui.label(RichText::new(format!("{tab}  ·  {n} missing")).strong().size(14.0).color(th().text_strong));
+                    for (tab, _, _) in MISSING {
+                        if *tab == last_tab { continue; }
+                        last_tab = tab;
+                        let built = BUILT.iter().find(|b| b.0 == *tab).map_or("", |b| b.1);
+                        let n: usize = MISSING.iter().filter(|g| g.0 == *tab).map(|g| g.2.len()).sum();
+                        design::section(ui, &format!("{tab}  ·  {n} planned"), "", |ui| {
                             if !built.is_empty() {
-                                ui.label(RichText::new(format!("Built: {built}")).size(11.5).color(th().ok_fg));
+                                design::message(ui, design::Tone::Good, &format!("Available now · {built}"));
                             }
-                            last_tab = tab;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{group}:")).strong());
-                            ui.label(items.join(" · "));
+                            for (_, group, items) in MISSING.iter().filter(|g| g.0 == *tab) {
+                                ui.label(design::caption(ui, *group));
+                                ui.label(items.join(" · "));
+                            }
                         });
                     }
                 });
@@ -943,7 +959,11 @@ impl App {
         // CQ10: contours cut through at the quality the machine etches at.
         probs.extend(crate::engine::contours::cut_at_marking(&self.parts[i], &crate::ct1::for_spec(&self.spec), crate::engine::contours::marking_quality(&self.cfg.machine())));
         let g = self.parts[i].geometry();
-        let summary = format!("{} contour(s), {} element(s), {} text(s)", g.holes.len() + 1, nest::elements_of(&g).len(), self.parts[i].texts.len());
+        let summary = [
+            crate::design::count(g.holes.len() + 1, "contour"),
+            crate::design::count(nest::elements_of(&g).len(), "element"),
+            crate::design::count(self.parts[i].texts.len(), "text label"),
+        ].join(", ");
         self.show_check(i, "Verify part", "Verify Part", probs, summary);
     }
 
@@ -961,13 +981,13 @@ impl App {
 
     fn ribbon_draw_machining(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Machining", |ui| {
-            if ribbon_button_ex(ui, Icon::Toolpath, "Machine\npart", self.dv.machining, true, true)
-                .on_hover_text("Machine the part automatically: pierces and leads, and every contour in the automatic order (a cut order set by hand is cleared; Ctrl+Z brings it back)")
+            if ribbon_button_ex(ui, Icon::Toolpath, "Machine\npart", self.dv.machining, true, true,
+                "Machine the part automatically: pierces and leads, and every contour in the automatic order (a cut order set by hand is cleared; Ctrl+Z brings it back)")
                 .clicked()
             {
                 self.machine_part();
             }
-            if ribbon_button(ui, Icon::Remove, "Clear\nmachining", false, self.dv.machining).clicked() {
+            if ribbon_button(ui, Icon::Remove, "Clear\nmachining", false, self.dv.machining, "Hide the calculated cuts for this part.").clicked() {
                 self.dv.machining = false;
                 self.dv.sim = None;
                 self.order_pick.on = None;
@@ -980,8 +1000,8 @@ impl App {
             }
         });
         ribbon_group(ui, "Standard shapes", |ui| {
-            if ribbon_button(ui, Icon::Shapes, "Recognise\nshapes", self.dv.std_shapes, true)
-                .on_hover_text("Label each contour that is a standard shape (circle, rectangle, obround slot) — what a punch tool or cycle can do in one go")
+            if ribbon_button(ui, Icon::Shapes, "Recognise\nshapes", self.dv.std_shapes, true,
+                "Label each contour that is a standard shape (circle, rectangle, obround slot) — what a punch tool or cycle can do in one go")
                 .clicked()
             {
                 self.dv.std_shapes = !self.dv.std_shapes;
@@ -991,7 +1011,7 @@ impl App {
             }
         });
         ribbon_group(ui, "Contours", |ui| {
-            let r = dropdown(ui, Icon::Contours, "Contours", true).on_hover_text("The part's cut order: set it by hand, or cut the contours in the automatic order");
+            let r = dropdown(ui, Icon::Contours, "Contours", true, "The part's cut order: set it by hand, or cut the contours in the automatic order");
             // The items, with their hover cards (CO11). `live` is the real
             // menu; screenshots show a copy that stays open (--order-menu).
             let m = self.contours_menu();
@@ -1055,7 +1075,7 @@ impl App {
                 }
                 pick
             };
-            let mut pick = egui::Popup::menu(&r).show(|ui| menu(ui, true)).and_then(|ir| ir.inner);
+            let mut pick = crate::design::command_menu(&r, |ui| menu(ui, true)).and_then(|ir| ir.inner);
             if self.order_pick.demo_menu {
                 egui::Area::new(egui::Id::unique("demo_contours_menu")).order(egui::Order::Foreground).fixed_pos(r.rect.left_bottom() + Vec2::new(0.0, 4.0)).show(ui.ctx(), |ui| {
                     egui::Frame::menu(ui.style()).show(ui, |ui| pick = pick.or(menu(ui, false)));
@@ -1067,27 +1087,27 @@ impl App {
             if !self.dv.show_unbuilt {
                 return;
             }
-            let r = dropdown(ui, Icon::Loop, "Cycles", true);
+            let r = dropdown(ui, Icon::Loop, "Cycles", true, "See the planned cycles commands. These tools are not available yet.");
             soon_menu(&r, "Cycles", &["Simple cycle", "Circular cycle", "Linear cycle", "Grid cycle", "Irregular cycle", "Milling pockets", "Milling nibblings"]);
         });
         ribbon_group(ui, "Compensation", |ui| {
-            let r = dropdown(ui, Icon::Kerf, "Kerf", true).on_hover_text(crate::kerf::status_line(&self.spec));
-            egui::Popup::menu(&r).show(|ui| self.kerf_menu(ui));
+            let r = dropdown(ui, Icon::Kerf, "Kerf", true, crate::kerf::status_line(&self.spec));
+            crate::design::popup(&r, egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| self.kerf_menu(ui));
         });
         if self.dv.show_unbuilt {
         ribbon_group(ui, "Settings", |ui| {
-            let r = dropdown(ui, Icon::Gear, "Options", true);
+            let r = dropdown(ui, Icon::Gear, "Options", true, "See the planned options commands. These tools are not available yet.");
             soon_menu(&r, "Options", &["Optimize", "Speed rates", "Postprocessor words", "Contour attributes"]);
-            let r = dropdown(ui, Icon::Export, "Extraction", true);
+            let r = dropdown(ui, Icon::Export, "Extraction", true, "See the planned extraction commands. These tools are not available yet.");
             soon_menu(&r, "Component Extraction", &["Automatic", "Manual stop", "Manual trap", "Manual lift", "Semiautomatic stop / trap / lift", "Assign extractions", "Assign boxes"]);
         });
         }
         // The same "Check" group as on the sheet's Machining tab.
         ribbon_group(ui, "Check", |ui| {
-            if ribbon_button(ui, Icon::Verify, "Verify\nmachining", false, self.dv.machining).on_hover_text("Check pierces are in the scrap and holes are cut first").clicked() {
+            if ribbon_button(ui, Icon::Verify, "Verify\nmachining", false, self.dv.machining, "Check pierces are in the scrap and holes are cut first").clicked() {
                 self.verify_machining_now();
             }
-            self.dv.info ^= ribbon_button(ui, Icon::Info, "Current\nstatus", self.dv.info, true).on_hover_text("Show the machining summary on the drawing").clicked();
+            self.dv.info ^= ribbon_button(ui, Icon::Info, "Current\nstatus", self.dv.info, true, "Show the machining summary on the drawing").clicked();
         });
         // The part can be measured while machining it, too (DR7–DR11).
         self.measure_group(ui, true);
@@ -1096,8 +1116,10 @@ impl App {
     /// Machining → Compensation → Kerf: the job's control / system
     /// compensation (KC1), each defaulting to the machine file's.
     pub fn kerf_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Kerf compensation").strong().color(th().text_strong));
-        ui.label(RichText::new(crate::kerf::status_line(&self.spec)).size(11.5).color(th().text_dim));
+        crate::design::menu_header(ui, "Kerf compensation");
+        ui.set_max_width(360.0);
+        ui.add(egui::Label::new(crate::design::secondary(crate::kerf::status_line(&self.spec))).wrap());
+        ui.add_space(3.0);
         let mt = crate::ct1::for_spec(&self.spec);
         let mut control = self.spec.kerf.control.unwrap_or(mt.comp.control);
         let mut system = self.spec.kerf.system.unwrap_or(mt.comp.system);
@@ -1132,7 +1154,7 @@ impl App {
         let shown = self.cfg.machines.get(cur).map_or("—".to_string(), |m| m.name.clone());
         let mut pick = None;
         let mut setup = false;
-        egui::ComboBox::from_id_salt(("machine", ui.scope_id())).width(width).selected_text(shown).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(("machine", ui.scope_id())).width(width).selected_text(shown).show_choices(ui, |ui| {
             ui.set_min_width(220.0);
             for (k, m) in self.cfg.machines.iter().enumerate() {
                 let text = format!("{}   ·  {}, {}", m.name, m.kind.process(), crate::settings_ui::output_name(m.output));
@@ -1144,6 +1166,7 @@ impl App {
             setup |= ui.button("Add or change machines…").on_hover_text("Settings → Machines & output: each machine's name, what it does and its program format").clicked();
         })
         .response
+        .accessible_name("Job machine")
         .on_hover_text("The machine this job is cut on. Its process (laser, plasma, punch…) decides how parts are machined, and Export CNC writes its program format.");
         if setup {
             self.open_settings(crate::settings_ui::Section::Machines);
@@ -1187,7 +1210,7 @@ impl App {
     pub fn verify_machining_now(&mut self) {
         let Some(i) = self.shown_part() else { return };
         let plan = cnc::plan_part(&self.parts, i, &self.spec);
-        let ok = format!("{} contour(s), every pierce in the scrap, holes before the outside", plan.contours.len());
+        let ok = format!("{} checked, every pierce in scrap, holes before the outline", crate::design::count(plan.contours.len(), "contour"));
         self.show_check(i, "Verify machining", "Verify the Machining", verify_machining(&plan), ok);
     }
 
@@ -1213,16 +1236,13 @@ impl App {
                 _ => {}
             }
             let many = self.open_set.len() > 1;
-            let r = dropdown(ui, Icon::Next, "Parts", many).on_hover_text("Show parts: first, previous, next, last");
-            egui::Popup::menu(&r).show(|ui| {
+            let r = dropdown(ui, Icon::Next, "Parts", many, "Show parts: first, previous, next, last");
+            crate::design::command_menu(&r, |ui| {
                 let n = self.open_set.len();
                 for (label, to) in [("First part", Some(0)), ("Previous part", None), ("Next part", None), ("Last part", Some(n.saturating_sub(1)))] {
                     if ui.button(label).clicked() {
                         match (label, to) {
-                            (_, Some(k)) => {
-                                self.open_idx = k;
-                                self.sel_part = self.open_set.get(k).copied();
-                            }
+                            (_, Some(k)) => self.show_open_part(k),
                             ("Previous part", _) => self.open_part_step(-1),
                             _ => self.open_part_step(1),
                         }
@@ -1231,7 +1251,7 @@ impl App {
             });
         });
         ribbon_group(ui, "Zoom", |ui| {
-            if ribbon_button(ui, Icon::Fit, "Zoom\nall", false, true).clicked() {
+            if ribbon_button(ui, Icon::Fit, "Zoom\nall", false, true, "Fit the whole drawing and its cuts in the view.").clicked() {
                 self.zoom_part(None);
             }
             let items = [
@@ -1262,34 +1282,34 @@ impl App {
         let now = ui.input(|i| i.time);
         ribbon_group(ui, "Simulate", |ui| {
             let t = self.dv.sim.unwrap_or(0.0);
-            if ribbon_button(ui, Icon::SkipStart, "Beginning", false, on).clicked() {
+            if ribbon_button(ui, Icon::SkipStart, "Beginning", false, on, "Pause at the start of the program.").clicked() {
                 self.dv.sim = Some(0.0);
                 self.dv.sim_run = false;
                 self.dv.sim_follow = true;
             }
-            if ribbon_button(ui, Icon::StepBack, "Previous", false, on && t > 0.0).on_hover_text("Back to the previous pierce").clicked() {
+            if ribbon_button(ui, Icon::StepBack, "Previous", false, on && t > 0.0, "Back to the previous pierce").clicked() {
                 self.dv.sim = Some(crate::sheetsim::step_time(&ops, t, -1));
                 self.dv.sim_run = false;
                 self.dv.sim_follow = true;
             }
-            if ribbon_button_ex(ui, if self.dv.sim_run { Icon::Pause } else { Icon::Play }, if self.dv.sim_run { "Pause" } else { "Run" }, self.dv.sim_run, on, true).clicked() {
+            if ribbon_button_ex(ui, if self.dv.sim_run { Icon::Pause } else { Icon::Play }, if self.dv.sim_run { "Pause" } else { "Run" }, self.dv.sim_run, on, true, if self.dv.sim_run { "Pause playback at this point." } else { "Play the cut sequence at the selected speed." }).clicked() {
                 if self.dv.sim.is_none_or(|s| s >= total - 1e-6) {
                     self.dv.sim = Some(0.0);
                 }
                 self.dv.sim_run = !self.dv.sim_run;
                 self.dv.sim_last = now;
             }
-            if ribbon_button(ui, Icon::StepFwd, "Next", false, on && t < total - 1e-6).on_hover_text("On to the next pierce").clicked() {
+            if ribbon_button(ui, Icon::StepFwd, "Next", false, on && t < total - 1e-6, "On to the next pierce").clicked() {
                 self.dv.sim = Some(crate::sheetsim::step_time(&ops, t, 1));
                 self.dv.sim_run = false;
                 self.dv.sim_follow = true;
             }
-            if ribbon_button(ui, Icon::SkipEnd, "End", false, on).clicked() {
+            if ribbon_button(ui, Icon::SkipEnd, "End", false, on, "Pause at the end of the program.").clicked() {
                 self.dv.sim = Some(total);
                 self.dv.sim_run = false;
                 self.dv.sim_follow = true;
             }
-            if ribbon_button(ui, Icon::Stop, "Stop", false, self.dv.sim.is_some()).clicked() {
+            if ribbon_button(ui, Icon::Stop, "Stop", false, self.dv.sim.is_some(), "Stop the simulation and return to the drawing.").clicked() {
                 self.dv.sim = None;
                 self.dv.sim_run = false;
             }
@@ -1310,39 +1330,40 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 let label = |s: f64| if s < 1.0 { format!("{s}× real time") } else { format!("{s:.0}× real time") };
-                egui::ComboBox::from_id_salt("part_sim_speed").width(110.0).selected_text(label(self.dv.sim_speed)).show_ui(ui, |ui| {
+                let speed = egui::ComboBox::from_id_salt("part_sim_speed").width(110.0).selected_text(label(self.dv.sim_speed)).show_choices(ui, |ui| {
                     for s in PART_SIM_SPEEDS {
                         if ui.selectable_label((self.dv.sim_speed - s).abs() < 1e-9, label(s)).clicked() {
                             self.dv.sim_speed = s;
                         }
                     }
-                });
-                ui.label(RichText::new("Simulation speed").size(12.0).color(th().text_dim));
+                }).response;
+                let label = ui.label(RichText::new("Simulation speed").size(12.0).color(th().text_dim));
+                speed.labelled_by(label.id);
             });
         });
         if !self.dv.show_unbuilt {
             return;
         }
         ribbon_group(ui, "More", |ui| {
-            let r = dropdown(ui, Icon::Times, "Steps", true);
+            let r = dropdown(ui, Icon::Times, "Steps", true, "See the planned steps commands. These tools are not available yet.");
             soon_menu(&r, "Simulate by", &["Program (G-code line)", "ISN position", "Mouse positioning", "Previous / next tool", "Previous / next reposition", "Multihead", "Previous / next extraction"]);
         });
     }
 
     fn ribbon_draw_notes(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Dimension notes", |ui| {
-            self.dv.dims |= ribbon_button(ui, Icon::Dimension, "Auto\ndimensions", self.dv.dims, true).on_hover_text("Overall width and height of the part").clicked();
-            if ribbon_button(ui, Icon::Remove, "Delete", false, self.dv.dims).clicked() {
+            self.dv.dims |= ribbon_button(ui, Icon::Dimension, "Auto\ndimensions", self.dv.dims, true, "Overall width and height of the part").clicked();
+            if ribbon_button(ui, Icon::Remove, "Delete", false, self.dv.dims, "Remove the overall dimensions from this view.").clicked() {
                 self.dv.dims = false;
             }
         });
         ribbon_group(ui, "Texts", |ui| {
-            if ribbon_button(ui, Icon::Text, "Texts", false, true).on_hover_text("Write a text on the part").clicked() {
+            if ribbon_button(ui, Icon::Text, "Texts", false, true, "Write a text on the part").clicked() {
                 let at = ui.ctx().content_rect().center();
                 self.open_text_editor(at, crate::textedit::TextTarget::New { on_element: false });
             }
             let one = self.sel_texts.len() == 1;
-            if ribbon_button(ui, Icon::EditText, "Modify", false, one).on_hover_text("Edit the selected text (or double-click a text)").clicked() {
+            if ribbon_button(ui, Icon::EditText, "Modify", false, one, "Edit the selected text (or double-click a text)").clicked() {
                 if let (Some(i), Some(&k)) = (self.shown_part(), self.sel_texts.first()) {
                     let at = ui.ctx().content_rect().center();
                     self.edit_text_at(at, i, k);
@@ -1350,7 +1371,7 @@ impl App {
             }
         });
         ribbon_group(ui, "View", |ui| {
-            self.dv.texts_dims ^= ribbon_button(ui, Icon::Text, "Texts and\ndimensions", self.dv.texts_dims, true).clicked();
+            self.dv.texts_dims ^= ribbon_button(ui, Icon::Text, "Texts and\ndimensions", self.dv.texts_dims, true, "Show or hide the text and dimension notes on this part.").clicked();
         });
     }
 
@@ -1360,13 +1381,13 @@ impl App {
             return;
         }
         ribbon_group(ui, "Utilities", |ui| {
-            let r = dropdown(ui, Icon::Bevel, "Bevels", true);
+            let r = dropdown(ui, Icon::Bevel, "Bevels", true, "See the planned bevels commands. These tools are not available yet.");
             soon_menu(&r, "Bevels", &["Cut of double or triple bevels"]);
-            let r = dropdown(ui, Icon::Contours, "Contours", true);
+            let r = dropdown(ui, Icon::Contours, "Contours", true, "See the planned contours commands. These tools are not available yet.");
             soon_menu(&r, "Contours", &["Partial cut of a contour", "Add arcs in pockets", "Add arcs in pockets manually"]);
-            let r = dropdown(ui, Icon::Copy, "Compare", true);
+            let r = dropdown(ui, Icon::Copy, "Compare", true, "See the planned compare commands. These tools are not available yet.");
             soon_menu(&r, "Geometry", &["Compare geometries", "Bitmap", "Mosaic", "Open Drafting"]);
-            let r = dropdown(ui, Icon::Export, "Lifting", true);
+            let r = dropdown(ui, Icon::Export, "Lifting", true, "See the planned lifting commands. These tools are not available yet.");
             soon_menu(&r, "Two-head lifting", &["Search all lift positions", "Delete all lift positions"]);
         });
         self.missing_group(ui);

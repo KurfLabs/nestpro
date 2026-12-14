@@ -9,7 +9,7 @@ use crate::engine::folderops::Stage;
 use crate::library::{auto_ref, Entry, Kind, Library};
 use crate::libui::LibItem;
 use crate::theme::th;
-use crate::ui_parts::menu_pick;
+use crate::ui_parts::{Icon, action_button, menu_pick};
 use crate::App;
 use eframe::egui;
 use std::collections::HashMap;
@@ -371,27 +371,27 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
     let mut act: Option<TreeAct> = None;
     // A folder's menu, and the tree's own (`id` TOP): JX1.
     let menu = |ui: &mut egui::Ui, id: u64, act: &mut Option<TreeAct>| {
+        let heading = if id == TOP { look.title.clone() } else { tree.path(id) };
+        crate::design::menu_header(ui, &heading);
         if kind == Kind::Job && id != TOP && records.iter().any(|e| tree.is_within(tree.folder_of(e.id), id)) {
             let (button, dest) = if shown.wip {
-                (ui.button("Move jobs to Saved…"), Stage::Saved)
+                (action_button(ui, "Move jobs to Saved…", Icon::LibrarySave), Stage::Saved)
             } else {
-                (ui.button("Move jobs to WIP…"), Stage::Wip)
+                (action_button(ui, "Move jobs to WIP…", Icon::Undo), Stage::Wip)
             };
             menu_pick(button.clicked(), ui, act, || TreeAct::Explorer(crate::jobs::Act::MoveFolder(id, dest)));
             ui.separator();
         }
-        ui.menu_button("New", |ui| {
-            menu_pick(crate::ui_parts::action_button(ui, "Folder", crate::ui_parts::Icon::Folder).clicked(), ui, act, || TreeAct::NewFolder(id));
-        });
-        menu_pick(id != TOP && ui.button("Cut").on_hover_text("Then right-click another folder (or the Library) and Paste to move it there").clicked(), ui, act, || TreeAct::Cut(LibItem::Folder(id)));
+        menu_pick(action_button(ui, "New folder", Icon::Folder).clicked(), ui, act, || TreeAct::NewFolder(id));
+        menu_pick(id != TOP && action_button(ui, "Cut", Icon::Cut).on_hover_text("Then right-click another folder (or the Library) and Paste to move it there").clicked(), ui, act, || TreeAct::Cut(LibItem::Folder(id)));
         let what = if kind == Kind::Job { "Cut a job or folder first" } else { "Cut a part or folder first" };
-        menu_pick(ui.add_enabled(cut.is_some(), egui::Button::new("Paste")).on_disabled_hover_text(what).clicked(), ui, act, || TreeAct::Paste(id));
+        menu_pick(ui.add_enabled_ui(cut.is_some(), |ui| action_button(ui, "Paste", Icon::Paste)).inner.on_disabled_hover_text(what).clicked(), ui, act, || TreeAct::Paste(id));
         if id != TOP {
-            menu_pick(ui.button("Delete").on_hover_text("Only an empty folder can be deleted").clicked(), ui, act, || TreeAct::Delete(id));
-            menu_pick(ui.button("Change name").clicked(), ui, act, || TreeAct::Rename(id));
+            menu_pick(action_button(ui, "Delete", Icon::Remove).on_hover_text("Only an empty folder can be deleted").clicked(), ui, act, || TreeAct::Delete(id));
+            menu_pick(action_button(ui, "Change name", Icon::EditText).clicked(), ui, act, || TreeAct::Rename(id));
         }
         ui.separator();
-        menu_pick(ui.button("Refresh").on_hover_text("Read the Library again: what other PCs saved, made or moved").clicked(), ui, act, || TreeAct::Refresh);
+        menu_pick(action_button(ui, "Refresh", Icon::Refresh).on_hover_text("Read the Library again: what other PCs saved, made or moved").clicked(), ui, act, || TreeAct::Refresh);
     };
     if records.is_empty() && tree.folders.is_empty() && needle.is_empty() {
         // One quiet line until the tree has records or folders.
@@ -423,7 +423,8 @@ fn draw_tree(ui: &mut egui::Ui, shown: &Shown, records: &[&Entry], needle: &str,
                 .iter()
                 .filter_map(|&e| {
                     let (p, low) = path_of(e);
-                    (kind == Kind::Job || e.name.to_lowercase().contains(needle) || low.contains(needle)).then_some((e, p))
+                    (kind == Kind::Job || e.name.to_lowercase().contains(needle) || low.contains(needle)
+                        || crate::library::auto_ref(e.kind, e.id).to_lowercase().contains(needle)).then_some((e, p))
                 })
                 .collect();
             if found.is_empty() {

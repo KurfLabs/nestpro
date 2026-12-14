@@ -179,7 +179,7 @@ impl App {
         let inside = format!("{name}{SUBFOLDER}");
         let n = self.jobs.iter().enumerate().filter(|(i, j)| self.local_job(*i) && (j.week == name || j.week.starts_with(&inside))).count();
         if n > 0 {
-            self.status = format!("'{name}' still holds {n} job(s) — move or delete them first.");
+            self.status = format!("“{name}” still holds {}. Move or delete the jobs first.", crate::design::count(n, "job"));
             return;
         }
         self.job_folders.retain(|f| f != name && !f.starts_with(&inside));
@@ -367,7 +367,7 @@ impl App {
     /// (the program closes when it's done), so its files are never left
     /// halfway.
     pub fn quit_guard(&mut self, ctx: &egui::Context) {
-        if self.shot.is_some() && self.quit_wait.is_none() {
+        if self.shot.is_some() && self.quit_wait.is_none() && self.quit_ask.is_none() {
             return;
         }
         let closing = ctx.input(|i| i.viewport().close_requested());
@@ -406,16 +406,21 @@ impl App {
             }
         }
         let Some(names) = self.quit_ask.clone() else { return };
-        egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.label(format!("{} job(s) have changes that aren't saved: {}. Closing now loses them.", names.len(), names.join(", ")));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let back = egui::Button::new(egui::RichText::new("Go back and save").color(egui::Color32::WHITE).strong()).fill(crate::theme::th().accent);
-                if ui.add(back).clicked() {
+        crate::design::prompt(ctx, "unsaved_jobs", "Unsaved changes", 454.0).show(ctx, |ui| {
+            crate::design::window_body(ui);
+            use crate::design::{self, Tone};
+            let count = crate::folders::noun(crate::library::Kind::Job, names.len());
+            design::message(ui, Tone::Warning, &format!("Closing now will lose changes to {count}."));
+            design::prompt_body(ui, |ui| {
+                for name in &names {
+                    ui.add(egui::Label::new(design::heading(ui, name, 13.5)).wrap());
+                }
+            });
+            design::actions(ui, |ui| {
+                if design::primary(ui, "Go back and save", true).clicked() {
                     self.quit_ask = None;
                 }
-                if ui.button("Close without saving").clicked() {
+                if design::danger(ui, "Close without saving").clicked() {
                     self.quit_ask = None;
                     self.quit_confirmed = true;
                     self.release_holds_on_quit();
@@ -428,14 +433,15 @@ impl App {
     /// S2: "Restoring — the program closes when it's done", while closing
     /// waits for a backup or a restore.
     fn closing_window(&mut self, ctx: &egui::Context, w: crate::updates::Work) {
-        egui::Window::new("Closing").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(egui::RichText::new(w.closing_text()).strong());
+        crate::design::prompt(ctx, "closing_wait", "Closing", 426.0).show(ctx, |ui| {
+            crate::design::window_body(ui);
+            crate::design::inset(ui, "", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(crate::design::heading(ui, w.closing_text(), 14.0));
+                });
+                ui.label("Stopping it halfway would leave the Library’s files incomplete.");
             });
-            ui.label("Stopping it halfway would leave the Library's files half done.");
-            ui.add_space(8.0);
             if ui.button("Keep the program open").clicked() {
                 self.quit_wait = None;
                 self.quit_confirmed = false;
@@ -449,14 +455,15 @@ impl App {
         let (name, parts, spec, result) = if i == self.cur_job { (&self.job_name, &self.parts, &self.spec, &self.result) } else { (&j.name, &j.parts, &j.spec, &j.result) };
         let w = crate::engine::job_work(parts, crate::nest::sheets_cut(&result.formats, result.sheets.len()), &j.tube_parts);
         let mut tip = format!("{name} · {}\nFolder: {}", w.kind, j.week);
+        use crate::design::count;
         if w.tube_parts > 0 {
-            tip.push_str(&format!("\nTube: {} design(s), {} piece(s)", w.tube_parts, w.tube_pieces));
+            tip.push_str(&format!("\nTube: {} · {}", count(w.tube_parts, "design"), count(w.tube_pieces, "piece")));
         }
         if w.sheet_parts > 0 || w.sheets > 0 {
             let cam = if i == self.cur_job { self.cam_changed } else { j.cam_changed };
             tip.push_str(&format!(
-                "\nSheet: {} design(s), {} piece(s)\n{} sheet(s) · {} · {} · {}\nLast nesting change: {}",
-                w.sheet_parts, w.sheet_pieces, w.sheets, self.mat_thk(spec.material, spec.thickness),
+                "\nSheet: {} · {}\n{} · {} · {} · {}\nLast nesting change: {}",
+                count(w.sheet_parts, "design"), count(w.sheet_pieces, "piece"), count(w.sheets, "sheet"), self.mat_thk(spec.material, spec.thickness),
                 crate::engine::job_gas(spec, &self.blm).shown(), self.unit().size(spec.w, spec.h, 0), cam_date_label(cam)
             ));
         }

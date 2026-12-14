@@ -148,20 +148,22 @@ pub fn picker(ui: &mut egui::Ui, choice: &mut LeadType, demo: Option<LeadType>, 
     let galley = ui.painter().layout_no_wrap(choice.label().to_string(), egui::FontId::proportional(13.0), t.text);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 58.0, 26.0), Sense::click());
     let p = ui.painter();
-    let fill = if resp.hovered() { t.hover } else { t.field };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), choice.label()));
+    let open = demo.is_some() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let fill = if resp.has_focus() || open { t.accent_soft }
+        else if resp.hovered() { t.hover } else { t.field };
     p.rect(rect, CornerRadius::same(5), fill, Stroke::new(1.0, t.control_edge), egui::StrokeKind::Inside);
     paint_icon(p, Rect::from_min_size(rect.min + Vec2::new(4.0, 3.0), Vec2::new(27.0, 20.0)), *choice, false);
     p.galley(Pos2::new(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0), galley, t.text);
-    let a = Pos2::new(rect.right() - 11.0, rect.center().y);
-    p.add(Shape::convex_polygon(vec![a + Vec2::new(-4.0, -2.0), a + Vec2::new(4.0, -2.0), a + Vec2::new(0.0, 3.0)], t.text_dim, Stroke::NONE));
+    let caret = Rect::from_center_size(rect.right_center() - Vec2::new(11.0, 0.0), Vec2::splat(14.0));
+    use crate::engine::arrange::Dir;
+    crate::controls::Mark::Chevron(if open { Dir::Up } else { Dir::Down }).paint(p, caret, t.text_dim, t.accent_fg);
     let resp = resp.on_hover_text(tip);
-    let mut picked = None;
-    egui::Popup::menu(&resp).show(|ui| picked = menu(ui, *choice, None, table));
-    if let Some(h) = demo {
-        egui::Area::new(egui::Id::unique("demo_lead_menu")).order(egui::Order::Foreground).fixed_pos(rect.left_bottom() + Vec2::new(0.0, 4.0)).show(ui.ctx(), |ui| {
-            egui::Frame::menu(ui.style()).show(ui, |ui| menu(ui, *choice, Some(h), table));
-        });
-    }
+    let popup = egui::Popup::menu(&resp);
+    let popup = if demo.is_some() { popup.open(true) } else { popup };
+    let picked = crate::design::popup(&resp, popup, |ui| {
+        crate::design::command_items(ui, |ui| menu(ui, *choice, demo, table))
+    }).and_then(|r| r.inner);
     match picked {
         Some(n) if n != *choice => {
             *choice = n;
@@ -185,10 +187,10 @@ pub fn menu(ui: &mut egui::Ui, choice: LeadType, hover: Option<LeadType>, table:
                 if k == 1 {
                     ui.add_space(2.0);
                     ui.separator();
-                    ui.label(RichText::new("Fixed shapes").size(11.0).color(t.text_dim));
+                    ui.label(crate::design::caption(ui, "Fixed shapes"));
                 }
                 let r = row(ui, lt, lt == choice, hover == Some(lt));
-                if r.hovered() && hover.is_none() {
+                if (r.hovered() || r.has_focus()) && hover.is_none() {
                     shown = lt;
                 }
                 if r.clicked() {
@@ -199,7 +201,7 @@ pub fn menu(ui: &mut egui::Ui, choice: LeadType, hover: Option<LeadType>, table:
         ui.separator();
         ui.vertical(|ui| {
             ui.set_width(236.0);
-            ui.label(RichText::new(shown.label()).strong().size(13.5).color(t.text_strong));
+            ui.label(crate::design::heading(ui, shown.label(), 14.5));
             ui.add_space(2.0);
             let (r, _) = ui.allocate_exact_size(Vec2::new(236.0, 150.0), Sense::hover());
             paint_icon(ui.painter(), r, shown, true);
@@ -233,15 +235,19 @@ pub fn menu(ui: &mut egui::Ui, choice: LeadType, hover: Option<LeadType>, table:
 fn row(ui: &mut egui::Ui, lt: LeadType, chosen: bool, lit: bool) -> egui::Response {
     let t = th();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(272.0, 40.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), chosen, lt.label()));
     let p = ui.painter();
     if chosen {
         p.rect(rect, CornerRadius::same(5), t.accent_soft, Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
-    } else if resp.hovered() || lit {
+    } else if resp.hovered() || resp.has_focus() || lit {
         p.rect_filled(rect, CornerRadius::same(5), t.hover);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, 5, Stroke::new(1.0, t.accent_fg), egui::StrokeKind::Inside);
     }
     paint_icon(p, Rect::from_min_size(rect.min + Vec2::new(5.0, 4.0), Vec2::new(43.0, 32.0)), lt, false);
     let x = rect.left() + 56.0;
-    let name = p.layout_no_wrap(lt.label().to_string(), egui::FontId::proportional(13.0), t.text_strong);
+    let name = p.layout_no_wrap(lt.label().to_string(), crate::design::weight(ui, 13.0), t.text_strong);
     let nw = name.size().x;
     p.galley(Pos2::new(x, rect.top() + 4.0), name, t.text_strong);
     if lt == LeadType::Machine {

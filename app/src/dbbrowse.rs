@@ -3,13 +3,27 @@
 //! Explorer tree and each job's parts, nestings and CNC programs; for any
 //! database it lists the tables with row counts and shows their first rows.
 
+use crate::design::ChoiceList;
 use crate::dbquery::{self, Table};
+use crate::design::{self, Tone};
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
 use eframe::egui;
 use egui::RichText;
 use std::sync::mpsc::Receiver;
+
+/// Keep the preview, automatic reads and Open action in agreement: an
+/// empty SQL login must never look like a selected Windows account.
+pub(crate) fn connection_hint(c: &crate::settings::Connection) -> Option<&'static str> {
+    if c.server.trim().is_empty() {
+        Some("Enter a server in Connections to test or open the database.")
+    } else if !c.windows && c.user.trim().is_empty() {
+        Some("Enter a user name in Connections to sign in with SQL Server.")
+    } else {
+        None
+    }
+}
 
 /// What a running query will fill in.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,10 +39,12 @@ pub enum Want {
 #[derive(Default)]
 pub struct DbBrowser {
     pub open: bool,
+    raise: bool,
     /// Typed for a SQL login without a remembered password; memory only.
     pub password: String,
     pub tables: Vec<(String, String)>,
     pub filter: String,
+    pub job_filter: String,
     pub current: Option<String>,
     pub data: Table,
     pub status: String,
@@ -42,12 +58,39 @@ pub struct DbBrowser {
     pub job_data: Table,
 }
 
+impl DbBrowser {
+    pub(crate) fn show(&mut self) {
+        self.raise = self.open;
+        self.open = true;
+    }
+
+    /// Folder indices refer to one particular job list. Until its folders
+    /// arrive (or if reading them fails) show the new list without grouping.
+    fn replace_jobs(&mut self, jobs: Table) {
+        self.tree = dbquery::job_tree(&Table::default(), &jobs);
+        self.jobs = jobs;
+        if self.job.as_ref().is_some_and(|id| !self.jobs.rows.iter().any(|r| r.first() == Some(id))) {
+            self.job = None;
+            self.job_data = Table::default();
+        }
+    }
+
+    /// Drop the previous connection’s rows, password and pending reply.
+    pub fn reset_connection(&mut self) {
+        *self = Self { open: self.open, ..Default::default() };
+    }
+}
+
 impl App {
     pub(crate) fn db_query(&mut self, want: Want, sql: String) {
         let Some(db) = self.cfg.conn().cloned() else {
             self.dbb.status = "No connection yet — add one in Settings → Connections.".into();
             return;
         };
+        if let Some(hint) = connection_hint(&db) {
+            self.dbb.status = hint.into();
+            return;
+        }
         let pw = self.dbb.password.clone();
         self.dbb.status = match &want {
             Want::Tables => format!("Signing in to {} on {}…", db.database, db.server),
@@ -62,21 +105,23 @@ impl App {
     /// Can the active connection sign in without asking (Windows account or
     /// a remembered / typed password)?
     pub(crate) fn db_ready(&self) -> bool {
-        self.cfg.conn().is_some_and(|c| !c.server.is_empty() && (c.windows || !c.password_enc.is_empty() || !self.dbb.password.is_empty()))
+        self.cfg.conn().is_some_and(|c| connection_hint(c).is_none() && (c.windows || !c.password_enc.is_empty() || !self.dbb.password.is_empty()))
     }
 
     /// Show the database window; it loads the jobs right away when the
     /// connection can sign in by itself (otherwise it waits for a password —
     /// failed sign-ins can lock a SQL account).
     pub fn open_db_browser(&mut self) {
-        self.dbb.open = true;
-        if self.shot_mode() {
+        self.dbb.show();
+        if self.shot_mode_now() {
             return;
         }
         if self.db_ready() && self.dbb.jobs.rows.is_empty() && self.dbb.pending.is_none() {
             self.db_open_now();
         } else if self.cfg.conn().is_none() {
             self.dbb.status = "No connection yet — add one in Settings → Connections.".into();
+        } else if let Some(hint) = self.cfg.conn().and_then(connection_hint) {
+            self.dbb.status = hint.into();
         } else if !self.db_ready() && self.dbb.status.is_empty() {
             self.dbb.status = "Type the password (or set one up in Settings → Connections), then Open.".into();
         }
@@ -88,38 +133,36 @@ impl App {
         self.db_query(Want::Jobs, dbquery::jobs_sql());
     }
 
-    fn shot_mode(&self) -> bool {
-        std::env::args().any(|a| a == "--screenshot")
-    }
-
     /// The Jobs page: recent jobs on the left; for the chosen job, its parts,
     /// its nestings with their CNC programs, or the parts on them.
     fn db_jobs_page(&mut self, ui: &mut egui::Ui, pick: &mut Option<(String, usize)>) {
+        let listed = std::cell::Cell::new(false);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(430.0);
-                ui.add(egui::TextEdit::singleline(&mut self.dbb.filter).hint_text("🔍 Find a job or folder").desired_width(420.0));
-                let needle = self.dbb.filter.to_lowercase();
+                let w = (ui.available_width() * 0.34).clamp(242.0, 354.0);
+                ui.set_width(w);
+                design::search(ui, &mut self.dbb.job_filter, "Find a job or folder", w - 8.0);
+                let needle = self.dbb.job_filter.trim().to_lowercase();
                 let t = &self.dbb.jobs;
                 if t.rows.is_empty() {
-                    ui.label(RichText::new("Open database to see the Job Explorer: Expert's job folders and the jobs in them, with how many parts and nestings each has.").size(11.5).color(th().text_dim));
+                    ui.label(design::secondary("Open a database to browse job folders and part counts."));
                 }
                 let db_name = self.cfg.conn().map(|d| d.database.clone()).unwrap_or_default();
                 let cur = self.dbb.job.clone();
                 let view = self.dbb.job_view;
-                egui::ScrollArea::vertical().id_salt("db_jobs").max_height(520.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("db_jobs", needle.is_empty())).max_height(ui.available_height().max(94.0)).show(ui, |ui| {
                     let job_row = |ui: &mut egui::Ui, j: usize, pick: &mut Option<(String, usize)>| {
                         let r = &t.rows[j];
                         let job = r.first().cloned().unwrap_or_default();
                         let name = r.get(1).cloned().unwrap_or_default();
-                        let counts = format!("{} parts · {} nestings", r.get(3).map_or("0", |s| s), r.get(4).map_or("0", |s| s));
-                        ui.horizontal(|ui| {
-                            let label = if name.is_empty() || name == job { job.clone() } else { format!("{job}  {name}") };
-                            if ui.selectable_label(cur.as_deref() == Some(job.as_str()), RichText::new(dbquery::cell(&label)).size(12.0)).on_hover_text(format!("{label}\n{counts}\n{}", r.get(2).cloned().unwrap_or_default())).clicked() {
-                                *pick = Some((job.clone(), view));
-                            }
-                            ui.label(RichText::new(counts).size(10.5).color(th().text_dim));
-                        });
+                        let counts = format!("{} · {}", design::count(r.get(3).map_or("0", |s| s), "part"), design::count(r.get(4).map_or("0", |s| s), "nesting"));
+                        let label = if name.is_empty() || name == job { job.clone() } else { format!("{job}  {name}") };
+                        let selected = cur.as_ref() == Some(&job);
+                        if selected { listed.set(true); }
+                        let row = design::record(ui, &label, &counts, "", None, selected);
+                        if row.on_hover_text(r.get(2).cloned().unwrap_or_default()).clicked() {
+                            *pick = Some((job, view));
+                        }
                     };
                     if !needle.is_empty() {
                         let (fs, js) = dbquery::search(&self.dbb.tree, t, &needle);
@@ -155,7 +198,7 @@ impl App {
                         });
                     }
                     let tree = &self.dbb.tree;
-                    egui::CollapsingHeader::new(RichText::new(format!("🗄 Jobs '{db_name}'")).strong()).id_salt("dbjobsroot").default_open(true).show(ui, |ui| {
+                    egui::CollapsingHeader::new(design::heading(ui, format!("Jobs · {db_name}"), 13.5)).id_salt("dbjobsroot").default_open(true).show(ui, |ui| {
                         for &k in &tree.roots {
                             folder(ui, tree, k, &job_row, pick, false);
                         }
@@ -168,13 +211,13 @@ impl App {
             ui.separator();
             ui.vertical(|ui| {
                 let Some(job) = self.dbb.job.clone() else {
-                    ui.label(RichText::new("Pick a job to see its parts, its nestings and CNC programs, and the parts on each nesting.").color(th().text_dim));
+                    design::section(ui, "Job details", "Select a job to see parts ordered, nests, CNC programs and the parts on each nest.", |_| {});
                     return;
                 };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Job {job}")).strong());
+                preview_heading(ui, &format!("Job {job}"), !listed.get() && !self.dbb.job_filter.trim().is_empty());
+                ui.horizontal_wrapped(|ui| {
                     for (k, name) in dbquery::JOB_VIEWS.iter().enumerate() {
-                        if ui.selectable_label(self.dbb.job_view == k, *name).clicked() {
+                        if design::tab(ui, name, self.dbb.job_view == k).clicked() {
                             *pick = Some((job.clone(), k));
                         }
                     }
@@ -199,6 +242,10 @@ impl App {
                             // Expert's main tables first.
                             v.sort_by_key(|(n, _)| (dbquery::describe(n).is_none(), n.clone()));
                             self.dbb.status = format!("Signed in — {} tables.", v.len());
+                            if self.dbb.current.as_ref().is_some_and(|name| !v.iter().any(|row| &row.0 == name)) {
+                                self.dbb.current = None;
+                                self.dbb.data = Table::default();
+                            }
                             self.dbb.tables = v;
                         }
                         (Want::Rows(name), Ok(t)) => {
@@ -208,7 +255,7 @@ impl App {
                         }
                         (Want::Jobs, Ok(t)) => {
                             self.dbb.status = format!("Signed in — {} jobs.", t.rows.len());
-                            self.dbb.jobs = t;
+                            self.dbb.replace_jobs(t);
                             then_folders = true;
                         }
                         (Want::Folders, Ok(t)) => {
@@ -225,7 +272,10 @@ impl App {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
-                Err(_) => self.dbb.pending = None,
+                Err(_) => {
+                    self.dbb.status = "✖ The database request stopped. Open the database to try again.".into();
+                    self.dbb.pending = None;
+                }
             }
         }
         if then_folders {
@@ -235,7 +285,7 @@ impl App {
 
     /// Open a database job in the Database window (its parts first).
     pub fn db_show_job(&mut self, job: String) {
-        self.dbb.open = true;
+        self.dbb.show();
         self.dbb.page = 0;
         let sql = dbquery::job_sql(0, &job);
         self.db_query(Want::JobDetail(job, 0), sql);
@@ -246,7 +296,8 @@ impl App {
         if !self.dbb.open {
             return;
         }
-        let mut open = true;
+        design::raise(ctx, "db_browser", &mut self.dbb.raise);
+        let mut open = !crate::design::escape(ctx, "db_browser");
         let mut pick: Option<String> = None;
         let mut reload = false;
         let mut job_pick: Option<(String, usize)> = None;
@@ -254,42 +305,82 @@ impl App {
         let mut switch: Option<usize> = None;
         let conns: Vec<String> = self.cfg.connections.iter().map(|c| c.name.clone()).collect();
         let cur = self.cfg.conn().cloned().unwrap_or_default();
-        egui::Window::new(RichText::new("Database").size(16.0).strong()).id(egui::Id::unique("db_browser")).open(&mut open).default_size([1100.0, 640.0]).collapsible(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("db_conn_pick").width(220.0).selected_text(if conns.is_empty() { "no connection".to_string() } else { cur.name.clone() }).show_ui(ui, |ui| {
-                    for (k, n) in conns.iter().enumerate() {
-                        if ui.selectable_label(k == self.cfg.active_conn, n).clicked() {
-                            switch = Some(k);
-                        }
-                    }
-                });
-                ui.label(RichText::new(format!("{} · {}", cur.database, cur.server)).color(th().text_dim));
-                ui.label(RichText::new(if cur.windows { "Windows account".to_string() } else { format!("login {}", cur.user) }).color(th().text_dim));
-                if !cur.windows && cur.password_enc.is_empty() {
-                    ui.add(egui::TextEdit::singleline(&mut self.dbb.password).password(true).hint_text("password").desired_width(120.0)).on_hover_text("Kept in memory only — use Settings → Connections → Remember to save it encrypted");
-                }
-                settings |= action_button(ui, "Connection…", Icon::Plug).clicked();
-                let busy = self.dbb.pending.is_some();
-                if ui.add_enabled(!busy, egui::Button::new(if self.dbb.jobs.rows.is_empty() { "Open database" } else { "Reload" })).clicked() {
-                    if self.dbb.page == 0 {
-                        job_pick = Some((String::new(), usize::MAX));
+        design::window(ctx, "db_browser", "Database", [1116.0, 684.0], [700.0, 444.0]).open(&mut open).show(ctx, |ui| {
+            design::window_body(ui);
+            let busy = self.dbb.pending.is_some();
+            let ready = self.db_ready();
+            let hint = connection_hint(&cur);
+            let signed_in = !self.dbb.jobs.rows.is_empty() || !self.dbb.tables.is_empty();
+            let mut open_now = false;
+            design::inset(ui, "", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::heading(ui, "Connection", 14.0));
+                    if conns.is_empty() {
+                        ui.label(design::secondary("None configured"));
                     } else {
-                        reload = true;
+                        egui::ComboBox::from_id_salt("db_conn_pick").width(192.0).truncate()
+                            .selected_text(&cur.name).show_choices(ui, |ui| {
+                            for (k, n) in conns.iter().enumerate() {
+                                if ui.selectable_label(k == self.cfg.active_conn, n).clicked() {
+                                    switch = Some(k);
+                                }
+                            }
+                        }).response.accessible_name("Database connection");
+                        if !cur.windows && cur.password_enc.is_empty() {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.dbb.password).password(true).hint_text("Password").desired_width(136.0)).accessible_name("Database password")
+                                .on_hover_text("Kept in memory only. Use Settings → Connections → Remember to store it encrypted.");
+                            open_now |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        }
+                        let label = if signed_in { "Reload" } else { "Open database" };
+                        open_now |= design::named_primary(ui, "Open or reload database", label, !busy && hint.is_none())
+                            .on_disabled_hover_text(if busy { "A request is running." } else { hint.unwrap_or_default() }).clicked();
                     }
+                    settings |= action_button(ui, "Connection…", Icon::Plug).on_hover_text("Manage connections, sign-in and server tests").clicked();
+                    design::badge(ui, Tone::Neutral, "Read only");
+                });
+                if !conns.is_empty() && hint.is_none() {
+                    let account = if cur.windows { "Windows account".to_string() } else { format!("SQL login · {}", cur.user) };
+                    ui.add(egui::Label::new(design::secondary(format!("{}  /  {}  ·  {account}", cur.server, cur.database))).wrap());
                 }
-                chip(ui, "read-only", th().ok_bg, th().ok_fg);
             });
-            let col = if self.dbb.status.starts_with('✖') { th().warn_fg } else { th().text_dim };
-            ui.label(RichText::new(&self.dbb.status).size(11.5).color(col));
-            if let Some(a) = dbquery::advice(&self.dbb.status) {
-                ui.label(RichText::new(a).size(11.5).color(th().text));
+            if open_now && !busy && hint.is_none() {
+                if self.dbb.page == 0 {
+                    job_pick = Some((String::new(), usize::MAX));
+                } else {
+                    reload = true;
+                }
             }
-            ui.horizontal(|ui| {
-                for (k, name) in ["Jobs", "All tables"].iter().enumerate() {
-                    if ui.selectable_label(self.dbb.page == k, RichText::new(*name).strong()).clicked() {
-                        self.dbb.page = k;
-                        reload |= k == 1 && self.dbb.tables.is_empty();
-                    }
+            let status = &self.dbb.status;
+            if !busy && (status.starts_with('✖') || !ready || !signed_in) {
+                let mut text = if conns.is_empty() {
+                    "Add a connection to browse jobs and tables.".to_owned()
+                } else if let Some(hint) = hint {
+                    hint.to_owned()
+                } else if status.is_empty() {
+                    if ready { "Open the database to load jobs and tables.".to_owned() }
+                    else { "Enter your password, then open the database.".to_owned() }
+                } else {
+                    status.trim_start_matches("✖ ").to_string()
+                };
+                if let Some(advice) = dbquery::advice(status) {
+                    text.push('\n');
+                    text.push_str(advice);
+                }
+                egui::ScrollArea::vertical().id_salt("db_message").max_height(92.0).auto_shrink([false, true]).show(ui, |ui| {
+                    design::message(ui, if status.starts_with('✖') { Tone::Warning } else { Tone::Info }, &text);
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if design::tab(ui, "Jobs", self.dbb.page == 0).clicked() {
+                    self.dbb.page = 0;
+                }
+                if design::tab(ui, "All tables", self.dbb.page == 1).clicked() {
+                    self.dbb.page = 1;
+                    reload |= self.dbb.tables.is_empty() && !busy && ready;
+                }
+                if busy { ui.spinner(); }
+                if busy || (signed_in && !status.starts_with('✖')) {
+                    ui.add(egui::Label::new(design::secondary(status)).truncate());
                 }
             });
             ui.separator();
@@ -297,54 +388,49 @@ impl App {
                 self.db_jobs_page(ui, &mut job_pick);
                 return;
             }
+            let mut listed = false;
             ui.horizontal_top(|ui| {
-                // Table list.
                 ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.dbb.filter).hint_text("🔍 Filter tables").desired_width(290.0));
-                    egui::ScrollArea::vertical().id_salt("db_tables").max_height(520.0).show(ui, |ui| {
-                        let needle = self.dbb.filter.to_lowercase();
+                    let w = (ui.available_width() * 0.29).clamp(232.0, 306.0);
+                    ui.set_width(w);
+                    design::search(ui, &mut self.dbb.filter, "Find a table", w - 8.0);
+                    egui::ScrollArea::vertical().id_salt("db_tables").max_height(ui.available_height().max(86.0)).show(ui, |ui| {
+                        let needle = self.dbb.filter.trim().to_lowercase();
+                        let mut any = false;
+                        let mut row = |ui: &mut egui::Ui, name: &str, count: &str, detail: &str| {
+                            if !needle.is_empty() && !name.to_lowercase().contains(&needle) && !detail.to_lowercase().contains(&needle) {
+                                return;
+                            }
+                            any = true;
+                            let selected = self.dbb.current.as_deref() == Some(name);
+                            listed |= selected;
+                            if design::record(ui, name, detail, count, None, selected).clicked() {
+                                pick = Some(name.to_string());
+                            }
+                        };
                         if self.dbb.tables.is_empty() {
-                            ui.label(RichText::new("Expert's main tables:").size(11.5).color(th().text_dim));
-                            for (n, d, _) in dbquery::LANTEK_TABLES {
-                                if ui.selectable_label(self.dbb.current.as_deref() == Some(n), RichText::new(*n).monospace().size(11.0)).on_hover_text(*d).clicked() {
-                                    pick = Some(n.to_string());
-                                }
-                                ui.label(RichText::new(*d).size(10.5).color(th().text_dim));
+                            ui.label(design::caption(ui, "Common tables"));
+                            for (name, detail, _) in dbquery::LANTEK_TABLES {
+                                row(ui, name, "", detail);
                             }
                         }
-                        for (n, rows) in &self.dbb.tables {
-                            let d = dbquery::describe(n);
-                            if !needle.is_empty() && !n.to_lowercase().contains(&needle) && !d.is_some_and(|d| d.to_lowercase().contains(&needle)) {
-                                continue;
-                            }
-                            let label = RichText::new(format!("{n}  ({rows})")).monospace().size(11.0);
-                            let r = ui.selectable_label(self.dbb.current.as_deref() == Some(n), if d.is_some() { label.strong() } else { label });
-                            let r = match d {
-                                Some(d) => {
-                                    ui.label(RichText::new(d).size(10.5).color(th().accent_fg));
-                                    r.on_hover_text(d)
-                                }
-                                None => r,
-                            };
-                            if r.clicked() {
-                                pick = Some(n.clone());
-                            }
+                        for (name, rows) in &self.dbb.tables {
+                            row(ui, name, rows, dbquery::describe(name).unwrap_or_default());
                         }
+                        if !any { ui.label(design::secondary("No tables match this search.")); }
                     });
                 });
                 ui.separator();
-                // Rows of the chosen table.
                 ui.vertical(|ui| {
                     if let Some(cur) = &self.dbb.current {
-                        ui.label(RichText::new(cur).strong().monospace());
+                        preview_heading(ui, cur, !listed && !self.dbb.filter.trim().is_empty());
                         if let Some(d) = dbquery::describe(cur) {
-                            ui.label(RichText::new(d).size(11.0).color(th().text_dim));
+                            ui.label(design::secondary(d));
                         }
+                        table_grid(ui, "db_rows", "db_grid_rows", &self.dbb.data);
                     } else {
-                        ui.label(RichText::new("Pick a table to see its first rows.").color(th().text_dim));
+                        design::section(ui, "Table preview", "Choose a table to see its first rows. Hover over a shortened value to read the full cell.", |_| {});
                     }
-                    table_grid(ui, "db_rows", "db_grid_rows", &self.dbb.data);
                 });
             });
         });
@@ -354,9 +440,7 @@ impl App {
         if let Some(k) = switch {
             if k != self.cfg.active_conn {
                 self.cfg.active_conn = k;
-                let open = self.dbb.open;
-                self.dbb = Default::default();
-                self.dbb.open = open;
+                self.dbb.reset_connection();
                 self.open_db_browser();
             }
         }
@@ -382,22 +466,205 @@ impl App {
     }
 }
 
-/// A query's rows under bold column heads; a cell cut short shows its whole
-/// value on hover.
+/// UX10: filtering the directory keeps the last records available for
+/// comparison. Identify them even when their row is outside the results.
+fn preview_heading(ui: &mut egui::Ui, title: &str, hidden: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::Label::new(design::heading(ui, title, 15.0)).truncate());
+        if hidden {
+            design::badge(ui, Tone::Warning, "Outside search results")
+                .on_hover_text("The preview stays open while you search. Clear the search or select another result.");
+        }
+    });
+}
+
+/// Keep the column names still when moving down the records. Only lay out
+/// visible rows and cells. A shortened value remains available on hover.
 fn table_grid(ui: &mut egui::Ui, scroll_id: &str, grid_id: &str, t: &Table) {
-    egui::ScrollArea::both().id_salt(scroll_id).max_height(520.0).show(ui, |ui| {
-        egui::Grid::new(grid_id).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-            crate::widgets::grid_head(ui, &t.cols, |c| RichText::new(c).strong().size(11.5));
-            for r in &t.rows {
-                for v in r {
-                    let shown = dbquery::cell(v);
-                    let l = ui.label(RichText::new(&shown).size(11.5).monospace());
-                    if shown.len() != v.len() {
-                        l.on_hover_text(v);
-                    }
-                }
-                ui.end_row();
+    if t.rows.is_empty() {
+        design::message(ui, Tone::Neutral, "This query returned no rows.");
+        return;
+    }
+    // Size short columns from the actual typefaces. On a scaled display
+    // a narrow quantity column can be the difference between one page and two.
+    let header = design::weight(ui, 12.5);
+    let digit = ui.painter().layout_no_wrap("0".into(), egui::FontId::monospace(12.5), th().text).size().x;
+    let widths: Vec<f32> = t.cols.iter().enumerate().map(|(index, name)| {
+        let max = t.rows.iter().take(36).filter_map(|r| r.get(index))
+            .map(|cell| cell.chars().take(36).count()).max().unwrap_or(0);
+        let title = ui.painter().layout_no_wrap(name.clone(), header.clone(), th().text).size().x;
+        ((max as f32 * digit).max(title) + 18.0).ceil().clamp(54.0, 264.0)
+    }).collect();
+    let width = widths.iter().sum::<f32>().max(ui.available_width() - 12.0);
+    let h = (ui.available_height() - 46.0).max(60.0);
+    let row = |ui: &mut egui::Ui, fields: &[String], header: bool, even: bool| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(width, 29.0), egui::Sense::hover());
+        let fill = if header { th().accent_soft } else if ui.rect_contains_pointer(r) { th().hover }
+            else if even { th().card } else { th().pane_header };
+        ui.painter().rect_filled(r, 1, fill);
+        let mut x = r.left();
+        for (field, &w) in fields.iter().zip(&widths) {
+            let cell = egui::Rect::from_min_size(egui::pos2(x + 7.0, r.top()), egui::vec2(w - 14.0, r.height()));
+            x += w;
+            if !ui.is_rect_visible(cell) { continue; }
+            let label = if header { design::heading(ui, field, 12.5).color(th().accent_fg) }
+                else { RichText::new(dbquery::cell(field)).monospace().size(12.5) };
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            child.add(egui::Label::new(label).truncate().show_tooltip_when_elided(false)).on_hover_text(field);
+        }
+    };
+    egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        row(ui, &t.cols, true, true);
+        egui::ScrollArea::vertical().id_salt(grid_id).max_height(h).auto_shrink([false, true]).show_rows(ui, 29.0, t.rows.len(), |ui, range| {
+            for k in range {
+                row(ui, &t.rows[k], false, k % 2 == 0);
             }
         });
     });
+}
+
+impl App {
+    /// Desktop review data. This path never opens a server connection.
+    pub fn demo_database(&mut self, page: &str) {
+        if self.shot.is_none() { return; }
+        self.cfg.connections = vec![crate::settings::Connection {
+            name: "Sample database".into(), server: "srv".into(), database: "Demo".into(), ..Default::default()
+        }];
+        self.cfg.active_conn = 0;
+        if matches!(page, "connection" | "login") {
+            self.cfg.connections[0].windows = page != "login";
+            return;
+        }
+        let db = &mut self.dbb;
+        db.open = true;
+        if page == "error" {
+            db.status = "✖ The server was not found.".into();
+            return;
+        }
+        db.replace_jobs(dbquery::parse_tsv("Reference\tJob\tDate\tParts\tNests\nDEMO-001\tFrame\t2026-01-07\t12\t2\nDEMO-002\tCover\t2026-01-09\t4\t1"));
+        db.job = Some("DEMO-001".into());
+        db.job_data = dbquery::parse_tsv("Reference\tDescription\tQty\tMaterial\tThickness\nDEMO-P1\tFrame plate\t8\tMild steel\t3 mm\nDEMO-P2\tGusset\t4\tMild steel\t3 mm");
+        db.page = usize::from(page == "tables");
+        db.tables = vec![("Sheets".into(), "2".into()), ("Products".into(), "12".into())];
+        db.current = Some("Sheets".into());
+        db.data = dbquery::parse_tsv("Sheet\tMaterial\tLength\tWidth\tQuantity\nDEMO-S1\tMild steel\t3000 mm\t1500 mm\t12\nDEMO-S2\tStainless steel\t2000 mm\t1000 mm\t4");
+        db.status = "Showing sample records".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_identifies_an_open_preview_outside_the_results_without_reading_again() {
+        let mut app = App::new(Some("demo.png".into()));
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App| {
+            let mut text = String::new();
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 680.0))), ..Default::default() };
+                let mut out = ctx.run_pass(input, |ctx| app.db_browser(ctx));
+                out.textures_delta.clear();
+                text = crate::ui_parts::shown_text(&out);
+            }
+            text
+        };
+        app.demo_database("tables");
+        assert!(!draw(&mut app).contains("Outside search results"));
+        app.dbb.filter = "products".into();
+        let text = draw(&mut app);
+        assert!(text.contains("Outside search results") && text.contains("DEMO-S1"), "{text}");
+        app.dbb.filter.clear();
+        assert!(!draw(&mut app).contains("Outside search results"));
+        app.dbb.page = 0;
+        app.dbb.job_filter = "cover".into();
+        let text = draw(&mut app);
+        assert!(text.contains("Outside search results") && text.contains("DEMO-P1"), "{text}");
+        app.dbb.job_filter = "frame".into();
+        assert!(!draw(&mut app).contains("Outside search results"));
+        assert!(app.dbb.pending.is_none());
+    }
+
+    #[test]
+    fn returning_from_connections_brings_the_browser_back_in_tube() {
+        let mut app = App::new(Some("demo.png".into()));
+        app.switch_workspace(crate::Workspace::Tube);
+        app.demo_database("tables");
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1160.0, 850.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let draw = |app: &mut App| {
+            for _ in 0..3 { frame(app, vec![]); }
+            frame(app, vec![])
+        };
+        draw(&mut app);
+        assert!(design::window_keys(&ctx, "db_browser"));
+        app.open_settings(crate::settings_ui::Section::Connections);
+        let settings = draw(&mut app);
+        assert!(design::window_keys(&ctx, "settings_window"));
+        let pos = crate::ui_parts::text_center(&settings, "Open database…").unwrap();
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let click = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![click(true), click(false)]);
+        draw(&mut app);
+        assert_eq!(app.dbb.page, 0);
+        assert!(design::window_keys(&ctx, "db_browser"));
+        assert!(app.in_tube() && app.dbb.pending.is_none());
+    }
+
+    #[test]
+    fn incomplete_sign_in_explains_what_to_enter_without_starting_a_read() {
+        let mut a = App::new(Some("demo.png".into()));
+        a.demo_database("login");
+        a.dbb.password = "sample".into();
+        assert!(!a.db_ready());
+        a.db_open_now();
+        assert!(a.dbb.pending.is_none());
+        assert!(a.dbb.status.contains("user name"));
+        a.cfg.connections[0].user = "demo".into();
+        assert!(a.db_ready());
+        a.dbb.password.clear();
+        assert!(!a.db_ready());
+        a.cfg.connections[0].windows = true;
+        assert!(a.db_ready());
+        a.cfg.connections[0].server = " ".into();
+        assert!(!a.db_ready());
+        a.db_open_now();
+        assert!(a.dbb.pending.is_none() && a.dbb.status.contains("server"));
+    }
+
+    #[test]
+    fn refreshed_jobs_are_browsable_while_the_new_folder_tree_loads() {
+        let mut db = DbBrowser::default();
+        db.replace_jobs(dbquery::parse_tsv("Job\nDEMO-001\nDEMO-002"));
+        db.job = Some("DEMO-002".into());
+        db.job_data = dbquery::parse_tsv("Part\nDEMO-P1");
+        db.replace_jobs(dbquery::parse_tsv("Job\nDEMO-001"));
+        assert_eq!(db.tree.loose, vec![0]);
+        assert!(db.job.is_none() && db.job_data.rows.is_empty());
+    }
+
+    #[test]
+    fn changing_database_drops_rows_pending_reply_and_typed_password() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut db = DbBrowser {
+            open: true, password: "sample".into(), jobs: dbquery::parse_tsv("Job\nDEMO-001"),
+            pending: Some((Want::Jobs, rx)), ..Default::default()
+        };
+        db.reset_connection();
+        assert!(db.open && db.password.is_empty() && db.jobs.rows.is_empty());
+        assert!(tx.send(Ok(Table::default())).is_err());
+    }
 }

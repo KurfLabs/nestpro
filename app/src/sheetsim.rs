@@ -4,6 +4,7 @@
 //! cutter radius, number of heads). See MECHANICS.md "Nesting and Machining:
 //! machining and simulating the sheet".
 
+use crate::design::ChoiceList;
 use crate::cnc::SheetPlan;
 use crate::nest::P;
 use crate::theme::th;
@@ -297,13 +298,13 @@ impl App {
     pub fn ribbon_nest_machining(&mut self, ui: &mut egui::Ui) {
         let has = !self.result.sheets.is_empty();
         ribbon_group(ui, "Machining", |ui| {
-            if ribbon_button(ui, Icon::Toolpath, "Machine\nall", self.show_path, has).on_hover_text("Machine every sheet automatically and show the cutting path (Export CNC does this too as it writes each program)").clicked() {
+            if ribbon_button(ui, Icon::Toolpath, "Machine\nall", self.show_path, has, "Machine every sheet automatically and show the cutting path (Export CNC does this too as it writes each program)").clicked() {
                 self.refresh();
                 self.show_path = true;
                 self.status = format!("{} sheet(s) machined automatically.", self.result.sheets.len());
             }
             let picks = self.manual_cuts.get(self.cur_sheet).map_or(0, |v| v.len());
-            if ribbon_button(ui, Icon::Remove, "Clear cut\norder", false, has && (picks > 0 || self.show_path)).on_hover_text("Clear the hand-picked order and hide the path").clicked() {
+            if ribbon_button(ui, Icon::Remove, "Clear cut\norder", false, has && (picks > 0 || self.show_path), "Clear the hand-picked order and hide the path").clicked() {
                 self.manual_clear();
                 self.show_path = false;
             }
@@ -316,18 +317,18 @@ impl App {
             }
         });
         ribbon_group(ui, "Compensation", |ui| {
-            let r = crate::drawing::dropdown(ui, Icon::Kerf, "Kerf", true).on_hover_text(crate::kerf::status_line(&self.spec));
-            egui::Popup::menu(&r).show(|ui| self.kerf_menu(ui));
+            let r = crate::drawing::dropdown(ui, Icon::Kerf, "Kerf", true, crate::kerf::status_line(&self.spec));
+            crate::design::popup(&r, egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| self.kerf_menu(ui));
         });
         self.ribbon_manual(ui);
         self.ribbon_verify(ui);
         ribbon_group(ui, "CNC", |ui| {
-            self.show_program ^= ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, has).on_hover_text("The sheet's machine program").clicked();
+            self.show_program ^= ribbon_button(ui, Icon::Program, "CNC\nprogram", self.show_program, has, "The sheet's machine program").clicked();
             let on = self.setui.open && self.setui.section == crate::settings_ui::Section::Machines;
-            if ribbon_button(ui, Icon::Gear, "Machine\n& output", on, true).on_hover_text("Which machine, and how its programs are written").clicked() {
+            if ribbon_button(ui, Icon::Gear, "Machine\n& output", on, true, "Which machine, and how its programs are written").clicked() {
                 self.open_settings(crate::settings_ui::Section::Machines);
             }
-            if ribbon_button_ex(ui, Icon::Export, "Export\nCNC", false, has, true).on_hover_text(crate::export_tip(self)).clicked() {
+            if ribbon_button_ex(ui, Icon::Export, "Export\nCNC", false, has, true, crate::export_tip(self)).clicked() {
                 self.export_checked();
             }
         });
@@ -338,16 +339,16 @@ impl App {
         let has = !self.result.sheets.is_empty();
         let total = self.sim_total();
         ribbon_group(ui, "Simulate", |ui| {
-            if ribbon_button(ui, Icon::SkipStart, "Beginning", false, has).clicked() {
+            if ribbon_button(ui, Icon::SkipStart, "Beginning", false, has, "Pause at the start of the program.").clicked() {
                 let s = self.ssim.get_or_insert_with(SheetSim::default);
                 s.t = 0.0;
                 s.running = false;
             }
-            if ribbon_button(ui, Icon::StepBack, "Previous", false, has).clicked() {
+            if ribbon_button(ui, Icon::StepBack, "Previous", false, has, "Go back to the previous pierce.").clicked() {
                 self.sim_step(-1);
             }
             let running = self.ssim.as_ref().is_some_and(|s| s.running);
-            if ribbon_button_ex(ui, if running { Icon::Pause } else { Icon::Play }, if running { "Pause" } else { "Run" }, running, has, true).clicked() {
+            if ribbon_button_ex(ui, if running { Icon::Pause } else { Icon::Play }, if running { "Pause" } else { "Run" }, running, has, true, if running { "Pause playback at this point." } else { "Play the cut sequence at the selected speed." }).clicked() {
                 let now = ui.input(|i| i.time);
                 let s = self.ssim.get_or_insert_with(SheetSim::default);
                 if s.t >= total - 1e-6 {
@@ -356,15 +357,15 @@ impl App {
                 s.running = !s.running;
                 s.last = now;
             }
-            if ribbon_button(ui, Icon::StepFwd, "Next", false, has).clicked() {
+            if ribbon_button(ui, Icon::StepFwd, "Next", false, has, "Go to the next pierce.").clicked() {
                 self.sim_step(1);
             }
-            if ribbon_button(ui, Icon::SkipEnd, "End", false, has).clicked() {
+            if ribbon_button(ui, Icon::SkipEnd, "End", false, has, "Pause at the end of the program.").clicked() {
                 let s = self.ssim.get_or_insert_with(SheetSim::default);
                 s.t = total;
                 s.running = false;
             }
-            if ribbon_button(ui, Icon::Stop, "Stop", false, self.ssim.is_some()).clicked() {
+            if ribbon_button(ui, Icon::Stop, "Stop", false, self.ssim.is_some(), "Stop the simulation and return to the drawing.").clicked() {
                 self.ssim = None;
             }
         });
@@ -372,24 +373,25 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 let cur = self.ssim.as_ref().map_or(DEFAULT_SPEED, |s| s.speed);
-                egui::ComboBox::from_id_salt("sim_speed").width(90.0).selected_text(format!("{cur:.0}×")).show_ui(ui, |ui| {
+                let speed = egui::ComboBox::from_id_salt("sim_speed").width(90.0).selected_text(format!("{cur:.0}×")).show_choices(ui, |ui| {
                     for sp in SPEEDS {
                         if ui.selectable_label(cur == sp, format!("{sp:.0}× real time")).clicked() {
                             self.ssim.get_or_insert_with(SheetSim::default).speed = sp;
                         }
                     }
-                });
-                ui.label(RichText::new("Simulation speed").size(12.0).color(th().text_dim));
+                }).response;
+                let label = ui.label(RichText::new("Simulation speed").size(12.0).color(th().text_dim));
+                speed.labelled_by(label.id);
             });
         });
         ribbon_group(ui, "Display", |ui| {
             let shown = self.ssim.as_ref().is_some_and(|s| s.window);
-            if ribbon_button(ui, Icon::SimWindow, "Simulation\nwindow", shown, true).clicked() {
+            if ribbon_button(ui, Icon::SimWindow, "Simulation\nwindow", shown, true, "Show or hide playback controls under the sheet.").clicked() {
                 let s = self.ssim.get_or_insert_with(SheetSim::default);
                 s.window = !s.window;
             }
             let follow = self.ssim.as_ref().is_none_or(|s| s.follow);
-            if ribbon_button(ui, Icon::FollowHead, "Follow\nhead", follow, true).on_hover_text("Keep the cutting head in view while it runs (when zoomed in)").clicked() {
+            if ribbon_button(ui, Icon::FollowHead, "Follow\nhead", follow, true, "Keep the cutting head in view while it runs (when zoomed in)").clicked() {
                 let s = self.ssim.get_or_insert_with(SheetSim::default);
                 s.follow = !s.follow;
             }
@@ -423,7 +425,7 @@ impl App {
         // Follow the head: if it leaves the middle of the view, bring it back.
         let h = map.pt(head);
         let view = painter.clip_rect();
-        if sim.follow && sim.running && !view.shrink2(view.size() * 0.2).contains(h) {
+        if sim.follow && sim.running && self.sheet_view.follow_head(view, h) {
             if let Some(f) = self.sheet_frame.as_mut() {
                 f.view.c = head;
                 self.sheet_view = crate::view::ViewState::At(f.view);
@@ -432,7 +434,9 @@ impl App {
         }
         if sim.window {
             let width = 560.0f32.min(rect.width() - 24.0);
-            let w = Rect::from_min_size(Pos2::new(rect.center().x - width * 0.5, rect.bottom() - 138.0), Vec2::new(width, 120.0));
+            let band = playback_band(rect);
+            let (height, top) = if band < 50.0 { (30.0, 3.0) } else if band < 100.0 { (58.0, 8.0) } else { (120.0, 8.0) };
+            let w = Rect::from_min_size(Pos2::new(rect.center().x - width * 0.5, rect.bottom() - band + top), Vec2::new(width, height));
             let cutter = crate::kerf::cutter_radius(&crate::ct1::for_spec(&self.cur_spec()));
             if sim_window(ui, "sim_window", w, &mut sim.t, total, &ops[cur], head, cutter) {
                 sim.running = false;
@@ -507,38 +511,75 @@ pub fn paint_progress(painter: &egui::Painter, ops: &[Op], t: f64, map: &crate::
     Some((cur, head))
 }
 
+/// UX10: reserve the same band for Fit and for drawing the playback card.
+/// A short view keeps the operation, time and scrubber on two rows.
+pub(crate) fn playback_band(rect: Rect) -> f32 {
+    if rect.height() < 165.0 { 40.0 } else if rect.height() < 375.0 { 84.0 } else { 150.0 }
+}
+
 /// The Simulation Window (SM4) at `at`: time, position slider, the step
 /// being made with its colour, the head's X / Y, the cutter radius and the
 /// number of heads. Returns true when the slider moved `t`.
 #[allow(clippy::too_many_arguments)]
 pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op: &Op, head: P, cutter: f64) -> bool {
     let mut moved = false;
-    egui::Area::new(egui::Id::unique(id)).fixed_pos(at.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-            ui.set_width(at.width() - 20.0);
-            crate::widgets::hrow(ui, RichText::new("Simulation Window").strong().color(th().text_strong), |ui| ui.label(RichText::new(format!("{:.1} / {:.1} s", *t, total)).color(th().text_dim)));
-            ui.spacing_mut().slider_width = at.width() - 40.0;
-            moved |= ui.add(egui::Slider::new(t, 0.0..=total).show_value(false)).changed();
+    crate::design::canvas_area(ui.ctx(), egui::Id::unique(id)).fixed_pos(at.min).constrain(false).show(ui.ctx(), |ui| {
+        use crate::design;
+        let short = at.height() < 100.0;
+        let frame = if short { egui::Margin::symmetric(9, 5) } else { egui::Margin::same(9) };
+        let card = design::surface().inner_margin(frame).show(ui, |ui| {
+            let width = (at.width() - 20.0).max(180.0);
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
+            ui.spacing_mut().interact_size.y = 21.0;
+            let operation = |ui: &mut egui::Ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::same(3), op_colour(op.kind));
+                ui.painter().rect_stroke(r, 3, Stroke::new(1.0, th().control_edge), egui::StrokeKind::Inside);
+                ui.add(egui::Label::new(design::heading(ui, &op.label, 13.5)).truncate());
+            };
+            let seek = |ui: &mut egui::Ui, t: &mut f64| {
+                ui.add(egui::Slider::new(t, 0.0..=total).show_value(false))
+                    .accessible_name("Simulation time in seconds")
+                    .on_hover_text("Drag to review a point in the program and pause playback").changed()
+            };
+            // At the largest interface size a temporarily expanded tray
+            // still leaves a usable sheet, the time and a seek control.
+            if at.height() < 40.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (width * 0.36).max(62.0);
+                    moved |= seek(ui, t);
+                    ui.label(design::heading(ui, format!("{:.1} / {:.1} s", *t, total), 12.5).color(th().accent_fg));
+                    if ui.available_width() > 75.0 { operation(ui); }
+                });
+                return;
+            }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Operation:").strong());
-                ui.label(&op.label);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(2), op_colour(op.kind));
+                if !short { ui.label(design::heading(ui, "Simulation", 14.0)); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(design::heading(ui, format!("{:.1} / {:.1} s", *t, total), 13.0).color(th().accent_fg));
+                    if short { ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), operation); }
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("X:").strong());
-                ui.label(format!("{:.3}", head[0]));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Y:").strong());
-                ui.label(format!("{:.3}", head[1]));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Cutter radius:").strong());
-                ui.label(format!("{cutter:.3}"));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Number of heads:").strong());
-                ui.label(format!("{HEADS}"));
+            ui.spacing_mut().slider_width = width - 4.0;
+            moved |= seek(ui, t);
+            if short { return; }
+            ui.horizontal(operation);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (label, value) in [("X", format!("{:.3}", head[0])), ("Y", format!("{:.3}", head[1])),
+                    ("Cutter radius", format!("{cutter:.3} mm")), ("Heads", HEADS.to_string())] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(design::caption(ui, label));
+                        ui.label(RichText::new(value).monospace().size(12.0));
+                    });
+                }
             });
         });
+        if short {
+            card.response.on_hover_text(format!("{}\nX {:.3}   Y {:.3}\nCutter radius {cutter:.3} mm   ·   Heads {HEADS}", op.label, head[0], head[1]));
+        }
     });
     moved
 }

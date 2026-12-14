@@ -35,7 +35,8 @@ cfg="$(mktemp -d)"   # fresh settings each shot, so results are repeatable
 # show demo data only, never jobs from a real install (AGENTS.md).
 lantek="${LANTEK_DIR:-}"
 [ -z "$lantek" ] && [ -d "$APP/../vendor/Expert" ] && lantek="$(cd "$APP/../vendor/Expert" && pwd)"
-DISPLAY="$display" WAYLAND_DISPLAY= LANTEK_DIR="$lantek" XDG_CONFIG_HOME="$cfg" \
+# The interface sweep also isolates Documents and local agent settings.
+HOME="${NESTPRO_SHOT_HOME:-$HOME}" DISPLAY="$display" WAYLAND_DISPLAY= LANTEK_DIR="$lantek" XDG_CONFIG_HOME="$cfg" \
   timeout 120 ./target/debug/nestpro --screenshot "$out" "$@" 2>&1 | grep -v -e MESA -e DRI3 || true
 rm -rf "$cfg"
 ls -la "$out"

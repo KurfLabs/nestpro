@@ -166,6 +166,13 @@ impl FirstRun {
         FirstRun { pick: Some(Choice::Join), ..Default::default() }
     }
 
+    /// Folder-specific feedback only applies to the path that was checked.
+    pub(crate) fn clear_check(&mut self) {
+        self.ask = None;
+        self.checks.clear();
+        self.refused = None;
+    }
+
     /// The question open, while the folder box still names the folder it is
     /// about (SH14, SH16); a folder typed since takes it away.
     pub fn asked(&self) -> Option<&Asked> {
@@ -192,69 +199,78 @@ impl crate::App {
     /// SH10, SH14: Settings → Shop's Join a shop. (The first run's choice
     /// is the set-up, `setupui.rs`, SH17.)
     pub fn first_run_window(&mut self, ctx: &eframe::egui::Context) {
-        use crate::theme::th;
-        use eframe::egui::{self, RichText};
+        use crate::design::{self, Tone};
+        use eframe::egui;
         let Some(mut fr) = self.firstrun.take() else { return };
         self.first_run_poll(&mut fr, ctx);
         let busy = fr.pending.is_some();
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("first_run")).show(ctx, |ui| {
-            let t = th();
-            ui.set_width(560.0);
-            ui.label(RichText::new("Join a shop").size(20.0).strong().color(t.text_strong));
-            ui.add_space(10.0);
-            if let Some(done) = fr.done.clone() {
-                ui.label(RichText::new(format!("✔ {done}")).color(t.ok_fg));
-                check_list(ui, &fr.checks);
-                ui.add_space(10.0);
-                close |= ui.button(RichText::new("Start working").strong()).clicked();
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.label("Shop folder");
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut fr.folder).desired_width(330.0).hint_text("\\\\srv\\Nesting"));
-                if ui.add_enabled_ui(!busy, |ui| ui.button("Browse…")).inner.clicked() {
-                    if let Some(d) = rfd::FileDialog::new().set_title("The shop folder on the share").pick_folder() {
-                        fr.folder = d.display().to_string();
-                    }
-                }
-            });
-            ui.label(RichText::new("Pick the folder by its full \\\\server\\share path, or a mapped drive: the program uses the path behind the drive.").size(11.5).color(t.text_dim));
+        let modal = egui::Modal::new(egui::Id::unique("first_run")).show(ctx, |ui| {
+            design::window_body(ui);
+            ui.set_width(560.0_f32.min((ctx.content_rect().width() - 64.0).max(260.0)));
+            ui.label(design::heading(ui, "Join a shop", 20.0));
             ui.add_space(6.0);
-            let leave = match fr.asked() {
-                Some(Asked::Leave { name, from }) => Some((name.clone(), from.clone())),
-                _ => None,
-            };
-            // SH14: leaving the shop this PC is in is asked first, and so is
-            // joining while this PC's own shop folder can't be reached
-            // (which shop it is in can't be told).
-            if let Some(q) = leave.as_ref().map(|(name, from)| leave_question(name.as_deref(), from)) {
-                ui.label(RichText::new(q).color(t.text));
-            }
-            ui.horizontal(|ui| {
-                if let Some((name, _)) = &leave {
-                    let yes = if name.is_some() { ui.add_enabled_ui(!busy, |ui| ui.button("Leave that shop and join")).inner } else { ui.add_enabled_ui(!busy, |ui| ui.button("Join this shop instead")).inner };
-                    if yes.clicked() {
-                        self.first_run_join(&mut fr, true);
+            design::prompt_body(ui, |ui| {
+                if let Some(done) = &fr.done {
+                    design::message(ui, Tone::Good, done);
+                } else {
+                    ui.label(design::heading(ui, "Shop folder", 14.0));
+                    let before = fr.folder.clone();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 94.0).max(92.0);
+                            ui.add(egui::TextEdit::singleline(&mut fr.folder).layouter(&mut design::wrap_input).desired_width(w).hint_text("\\\\srv\\Nesting")).accessible_name("Shop folder");
+                            if ui.button("Browse…").clicked() {
+                                if let Some(d) = rfd::FileDialog::new().set_title("The shop folder on the share").pick_folder() {
+                                    fr.folder = d.display().to_string();
+                                }
+                            }
+                        });
+                    });
+                    if fr.folder != before { fr.clear_check(); }
+                    ui.label(design::secondary("Use the full \\\\server\\share path or a mapped drive. Nestpro checks the folder before joining."));
+                    if let Some(Asked::Leave { name, from }) = fr.asked() {
+                        design::message(ui, Tone::Warning, &leave_question(name.as_deref(), from));
                     }
-                } else if ui.add_enabled_ui(!busy && !fr.folder.trim().is_empty(), |ui| ui.button("Join the shop")).inner.clicked() {
-                    self.first_run_join(&mut fr, false);
+                    if let Some(why) = &fr.refused {
+                        design::message(ui, Tone::Warning, why);
+                    }
                 }
-                if busy {
-                    ui.spinner();
-                    ui.label("Checking the folder…");
+                if !fr.checks.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(design::heading(ui, "Folder checks", 14.0));
+                    crate::setupui::check_rows(ui, &fr.checks);
                 }
             });
-            if let Some(why) = &fr.refused {
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("⚠ {why}")).color(t.warn_fg));
-            }
-            if !fr.checks.is_empty() {
-                check_list(ui, &fr.checks);
-            }
-            ui.add_space(8.0);
-            close |= ui.add_enabled_ui(!busy, |ui| ui.button("Cancel")).inner.clicked();
+            design::actions(ui, |ui| {
+                if fr.done.is_some() {
+                    close = design::primary(ui, "Start working", true).clicked();
+                } else {
+                    // SH14: switching away from another shop requires an explicit answer.
+                    let ready = !busy && !fr.folder.trim().is_empty();
+                    let leave = fr.asked();
+                    let join = match leave {
+                        Some(Asked::Leave { name: Some(_), .. }) => design::primary(ui, "Leave that shop and join", ready),
+                        Some(Asked::Leave { name: None, .. }) => design::primary(ui, "Join this shop instead", ready),
+                        _ => design::primary(ui, "Join the shop", ready),
+                    };
+                    if join.clicked() {
+                        let confirmed = matches!(leave, Some(Asked::Leave { .. }));
+                        self.first_run_join(&mut fr, confirmed);
+                    }
+                    if busy {
+                        ui.spinner();
+                        ui.label(design::secondary("Checking the folder…"));
+                    } else {
+                        close = ui.button("Cancel").clicked();
+                    }
+                }
+            });
         });
+        // A click outside a busy shop switch cannot cancel its background write.
+        if fr.pending.is_none() && modal.is_top_modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            close = true;
+        }
         if !close {
             self.firstrun = Some(fr);
         }
@@ -442,26 +458,6 @@ pub(crate) fn leave_question(name: Option<&str>, from: &std::path::Path) -> Stri
 /// couldn't join the shop's material list (`m`), when they couldn't.
 fn materials_note(done: String, m: Option<String>) -> String {
     if let Some(e) = m { format!("{done} This PC's materials couldn't join the shop's material list just now ({e}); they join the next time the list is read.") } else { done }
-}
-
-/// Each check of a join, one per line, marked.
-pub(crate) fn check_list(ui: &mut eframe::egui::Ui, checks: &[crate::engine::shop::Check]) {
-    use crate::engine::shop::Mark;
-    use crate::theme::th;
-    use eframe::egui::RichText;
-    let t = th();
-    ui.add_space(6.0);
-    for c in checks {
-        let (m, col) = match c.mark {
-            Mark::Ok => ("✔", t.ok_fg),
-            Mark::Note => ("!", t.warn_fg),
-            Mark::No => ("✖", t.warn_fg),
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(m).color(col).strong());
-            ui.label(RichText::new(&c.said).size(12.0).color(t.text));
-        });
-    }
 }
 
 #[cfg(test)]

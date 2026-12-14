@@ -5,9 +5,11 @@
 //! keeps. The rules are in `engine::setup`; starting and joining a shop are
 //! the first-run screen's (`startup.rs`, SH9–SH16).
 
+use crate::design::ChoiceList;
 use crate::engine::setup::{self, Area, PostHome, Step, Way};
 use crate::settings::{Machine, Output};
 use crate::startup::{Asked, FirstRun};
+use crate::design::{self, Tone, badge, message};
 use crate::theme::th;
 use crate::App;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
@@ -113,11 +115,14 @@ impl App {
         self.poll_backups(&mut wz, &ctx);
         wz.typing = false;
         let t = th();
+        let compact = ui.available_width() < 1024.0;
+        let small = ui.available_width() < 760.0;
+        let inset = if small { 12 } else if compact { 16 } else { 24 };
         egui::Panel::left("setup_rail")
-            .exact_size(286.0)
+            .exact_size(if small { 208.0 } else if compact { 244.0 } else { 286.0 })
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(egui::Margin { left: 30, right: 22, top: 30, bottom: 22 }))
+            .frame(egui::Frame::new().fill(t.chrome).inner_margin(egui::Margin::symmetric(inset, 20)))
             .show(ui, |ui| rail(ui, &wz));
         egui::Panel::bottom("setup_nav")
             .exact_size(76.0)
@@ -130,10 +135,10 @@ impl App {
                 column(ui, |ui, _| self.setup_nav(ui, &mut wz));
             });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("setup_page").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(44.0);
+            egui::ScrollArea::vertical().id_salt(("setup_page", wz.step.title(wz.way()))).auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(if compact { 22.0 } else { 36.0 });
                 column(ui, |ui, w| self.setup_page(ui, &mut wz, w));
-                ui.add_space(36.0);
+                ui.add_space(22.0);
             });
         });
         if !wz.closed {
@@ -147,7 +152,7 @@ impl App {
         let steps = setup::steps(way);
         let n = steps.iter().position(|s| *s == wz.step).unwrap_or(0);
         if wz.step != Step::Welcome {
-            ui.label(RichText::new(format!("STEP {} OF {}", n + 1, steps.len())).size(11.5).strong().color(th().accent_fg));
+            ui.label(design::heading(ui, format!("Step {} of {}   /   {}", n + 1, steps.len(), wz.step.title(way)), 12.5).color(th().accent_fg));
             ui.add_space(6.0);
         }
         match wz.step {
@@ -161,15 +166,14 @@ impl App {
         }
         if let Some((good, said)) = &wz.note {
             ui.add_space(12.0);
-            note_box(ui, if *good { Tone::Ok } else { Tone::Warn }, said);
+            message(ui, if *good { Tone::Good } else { Tone::Warning }, said);
         }
     }
 
-    // --- the bar at the bottom: Back, the step, Skip and the main action ---
+    // --- the bar at the bottom: Back, Skip and the main action ---
 
     fn setup_nav(&mut self, ui: &mut egui::Ui, wz: &mut Wizard) {
         let way = wz.way();
-        let steps = setup::steps(way);
         let busy = wz.busy();
         ui.add_space(19.0);
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 38.0), Layout::left_to_right(Align::Center), |ui| {
@@ -179,9 +183,6 @@ impl App {
                     self.setup_go(wz, to);
                 }
             }
-            let n = steps.iter().position(|s| *s == wz.step).unwrap_or(0);
-            ui.add_space(14.0);
-            ui.label(RichText::new(format!("{} of {}", n + 1, steps.len())).size(12.5).color(th().text_dim));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.setup_primary(ui, wz);
                 if busy {
@@ -346,15 +347,14 @@ impl App {
     // --- Welcome ---
 
     fn page_welcome(&mut self, ui: &mut egui::Ui, w: f32) {
-        let t = th();
-        ui.label(RichText::new("SHOP SET-UP").size(11.5).strong().color(t.accent_fg));
+        ui.label(design::heading(ui, "Shop setup", 12.5).color(th().accent_fg));
         ui.add_space(6.0);
-        title(ui, "Welcome to Sheet Nesting", "Let's get this PC ready for your shop. It takes a few minutes, and everything you choose here can be changed later in Settings.");
+        title(ui, "Welcome to Sheet Nesting", "Set up this PC for sheet and tube work. You can change these choices later in Settings.");
         let items = [
-            (Icon::Server, "Shop folder", "Where the shop's jobs, parts and sheet stock live: a folder on your server that every programming PC shares."),
-            (Icon::Machine, "Machines & posts", "The machines you cut on, and the post files each one writes its programs with."),
-            (Icon::Program, "Programs", "Where finished programs are saved for each machine, such as the folder its control reads."),
-            (Icon::Backup, "Backups", "A zip of the shop's work every day, with a second copy on another drive if you like."),
+            (Icon::Server, "Shop folder", "Keep jobs, parts and sheet stock in one place for every PC."),
+            (Icon::Machine, "Machines & posts", "Choose how to write programs for each machine."),
+            (Icon::Program, "Programs", "Choose where to save each machine’s programs."),
+            (Icon::Backup, "Backups", "Back up daily and keep an optional second copy."),
         ];
         let gap = 14.0;
         let cw = ((w - gap) / 2.0).floor();
@@ -362,20 +362,20 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (icon, head, line) in pair {
-                    feature_tile(ui, Vec2::new(cw, 104.0), *icon, head, line);
+                    feature_tile(ui, Vec2::new(cw, if cw < 290.0 { 122.0 } else { 104.0 }), *icon, head, line);
                 }
             });
             ui.add_space(gap);
         }
         ui.add_space(6.0);
         crate::settings_ui::card(ui, "Have these ready", "", |ui| {
-            bullet(ui, "The shop folder on the server, shared with every programming PC (e.g. \\\\srv\\Nesting). The set-up guide says how to share it.");
+            bullet(ui, "For a shared shop, a folder every programming PC can reach (e.g. \\\\srv\\Nesting). The set-up guide says how to share it.");
             bullet(ui, "Each machine's post files (.CFF, .CF1, .PS1), or the Lantek Expert install they're in.");
             bullet(ui, "The folder each machine's control reads its programs from.");
         });
         if !self.cfg.lantek_dir.is_empty() && !self.cfg.machines.is_empty() {
             ui.add_space(12.0);
-            note_box(ui, Tone::Ok, &format!("Lantek Expert was found in {}: its {} machine(s) and database connection are already brought over.", self.cfg.lantek_dir, self.cfg.machines.len()));
+            message(ui, Tone::Good, &format!("Lantek Expert was found in {}: its {} machine(s) and database connection are already brought over.", self.cfg.lantek_dir, self.cfg.machines.len()));
         }
     }
 
@@ -384,14 +384,15 @@ impl App {
     fn page_library(&mut self, ui: &mut egui::Ui, wz: &mut Wizard) {
         let t = th();
         let busy = wz.busy();
+        let before = wz.fr.folder.clone();
         match wz.way() {
             Some(Way::Start) => {
-                title(ui, "Where will the shop's work live?", "The shop folder is a shared folder on your server. Every programming PC reads and saves its jobs, parts and sheet stock there, so all of them must be able to reach it.");
+                title(ui, "Choose the shared shop folder", "Every programming PC needs access to the same jobs, parts and sheet stock on the server.");
                 if !wz.library_done {
                     crate::settings_ui::card(ui, "Before you start, on the server", "", |ui| {
                         numbered(ui, 1, "Make a folder and share it, e.g. D:\\Nesting shared as \\\\srv\\Nesting.");
-                        numbered(ui, 2, "Give the programmers' Windows group Modify rights on it, not only Write.");
-                        numbered(ui, 3, "Pick it below by its \\\\server\\share path rather than a drive letter, so every PC names it the same.");
+                        numbered(ui, 2, "Give the programmers’ Windows group Modify rights on the folder.");
+                        numbered(ui, 3, "Pick it below by its \\\\server\\share path so every PC uses the same name.");
                     });
                     ui.add_space(14.0);
                 }
@@ -399,15 +400,15 @@ impl App {
                     ui.add_enabled_ui(!busy && !wz.library_done, |ui| {
                         folder_field(ui, "Shop folder", &mut wz.fr.folder, "\\\\srv\\Nesting", "The shop folder on the server");
                         crate::settings_ui::row(ui, "Shop name", |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut wz.fr.name).desired_width(240.0).hint_text("Acme").font(FontId::proportional(14.0)));
+                            ui.add(egui::TextEdit::singleline(&mut wz.fr.name).desired_width(240.0).hint_text("Acme").font(FontId::proportional(14.0))).accessible_name("Shop name");
                         });
                     });
                     ui.add_space(4.0);
-                    dim(ui, "This PC becomes the shop's admin PC: it rolls out updates to the other PCs and restores backups.");
+                    dim(ui, "This PC will manage shop updates and restore backups for all PCs.");
                 });
                 if let Some(Asked::MakeLibrary(d)) = wz.fr.asked() {
                     ui.add_space(12.0);
-                    note_box(ui, Tone::Info, &format!("{} holds no Library yet. Make a new, empty Library there and start the shop in it? Every PC that joins then uses that folder.", d.display()));
+                    message(ui, Tone::Info, &format!("{} holds no Library yet. Make a new, empty Library there and start the shop in it? Every PC that joins then uses that folder.", d.display()));
                 }
             }
             Some(Way::Join) => {
@@ -421,7 +422,7 @@ impl App {
                 });
                 if let Some(Asked::Leave { name, from }) = wz.fr.asked() {
                     ui.add_space(12.0);
-                    note_box(ui, Tone::Info, &crate::startup::leave_question(name.as_deref(), from));
+                    message(ui, Tone::Info, &crate::startup::leave_question(name.as_deref(), from));
                 }
             }
             Some(Way::ThisPc) => {
@@ -442,13 +443,14 @@ impl App {
                 ui.label(RichText::new("Checking the folder… a server can take a few seconds to answer.").color(t.text_dim));
             });
         }
+        if wz.fr.folder != before { wz.fr.clear_check(); }
         if let Some(why) = &wz.fr.refused {
             ui.add_space(12.0);
-            note_box(ui, Tone::Warn, why);
+            message(ui, Tone::Warning, why);
         }
         if let Some(done) = &wz.fr.done {
             ui.add_space(12.0);
-            note_box(ui, Tone::Ok, done);
+            message(ui, Tone::Good, done);
         }
         if !wz.fr.checks.is_empty() {
             ui.add_space(12.0);
@@ -459,8 +461,8 @@ impl App {
     // --- Machines & posts ---
 
     fn page_machines(&mut self, ui: &mut egui::Ui, wz: &mut Wizard, w: f32) {
-        title(ui, "Machines & posts", "Add each machine you cut on: what it does, the post that writes the programs its control reads, and the post files its programs are written with.");
-        ui.horizontal(|ui| {
+        title(ui, "Machines & posts", "Select each machine to set the process, program format and post files.");
+        ui.horizontal_wrapped(|ui| {
             if wiz_secondary(ui, "Bring machines over from Lantek Expert…", true).on_hover_text("Adds the machines and the database connection of a Lantek Expert install, with their post files").clicked() {
                 let before = self.cfg.machines.len();
                 self.import_lantek_ui();
@@ -481,7 +483,7 @@ impl App {
         }
         ui.add_space(16.0);
         if self.cfg.machines.is_empty() {
-            note_box(ui, Tone::Info, "No machines yet. Bring them over from Lantek Expert, or add one.");
+            message(ui, Tone::Info, "No machines yet. Bring them over from Lantek Expert, or add one.");
             return;
         }
         wz.machine = wz.machine.min(self.cfg.machines.len() - 1);
@@ -516,7 +518,13 @@ impl App {
                 ui.vertical(|ui| self.machine_card(ui, wz));
             });
         } else {
-            list(ui);
+            // UX11: keep the editor in reach even with a long machine list.
+            let (name, _, _) = &items[sel];
+            let (title, _) = design::elide(ui, name, FontId::proportional(14.0), w - 68.0);
+            egui::ComboBox::from_id_salt("setup_machine")
+                .width(w - 2.0)
+                .selected_text(design::heading(ui, title, 14.0))
+                .show_choices(ui, |ui| list(ui)).response.accessible_name("Machine to edit");
             ui.add_space(8.0);
             self.machine_card(ui, wz);
         }
@@ -552,14 +560,14 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(w).font(FontId::proportional(14.0)));
             });
             crate::settings_ui::row(ui, "What it does", |ui| {
-                egui::ComboBox::from_id_salt("setup_machine_kind").width(200.0).selected_text(m.kind.process()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("setup_machine_kind").width(200.0).selected_text(m.kind.process()).show_choices(ui, |ui| {
                     for kind in crate::machine::MachineKind::ALL {
                         ui.selectable_value(&mut m.kind, kind, kind.process()).on_hover_text(kind.describe());
                     }
                 });
             });
             ui.horizontal(|ui| {
-                ui.add_space(154.0);
+                if ui.available_width() >= 460.0 { ui.add_space(148.0); }
                 ui.label(RichText::new(m.kind.describe()).size(11.5).color(th().text_dim));
             });
             ui.add_space(4.0);
@@ -578,7 +586,7 @@ impl App {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.label(RichText::new("Post files").size(14.0).strong().color(th().text_strong));
+            ui.label(design::heading(ui, "Post files", 14.0));
             ui.add_space(4.0);
             match m.output {
                 Output::Iso => typing |= post_field(ui, k, "Post library", &mut m.post_lib, &["CFF", "cff", "CF1", "cf1", "CF2", "cf2"], &start, homes),
@@ -600,12 +608,12 @@ impl App {
             }
             if can_remove {
                 ui.add_space(8.0);
-                remove |= wiz_link(ui, "Remove this machine").clicked();
+                remove |= design::danger(ui, "Remove this machine").clicked();
             }
         });
         wz.typing = typing;
-        if remove {
-            self.setup_remove_machine(k);
+        if self.confirm_config_removal(ui.ctx(), crate::settings_ui::Section::Machines, k, remove) {
+            self.remove_configured_machine(k);
             wz.machine = k.saturating_sub(1);
         } else if self.cfg.active_machine == k && kind_before != self.cfg.machines[k].kind {
             // MK1: the open job is cut on the machine in use.
@@ -617,7 +625,7 @@ impl App {
     /// Remove machine `k`: the machine in use stays the same one; when it is
     /// the one removed, the one after it (or the last) takes over, and the
     /// open job is cut on that (MK1).
-    fn setup_remove_machine(&mut self, k: usize) {
+    pub(crate) fn remove_configured_machine(&mut self, k: usize) {
         self.cfg.machines.remove(k);
         let was = self.cfg.active_machine;
         if was > k {
@@ -633,7 +641,7 @@ impl App {
     // --- Programs ---
 
     fn page_programs(&mut self, ui: &mut egui::Ui, wz: &mut Wizard) {
-        title(ui, "Where do programs go?", "Export CNC writes each job's programs into a folder of its own, named after the job. Point each machine at the folder its control reads, or keep one folder for all of them.");
+        title(ui, "Program folders", "Each export goes into a folder named after the job. Set a default location and any machine folders that differ.");
         crate::settings_ui::card(ui, "Programs folder", "For every machine without a folder of its own.", |ui| {
             folder_field(ui, "Folder", &mut self.cfg.export_dir, "Documents\\Sheet Nesting\\Programs", "Where programs are written");
             let base = if self.cfg.export_dir.trim().is_empty() { setup_documents(wz) } else { PathBuf::from(self.cfg.export_dir.trim()) };
@@ -649,12 +657,12 @@ impl App {
                     ui.add_space(6.0);
                 }
                 let m = &mut self.cfg.machines[k];
-                ui.label(RichText::new(format!("{}  ·  {}", m.name, m.kind.process())).size(13.5).strong().color(th().text_strong));
+                ui.label(design::heading(ui, format!("{}  ·  {}", m.name, m.kind.process()), 13.5));
                 ui.add_space(2.0);
                 let hint = if export.trim().is_empty() { "Same as the programs folder".to_string() } else { format!("Same as {}", export.trim()) };
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 130.0).clamp(160.0, 380.0);
-                    ui.add(egui::TextEdit::singleline(&mut m.programs_dir).desired_width(w).hint_text(hint).font(FontId::proportional(13.5)));
+                    let w = crate::settings_ui::path_width(ui);
+                    ui.add(egui::TextEdit::singleline(&mut m.programs_dir).layouter(&mut design::wrap_input).desired_width(w).hint_text(hint).font(FontId::proportional(13.5))).accessible_name(format!("Programs folder for {}", m.name));
                     crate::settings_ui::browse_clear(ui, &mut m.programs_dir, None, "", "The folder this machine's programs go in", "Use the programs folder above");
                 });
                 let base = crate::engine::overflow::programs_base(&self.cfg, k);
@@ -669,12 +677,14 @@ impl App {
 
     fn page_finish(&mut self, ui: &mut egui::Ui, wz: &mut Wizard, w: f32) {
         let t = th();
-        title(ui, "You're all set", "Here is how this PC is set up, and every folder the program keeps with what it holds. Everything can be changed later in Settings.");
+        title(ui, "Review this PC", "Check the machines and folders before you start. You can change them later in Settings.");
         let Some(r) = &wz.review else { return };
         let gap = 14.0;
-        let cw = ((w - gap) / 2.0).floor();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+        let stack = w < 570.0;
+        let cw = if stack { w } else { ((w - gap) / 2.0).floor() };
+        let pair = || if stack { Layout::top_down(Align::Min) } else { Layout::left_to_right(Align::Min) };
+        ui.with_layout(pair(), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
             summary(ui, cw, Icon::Server, if r.shop.is_some() { "Shop" } else { "Library" }, |ui| {
                 match &r.shop {
                     Some(s) => {
@@ -690,13 +700,16 @@ impl App {
             });
             summary(ui, cw, Icon::Machine, "Machines", |ui| {
                 for (name, good) in &r.machines {
-                    crate::widgets::hrow(ui, RichText::new(name).size(13.0).color(t.text), |ui| tag(ui, if *good { "posts ok" } else { "check posts" }, if *good { Tone::Ok } else { Tone::Warn }));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(name).size(13.0).color(t.text));
+                        badge(ui, if *good { Tone::Good } else { Tone::Warning }, if *good { "Posts OK" } else { "Check posts" });
+                    });
                 }
             });
         });
         ui.add_space(gap);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+        ui.with_layout(pair(), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
             summary(ui, cw, Icon::Program, "Programs", |ui| {
                 for k in 0..self.cfg.machines.len() {
                     kv(ui, &self.cfg.machines[k].name, &crate::engine::overflow::programs_base(&self.cfg, k).display().to_string());
@@ -708,7 +721,7 @@ impl App {
             });
         });
         ui.add_space(24.0);
-        ui.label(RichText::new("Folders the program keeps").size(18.0).strong().color(t.text_strong));
+        ui.label(design::heading(ui, "Folders", 18.0));
         ui.add_space(4.0);
         dim(ui, "Each is made when it is first needed; \"made when needed\" ones aren't there yet.");
         ui.add_space(10.0);
@@ -717,9 +730,9 @@ impl App {
             if list.is_empty() {
                 continue;
             }
-            ui.label(RichText::new(area.title(r.shop.is_some()).to_uppercase()).size(11.5).strong().color(t.text_dim));
+            ui.label(design::caption(ui, area.title(r.shop.is_some())));
             ui.add_space(4.0);
-            egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+            design::surface().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (i, p) in list.iter().enumerate() {
                     if i > 0 {
@@ -879,11 +892,21 @@ fn setup_documents(wz: &Wizard) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn page_way(ui: &mut egui::Ui, wz: &mut Wizard, w: f32) {
-    title(ui, "How will this PC work?", "Pick how this PC keeps its jobs, parts and sheet stock. You can change it later on the Shop page of Settings.");
+    let wide = w >= 690.0;
+    let short = !wide && ui.ctx().content_rect().height() < 570.0;
+    if short {
+        ui.label(design::heading(ui, "How will this PC work?", 23.0));
+        ui.add_space(8.0);
+    } else {
+        title(ui, "How will this PC work?", "Pick how this PC keeps its jobs, parts and sheet stock. You can change it later on the Shop page of Settings.");
+    }
     let enabled = !wz.library_done && !wz.busy();
-    let gap = 14.0;
-    let wide = w >= 600.0;
-    let size = if wide { Vec2::new(((w - 2.0 * gap) / 3.0).floor(), 236.0) } else { Vec2::new(w, 104.0) };
+    let gap = if short { 8.0 } else { 14.0 };
+    let size = if wide {
+        Vec2::new(((w - 2.0 * gap) / 3.0).floor(), 236.0)
+    } else {
+        Vec2::new(w, if short { 72.0 } else if w < 520.0 { 126.0 } else { 108.0 })
+    };
     let mut picked = None;
     let mut cards = |ui: &mut egui::Ui| {
         if way_card(ui, "Start a shop", Way::Start, wz.fr.pick == Some(Way::Start), size, wide, enabled) {
@@ -910,17 +933,19 @@ fn page_way(ui: &mut egui::Ui, wz: &mut Wizard, w: f32) {
     if let Some(p) = picked {
         if wz.fr.pick != Some(p) {
             wz.fr.pick = Some(p);
-            wz.fr.checks.clear();
-            wz.fr.refused = None;
-            wz.fr.ask = None;
+            wz.fr.clear_check();
         }
     }
-    ui.add_space(18.0);
-    dim(ui, "Not sure? Start the shop on the PC that will be its admin PC, then join it from every other programming PC.");
+    ui.add_space(if short { 6.0 } else { 18.0 });
+    if short {
+        ui.label(design::secondary("You can change this later in Settings → Shop."));
+    } else {
+        message(ui, Tone::Info, "For a shared shop, start on the admin PC. Join from every other programming PC.");
+    }
 }
 
 fn page_backups(ui: &mut egui::Ui, wz: &mut Wizard) {
-    title(ui, "Backups", "Each day the first PC to open the program zips the whole Library into the backup folder. Keep a second copy on another drive or a NAS, so a dead server doesn't take the backups with it.");
+    title(ui, "Backups", "The first PC to open the program each day saves a zip of the whole Library. Use a separate drive or server for a second copy.");
     let busy = wz.busy();
     let Some(b) = &mut wz.backups else { return };
     crate::settings_ui::card(ui, "Daily backup", "", |ui| {
@@ -956,22 +981,26 @@ fn rail(ui: &mut egui::Ui, wz: &Wizard) {
         ui.add_space(4.0);
         ui.vertical(|ui| {
             ui.add_space(1.0);
-            ui.label(RichText::new("Sheet Nesting").size(17.0).strong().color(t.text_strong));
+            ui.label(design::heading(ui, "Sheet Nesting", 17.0));
             ui.label(RichText::new("Shop set-up").size(12.0).color(t.text_dim));
         });
     });
-    ui.add_space(34.0);
+    ui.add_space(24.0);
     let way = wz.way();
     let steps = setup::steps(way);
     let at = steps.iter().position(|s| *s == wz.step).unwrap_or(0);
+    let row = ((ui.available_height() - 68.0) / steps.len() as f32 - ui.spacing().item_spacing.y).clamp(36.0, 56.0);
     for (i, s) in steps.iter().enumerate() {
         let done = i < at || (*s == Step::Library && wz.library_done);
         let now = i == at;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row), Sense::hover());
         let p = ui.painter();
-        let c = Pos2::new(r.left() + 13.0, r.top() + 14.0);
+        if now {
+            p.rect_filled(r.expand2(Vec2::new(6.0, 0.0)), design::RADIUS, t.accent_soft);
+        }
+        let c = Pos2::new(r.left() + 16.0, r.top() + 19.0);
         if i + 1 < steps.len() {
-            p.line_segment([Pos2::new(c.x, c.y + 15.0), Pos2::new(c.x, r.bottom() + 1.0)], Stroke::new(2.0, if done { t.accent } else { t.border }));
+            p.line_segment([Pos2::new(c.x, c.y + 15.0), Pos2::new(c.x, r.bottom() + ui.spacing().item_spacing.y)], Stroke::new(2.0, if done { t.accent } else { t.border }));
         }
         if done {
             p.circle_filled(c, 13.0, t.accent);
@@ -986,9 +1015,13 @@ fn rail(ui: &mut egui::Ui, wz: &Wizard) {
             p.text(c, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(12.5), t.text_dim);
         }
         let x = r.left() + 40.0;
-        let head = if now { t.text_strong } else if done { t.text } else { t.text_dim };
-        p.text(Pos2::new(x, r.top() + 4.0), Align2::LEFT_TOP, s.title(way), if now { FontId::proportional(14.5) } else { FontId::proportional(14.0) }, head);
-        p.text(Pos2::new(x, r.top() + 24.0), Align2::LEFT_TOP, s.line(way), FontId::proportional(11.5), t.text_dim);
+        let head = if now { t.accent_fg } else if done { t.text } else { t.text_dim };
+        p.text(Pos2::new(x, r.top() + 8.0), Align2::LEFT_TOP, s.title(way), if now { design::weight(ui, 14.5) } else { FontId::proportional(14.0) }, head);
+        if row >= 46.0 {
+            let font = FontId::proportional(11.5);
+            let (line, _) = design::elide(ui, s.line(way), font.clone(), r.right() - x);
+            p.text(Pos2::new(x, r.top() + 28.0), Align2::LEFT_TOP, line, font, t.text_dim);
+        }
     }
     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
         ui.label(RichText::new(format!("Version {}", crate::updates::VERSION)).size(11.0).color(t.text_dim));
@@ -1003,7 +1036,7 @@ fn rail(ui: &mut egui::Ui, wz: &Wizard) {
 /// A column of at most `COLUMN` points, in the middle of the space left.
 fn column(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui, f32)) {
     let avail = ui.available_width();
-    let w = (avail - 80.0).clamp(360.0, COLUMN);
+    let w = (avail - if avail < 760.0 { 44.0 } else { 76.0 }).clamp(300.0, COLUMN);
     let side = ((avail - w) / 2.0).max(20.0);
     ui.horizontal_top(|ui| {
         ui.add_space(side);
@@ -1016,10 +1049,10 @@ fn column(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui, f32)) {
 
 fn title(ui: &mut egui::Ui, head: &str, sub: &str) {
     let t = th();
-    ui.label(RichText::new(head).size(28.0).strong().color(t.text_strong));
+    ui.label(design::heading(ui, head, if ui.available_width() < 660.0 { 24.0 } else { 28.0 }));
     ui.add_space(8.0);
     ui.label(RichText::new(sub).size(14.5).color(t.text_dim));
-    ui.add_space(26.0);
+    ui.add_space(18.0);
 }
 
 fn dim(ui: &mut egui::Ui, text: &str) {
@@ -1047,49 +1080,11 @@ fn numbered(ui: &mut egui::Ui, n: usize, text: &str) {
     ui.add_space(5.0);
 }
 
-/// The kinds of message box.
-#[derive(Clone, Copy, PartialEq)]
-enum Tone {
-    Ok,
-    Warn,
-    Info,
-}
-
-fn note_box(ui: &mut egui::Ui, tone: Tone, text: &str) {
-    let t = th();
-    let (fill, fg, mark) = match tone {
-        Tone::Ok => (t.ok_bg, t.ok_fg, "✔"),
-        Tone::Warn => (t.warn_bg, t.warn_fg, "⚠"),
-        Tone::Info => (t.accent_soft, t.accent_fg, "?"),
-    };
-    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, fg.gamma_multiply(0.35))).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            ui.label(RichText::new(mark).size(14.0).strong().color(fg));
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t.text)).wrap());
-        });
-    });
-}
-
-fn tag(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
-    let t = th();
-    let (fill, fg) = match tone {
-        Tone::Ok => (t.ok_bg, t.ok_fg),
-        Tone::Warn => (t.warn_bg, t.warn_fg),
-        Tone::Info => (t.hover, t.text_dim),
-    };
-    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(9)).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.0).color(fg));
-    })
-    .response
-}
-
 /// A label, a folder box and Browse….
 fn folder_field(ui: &mut egui::Ui, label: &str, folder: &mut String, hint: &str, pick_title: &str) {
     crate::settings_ui::row(ui, label, |ui| {
         let w = (ui.available_width() - 96.0).clamp(160.0, 360.0);
-        ui.add(egui::TextEdit::singleline(folder).desired_width(w).hint_text(hint).font(FontId::proportional(14.0)));
+        ui.add(egui::TextEdit::singleline(folder).layouter(&mut design::wrap_input).desired_width(w).hint_text(hint).font(FontId::proportional(14.0))).accessible_name(label);
         if ui.button("Browse…").clicked() {
             if let Some(d) = rfd::FileDialog::new().set_title(pick_title).pick_folder() {
                 *folder = d.display().to_string();
@@ -1104,25 +1099,25 @@ fn folder_field(ui: &mut egui::Ui, label: &str, folder: &mut String, hint: &str,
 fn post_field(ui: &mut egui::Ui, k: usize, label: &str, path: &mut String, exts: &[&str], start: &str, homes: &mut HashMap<String, PostHome>) -> bool {
     let mut typing = false;
     crate::settings_ui::row(ui, label, |ui| {
-        let w = (ui.available_width() - 130.0).clamp(160.0, 330.0);
-        let r = ui.add(egui::TextEdit::singleline(path).id(post_box(k, label)).desired_width(w).hint_text("built-in values").font(FontId::proportional(13.0)));
+        let w = crate::settings_ui::path_width(ui);
+        let r = ui.add(egui::TextEdit::singleline(path).layouter(&mut design::wrap_input).id(post_box(k, label)).desired_width(w).hint_text("built-in values").font(FontId::proportional(13.0))).accessible_name(label);
         // The box's own focus, kept while the window is in the background.
         typing = ui.memory(|mem| mem.has_focus(r.id));
         crate::settings_ui::browse_clear(ui, path, Some(("Post files", exts)), start, "", "Use the built-in values");
     });
     ui.horizontal(|ui| {
-        ui.add_space(154.0);
+        if ui.available_width() >= 460.0 { ui.add_space(148.0); }
         if typing {
-            tag(ui, "checked when you leave the box", Tone::Info);
+            badge(ui, Tone::Info, "checked when you leave the box");
             return;
         }
         let h = homes.entry(path.trim().to_string()).or_insert_with(|| setup::post_home(path)).clone();
         let tone = match h {
             PostHome::BuiltIn => Tone::Info,
-            _ if h.good() => Tone::Ok,
-            _ => Tone::Warn,
+            _ if h.good() => Tone::Good,
+            _ => Tone::Warning,
         };
-        tag(ui, h.tag(), tone);
+        badge(ui, tone, h.tag());
         ui.add(egui::Label::new(RichText::new(h.meaning()).size(11.5).color(th().text_dim)).wrap());
     });
     ui.add_space(6.0);
@@ -1131,18 +1126,26 @@ fn post_field(ui: &mut egui::Ui, k: usize, label: &str, path: &mut String, exts:
 
 /// The box of machine `k`'s post file `label`.
 fn post_box(k: usize, label: &str) -> egui::Id {
-    egui::Id::new(("setup_post", k, label))
+    egui::Id::unique(("setup_post", k, label))
 }
 
 /// "A job's programs go in …\<job name>".
 fn example(ui: &mut egui::Ui, base: &Path) {
-    crate::widgets::hrow(ui, RichText::new("A job's programs go in").size(11.5).color(th().text_dim), |ui| ui.label(RichText::new(base.join("<job name>").display().to_string()).monospace().size(11.5).color(th().text)));
+    let path = base.join("<job name>").display().to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(design::secondary("Example destination"));
+        ui.add(egui::Label::new(RichText::new(&path).monospace().size(12.0).color(th().text)).wrap()).on_hover_text(&path);
+    });
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
     ui.horizontal_top(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(96.0, 18.0), Sense::hover());
-        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, k, FontId::proportional(12.0), th().text_dim);
+        let font = FontId::proportional(12.0);
+        let w = (ui.available_width() * 0.38).min(96.0);
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+        let (shown, _) = design::elide(ui, k, font.clone(), w);
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, shown, font, th().text_dim);
+        resp.on_hover_text(k);
         ui.add(egui::Label::new(RichText::new(v).size(12.5).color(th().text_strong)).wrap());
     });
 }
@@ -1152,14 +1155,14 @@ fn summary(ui: &mut egui::Ui, w: f32, icon: Icon, head: &str, body: impl FnOnce(
     let t = th();
     ui.vertical(|ui| {
         ui.set_width(w);
-        egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        design::surface().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(108.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 14.0, t.accent_soft);
                 draw_icon(ui.painter(), r.shrink(6.0), icon, t.accent_fg);
-                ui.label(RichText::new(head).size(14.5).strong().color(t.text_strong));
+                ui.label(design::heading(ui, head, 14.5));
             });
             ui.add_space(6.0);
             body(ui);
@@ -1183,9 +1186,9 @@ fn place_row(ui: &mut egui::Ui, p: &setup::Place) {
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if p.there {
-                tag(ui, "there", Tone::Ok);
+                badge(ui, Tone::Good, "there");
             } else {
-                tag(ui, "made when needed", Tone::Info).on_hover_text(format!("Made: {}", p.made));
+                badge(ui, Tone::Info, "made when needed").on_hover_text(format!("Made: {}", p.made));
             }
         });
     });
@@ -1193,7 +1196,7 @@ fn place_row(ui: &mut egui::Ui, p: &setup::Place) {
 }
 
 /// Each check of a join or start, one per row, marked.
-fn check_rows(ui: &mut egui::Ui, checks: &[crate::engine::shop::Check]) {
+pub(crate) fn check_rows(ui: &mut egui::Ui, checks: &[crate::engine::shop::Check]) {
     use crate::engine::shop::Mark;
     let t = th();
     for c in checks {
@@ -1223,17 +1226,12 @@ fn check_rows(ui: &mut egui::Ui, checks: &[crate::engine::shop::Check]) {
 /// A filled button for a screen's main action. Its label names it in
 /// `engine::ops::GUI_MAP` as "setupui.rs/<label>".
 fn wiz_primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let t = th();
-    let text = RichText::new(label).size(14.0).strong().color(if enabled { Color32::WHITE } else { t.text_dim });
-    let b = egui::Button::new(text).fill(if enabled { t.accent } else { t.hover }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(150.0, 38.0));
-    ui.add_enabled(enabled, b)
+    design::primary_sized(ui, label, enabled, Vec2::new(150.0, 38.0))
 }
 
 /// An outlined button; named in GUI_MAP like `wiz_primary`.
 fn wiz_secondary(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let t = th();
-    let b = egui::Button::new(RichText::new(label).size(13.5).color(t.text_strong)).fill(t.card).stroke(Stroke::new(1.0, t.control_edge)).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(96.0, 36.0));
-    ui.add_enabled(enabled, b)
+    ui.add_enabled(enabled, egui::Button::new(label).min_size(Vec2::new(96.0, 36.0)))
 }
 
 /// A button that looks like a link; named in GUI_MAP like `wiz_primary`.
@@ -1246,16 +1244,38 @@ fn wiz_link(ui: &mut egui::Ui, label: &str) -> egui::Response {
 fn way_card(ui: &mut egui::Ui, title: &str, way: Way, picked: bool, size: Vec2, tall: bool, enabled: bool) -> bool {
     let t = th();
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let hover = enabled && resp.hovered();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, picked, title));
+    let hover = enabled && (resp.hovered() || resp.has_focus());
     let p = ui.painter();
     let fill = if picked { t.accent_soft } else if hover { t.hover } else { t.card };
-    let stroke = if picked { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, if hover { t.control_edge } else { t.border }) };
+    let stroke = if resp.has_focus() { Stroke::new(2.5, t.accent_fg) } else if picked { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, if hover { t.control_edge } else { t.border }) };
     p.rect(r, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
     let icon = match way {
         Way::Start => Icon::Server,
         Way::Join => Icon::Join,
         Way::ThisPc => Icon::Pc,
     };
+    // UX11: show all three routes above the footer even on a short display.
+    if size.y < 90.0 {
+        let c = r.left_center() + Vec2::new(29.0, 0.0);
+        p.circle_filled(c, 18.0, if picked { t.accent } else { t.accent_soft });
+        draw_icon(p, Rect::from_center_size(c, Vec2::splat(21.0)), icon, if picked { Color32::WHITE } else { t.accent_fg });
+        if picked {
+            let mark = r.right_center() - Vec2::new(21.0, 0.0);
+            p.circle_filled(mark, 10.0, t.accent);
+            check_mark(p, mark, 4.5, Color32::WHITE);
+        }
+        let hint = match way {
+            Way::Start => "Create the shared Library. This PC will manage the shop.",
+            Way::Join => "Use the existing shop folder on the server.",
+            Way::ThisPc => "Keep jobs here. You can join a shop later.",
+        };
+        let at = r.min + Vec2::new(58.0, 8.0);
+        p.text(at, Align2::LEFT_TOP, title, design::weight(ui, 15.0), t.text_strong);
+        let line = p.layout(hint.to_owned(), FontId::proportional(12.5), t.text, r.width() - 98.0);
+        p.galley(at + Vec2::new(0.0, 24.0), line, t.text);
+        return resp.on_hover_text(format!("{}\n{}", way.best_for(), way.words().1)).clicked() && enabled;
+    }
     let (ic, text_x, text_y, wrap) = if tall { (Pos2::new(r.left() + 46.0, r.top() + 46.0), r.left() + 22.0, r.top() + 88.0, r.width() - 44.0) } else { (Pos2::new(r.left() + 46.0, r.center().y), r.left() + 90.0, r.top() + 18.0, r.width() - 112.0) };
     p.circle_filled(ic, 26.0, if picked { t.accent } else { t.accent_soft });
     draw_icon(p, Rect::from_center_size(ic, Vec2::splat(30.0)), icon, if picked { Color32::WHITE } else { t.accent_fg });
@@ -1264,11 +1284,11 @@ fn way_card(ui: &mut egui::Ui, title: &str, way: Way, picked: bool, size: Vec2, 
         p.circle_filled(c, 10.0, t.accent);
         check_mark(p, c, 4.5, Color32::WHITE);
     }
-    p.text(Pos2::new(text_x, text_y), Align2::LEFT_TOP, title, FontId::proportional(17.0), t.text_strong);
+    p.text(Pos2::new(text_x, text_y), Align2::LEFT_TOP, title, design::weight(ui, 17.0), t.text_strong);
     let line = p.layout(way.words().1.to_string(), FontId::proportional(12.5), t.text, wrap);
     let line_h = line.size().y;
     p.galley(Pos2::new(text_x, text_y + 28.0), line, t.text);
-    let best = p.layout(format!("Best for: {}", way.best_for()), FontId::proportional(11.5), t.text_dim, wrap);
+    let best = p.layout(way.best_for().to_string(), FontId::proportional(11.5), t.text_dim, wrap);
     let y = if tall { r.bottom() - 18.0 - best.size().y } else { text_y + 34.0 + line_h };
     p.galley(Pos2::new(text_x, y), best, t.text_dim);
     let resp = resp.on_hover_text(way.words().1);
@@ -1279,21 +1299,29 @@ fn way_card(ui: &mut egui::Ui, title: &str, way: Way, picked: bool, size: Vec2, 
 fn machine_tile(ui: &mut egui::Ui, picked: bool, name: &str, sub: &str, posts_good: Option<bool>) -> egui::Response {
     let t = th();
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
-    let hover = resp.hovered();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, name));
+    let hover = resp.hovered() || resp.has_focus();
     let p = ui.painter();
     p.rect(r, CornerRadius::same(10), if picked { t.accent_soft } else if hover { t.hover } else { t.card }, Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { t.accent } else { t.border }), StrokeKind::Inside);
     let ic = Rect::from_center_size(Pos2::new(r.left() + 24.0, r.center().y), Vec2::splat(22.0));
     draw_icon(p, ic, Icon::Machine, if picked { t.accent_fg } else { t.text_dim });
-    let (name, _) = crate::settings_ui::elide(ui, name, FontId::proportional(13.5), r.width() - 70.0);
-    p.text(Pos2::new(r.left() + 46.0, r.top() + 11.0), Align2::LEFT_TOP, name, FontId::proportional(13.5), if picked { t.accent_fg } else { t.text_strong });
+    let full = format!("{name}   ·   {sub}");
+    let (name, _) = design::elide(ui, name, design::weight(ui, 13.5), r.width() - 70.0);
+    let (sub, _) = design::elide(ui, sub, FontId::proportional(11.5), r.width() - 54.0);
+    p.text(Pos2::new(r.left() + 46.0, r.top() + 11.0), Align2::LEFT_TOP, name, design::weight(ui, 13.5), if picked { t.accent_fg } else { t.text_strong });
     p.text(Pos2::new(r.left() + 46.0, r.top() + 31.0), Align2::LEFT_TOP, sub, FontId::proportional(11.5), t.text_dim);
     let (dot, said) = match posts_good {
         Some(true) => (t.ok_fg, "Its post files are where every PC can use them"),
         Some(false) => (t.warn_fg, "Check its post files"),
         None => (t.text_dim, "Its post files are checked once their box is left"),
     };
-    p.circle_filled(Pos2::new(r.right() - 14.0, r.top() + 14.0), 4.0, dot);
-    resp.on_hover_text(said)
+    let c = Pos2::new(r.right() - 15.0, r.top() + 16.0);
+    if posts_good == Some(true) {
+        check_mark(p, c, 5.5, dot);
+    } else {
+        p.text(c, Align2::CENTER_CENTER, if posts_good.is_none() { "…" } else { "!" }, design::weight(ui, 15.0), dot);
+    }
+    resp.on_hover_text(format!("{full}\n{said}"))
 }
 
 /// A tile of the welcome screen.
@@ -1305,7 +1333,7 @@ fn feature_tile(ui: &mut egui::Ui, size: Vec2, icon: Icon, head: &str, line: &st
     let c = Pos2::new(r.left() + 36.0, r.top() + 36.0);
     p.circle_filled(c, 20.0, t.accent_soft);
     draw_icon(p, Rect::from_center_size(c, Vec2::splat(22.0)), icon, t.accent_fg);
-    p.text(Pos2::new(r.left() + 68.0, r.top() + 18.0), Align2::LEFT_TOP, head, FontId::proportional(15.0), t.text_strong);
+    p.text(Pos2::new(r.left() + 68.0, r.top() + 18.0), Align2::LEFT_TOP, head, design::weight(ui, 15.0), t.text_strong);
     let g = p.layout(line.to_string(), FontId::proportional(12.5), t.text_dim, r.width() - 88.0);
     p.galley(Pos2::new(r.left() + 68.0, r.top() + 42.0), g, t.text_dim);
 }
@@ -1466,9 +1494,9 @@ mod tests {
         let mut a = App::new(None);
         a.cfg.machines = ["Laser 01", "Plasma 01", "Laser 02", "Waterjet 01"].map(|n| crate::settings::Machine { name: n.into(), ..Default::default() }).to_vec();
         a.cfg.active_machine = 2;
-        a.setup_remove_machine(0);
+        a.remove_configured_machine(0);
         assert_eq!(a.cfg.machine().name, "Laser 02");
-        a.setup_remove_machine(1);
+        a.remove_configured_machine(1);
         assert_eq!(a.cfg.machine().name, "Waterjet 01", "the one after the machine removed takes over");
     }
 }

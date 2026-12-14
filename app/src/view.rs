@@ -51,6 +51,13 @@ pub enum ViewState {
 }
 
 impl ViewState {
+    /// UX10: in Fit the whole cut is visible. Only follow the head in a
+    /// zoomed or panned view, or when it would actually leave the canvas.
+    pub fn follow_head(&self, rect: Rect, head: Pos2) -> bool {
+        let visible = if matches!(self, Self::Fit) { rect } else { rect.shrink2(rect.size() * 0.2) };
+        !visible.contains(head)
+    }
+
     /// This view zoomed to `zoom` times the fitted scale and/or its fitted
     /// centre moved `pan` screen points, as the start-up flags ask.
     pub fn rel(self, zoom: Option<f64>, pan: Option<[f64; 2]>) -> ViewState {

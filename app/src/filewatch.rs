@@ -5,10 +5,9 @@
 
 use crate::engine::imports::job_sig;
 use crate::jobfile::{self, JobFile};
-use crate::theme::th;
+use crate::design::{self, Tone};
 use crate::{App, Pending};
 use eframe::egui;
-use egui::{Align2, Color32, RichText, Vec2};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -131,38 +130,31 @@ impl App {
     /// The question when the file and the window both changed.
     pub fn job_file_dialog(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let mut close = false;
-        egui::Window::new("Job changed on disk").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.set_max_width(440.0);
-            ui.label(format!(
-                "'{}' was changed in its file by another program (an agent or a script) while you have changes here that aren't saved.",
-                self.job_name
-            ));
-            ui.label(RichText::new(path.display().to_string()).size(11.0).color(th().text_dim));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let primary = egui::Button::new(RichText::new("Reload from the file").color(Color32::WHITE).strong()).fill(th().accent);
-                if ui.add(primary).on_hover_text("Take the file's version; your changes here are dropped").clicked() {
-                    match jobfile::load(path) {
-                        Ok(j) => {
-                            self.reload_job_file(j, path);
-                            // As after an automatic reload (PL2), also when
-                            // this button is pressed with Enter.
-                            egui::Popup::close_all(ctx);
-                        }
-                        Err(e) => self.status = format!("Couldn't reload {}: {e}", path.display()),
+        design::prompt(ctx, "file_changes", "Job changed on disk", 530.0).show(ctx, |ui| {
+            design::window_body(ui);
+            design::message(ui, Tone::Warning, &format!("Another program changed “{}” on disk. You also have unsaved changes here.", self.job_name));
+            ui.add(egui::Label::new(design::secondary(path.display().to_string())).wrap());
+            if design::choice(ui, "Reload from the file", "Use the file on disk and lose your unsaved changes here.", Tone::Warning).clicked() {
+                match jobfile::load(path) {
+                    Ok(j) => {
+                        self.reload_job_file(j, path);
+                        // As after an automatic reload (PL2), also when
+                        // this button is pressed with Enter.
+                        egui::Popup::close_all(ctx);
                     }
-                    close = true;
+                    Err(e) => self.status = format!("Couldn't reload {}: {e}", path.display()),
                 }
-                if ui.button("Keep mine").on_hover_text("Keep the window's version; saving will write over the file's").clicked() {
-                    // Don't ask again for this version of the file.
-                    if let (Some(l), Ok(j)) = (self.job_link.as_mut(), jobfile::load(path)) {
-                        l.mtime = mtime(path);
-                        l.disk_sig = job_sig(&j);
-                    }
-                    self.status = "Kept the window's version — saving will write over the file.".into();
-                    close = true;
+                close = true;
+            }
+            if design::choice(ui, "Keep mine", "Keep your changes here. Saving will replace the version on disk.", Tone::Neutral).clicked() {
+                // Don't ask again for this version of the file.
+                if let (Some(l), Ok(j)) = (self.job_link.as_mut(), jobfile::load(path)) {
+                    l.mtime = mtime(path);
+                    l.disk_sig = job_sig(&j);
                 }
-            });
+                self.status = "Kept the window's version — saving will write over the file.".into();
+                close = true;
+            }
         });
         close
     }

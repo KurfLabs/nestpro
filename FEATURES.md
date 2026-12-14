@@ -34,7 +34,7 @@ original (or a real job).
 | ID | What | Status | Pri | Notes / source |
 |---|---|---|---|---|
 | STK-4 | Prenesting: temporary sheet formats, trimmed to the nested size (coils), optionally added to stock | Missing | ★ | manual pp. 209–213 |
-| STK-5 | Reference formats for sheets and remnants (`[MAT]` `[LNG]` `[WDT]` `[THK]` `[UD1-3]` `[AUT]` `[SHT]`) | Missing | ★★ | manual p. 204; counters (`1`…, `<sheet>-<n>`) and asking for remnant references on save (MECHANICS ST6, BN8; agents: `stock-book refs=`) are built |
+| STK-5 | Automatic references for new stock sheets | Partial | ★★ | Sheet patterns have a preview. Creation still uses an entered reference or a counter. Remnants support a pattern, a counter or a prompt on save (ST6, BN8, `stock-book refs=`). |
 | STK-7 | Warehouses, locations, stock movements, minimum stock / reorder | Missing | ★ | the original's `WWHH_*` database tables |
 | STK-8 | Sheets: delete all of a subjob / job, Go to, change quantity, change data (length, width, remnant margin, user data) for the sheet / subjob / job, background image | Partial | ★ | a stock item on the current sheet (Sheet stock window); agents: `sheet-add` / `sheet-change` / `sheet-delete` |
 | STK-10 | When the stock runs out, the rest go on the job's own sheet size (the original leaves them unnested) | Estimate | ★★ | Do All option `fallback_job_size`, on by default (`stock.rs`); agents: `nest stock=only` turns it off |
@@ -414,14 +414,13 @@ original (or a real job).
 | AGT-4 | Agent operation for the Lantek database browser (Windows only) | Missing | ★ | `dbbrowse.rs` |
 | AGT-5 | Command-line answers in a Windows console from the windowed `nestpro.exe`: type-checked, never run on a Windows PC | Estimate | ★★ | `cli.rs` |
 | AGT-6 | Agent operations for the semi-automatic remnant (click an area) and rotating / mirroring an empty remnant sheet | Missing | ★ | built in the window (MECHANICS ST9, ST10) |
-| AGT-7 | Agent operations for the ERP/MES link: **send the nest back** and forget a work order (listing the planner's work orders and opening one as job files are built: `work-orders`, `work-order-open`, MECHANICS AG9) | Partial | ★★★ | built in the window (`erpui.rs`, `integrations/`, MECHANICS "ERP / MES integrations"); the send replaces the step's whole nest, so it belongs in AGT-23's release |
-| AGT-8 | Panel buttons, right-click menu entries, picks and tick boxes from before the agent-parity check, not yet mapped in `GUI_MAP` (an operation, or view:/gui:/todo: with a reason) | Partial | ★★ | `engine/gui_unreviewed.txt` lists them; it only gets shorter (`tools/agent-parity.sh`) |
+| AGT-7 | Agent operations for the ERP/MES link: **send the nest back**, forget a work order and import selected open job operations (listing the planner's work orders and opening one as job files are built: `work-orders`, `work-order-open`, MECHANICS AG9) | Partial | ★★★ | built in the window (`erpui.rs`, `integrations/`, MECHANICS "ERP / MES integrations"); the send replaces the step's whole nest, so it belongs in AGT-23's release |
 | AGT-13 | Agent operation to change a made-up part's shape (rectangle, disc…) after it is added: `edit-part` changes its sizes only | Missing | ★ | the Part screen's Shape list (`ui_parts.rs`) |
 | AGT-14 | Agents put a stock sheet on a sheet and re-nest it in one step, as the stock window's "Use it and re-nest sheet N" does: `sheet-change` refuses when parts would end up over the new sheet's edge | Missing | ★★ | `stockui.rs`; `sheet-change` + `renest-sheet` |
 | AGT-15 | Agents allow a part's turns one angle at a time (0°, 90°, 180°, 270°) as the Part Properties boxes do: `edit-part rotate` is one switch for all 90° turns | Missing | ★ | `ui_parts.rs` |
 | AGT-16 | Agents' `text`: place a text at a point, along an element or round an arc, and delete one text instead of all of the part's | Missing | ★ | `techui.rs`, `textedit.rs` (DRW-3 covers moving and editing one) |
 | AGT-17 | Agents move a straight cut line (`cut-line` can only delete it and draw it again) | Missing | ★ | `cutoff.rs` |
-| AGT-18 | Agents book a job without storing its remnants that once, as the window's "Cancel" in the remnant naming window does | Missing | ★ | `stockui.rs`, `stock-book` |
+| AGT-18 | Agents book a job without storing its remnants that once, as “Save without remnants” in the naming window does | Missing | ★ | `stockui.rs`, `stock-book` |
 | AGT-19 | The MCP tool list is about 76 KB (60 tools) that every agent loads before it starts: shorten the tool descriptions and keep the long explanations behind `help` | Missing | ★★ | `mcp.rs`, `engine/ops.rs` |
 | AGT-20 | An option an operation doesn't take exits with 1 (refused), but the README says a bad command exits with 2 | Missing | ★ | `cli.rs`, `engine/session.rs` |
 | AGT-21 | **An agent can make a new Library**: on a new PC every stock operation says to make one in Settings → Folders, and `setup start` needs one already there; no operation makes one (the window's Make a new Library does). E.g. `library mode=create dir=…`, and the refusals pointing at it | Missing | ★ | bug hunt 2026-11-30 (GUI-7); `library::create`, `engine/shop.rs` |
@@ -454,6 +453,7 @@ original (or a real job).
 | AGT-50 | **A block inserted on a frozen layer**: the reader hides the block's objects on layer 0 (they take the insert's layer) but not those on layers of their own, which AutoCAD hides with the whole block; the import and the part check read those as drawn | Missing | ★ | MECHANICS DX3, DX5 |
 | AGT-51 | **One finding per line**: a line with two bad stretches (two gaps in one etch line) is one finding from the first to the last, and a line cut by two contours names only the one along most of it | Missing | ★ | MECHANICS AG17 |
 | AGT-52 | **Agents can't picture a small area**: `render` draws the whole sheet or part, with no window or zoom, so an agent can't see a small feature the way the zoomed-in screen shows it (the numbers are there: `part-measure`, `part-contours`) | Missing | ★ | MECHANICS V2; zoom 2026-12-12 |
+| AGT-53 | **Switch stock on a nested sheet**. The stock window can try placing every part again on the new size, leave parts over the edge after review, or offer to switch the job’s material. Agents can change stock when everything fits. They need separate steps to change material or move or remove parts that would overhang. | Missing | ★ | ST18, `sheet-change` |
 
 ## App (APP)
 
@@ -462,7 +462,6 @@ original (or a real job).
 | APP-1 | Start-up: `/hide`, single-copy check, splash, help files | Missing | ★ | MECHANICS SU1–SU7 |
 | APP-2 | Quick ring set up per screen in Settings: choose the tool in each of the 8 slots of the Part view, on-a-part and empty-sheet rings (any ribbon command), keeping the shared tools anchored | Missing | ★★ | MECHANICS QR1, QR2; the built-in rings come first, so operators find out what they miss |
 | APP-3 | Active / inactive machines: an inactive machine shows grey and in italics and can't take new jobs or nestings | Missing | ★ | MECHANICS "Lantek Expert v44 new features" (2.1.3) |
-| APP-4 | Hover cards on every ribbon button: a bold title, the button's icon and one plain sentence of what it does; the ribbon shows plain text tooltips | Missing | ★★ | planning 2026-11-09 (`GLOSSARY.md`, `docs/adr/`) |
 | APP-5 | The same machine, material and technology settings on every programming PC. Each PC keeps its own today, so a job opened on another PC can give a different program. The original can keep its machine settings files on the network | Missing | ★★★ | shared Library plan 2026-11-09; spec #179, ADR 0007 |
 | APP-6 | Shop set-up: a first-run choice of a local or shared Library, a shop name, joining a shop from another PC, backups and version upgrades, the installer | Missing | ★★ | shared Library plan 2026-11-09; ADR 0003; spec #178, ADR 0006 |
 | APP-6a | **Machines are set up on each PC, and only in the window.** The set-up's Machines & posts screen sets up this PC's machines: a PC that joins a shop sets the same machines up again (the shop's machines don't come with joining), post files aren't copied into the shop folder, and agents can't add, bring over or remove machines (they read them with `machines` and `app-folders`). Waits on shared machine settings (APP-5) | Missing | ★★ | MECHANICS SH18; spec #179, ADR 0007 |
@@ -617,6 +616,9 @@ Parked: a later workspace, after tube cutting.
 | ID | What | Built |
 |---|---|---|
 | JOB-114 | **WIP and Saved in the Job Explorer**. Each job appears once. Drag it to a tab, use its move button or move a whole order from its folder menu. Moving a Library job preserves its folder and record, and other PCs see the stage after refresh. Agents use `job-folders mode=stage`. | 2026-12-12 (MECHANICS JX22–JX24) |
+| APP-39 | **Desktop design across 2D and Tube** (UX7–UX11). Shared navigation, searchable Settings and section links, work orders, list and drawing controls, inspectors, reviews, setup and confirmations. See the [interface guide](docs/interface.md). | 2026-12-13 |
+| APP-4 | **Ribbon help** (UX7). Hover cards show the command icon, name and purpose, including on disabled commands. | 2026-12-13 |
+| AGT-8 | **Panel coverage**. All controls from the original review list are mapped to operations, view or local actions, or tracked gaps. The parity checks also recognize the shared controls. | 2026-12-13 |
 | APP-38 | **Part and sheet controls** (UX1–UX6). Directional slide buttons, part settings and placement counts, live selection checks, full-row picks, separate lead and tab tools, a labelled start-position keypad and shared picker and ribbon controls. The agent catalog explains the origin for position 5 on loose and nested parts. | 2026-12-12 |
 | TUB-38 | **Offline tube programs.** Create and inspect one design, a bar or all bars. Save ordered paths to a review document. Inspect the regenerated main program of a separate LT8 BPF with its own settings. No machine transfer (TU29–TU34) | 2026-12-12 |
 | TUB-28 | **Sheet and tube work in Jobs.** Job Explorer shows the kind of work. Both sets of quantities stay visible when switching lists. Tube parts have section, material, length, quantity, feature checks, a solid preview and direct access to Part 3D. Sheet commands stay in 2D cutting. Agents get the separate counts in `info` (TU23–TU25). | 2026-12-12 |

@@ -11,7 +11,7 @@ use crate::shared::{in_background, take_done};
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
-use egui::RichText;
+use crate::design::{self, Tone};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What background hold work brings back (CU5, CU6): the holds it let go
@@ -550,11 +550,11 @@ impl App {
         let by = a.u.by().map_or_else(|| "a PC its hold doesn't name".to_string(), |w| w.label());
         let mut pick: Option<&str> = None;
         let title = if a.warning { "Take over this job?" } else { "This job is in use" };
-        egui::Window::new(RichText::new(title).size(15.0).strong()).id(egui::Id::unique("in_use_question")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(500.0);
+        design::prompt(ctx, "in_use_question", title, 528.0).show(ctx, |ui| {
+            design::window_body(ui);
             let text = if a.warning {
                 format!(
-                    "{by} has had {} in use {}. Taking it over moves it to this PC: their PC is told the next time it checks, within about 30 seconds, and their changes not yet saved can then only be saved as a copy. Take it over only when you know they've finished, or after asking them.",
+                    "{by} has had {} in use {}. Taking it over moves it to this PC. Their PC is told the next time it checks, within about 30 seconds, and their changes not yet saved can then only be saved as a copy. Take it over only when you know they've finished, or after asking them.",
                     a.u.name,
                     a.u.hold.as_ref().map_or_else(String::new, |h| inuse::since(&self.clock, h.since))
                 )
@@ -562,24 +562,18 @@ impl App {
                 match a.what {
                     Opening::Save => format!("{} Nothing was saved.", a.u.said(&self.clock)),
                     _ if allow => format!("{} You can open it here too, or take it over.", a.u.said(&self.clock)),
-                    _ => format!("{} This PC's settings don't let a job someone else has in use be opened; you can take it over.", a.u.said(&self.clock)),
+                    _ => format!("{} This PC requires you to take over the job before opening it.", a.u.said(&self.clock)),
                 }
             };
-            egui::Frame::new().fill(th().warn_bg).corner_radius(4.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(text).color(th().warn_fg));
-            });
-            ui.add_space(8.0);
+            design::message(ui, Tone::Warning, &text);
             let mut row = |ui: &mut egui::Ui, key: &'static str, label: &str, what: &str| {
-                ui.horizontal(|ui| {
-                    let b = egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(170.0, 28.0));
-                    if ui.add(b).clicked() {
-                        pick = Some(key);
-                    }
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(what).size(12.0).color(th().text_dim)).wrap());
-                });
-                ui.add_space(2.0);
+                let tone = match key {
+                    "confirm" => Tone::Danger,
+                    "take" => Tone::Warning,
+                    "copy" | "anyway" => Tone::Info,
+                    _ => Tone::Neutral,
+                };
+                if design::choice(ui, label, what, tone).clicked() { pick = Some(key); }
             };
             if a.warning {
                 row(ui, "confirm", "Take over", &format!("{} moves to this PC now.", a.u.name));
@@ -587,11 +581,11 @@ impl App {
             } else {
                 match a.what {
                     Opening::Save => row(ui, "copy", "Save mine as a copy", "Save yours as a new job under a free name. Theirs stays theirs."),
-                    _ if allow => row(ui, "anyway", "Open anyway", "Open it here too. It stays theirs; if they save first, saving asks you."),
+                    _ if allow => row(ui, "anyway", "Open anyway", "Open it here too. If they save first, you’ll be asked before saving."),
                     _ => {}
                 }
-                row(ui, "take", "Take over…", &format!("Move it to this PC; {by} is told."));
-                row(ui, "cancel", "Cancel", if a.what == Opening::Save { "Keep working; nothing is saved." } else { "Don't open it." });
+                row(ui, "take", "Take over…", &format!("Move it to this PC and notify {by}."));
+                row(ui, "cancel", "Cancel", if a.what == Opening::Save { "Keep working without saving." } else { "Don't open it." });
             }
         });
         match pick {
@@ -626,16 +620,16 @@ impl App {
         let mut copy = false;
         let mut ok = false;
         let by = u.by().map_or_else(|| "Another PC".to_string(), |w| w.label());
-        egui::Window::new(RichText::new("Someone else has taken over this job").size(15.0).strong()).id(egui::Id::unique("taken_over")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(500.0);
-            egui::Frame::new().fill(th().warn_bg).corner_radius(4.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{by} has taken over {} (in use by them {}). Your changes are still here: save them as a copy, or Save job to keep them in a file on this PC. Saving over the job asks while they have it.", u.name, u.hold.as_ref().map_or_else(String::new, |h| inuse::since(&self.clock, h.since)))).color(th().warn_fg));
+        design::prompt(ctx, "taken_over", "Someone else has taken over this job", 500.0).show(ctx, |ui| {
+            design::window_body(ui);
+            let since = u.hold.as_ref().map_or_else(String::new, |h| inuse::since(&self.clock, h.since));
+            design::message(ui, Tone::Warning, &format!("{by} has taken over {} (in use by them {since}).", u.name));
+            design::prompt_body(ui, |ui| {
+                ui.label("Your changes are still here. Save them as a copy, or use Save job to keep them in a file on this PC. Saving over the job asks while they have it.");
             });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                copy = ui.add(egui::Button::new(RichText::new("Save mine as a copy").strong()).min_size(egui::vec2(170.0, 28.0))).clicked();
-                ok = ui.add(egui::Button::new("OK").min_size(egui::vec2(80.0, 28.0))).clicked();
+            design::actions(ui, |ui| {
+                copy = design::primary(ui, "Save mine as a copy", true).clicked();
+                ok = ui.button("OK").clicked();
             });
         });
         if copy || ok {

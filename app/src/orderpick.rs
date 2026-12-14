@@ -22,7 +22,7 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2
 /// colour (CO13; our own colour).
 pub const HAND: Color32 = Color32::from_rgb(34, 211, 238);
 /// Numbers and rapids of the automatic order after them: grey (CO13).
-pub const AUTO: Color32 = Color32::from_rgb(140, 144, 156);
+pub const AUTO: Color32 = Color32::from_rgb(173, 187, 207);
 /// The status line while picking (CO11).
 pub const PICK_HINT: &str = "Pick contours in cut order — Esc ends";
 
@@ -137,6 +137,86 @@ pub struct OrderPick {
     pub demo_card: Option<String>,
 }
 
+/// UX8: number the stops in small settings examples. The order of the
+/// shapes is more useful than the length of a move between their centres.
+fn example_path(ui: &mut egui::Ui, title: &str, cells: &[[f64; 4]], holes: bool) {
+    let t = th();
+    let width = ui.available_width().clamp(180.0, 310.0);
+    let height = width / 2.0;
+    ui.label(crate::design::caption(ui, title));
+    let (area, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if !ui.is_rect_visible(area) { return; }
+    let p = ui.painter_at(area);
+    p.rect(area, 3, t.field, Stroke::new(1.0, t.control_edge), egui::StrokeKind::Inside);
+    let point = |x: f64, y: f64| area.left_bottom() + egui::vec2(x as f32, -y as f32) * (width / 240.0);
+    let shapes: Vec<Rect> = cells.iter().map(|&[x, y, r, b]| Rect::from_two_pos(point(x, y), point(r, b))).collect();
+    if !holes {
+        for r in &shapes {
+            p.rect(r.shrink(2.0), 2, t.accent_soft, Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
+        }
+    }
+    for pair in shapes.windows(2) {
+        let a = pair[0].center();
+        let b = pair[1].center();
+        let path = [a, b];
+        p.extend(egui::Shape::dashed_line(&path, Stroke::new(1.5, t.text_dim), 4.0, 3.0));
+    }
+    for (i, r) in shapes.iter().enumerate() {
+        let center = r.center();
+        let radius = if holes { (r.width() / 2.0).max(9.5) } else { 10.0 };
+        let (fill, ink) = if i == 0 { (t.accent, Color32::WHITE) } else { (t.card, t.accent_fg) };
+        p.circle(center, radius, fill, Stroke::new(1.3, t.accent_fg));
+        p.text(center, egui::Align2::CENTER_CENTER, (i + 1).to_string(), crate::design::weight(ui, 12.0), ink);
+    }
+    response.on_hover_text("Numbers show the sequence. The blue circle is first. Dashed lines connect consecutive steps.");
+}
+
+/// CZ1–CZ6: even when a machine file calls for hundreds of rows, draw
+/// just a few to explain the traversal. Keep the actual count in the text.
+pub(crate) fn sheet_example(ui: &mut egui::Ui, order: &crate::ct1::SheetOrder) {
+    use crate::design::secondary;
+    if order.as_placed {
+        let parts = [[6.0, 8.0, 75.0, 111.0], [80.0, 8.0, 173.0, 55.0], [80.0, 60.0, 131.0, 111.0],
+            [135.0, 60.0, 173.0, 111.0], [178.0, 60.0, 234.0, 111.0], [178.0, 8.0, 234.0, 55.0]];
+        example_path(ui, "Example · parts in sheet list order", &parts, false);
+        ui.label(secondary("Follow the list created by nesting, opening or placing parts."));
+    } else {
+        let sample = crate::ct1::SheetOrder { zones_x: order.zones_x.clamp(1, 5), zones_y: order.zones_y.clamp(1, 3), ..*order };
+        let zones = crate::ct1::zones(240.0, 120.0, &sample);
+        let title = format!("Example · {} × {} zones", sample.zones_x, sample.zones_y);
+        example_path(ui, &title, &zones, false);
+        ui.label(secondary(format!("Machine grid   {} × {}   ·   Nearest part first within a zone.", order.zones_x.max(1), order.zones_y.max(1))));
+    }
+}
+
+/// CO14, CO21–CO25: use the ordering calculation on the same example
+/// drawing for every mode. The head starts in the lower left.
+fn example_holes(order: &crate::ct1::HoleOrder) -> Vec<[f64; 4]> {
+    let points = [[119.0, 90.0, 15.0], [27.0, 30.0, 11.0], [165.0, 30.0, 11.0], [211.0, 90.0, 15.0],
+        [73.0, 30.0, 11.0], [211.0, 30.0, 11.0], [119.0, 30.0, 11.0], [27.0, 90.0, 15.0]];
+    let holes = points.map(|[x, y, r]| cutorder::HoleAt { lo: [x - r, y - r], hi: [x + r, y + r], at: [x, y] });
+    cutorder::hole_order(&holes, [0.0, 0.0, 240.0, 120.0], [0.0, 0.0], order).into_iter().map(|i| {
+        let h = holes[i];
+        [h.lo[0], h.lo[1], h.hi[0], h.hi[1]]
+    }).collect()
+}
+
+pub(crate) fn hole_example(ui: &mut egui::Ui, order: &crate::ct1::HoleOrder, unit: crate::units::LenUnit) {
+    use crate::ct1::HoleMode;
+    use crate::design::{secondary, message, Tone};
+    let title = format!("Example · {}", unit.size(240.0, 120.0, 1));
+    example_path(ui, &title, &example_holes(order), true);
+    ui.label(secondary(match order.mode {
+        HoleMode::None => "Use the hole sequence in the drawing.",
+        HoleMode::MinimumHeat => "Minimum heat is unavailable. Holes follow the drawing.",
+        HoleMode::Proximity => "Start at the lower left of this example. Cut the nearest hole next.",
+        HoleMode::Direction => "Alternate direction on each pass. The head starts at the lower left of this example.",
+    }));
+    if order.small_first && (order.big_length == 0.0 || order.big_width == 0.0) {
+        message(ui, Tone::Warning, "Zero in either size field counts every hole as big. Set both limits to distinguish small holes.");
+    }
+}
+
 /// One contour of the cut order as the drawing shows it (CO13).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stop {
@@ -182,20 +262,54 @@ pub fn stops(part: &Part, plan: &SheetPlan) -> Vec<Stop> {
 /// The cut order on the drawing (CO13): each contour's number where it
 /// starts, and dashed rapids from where one ends to where the next starts.
 /// Set by hand solid, the automatic order after them grey.
-pub fn paint_order(painter: &egui::Painter, stops: &[Stop], map: &crate::view::Map) {
+pub fn paint_order(painter: &egui::Painter, stops: &[Stop], map: &crate::view::Map, summary: Rect) {
     for w in stops.windows(2) {
         let col = if w[1].by_hand { HAND } else { AUTO };
         map.dashed(painter, &[w[0].end, w[1].start], false, Stroke::new(1.4, col), 6.0, 4.0);
     }
-    for (n, s) in stops.iter().enumerate().filter(|(_, s)| map.sees([s.start[0], s.start[1], s.start[0], s.start[1]], 40.0)) {
-        number_tag(painter, map.pt(s.start) + Vec2::new(13.0, -13.0), n + 1, s.by_hand);
+    let visible = || stops.iter().enumerate().filter(|(_, s)| map.sees([s.start[0], s.start[1], s.start[0], s.start[1]], 40.0));
+    let mut used = std::collections::HashSet::new();
+    for (_, s) in visible() {
+        used.extend(cells(Rect::from_center_size(map.pt(s.start), Vec2::splat(6.0))));
+    }
+    let clip = painter.clip_rect().shrink(2.0);
+    for (n, s) in visible() {
+        let text = (n + 1).to_string();
+        let r = tag_position(map.pt(s.start), &text, clip, summary, &used);
+        used.extend(cells(r));
+        number_tag(painter, r, &text, s.by_hand);
     }
 }
 
-/// A cut-order number centred on `at`: solid when set by hand, grey after.
-fn number_tag(painter: &egui::Painter, at: Pos2, n: usize, by_hand: bool) {
-    let text = n.to_string();
-    let r = Rect::from_center_size(at, Vec2::new(10.0 + 6.5 * text.len() as f32, 16.0).max(Vec2::new(18.0, 16.0)));
+/// UX10: a small grid avoids checking every earlier number on a drawing
+/// with many holes. Reserve the pierces first so the pointer targets stay clear.
+fn cells(r: Rect) -> impl Iterator<Item = (i32, i32)> {
+    let grid = |v: f32| (v / 4.0).floor() as i32;
+    let xs = grid(r.left())..=grid(r.right());
+    (grid(r.top())..=grid(r.bottom())).flat_map(move |y| xs.clone().map(move |x| (x, y)))
+}
+
+fn tag_position(start: Pos2, text: &str, clip: Rect, summary: Rect, used: &std::collections::HashSet<(i32, i32)>) -> Rect {
+    let size = Vec2::new((10.0 + 6.5 * text.len() as f32).max(18.0), 16.0);
+    // Leave one clear grid cell beyond the 3 px pierce. Otherwise the
+    // pierce can block all its own corners at some zoom levels.
+    let dx = size.x * 0.5 + 7.5;
+    let dy = size.y * 0.5 + 7.5;
+    let offsets = [(dx, -dy), (-dx, -dy), (dx, dy), (-dx, dy), (dx, 0.0), (-dx, 0.0), (0.0, -dy), (0.0, dy)];
+    // If all positions are crowded, keep the number beside its pierce
+    // and in the drawing. Zooming in will separate the labels again.
+    let mut fallback = None;
+    for (x, y) in offsets {
+        let r = Rect::from_center_size(start + Vec2::new(x, y), size);
+        if !clip.contains_rect(r) || (summary.is_positive() && r.intersects(summary.expand(2.0))) { continue; }
+        if !cells(r).any(|c| used.contains(&c)) { return r; }
+        fallback.get_or_insert(r);
+    }
+    fallback.unwrap_or_else(|| Rect::from_center_size(start + Vec2::new(dx, -dy), size))
+}
+
+/// A cut-order number, solid when set by hand, grey after.
+fn number_tag(painter: &egui::Painter, r: Rect, text: &str, by_hand: bool) {
     let font = FontId::proportional(10.5);
     if by_hand {
         painter.rect_filled(r, CornerRadius::same(4), HAND);
@@ -214,7 +328,7 @@ pub fn legend(painter: &egui::Painter, at: Pos2, dim: Color32) -> f32 {
     painter.extend(egui::Shape::dashed_line(&[at, at + Vec2::new(18.0, 0.0)], Stroke::new(1.4, AUTO), 4.0, 3.0));
     let label = painter.text(at + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "rapid", font.clone(), dim);
     let x = label.right() + 18.0;
-    number_tag(painter, Pos2::new(x + 9.0, at.y), 1, true);
+    number_tag(painter, Rect::from_center_size(Pos2::new(x + 9.0, at.y), Vec2::new(18.0, 16.0)), "1", true);
     painter.text(Pos2::new(x + 24.0, at.y), egui::Align2::LEFT_CENTER, "order set by hand", font, dim);
     x + 150.0
 }
@@ -279,16 +393,19 @@ pub struct ContoursMenu {
 /// name and colour, and how many of the part's cut contours are at it.
 pub fn quality_list(ui: &mut egui::Ui, m: &ContoursMenu) -> Option<CutQuality> {
     let mut pick = None;
-    ui.set_min_width(220.0);
-    ui.label(egui::RichText::new("Add the contours cut at").size(11.5).color(th().text_dim));
-    for &(q, n) in &m.qualities {
-        let text = crate::techui::quality_text(&m.names, q);
-        let count = if n == 1 { "1 contour".to_string() } else { format!("{n} contours") };
-        let b = egui::Button::new(text).right_text(egui::RichText::new(count).size(11.5).color(th().text_dim)).frame(false).min_size(Vec2::new(210.0, 22.0));
-        if ui.add(b).on_hover_text(format!("Add every contour cut at {} not yet in the cut order", m.names.label(q))).clicked() {
-            pick = Some(q);
+    crate::design::menu_header(ui, "Add contours by cut quality");
+    let height = (ui.ctx().content_rect().height() - 86.0).clamp(116.0, 480.0);
+    egui::ScrollArea::vertical().id_salt("contour_qualities").max_height(height).show(ui, |ui| {
+        for &(q, n) in &m.qualities {
+            let text = crate::techui::quality_text(&m.names, q);
+            let count = crate::design::count(n, "contour");
+            let b = egui::Button::new(text).right_text(crate::design::secondary(count))
+                .frame(false).min_size(Vec2::new(250.0, 27.0));
+            if ui.add(b).on_hover_text(format!("Add every contour cut at {} not yet in the cut order", m.names.label(q))).clicked() {
+                pick = Some(q);
+            }
         }
-    }
+    });
     pick
 }
 
@@ -473,7 +590,7 @@ impl App {
     /// it, a box the contours inside it in the automatic order; Esc ends.
     /// `half` is the pick aperture, mm.
     #[allow(clippy::too_many_arguments)]
-    pub fn order_pick_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, rect: Rect, idx: usize, map: &crate::view::Map, to_w: &dyn Fn(Pos2) -> P, half: f64) {
+    pub fn order_pick_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &egui::Painter, idx: usize, map: &crate::view::Map, to_w: &dyn Fn(Pos2) -> P, half: f64) {
         let Some(on) = self.order_pick.on else { return };
         // Picking belongs to the part it started on, and ends when another
         // pointer tool starts (painting, measuring, zoom window, a text).
@@ -484,7 +601,7 @@ impl App {
             self.order_pick.box_from = None;
             return;
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.order_pick_end();
             return;
         }
@@ -518,13 +635,6 @@ impl App {
                 }
             }
         }
-        // What picking does, at the top right of the drawing while it is on.
-        let g = painter.layout_no_wrap("Picking the cut order: click, sweep or box contours  ·  Ctrl+Z undoes  ·  Esc ends".into(), FontId::proportional(12.5), Color32::WHITE);
-        let size = g.size() + Vec2::new(22.0, 10.0);
-        let r = Rect::from_min_size(Pos2::new(rect.right() - 64.0 - size.x, rect.top() + 12.0), size);
-        painter.rect_filled(r, CornerRadius::same(8), th().overlay);
-        painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, HAND), egui::StrokeKind::Inside);
-        painter.galley(r.min + Vec2::new(11.0, 5.0), g, Color32::WHITE);
     }
 }
 
@@ -532,6 +642,48 @@ impl App {
 mod tests {
     use super::*;
     use crate::cutpanel::tests::{app_with_plate, at, bend_plate};
+
+    #[test]
+    fn the_hole_example_responds_to_the_order_and_start_corner() {
+        use crate::ct1::{HoleMode, HoleOrder};
+        let drawn = example_holes(&HoleOrder::NONE);
+        let near = example_holes(&HoleOrder::default());
+        let from_top = example_holes(&HoleOrder { mode: HoleMode::Direction, corner: 3, ..Default::default() });
+        assert_ne!(drawn, near);
+        assert_ne!(near, from_top);
+        assert_eq!(near.len(), 8);
+        assert!(near[0][0] < 30.0 && near[0][1] < 30.0);
+        assert!(from_top[0][0] > 160.0 && from_top[0][1] > 65.0);
+        assert!(drawn.iter().all(|h| near.contains(h) && from_top.contains(h)));
+    }
+
+    #[test]
+    fn a_corner_is_available_at_every_offset_within_a_grid_cell() {
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::splat(120.0));
+        for x in 0..8 {
+            for y in 0..8 {
+                let p = Pos2::new(48.0 + x as f32 * 0.5, 48.0 + y as f32 * 0.5);
+                let used = cells(Rect::from_center_size(p, Vec2::splat(6.0))).collect();
+                let tag = tag_position(p, "1", clip, Rect::NOTHING, &used);
+                assert!(!cells(tag).any(|c| used.contains(&c)));
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_cut_numbers_leave_the_summary_each_other_and_the_pierces_visible() {
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::new(430.0, 213.0));
+        let card = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::new(343.0, 29.0));
+        let points = [Pos2::new(177.0, 52.0), Pos2::new(177.0, 104.0), Pos2::new(168.0, 114.0), Pos2::new(422.0, 52.0)];
+        let mut used = points.iter().flat_map(|&p| cells(Rect::from_center_size(p, Vec2::splat(6.0)))).collect();
+        for p in points {
+            let tag = tag_position(p, "45", clip, card, &used);
+            assert!(clip.contains_rect(tag));
+            assert!(!tag.intersects(card));
+            assert!(!cells(tag).any(|c| used.contains(&c)));
+            used.extend(cells(tag));
+        }
+    }
 
     /// The made-up bend plate with its bend line (contour 7) etched: holes
     /// 1 (Ø44) and 2–5 (Ø12), the outline 6, the mark 7, a No cut line 8.

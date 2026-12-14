@@ -21,9 +21,6 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, S
 pub(crate) const APERTURE_PX: f32 = 6.0;
 /// Free room around the drawing when it is fitted (screen px).
 pub const PART_FIT_MARGIN_PX: f32 = 64.0;
-/// Height kept free at the bottom for the Simulation Window while the part
-/// is simulated (the window and the legend under it).
-pub const SIM_WINDOW_BAND_PX: f32 = 150.0;
 /// Zoom step of the - / + buttons; zooming in divides by the same factor
 /// (rule V1 uses 1.0 / f).
 pub const ZOOM_STEP: f64 = 1.25;
@@ -39,9 +36,27 @@ pub const PART_VIEW_PAUSE_S: f64 = 0.4;
 pub const KERF_PATH: Color32 = Color32::from_rgb(56, 220, 230);
 
 /// The Part view's technology card (top left), screen px.
-const INFO_CARD: Vec2 = Vec2::new(400.0, 101.0);
+const INFO_CARD: Vec2 = Vec2::new(408.0, 110.0);
 /// Extra room Fit leaves above the part for a Break elements tool's note.
 const MODIFY_BAND_PX: f32 = 28.0;
+/// UX10: fit uses the space left by the summary and the dimensions above
+/// the legend. A small view shows two summary lines, with the rest on hover.
+fn part_layout(rect: Rect, sim: bool, modifying: bool, info: bool, tool_row: bool) -> (Rect, Rect) {
+    let compact = sim || rect.width() < 850.0 || rect.height() < 560.0;
+    let short = rect.height() < 375.0;
+    let height = if !info || modifying { 0.0 } else if short && (sim || tool_row) { 29.0 } else if compact { 50.0 } else { INFO_CARD.y };
+    let width = (rect.width() - if short { 86.0 } else { 26.0 }).clamp(104.0, INFO_CARD.x);
+    let card = Rect::from_min_size(rect.left_top() + Vec2::splat(12.0), Vec2::new(width, height));
+    let mut view = rect;
+    let extra_row = if rect.width() < 570.0 { 22.0 } else { 0.0 };
+    let below = if sim { crate::sheetsim::playback_band(rect) } else { 23.0 };
+    view.max.y -= (below + extra_row).min((view.height() - 80.0).max(0.0));
+    let margin = PART_FIT_MARGIN_PX.min(view.height() * 0.30).min(view.width() * 0.30);
+    let above = if modifying { MODIFY_BAND_PX } else { (height + 20.0 - margin).max(0.0) };
+    view.min.y += above.min((view.height() - 80.0).max(0.0));
+    (view, card)
+}
+
 /// The first clause of a refusal, for the one line by the pointer.
 fn first_clause(e: &str) -> String {
     let end = [": ", ", so ", ". "].iter().filter_map(|s| e.find(s)).min().unwrap_or(e.len());
@@ -302,12 +317,28 @@ impl App {
         // An opened part's technology commands work on that part, and the
         // Product List's picks end: it is the one selected now (PL2).
         self.tech_all = false;
-        self.prod_picks = Default::default();
-        self.open_set = self.open_set_for(idx, self.open_scope);
-        self.open_idx = self.open_set.iter().position(|&i| i == idx).unwrap_or(0);
-        self.sel_part = Some(idx);
         self.screen = Screen::Part;
         self.tab = Tab::Home;
+        self.follow_product(Some(idx));
+        self.status = format!("Opened “{}” · {} in this drawing.", self.parts[idx].name, crate::design::count(self.open_set.len(), "part"));
+    }
+
+    /// UX10: an import, insertion or removal can change both the product
+    /// count and its row numbers. Keep the drawing, Properties and manual
+    /// picks on the same product, retaining the current ribbon tab.
+    pub(crate) fn follow_product(&mut self, idx: Option<usize>) {
+        self.sel_part = idx.filter(|&i| i < self.parts.len());
+        self.prod_picks = Default::default();
+        if self.screen != Screen::Part { return; }
+
+        self.sel_elems.clear();
+        self.sel_elem_info.clear();
+        self.sel_pick = None;
+        self.sel_texts.clear();
+        self.elem_part = None;
+        self.placing_text = false;
+        self.order_pick = Default::default();
+        self.dv.check = None;
         self.dv.sim = None;
         self.dv.sim_run = false;
         self.dv.meas.pts.clear();
@@ -315,7 +346,15 @@ impl App {
         self.dv.modify_picks.clear();
         self.part_view = crate::view::ViewState::Fit;
         self.part_view_hist.clear();
-        self.status = format!("Opened '{}' ({} part(s) in this drawing).", self.parts[idx].name, self.open_set.len());
+        if let Some(idx) = self.sel_part {
+            self.open_set = self.open_set_for(idx, self.open_scope);
+            self.open_idx = self.open_set.iter().position(|&i| i == idx).unwrap_or(0);
+        } else {
+            self.open_set.clear();
+            self.open_idx = 0;
+            self.screen = Screen::Nesting;
+            self.tab = Tab::Home;
+        }
     }
 
     pub fn open_part_step(&mut self, delta: i32) {
@@ -323,9 +362,25 @@ impl App {
             return;
         }
         let n = self.open_set.len() as i32;
-        self.open_idx = ((self.open_idx as i32 + delta).rem_euclid(n)) as usize;
+        self.show_open_part((self.open_idx as i32 + delta).rem_euclid(n) as usize);
+    }
+
+    /// Tree clicks and the View menu follow the same focus and zoom rules
+    /// as Previous / Next. Never carry a pick made on a different outline.
+    pub(crate) fn show_open_part(&mut self, k: usize) {
+        let Some(&i) = self.open_set.get(k).filter(|&&i| i < self.parts.len()) else { return };
+        if self.sel_part != Some(i) {
+            self.sel_elems.clear();
+            self.sel_elem_info.clear();
+            self.sel_texts.clear();
+            self.sel_pick = None;
+            self.dv.meas.pts.clear();
+            self.dv.check = None;
+            self.order_pick = Default::default();
+        }
+        self.open_idx = k;
         self.dv.forget_modify_clicks();
-        self.sel_part = Some(self.open_set[self.open_idx]);
+        self.sel_part = Some(i);
         // A view zoomed in on a spot off the next part is fitted again.
         if let (crate::view::ViewState::At(v), Some(p)) = (self.part_view, self.parts.get(self.open_set[self.open_idx])) {
             let (w, h) = p.bbox();
@@ -390,7 +445,7 @@ impl App {
         let picks: Vec<(usize, P)> = self.sel_elem_info.iter().map(|&(ci, _, _, mid)| (ci, mid)).collect();
         let placed = crate::engine::joints_on_elements(&mut self.parts[i], &picks);
         self.refresh();
-        self.status = format!("{placed} micro-joint(s) placed on the selected element(s).");
+        self.status = format!("Placed {} on the selection.", crate::design::count(placed, "micro-joint"));
     }
 
     /// The part shown in the Part view.
@@ -406,9 +461,6 @@ impl App {
         if self.tab == Tab::Utilities && !crate::drawing::utility_tab_shown(&self.dv) {
             self.tab = Tab::Home;
         }
-        if !self.dv.full_screen {
-            self.dock_panels(ui);
-        }
         self.missing_window(&ui.ctx().clone());
         self.smooth_window(&ui.ctx().clone());
         // The cut technology panel (CS6), opened from Technology → Paint contours.
@@ -416,7 +468,8 @@ impl App {
             let mut open = true;
             egui::Panel::right("cut_tech_panel")
                 .resizable(true)
-                .default_size(250.0)
+                .default_size(264.0)
+                .size_range(224.0..=(ui.available_width() - 418.0).max(224.0))
                 .frame(egui::Frame::new().fill(th().panel))
                 .show(ui, |ui| open = self.cut_panel_body(ui));
             if !open {
@@ -424,40 +477,51 @@ impl App {
                 self.cut_panel.row = None;
             }
         }
+        if !self.dv.full_screen {
+            self.dock_panels(ui);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::same(3)))
             .show(ui, |ui| self.part_canvas(ui));
     }
 
-    /// The parts opened together, to step between them.
+    fn part_list_header(&self, ui: &mut egui::Ui) -> Option<usize> {
+        ui.horizontal_wrapped(|ui| {
+            let n = self.open_set.len();
+            ui.label(crate::design::caption(ui, format!("Part {} of {n}", self.open_idx + 1)));
+            if n < 2 { return None; }
+            let rows = self.open_set.iter().enumerate().filter_map(|(k, &i)| Some((k, self.parts.get(i)?.name.as_str())));
+            crate::design::reference_menu(ui, "Find drawing by reference", Some(self.open_idx), rows, |k| {
+                let p = &self.parts[self.open_set[k]];
+                let (w, h) = p.bbox();
+                let size = self.cfg.nesting.units.size(w, h, 2);
+                (format!("{size}  ·  {}", crate::design::count(p.qty, "piece")), format!("Part {}", k + 1))
+            })
+        }).inner
+    }
+
+    /// UX7: keep the drawing finder above the list unless that would leave
+    /// less than a row. The same pane can float, slide out, or be docked.
     pub fn part_list_body(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(format!("{} part(s) opened together", self.open_set.len())).size(11.5).color(th().text_dim));
-        let mut pick = None;
-        for (k, &i) in self.open_set.iter().enumerate() {
-            let Some(p) = self.parts.get(i) else { continue };
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(2), part_color(p.color));
-                let mut txt = RichText::new(&p.name);
-                if k == self.open_idx {
-                    txt = txt.strong();
-                }
-                if ui.selectable_label(k == self.open_idx, txt).clicked() {
-                    pick = Some(k);
-                }
-                if p.tech.is_some() {
-                    crate::controls::settings_badge(ui).on_hover_text(cut_settings(p));
-                }
-                if p.rots.grain {
-                    chip(ui, "Grain", th().warn_bg, th().warn_fg).on_hover_text(format!("Grain: {}", crate::engine::grain::lock_of(p).label()));
-                }
-            });
-        }
-        if let Some(k) = pick {
-            self.open_idx = k;
-            self.sel_part = Some(self.open_set[k]);
-        }
+        ui.add_space(3.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let short = ui.available_height() < 68.0;
+        let mut pick = if short { None } else { self.part_list_header(ui) };
+        // The ribbon can settle one frame after switching drawings. An
+        // offset that included the scrolling header hides the first row
+        // once the header is pinned, so keep those scroll states separate.
+        let out = egui::ScrollArea::vertical().id_salt(("open_parts", short)).min_scrolled_height(1.0).auto_shrink([false, false]).show(ui, |ui| {
+            if short { pick = self.part_list_header(ui); }
+            let reveal = crate::design::reveal_selection(ui, (self.cur_job, self.open_idx, self.shown_part(), short));
+            for (k, &i) in self.open_set.iter().enumerate() {
+                let Some(p) = self.parts.get(i) else { continue };
+                let row = part_line(ui, p, k == self.open_idx, None);
+                if reveal && k == self.open_idx { crate::design::reveal_row(ui, &row); }
+                if row.clicked() { pick = Some(k); }
+            }
+        });
+        crate::ui_parts::fade_if_more(ui, &out);
+        if let Some(k) = pick { self.show_open_part(k); }
     }
 
     /// The part's machining on its own, at the drawing's origin.
@@ -481,6 +545,7 @@ impl App {
     /// The opened part, large, with everything its technology does.
     fn part_canvas(&mut self, ui: &mut egui::Ui) {
         let Some(idx) = self.shown_part() else { return };
+        let tool_row = self.part_context(ui, idx);
         let (w, h) = self.parts[idx].bbox();
         let plan = self.part_plan(idx);
 
@@ -488,14 +553,16 @@ impl App {
         // The last check of this part stays in view (top right) until closed.
         if let Some((_, title, ok, lines)) = self.dv.check.clone().filter(|c| c.0 == idx) {
             let mut close = false;
-            egui::Area::new(egui::Id::unique("part_check")).order(egui::Order::Foreground).fixed_pos(rect.right_top() + Vec2::new(-352.0, 12.0)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(316.0);
+            let width = (rect.width() - 114.0).clamp(130.0, 340.0);
+            crate::design::canvas_area(ui.ctx(), egui::Id::unique("part_check"))
+                .pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + Vec2::new(-68.0, 12.0)).show(ui.ctx(), |ui| {
+                crate::design::surface().show(ui, |ui| {
+                    ui.set_width(width);
                     let (mark, col) = if ok { ("✔", th().ok_fg) } else { ("⚠", th().warn_fg) };
-                    close = crate::card_title(ui, RichText::new(format!("{mark} {title}")).strong().color(col));
-                    for l in &lines {
-                        ui.label(RichText::new(l).size(12.5));
-                    }
+                    close = crate::card_title(ui, crate::design::heading(ui, format!("{mark} {title}"), 14.0).color(col));
+                    egui::ScrollArea::vertical().id_salt("part_check_rows").max_height(rect.height() * 0.45).show(ui, |ui| {
+                        for l in &lines { ui.label(l); }
+                    });
                 });
             });
             if close {
@@ -514,12 +581,9 @@ impl App {
         // "Zoom All" fits everything drawn — the part and its technology (leads,
         // lead-outs, loops) — like the original (rule V4: good + bad elements).
         let live_ext = view_extent(&plan, w, h);
-        let margin = PART_FIT_MARGIN_PX;
-        // While simulating, the part fits above the Simulation Window.
-        let view = if self.dv.sim.is_some() && self.dv.machining { Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - SIM_WINDOW_BAND_PX)) } else { rect };
-        // With a Break elements tool in hand, Fit leaves room above the part
-        // for the tool's note (BE1).
-        let view = if self.dv.modify.is_some() { Rect::from_min_max(view.min + Vec2::new(0.0, MODIFY_BAND_PX), view.max) } else { view };
+        let sim = self.dv.sim.is_some() && self.dv.machining;
+        let (view, card) = part_layout(rect, sim, self.dv.modify.is_some(), self.dv.info, tool_row);
+        let margin = PART_FIT_MARGIN_PX.min(view.height() * 0.30).min(view.width() * 0.30);
         // The view that fits an extent (at least 1 mm across) in the view.
         let framing = |ext: [f64; 4]| {
             let (ew, eh) = ((ext[2] - ext[0]).max(1.0), (ext[3] - ext[1]).max(1.0));
@@ -561,7 +625,7 @@ impl App {
             }
         }
         // Pan: drag with the middle button, or hold Space and drag.
-        let space = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_down(egui::Key::Space));
+        let space = crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_down(egui::Key::Space));
         let pan_start = resp.drag_started_by(egui::PointerButton::Middle) || (space && resp.drag_started_by(egui::PointerButton::Primary));
         if pan_start {
             self.push_part_view();
@@ -614,12 +678,12 @@ impl App {
         let painting = self.cut_panel.painting() || self.order_pick.on.is_some();
         if painting && !space {
             self.cut_panel_canvas(ui, &resp, &painter, idx, &map, &to_w, (APERTURE_PX / s) as f64);
-            self.order_pick_canvas(ui, &resp, &painter, rect, idx, &map, &to_w, (APERTURE_PX / s) as f64);
+            self.order_pick_canvas(ui, &resp, &painter, idx, &map, &to_w, (APERTURE_PX / s) as f64);
         }
         // Escape takes back a Break elements tool's clicks, or puts the tool
         // down when there are none (BE1). Another pointer tool taken up
         // puts it down too.
-        if self.dv.modify.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.dv.modify.is_some() && crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.modify_back();
         }
         // Clicks, note and marks belong to one part: another part shown
@@ -634,7 +698,7 @@ impl App {
             self.dv.forget_modify_clicks();
         }
         // Escape leaves zoom window (measuring stops in its own canvas).
-        if self.dv.zoom_window && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.dv.zoom_window && crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.dv.zoom_window = false;
         }
 
@@ -656,7 +720,7 @@ impl App {
                     return;
                 }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.placing_text = false;
             }
         }
@@ -798,7 +862,7 @@ impl App {
                     }
                 }
                 if !self.sel_texts.is_empty() {
-                    self.status = format!("{} text(s) selected — Delete removes them, double-click one to edit it.", self.sel_texts.len());
+                    self.status = format!("{} selected · Delete to remove · Double-click to edit", crate::design::count(self.sel_texts.len(), "text item"));
                 }
                 if shift {
                     for i in inside {
@@ -820,7 +884,7 @@ impl App {
         for &k in &self.sel_texts {
             closed(&crate::textedit::text_box(&part.texts[k]), Stroke::new(1.5, th().accent_fg));
         }
-        if !self.sel_texts.is_empty() && resp.hovered() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+        if !self.sel_texts.is_empty() && resp.hovered() && crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
             self.checkpoint();
             let mut ks = std::mem::take(&mut self.sel_texts);
             ks.sort_unstable_by(|a, b| b.cmp(a));
@@ -828,7 +892,7 @@ impl App {
                 self.parts[idx].texts.remove(*k);
             }
             self.refresh();
-            self.status = format!("{} text(s) deleted.", ks.len());
+            self.status = format!("Deleted {}.", crate::design::count(ks.len(), "text item"));
         }
         for (i, e) in elems.iter().enumerate() {
             let sel = self.sel_elems.contains(&i);
@@ -855,12 +919,6 @@ impl App {
             Some(ci) => (self.sel_lead != Some((idx, ci))).then(|| format!("Lead on contour {} · click to change its shape", crate::engine::contour_number(part, ci))),
             None => hover.filter(|_| !self.dv.meas.on).and_then(|i| elems.get(i)).map(|e| format!("{} {}", e.kind.label(), self.cfg.nesting.units.len(e.length, 1))),
         };
-        if let (Some(txt), Some(hp)) = (tag, resp.hover_pos()) {
-            let g = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::WHITE);
-            let r = Rect::from_min_size(hp + Vec2::new(14.0, 12.0), g.size() + Vec2::new(12.0, 6.0));
-            painter.rect_filled(r, CornerRadius::same(6), th().overlay);
-            painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
-        }
         self.sel_elem_info = self.sel_elems.iter().filter_map(|&i| elems.get(i).map(|e| (e.contour, e.kind, e.length, e.midpoint()))).collect();
 
         // Technology: joints, leads, loops, pierce points and cut order.
@@ -1103,7 +1161,7 @@ impl App {
         if self.dv.machining && !modifying {
             let preview = self.order_preview(idx);
             let stops = crate::orderpick::stops(preview.as_ref().unwrap_or(&self.parts[idx]), &plan);
-            crate::orderpick::paint_order(&painter, &stops, &map);
+            crate::orderpick::paint_order(&painter, &stops, &map, card);
         }
 
         // Simulation: the head follows the beam's path (pierce, lead-in,
@@ -1113,12 +1171,13 @@ impl App {
                 // Keep the head in view while it runs, and bring it back after
                 // a step (when zoomed in).
                 let hp = to_s(head);
-                if (self.dv.sim_run || self.dv.sim_follow) && !view.shrink2(view.size() * 0.2).contains(hp) {
+                if (self.dv.sim_run || self.dv.sim_follow) && self.part_view.follow_head(view, hp) {
                     self.part_view = crate::view::ViewState::At(crate::view::View { c: head, ..v });
                 }
                 self.dv.sim_follow = false;
                 // The Simulation Window, above the legend.
-                let wr = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.bottom() - SIM_WINDOW_BAND_PX - 12.0), Vec2::new(560.0f32.min(rect.width() - 24.0), 120.0));
+                let (offset, height) = if crate::sheetsim::playback_band(rect) < 100.0 { (0.0, 58.0) } else { (-12.0, 120.0) };
+                let wr = Rect::from_min_size(Pos2::new(rect.left() + 12.0, view.bottom() + offset), Vec2::new(560.0f32.min(rect.width() - 24.0), height));
                 let cutter = crate::kerf::cutter_radius(&crate::ct1::for_spec(&self.spec));
                 let mut tt = t;
                 if crate::sheetsim::sim_window(ui, "part_sim_window", wr, &mut tt, sim_total, &sim_ops[cur], head, cutter) {
@@ -1155,7 +1214,8 @@ impl App {
                 m.segment(&painter, a, b, Stroke::new(1.0, dim));
                 Some(run[0] + (run[run.len() - 1] - run[0]) / 2.0)
             };
-            if let Some(mid) = along([0.0, 0.0], [w, 0.0], Vec2::new(0.0, 28.0)) {
+            let gap = if view.height() < 214.0 { 14.0 } else { 28.0 };
+            if let Some(mid) = along([0.0, 0.0], [w, 0.0], Vec2::new(0.0, gap)) {
                 painter.text(mid + Vec2::new(0.0, 4.0), Align2::CENTER_TOP, self.cfg.nesting.units.len(w, 1), FontId::proportional(12.0), dim);
             }
             if let Some(mid) = along([0.0, 0.0], [0.0, h], Vec2::new(-28.0, 0.0)) {
@@ -1167,7 +1227,7 @@ impl App {
         let t = part.tech;
         let lines = [
             // CS9: open lines cut through count with the closed contours.
-            format!("{}  ·  {} contour(s)", part.name, plan.contours.len() + plan.paths.iter().filter(|p| p.cut.is_some()).count()),
+            format!("{}  ·  Contours {}", part.name, plan.contours.len() + plan.paths.iter().filter(|p| p.cut.is_some()).count()),
             match t {
                 Some(t) if t.lead_type == crate::nest::LeadType::Machine => format!("Leads from the machine's tables by contour class{}", if t.corner_start { format!(" · automatic, pos {}", t.position) } else { String::new() }),
                 Some(t) => format!(
@@ -1186,22 +1246,46 @@ impl App {
                 t.map_or("off", |t| if t.loops { "on" } else { "off" }),
                 crate::techui::part_quality_label(t.and_then(|t| t.quality), &crate::ct1::for_spec(&self.spec).qualities)
             ),
-            format!("Cut {}  ·  {} pierce(s)  ·  {:.1} s", self.cfg.nesting.units.len(plan.cut_len, 0), plan.pierces, plan.seconds),
+            format!("Cut {}  ·  Pierces {}  ·  {:.1} s", self.cfg.nesting.units.len(plan.cut_len, 0), plan.pierces, plan.seconds),
             // Kerf compensation (KC1): width, kind, and what can't be cut.
             format!(
                 "{}{}",
                 crate::kerf::status_line(&self.spec),
-                if plan.kerf_issues.is_empty() { String::new() } else { format!("  ·  {} contour(s) not fully cut", plan.kerf_issues.len()) }
+                if plan.kerf_issues.is_empty() { String::new() } else { format!("  ·  {} not fully cut", crate::design::count(plan.kerf_issues.len(), "contour")) }
             ),
         ];
-        let card = Rect::from_min_size(rect.left_top() + Vec2::new(12.0, 12.0), INFO_CARD);
-        let info = self.dv.info && self.dv.modify.is_none();
-        if info {
-            painter.rect_filled(card, CornerRadius::same(10), th().overlay);
-        }
-        for (k, l) in lines.iter().enumerate().filter(|_| info) {
-            let col = if k == 0 { Color32::WHITE } else { Color32::from_rgb(200, 205, 220) };
-            painter.text(card.left_top() + Vec2::new(12.0, 10.0 + k as f32 * 17.0), Align2::LEFT_TOP, l, FontId::proportional(if k == 0 { 13.5 } else { 12.0 }), col);
+        let check_in_front = self.dv.check.as_ref().is_some_and(|c| c.0 == idx) && rect.width() < 870.0;
+        if card.height() > 0.0 && !check_in_front {
+            let compact = card.height() < INFO_CARD.y;
+            let p = &painter;
+            p.rect_filled(card, 8, th().overlay);
+            p.rect_stroke(card, 8, Stroke::new(1.0, Color32::from_white_alpha(45)), egui::StrokeKind::Inside);
+            let mut shortened = compact;
+            let detail = if plan.kerf_issues.is_empty() { 3 } else { 4 };
+            for (k, line) in lines.iter().enumerate() {
+                if card.height() < 35.0 {
+                    if k != if plan.kerf_issues.is_empty() { 0 } else { 4 } { continue; }
+                } else if compact && k != 0 && k != detail { continue; }
+                let col = match k {
+                    0 => Color32::WHITE,
+                    4 if !plan.kerf_issues.is_empty() => Color32::from_rgb(255, 200, 112),
+                    _ => Color32::from_rgb(203, 218, 237),
+                };
+                let font = if k == 0 { crate::design::weight(ui, 14.0) } else { FontId::proportional(12.0) };
+                let limit = card.width() - if compact { 52.0 } else { 24.0 };
+                let (label, cut) = crate::design::elide(ui, line, font.clone(), limit);
+                shortened |= cut;
+                let y = if compact { if k == 0 || card.height() < 35.0 { 5.0 } else { 26.0 } } else if k == 0 { 9.0 } else { 15.0 + k as f32 * 17.0 };
+                p.text(card.left_top() + Vec2::new(12.0, y), Align2::LEFT_TOP, label, font, col);
+            }
+            if compact {
+                let center = card.right_center() - Vec2::new(20.0, 0.0);
+                p.circle_stroke(center, 8.0, Stroke::new(1.0, dim));
+                p.text(center, Align2::CENTER_CENTER, "i", crate::design::weight(ui, 12.0), dim);
+            }
+            if shortened {
+                ui.interact(card, ui.scope_id().with("drawing_info"), Sense::hover()).on_hover_text(lines.join("\n"));
+            }
         }
         // Legend.
         let lg = rect.left_bottom() + Vec2::new(14.0, -18.0);
@@ -1214,16 +1298,28 @@ impl App {
         if !modifying && plan.contours.iter().any(|c| c.comp.system) {
             items.push(("kerf path", KERF_PATH));
         }
+        let order = self.dv.machining && !modifying;
+        let room = rect.width() - 26.0;
+        let step = if room < 640.0 { 10.0 } else { 20.0 };
+        let entries = items.iter().map(|(name, _)| {
+            24.0 + painter.layout_no_wrap((*name).to_owned(), FontId::proportional(11.5), dim).size().x + step
+        }).sum::<f32>();
+        let stack = order && entries + 196.0 > room;
+        let row = if stack { lg.y - 21.0 } else { lg.y };
+        let span = if stack { entries.max(200.0) } else { entries + if order { 190.0 } else { 0.0 } };
+        painter.rect_filled(Rect::from_min_size(Pos2::new(lg.x - 9.0, row - 13.0),
+            Vec2::new((span + 11.0).min(rect.width() - 8.0), lg.y - row + 26.0)), 6, th().overlay);
         let mut x = lg.x;
+        let y = row;
         for (name, col) in items {
-            painter.line_segment([Pos2::new(x, lg.y), Pos2::new(x + 18.0, lg.y)], Stroke::new(2.0, col));
-            let label = painter.text(Pos2::new(x + 24.0, lg.y), Align2::LEFT_CENTER, name, FontId::proportional(11.5), dim);
-            x = label.right() + if rect.width() < 800.0 { 12.0 } else { 28.0 };
+            painter.line_segment([Pos2::new(x, y), Pos2::new(x + 18.0, y)], Stroke::new(2.0, col));
+            let label = painter.text(Pos2::new(x + 24.0, y), Align2::LEFT_CENTER, name, FontId::proportional(11.5), dim);
+            x = label.right() + step;
         }
-        if self.dv.machining && !modifying {
-            crate::orderpick::legend(&painter, Pos2::new(x, lg.y), dim);
+        if order {
+            crate::orderpick::legend(&painter, Pos2::new(if stack { lg.x } else { x }, lg.y), dim);
         }
-        self.part_zoom_bar(ui, rect);
+        self.part_zoom_bar(ui, if sim { view } else { rect });
         // A lead end was dragged: that contour's lead takes it (LE2).
         if let Some((ci, end, p)) = lead_drag {
             let u = self.unit();
@@ -1274,11 +1370,24 @@ impl App {
         }
         // The lead chips stay out of the way of a Break elements tool.
         if !modifying {
-            self.lead_same_overlay(ui, rect, idx, painting);
             self.lead_card(ui, rect, idx, painting, &plan, &to_s);
         }
         // Over the part and its machining.
-        self.dv.meas.paint(&painter, &map, self.cfg.nesting.units);
+        let mut labels = rect.shrink(6.0);
+        if card.height() > 0.0 { labels.min.y = card.bottom() + 4.0; }
+        labels.max.x -= 62.0;
+        labels.max.y = if sim { view.bottom() } else { row - 16.0 };
+        self.dv.meas.paint_within(&painter, &map, self.cfg.nesting.units, labels);
+        // Readouts share the measurement area. Draw them over the geometry
+        // and switch sides at the summary, view controls or legend.
+        if let (Some(txt), Some(hp)) = (tag, resp.hover_pos()) && labels.contains(hp) {
+            let g = painter.layout(txt, FontId::proportional(12.0), Color32::WHITE, (labels.width() - 14.0).max(60.0));
+            let r = crate::controls::near_pointer(labels, hp, g.size() + Vec2::new(14.0, 8.0));
+            if labels.contains_rect(r) {
+                painter.rect_filled(r, CornerRadius::same(6), th().overlay);
+                painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
+            }
+        }
         // A joint lead was dragged: all joints of the part take the new lead.
         if let Some((len, ang)) = joint_edit {
             // The lead's distance off the contour is what the joint record keeps (D, AM6).
@@ -1411,14 +1520,10 @@ impl App {
         // goes in the note at the top). Kept inside the drawing.
         let say = say.or(refused.as_ref().map(|e| (first_clause(e), MODIFY_REFUSED)));
         if let (Some((txt, col)), Some(p)) = (say, at) {
-            let g = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::WHITE);
-            let mut r = Rect::from_min_size(to_s(p) + Vec2::new(16.0, 14.0), g.size() + Vec2::new(14.0, 8.0));
-            if r.right() > rect.right() - 8.0 {
-                r = r.translate(Vec2::new(-(r.width() + 32.0), 0.0));
-            }
-            if r.bottom() > rect.bottom() - 8.0 {
-                r = r.translate(Vec2::new(0.0, -(r.height() + 28.0)));
-            }
+            let mut bounds = rect.shrink(6.0);
+            bounds.max.x -= 62.0;
+            let g = painter.layout(txt, FontId::proportional(12.0), Color32::WHITE, (bounds.width() - 14.0).max(60.0));
+            let r = crate::controls::near_pointer(bounds, to_s(p), g.size() + Vec2::new(14.0, 8.0));
             painter.rect_filled(r, CornerRadius::same(6), th().overlay);
             painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, col), egui::StrokeKind::Inside);
             painter.galley(r.min + Vec2::new(7.0, 4.0), g, Color32::WHITE);
@@ -1429,9 +1534,11 @@ impl App {
         let n = m.picks();
         let step = (picks.len() + 1).min(n);
         let head = if n == 1 { format!("{}   ", m.label()) } else { format!("{} · step {step} of {n}   ", m.label()) };
-        let wrap = (rect.width() - 80.0).clamp(240.0, 720.0);
+        let mut space = rect;
+        if rect.height() < 375.0 || rect.width() < 500.0 { space.max.x -= 64.0; }
+        let wrap = (space.width() - 36.0).clamp(90.0, 720.0);
         let mut job = egui::text::LayoutJob::default();
-        job.append(&head, 0.0, egui::TextFormat { font_id: FontId::proportional(12.5), color: th().accent_fg, valign: egui::Align::Center, ..Default::default() });
+        job.append(&head, 0.0, egui::TextFormat { font_id: crate::design::weight(ui, 12.5), color: crate::theme::TITLE_ACCENT, valign: egui::Align::Center, ..Default::default() });
         job.append(m.prompt(picks.len()), 0.0, egui::TextFormat { font_id: FontId::proportional(14.0), color: Color32::WHITE, valign: egui::Align::Center, ..Default::default() });
         job.wrap.max_width = wrap;
         let g_ask = painter.layout_job(job);
@@ -1451,7 +1558,7 @@ impl App {
             None => note.map(|nt| (nt.text.clone(), if nt.ok { MODIFY_NEW } else { MODIFY_REFUSED })),
         };
         let g_note = shown.map(|(t, col)| (painter.layout(t, FontId::proportional(13.0), Color32::WHITE, wrap - 12.0), col));
-        let g_back = painter.layout_no_wrap(back, FontId::proportional(11.5), Color32::from_rgb(170, 175, 190));
+        let g_back = painter.layout(back, FontId::proportional(11.5), Color32::from_rgb(194, 208, 228), wrap);
         let mut w = g_ask.size().x.max(g_back.size().x);
         let mut h = g_ask.size().y + g_back.size().y + 13.0;
         if let Some((g, _)) = &g_note {
@@ -1459,12 +1566,12 @@ impl App {
             h += g.size().y + 3.0;
         }
         let size = Vec2::new(w + 24.0, h);
-        let top = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 6.0 + size.y / 2.0), size);
+        let top = Rect::from_center_size(Pos2::new(space.center().x, space.top() + 6.0 + size.y / 2.0), size);
         // Whether the pointer is on the note goes by its usual two lines, so
         // a reason shown for the click under the pointer doesn't move it.
         let usual = Rect::from_min_size(top.min, Vec2::new(size.x, g_ask.size().y + g_back.size().y + 13.0));
         let near = at.map(to_s).is_some_and(|q| usual.contains(q));
-        let pill = if near { Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 32.0 - size.y / 2.0), size) } else { top };
+        let pill = if near { Rect::from_center_size(Pos2::new(space.center().x, space.bottom() - 32.0 - size.y / 2.0), size) } else { top };
         painter.rect_filled(pill, CornerRadius::same(10), th().overlay);
         painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, with_alpha(th().accent_fg, 120)), egui::StrokeKind::Inside);
         let mut y = pill.top() + 5.0;
@@ -1522,109 +1629,80 @@ impl App {
     /// Zoom pill in the Part view's right-hand margin, the same as on the
     /// sheet: +, zoom %, −, Fit, then the previous view.
     fn part_zoom_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let items: [(&str, f32); 5] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("Previous", 30.0)];
-        let total: f32 = items.iter().map(|i| i.1).sum::<f32>() + 12.0;
-        let bw = 48.0;
-        let bar = Rect::from_min_size(Pos2::new(rect.right() - bw - 12.0, rect.center().y - total / 2.0), Vec2::new(bw, total));
-        let p = ui.painter_at(rect);
-        p.rect_filled(bar.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(14), Color32::from_black_alpha(60));
-        p.rect_filled(bar, CornerRadius::same(14), th().overlay);
-        p.rect_stroke(bar, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)), egui::StrokeKind::Inside);
-        let mut y = bar.top() + 6.0;
-        for (k, (label, h)) in items.into_iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, h));
-            y += h;
-            if label.is_empty() {
-                p.text(r.center(), Align2::CENTER_CENTER, self.part_frame.map_or_else(String::new, |f| crate::view::zoom_label(f.ratio())), FontId::proportional(11.5), Color32::WHITE);
-                continue;
-            }
-            if k == 4 {
-                p.line_segment([Pos2::new(bar.left() + 10.0, r.top() - 1.0), Pos2::new(bar.right() - 10.0, r.top() - 1.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)));
-            }
-            let resp = ui.interact(r, ui.scope_id().with(("part_zoom", k)), Sense::click());
-            let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-            if hov > 0.0 {
-                p.rect_filled(r.shrink(1.0), CornerRadius::same(10), Color32::from_rgba_unmultiplied(255, 255, 255, (hov * 45.0) as u8));
-            }
-            let col = if resp.hovered() { Color32::from_rgb(199, 210, 254) } else { Color32::WHITE };
-            if k == 4 {
-                crate::controls::Mark::PreviousView.paint(&p, Rect::from_center_size(r.center(), Vec2::splat(20.0)), col, col);
-            } else {
-                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(if label == "Fit" { 11.5 } else { 18.0 }), col);
-            }
-            let tip = match label {
-                "Previous" => "Previous view",
-                "−" => "Zoom out (scroll down)",
-                "+" => "Zoom in (scroll up)",
-                _ => "Fit the part in the view. Pan with middle-drag or Space + drag.",
-            };
-            if resp.on_hover_text(tip).clicked() {
-                match label {
-                    "Previous" => self.previous_part_view(),
-                    "−" => self.zoom_part(Some(false)),
-                    "+" => self.zoom_part(Some(true)),
-                    _ => self.zoom_part(None),
-                }
-            }
+        use crate::controls::ViewAction;
+        let zoom = self.part_frame.map_or_else(String::new, |f| crate::view::zoom_label(f.ratio()));
+        match crate::controls::view_bar(ui, rect, zoom, None) {
+            Some(ViewAction::Back) => self.previous_part_view(),
+            Some(ViewAction::Out) => self.zoom_part(Some(false)),
+            Some(ViewAction::In) => self.zoom_part(Some(true)),
+            Some(ViewAction::Fit) => self.zoom_part(None),
+            _ => {}
         }
     }
 
-    /// All the same contours for leads (LE8), top left of the Part view (under
-    /// the technology card) when two or more of the part's holes are the same
-    /// shape, and under it the offer to put a lead just moved on one of them
-    /// on the others.
-    fn lead_same_overlay(&mut self, ui: &mut egui::Ui, rect: Rect, idx: usize, painting: bool) {
-        let card = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Frame::new()
-                .fill(th().overlay)
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 5))
-                .show(ui, |ui| ui.horizontal(|ui| add(ui)));
-        };
-        // Below the technology card (INFO_CARD) when it is shown.
-        let mut at = rect.left_top() + Vec2::new(12.0, if self.dv.info { 12.0 + INFO_CARD.y + 8.0 } else { 12.0 });
-        if !painting && crate::engine::has_same_holes(&self.parts[idx]) {
-            let shown = egui::Area::new(egui::Id::unique("lead_same_chip")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
-                card(ui, &mut |ui| {
-                    let r = ui.checkbox(&mut self.lead_same, RichText::new("All the same contours").color(Color32::WHITE)).on_hover_text(
-                        "Leads moved by hand: dragging the end of a hole's lead moves the lead on every hole of the same shape (moved, not turned or mirrored), at the same place on each; double-clicking puts all of them back. Off: only the hole you drag.",
-                    );
-                    if r.changed() {
-                        self.lead_offer = None;
+    /// UX10: reserve one row for the current task. Neither a cut order hint
+    /// nor the LE8 offer can hide a hole, cover the summary or take a pick.
+    /// Keep the row the same height while dragging a lead and on release.
+    fn part_context(&mut self, ui: &mut egui::Ui, idx: usize) -> bool {
+        use crate::design;
+        let painting = self.cut_panel.painting() || self.order_pick.on.is_some();
+        if self.lead_offer.is_some_and(|(pi, ci, _)| pi != idx || painting || !lead_alone(&self.parts[idx], ci)) {
+            self.lead_offer = None;
+        }
+        if self.order_pick.on == Some(idx) {
+            design::single_strip(ui, |ui| {
+                let width = ui.available_width();
+                let help = "Click, sweep or box contours to set the cut order. Ctrl+Z undoes the last pick. Esc finishes picking.";
+                design::badge(ui, design::Tone::Info, "Cut order").on_hover_text(help);
+                let prompt = if width < 400.0 { "Click, sweep or box" } else { "Click, sweep or box contours" };
+                ui.label(prompt).on_hover_text(help);
+                if width > 545.0 { ui.label(design::secondary("Ctrl+Z to undo  ·  Esc to finish")); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Finish").on_hover_text("Keep the picked order and stop picking (Esc)").clicked() {
+                        self.order_pick_end();
                     }
                 });
             });
-            at.y = shown.response.rect.bottom() + 6.0;
+            return true;
         }
-        let Some((pi, ci, n)) = self.lead_offer else { return };
-        // Gone once the lead is (undo, put back, shared) or another part is shown.
-        if pi != idx || painting || !lead_alone(&self.parts[idx], ci) {
-            self.lead_offer = None;
-            return;
+        if painting || self.dv.modify.is_some() || !crate::engine::has_same_holes(&self.parts[idx]) {
+            return false;
         }
-        let no = crate::engine::contour_number(&self.parts[idx], ci);
-        let (mut apply, mut close) = (false, false);
-        egui::Area::new(egui::Id::unique("lead_offer")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
-            card(ui, &mut |ui| {
-                let holes = if n == 1 { "1 other hole".to_string() } else { format!("{n} other holes") };
-                ui.label(RichText::new(format!("Contour {no}'s lead moved · {holes} like this one")).color(Color32::WHITE));
-                let b = egui::Button::new(RichText::new("Apply to them").color(Color32::WHITE).strong()).fill(th().accent);
-                apply = ui.add(b).on_hover_text(format!("Put this lead on the {holes} of the same shape too, at the same place on each (Ctrl+Z takes it back)")).clicked();
-                close = ui.add(egui::Button::new(RichText::new("✖").color(Color32::from_rgb(200, 205, 220))).frame(false)).on_hover_text("Keep it on this hole only").clicked();
+        design::single_strip(ui, |ui| {
+            let width = ui.available_width();
+            ui.set_min_height(32.0);
+            if width > 660.0 { ui.label(design::heading(ui, "Lead changes", 13.5)); }
+            if ui.checkbox(&mut self.lead_same, "Edit matching holes").on_hover_text(
+                "Apply a lead edit to holes of the same shape and orientation. Double-click to reset matching leads. Turn off to edit just one hole.",
+            ).changed() {
+                self.lead_offer = None;
+            }
+            let Some((_, ci, n)) = self.lead_offer else {
+                if width > 500.0 {
+                    ui.label(design::secondary(if self.lead_same { "Edit matching holes together" } else { "Edit one hole at a time" }));
+                }
+                return;
+            };
+            let no = crate::engine::contour_number(&self.parts[idx], ci);
+            let holes = if n == 1 { "1 other hole".to_string() } else { format!("{n} other holes") };
+            let full = format!("Contour {no}’s lead moved · {holes} of the same shape");
+            if width > 785.0 { ui.separator(); ui.label(&full); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = ui.button("×").on_hover_text("Keep it on this hole only").clicked();
+                let apply = design::primary(ui, "Share lead", true)
+                    .on_hover_text(format!("Put this lead at the same place on the {holes} too. Undo with Ctrl+Z.")).clicked();
+                if (385.0..=785.0).contains(&width) {
+                    design::badge(ui, design::Tone::Info, &holes).on_hover_text(&full);
+                }
+                if apply {
+                    self.checkpoint();
+                    self.status = crate::engine::lead_to_same(&mut self.parts[idx], ci).unwrap_or_else(|e| e);
+                    self.refresh();
+                }
+                if apply || close { self.lead_offer = None; }
             });
         });
-        if apply {
-            self.checkpoint();
-            self.status = match crate::engine::lead_to_same(&mut self.parts[idx], ci) {
-                Ok(m) => m,
-                Err(e) => e,
-            };
-            self.refresh();
-        }
-        if apply || close {
-            self.lead_offer = None;
-        }
+        true
     }
 
     /// The card of the lead clicked on (LE9), beside it: its shape, picked
@@ -1637,7 +1715,7 @@ impl App {
             self.sel_lead = None;
             return;
         };
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().egui_wants_keyboard_input() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && crate::design::workspace_keys(ui.ctx()) {
             self.sel_lead = None;
             return;
         }
@@ -1656,8 +1734,8 @@ impl App {
         let mut pick = kind;
         let (mut reset, mut close, mut remove) = (false, false, false);
         // Delete (or Backspace) on the picked lead removes it (LE11).
-        remove |= !ui.ctx().egui_wants_keyboard_input() && self.sel_texts.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
-        let shown = egui::Area::new(egui::Id::unique(("lead_card", idx, ci))).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+        remove |= crate::design::workspace_keys(ui.ctx()) && self.sel_texts.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+        let shown = crate::design::canvas_area(ui.ctx(), egui::Id::unique(("lead_card", idx, ci))).fixed_pos(at).show(ui.ctx(), |ui| {
             egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(LEAD_CARD_W);
                 ui.horizontal(|ui| {
@@ -1730,45 +1808,23 @@ impl App {
 
     /// Status line: the original's product format plus the position in the set.
     pub fn part_status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        use crate::design;
+        let dp = self.part_frame.map_or(3, |f| crate::view::readout_dp(f.view.s, 3));
+        design::with_position(ui, self.unit(), self.dv.cursor, dp, |ui| {
             if let Some(i) = self.shown_part() {
                 let p = &self.parts[i];
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {} / {} / {} / {:.4}",
-                        p.name,
-                        p.qty,
-                        self.machine_name(),
-                        crate::engine::material::name_or(self.spec.material, "?"),
-                        self.spec.thickness / self.unit().factor()
-                    ))
-                    .monospace()
-                    .color(th().text_strong),
-                );
-                ui.separator();
-                ui.label(format!("Part {} of {}", self.open_idx + 1, self.open_set.len()));
+                let line = format!("{} / {} / {} / {} / {:.4}", p.name, p.qty, self.machine_name(),
+                    crate::engine::material::name_or(self.spec.material, "?"), self.spec.thickness / self.unit().factor());
+                design::badge(ui, design::Tone::Info, &format!("Part {} of {}", self.open_idx + 1, self.open_set.len()));
+                design::status_item(ui, &line, 284.0);
                 ui.separator();
                 let mt = crate::ct1::for_spec(&self.spec);
-                ui.label(RichText::new(mt.applied().map_or("Machine table: global".to_string(), |s| format!("Machine table {}", s.label()))).color(th().text_dim)).on_hover_text(mt.table_label());
+                let label = mt.applied().map_or_else(|| "Global machine table".into(), |s| format!("Machine table {}", s.label()));
+                let (short, _) = crate::design::elide(ui, &label, FontId::proportional(12.5), (ui.available_width() - 140.0).max(60.0));
+                ui.label(design::secondary(short)).on_hover_text(mt.table_label());
+                ui.separator();
             }
-            ui.add_space(12.0);
-            // Leave room for the pointer's X / Y on the right; a longer message
-            // is cut short and shows whole on hover.
-            let room = (ui.available_width() - 260.0).max(80.0);
-            ui.scope(|ui| {
-                ui.set_max_width(room);
-                ui.add(egui::Label::new(RichText::new(&self.status).color(th().text_dim)).truncate()).on_hover_text(&self.status);
-            });
-            let u = self.cfg.nesting.units;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(u.suffix());
-                ui.add_space(14.0);
-                let dp = self.part_frame.map_or(3, |f| crate::view::readout_dp(f.view.s, 3));
-                let (x, y) = self.dv.cursor.map_or(("—".to_string(), "—".to_string()), |c| (u.num_dp(c[0], dp), u.num_dp(c[1], dp)));
-                ui.label(format!("Y: {y}"));
-                ui.add_space(30.0);
-                ui.label(format!("X: {x}"));
-            });
+            design::status_message(ui, &self.status);
         });
     }
 }
@@ -1898,6 +1954,26 @@ impl App {
 pub(crate) mod curved_text_tests {
     use super::*;
     use crate::nest::{Part, Shape, TextKind};
+
+    #[test]
+    fn fitting_keeps_the_outline_and_dimensions_clear_of_playback_and_the_summary() {
+        for (w, h) in [(1120.0, 684.0), (644.0, 471.0), (417.0, 468.0), (425.0, 252.0), (660.0, 310.0)] {
+            let rect = Rect::from_min_size(Pos2::new(252.0, 171.0), Vec2::new(w, h));
+            for sim in [false, true] {
+                let (view, card) = part_layout(rect, sim, false, true, false);
+                let margin = PART_FIT_MARGIN_PX.min(view.height() * 0.30).min(view.width() * 0.30);
+                let fit = crate::view::View::fit([0.0, 0.0, 190.0, 190.0], view, Vec2::splat(2.0 * margin), 0.001);
+                let map = fit.map(view);
+                assert!(map.pt([0.0, 190.0]).y > card.bottom());
+                let lower_label = map.pt([0.0, 0.0]).y + if view.height() < 214.0 { 34.0 } else { 48.0 };
+                let protected = if sim { view.bottom() - if h < 375.0 { 0.0 } else { 12.0 } }
+                    else { rect.bottom() - if w < 570.0 { 52.0 } else { 31.0 } };
+                assert!(lower_label < protected);
+                assert!(!crate::view::ViewState::Fit.follow_head(view, map.pt([0.0, 0.0])));
+                assert!(crate::view::ViewState::At(fit).follow_head(view, view.min));
+            }
+        }
+    }
 
     pub(crate) fn part(shape: Shape, w: f64, h: f64) -> Part {
         Part { name: "P".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
@@ -2082,6 +2158,30 @@ pub(crate) mod curved_text_tests {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn opening_a_late_part_while_the_dock_grows_leaves_its_whole_row_visible() {
+        let mut app = App::new(Some("demo.png".into()));
+        app.open_scope = OpenScope::All;
+        let part = app.parts.iter().position(|p| p.name == "Clip").unwrap();
+        app.open_part(part);
+        let ctx = egui::Context::default();
+        for pass in 0..10 {
+            let height = if pass == 0 { 32.0 } else { 104.0 };
+            let input = egui::RawInput {
+                time: Some(pass as f64 * 0.08),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(235.0, height))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.part_list_body(ui));
+            out.textures_delta.clear();
+            if pass == 9 {
+                let y = text_center(&out, "Clip").unwrap().y;
+                assert!((42.0..=91.0).contains(&y), "selected row centred at {y}");
+                assert!(shown_text(&out).contains("Part 8 of"));
+            }
+        }
+    }
 
     /// V2: each demo part, zoomed in as far as it goes on one of its
     /// contour points with machining shown, draws a frame with less in it

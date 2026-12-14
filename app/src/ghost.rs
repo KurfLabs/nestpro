@@ -9,7 +9,7 @@ use crate::theme::th;
 use crate::ui_parts::*;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, FontId, Key, Pos2, Rect, Stroke, Vec2};
+use egui::{Color32, Key, Pos2, Rect, Stroke};
 
 /// Ghost fill opacity (0-255).
 pub const GHOST_ALPHA: u8 = 120;
@@ -288,7 +288,7 @@ impl App {
     pub fn ghost_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, resp: &egui::Response, map: &crate::view::Map, s: f32) {
         let to_w = |q: Pos2| map.world(q);
         let ctx = ui.ctx().clone();
-        if !ctx.egui_wants_keyboard_input() {
+        if crate::design::workspace_keys(&ctx) {
             let (esc, rot, mir, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::R) || i.key_pressed(Key::Space), i.key_pressed(Key::M), i.key_pressed(Key::Enter)));
             if esc {
                 self.stop_ghost();
@@ -365,7 +365,7 @@ impl App {
             map.dashed(painter, &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], true, dash, 5.0, 4.0);
         }
         // Readout next to the ghost.
-        let mut info = format!("X {:.0}  Y {:.0}", c.x, c.y);
+        let mut info = format!("X {}  Y {}", self.unit().num_dp(c.x, 0), self.unit().num_dp(c.y, 0));
         if c.turns % 4 != 0 || c.mirror {
             info += &format!("  ·  {}{}", nest::angle_text(c.angle()), if c.mirror { " mirrored" } else { "" });
         }
@@ -376,15 +376,8 @@ impl App {
             info += "  ·  no room";
         }
         let anchor = pointer.unwrap_or_else(|| to_s([x1, y1]).clamp(painter.clip_rect().min, painter.clip_rect().max));
-        let galley = painter.layout_no_wrap(info, FontId::proportional(12.0), Color32::WHITE);
-        let size = galley.size() + Vec2::new(14.0, 8.0);
-        let mut at = anchor + Vec2::new(16.0, -size.y - 10.0);
-        let clip = painter.clip_rect();
-        at.x = at.x.min(clip.right() - size.x - 4.0);
-        at.y = at.y.max(clip.top() + 4.0);
-        let chip = Rect::from_min_size(at, size);
-        painter.rect_filled(chip, CornerRadius::same(6), with_alpha(if ok { th().accent } else { tone }, 230));
-        painter.galley(chip.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
+        let state = if ok { crate::design::Tone::Info } else { crate::design::Tone::Danger };
+        crate::controls::sheet_readout(painter, anchor, info, state);
     }
 }
 

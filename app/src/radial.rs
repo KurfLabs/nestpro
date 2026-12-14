@@ -97,7 +97,7 @@ impl Act {
             Act::RenestSheet => ("Re-nest this sheet (its parts only)", "Re-nest sheet", Icon::NestSheet),
             Act::NextSheet => ("Next sheet", "Next sheet", Icon::Next),
             Act::PrevSheet => ("Previous sheet", "Prev sheet", Icon::Prev),
-            Act::CutOff => ("Cut off the leftover as a remnant", "Cut off leftover", Icon::CutLine),
+            Act::CutOff => ("Cut off the leftover as a remnant", "Cut off", Icon::CutLine),
             Act::Stock => ("Sheet stock — put a sheet or remnant on this sheet", "Sheet stock", Icon::Stock),
             Act::Undo => ("Undo", "Undo", Icon::Undo),
             Act::Redo => ("Redo", "Redo", Icon::Redo),
@@ -118,6 +118,18 @@ impl Act {
     fn on_element(self) -> bool {
         matches!(self, Act::LeadOnElement | Act::JointOnElement | Act::TextOnElement)
     }
+}
+
+/// A click menu needs all eight tools on screen. A held gesture still
+/// measures from the press, even in a corner. The pick on the drawing
+/// never moves with the menu.
+fn menu_center(pick: Pos2, held: bool, screen: Rect) -> Pos2 {
+    if held { return pick; }
+    let radius = OUTER + 8.0;
+    let fit = |p: f32, lo: f32, hi: f32| {
+        if hi - lo >= 2.0 * radius { p.clamp(lo + radius, hi - radius) } else { (lo + hi) * 0.5 }
+    };
+    Pos2::new(fit(pick.x, screen.left(), screen.right()), fit(pick.y, screen.top(), screen.bottom()))
 }
 
 /// Which slot a pointer offset from the centre points at (None in the middle).
@@ -158,12 +170,14 @@ impl App {
             return false;
         }
         let right = ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
-        let s_key = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.is_none());
+        let s_key = crate::design::workspace_keys(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.is_none());
         right || s_key
     }
 
     pub fn open_radial(&mut self, ctx: &egui::Context, at: Pos2, ring: Ring) {
-        let held = ctx.input(|i| i.pointer.button_down(PointerButton::Secondary));
+        // A quick click may arrive as press and release in one frame.
+        // Handle that release as the end of this opening gesture.
+        let held = ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary) || i.pointer.button_down(PointerButton::Secondary));
         self.radial = Some(Radial { opened: ctx.input(|i| i.time), held, ..Radial::new(at, ring) });
         self.placing_text = false;
     }
@@ -192,6 +206,23 @@ impl App {
             Act::Undo => !self.undo.is_empty(),
             Act::Redo => !self.redo.is_empty(),
             _ => false,
+        }
+    }
+
+    fn radial_hint(&self, action: Act, rm: &Radial, enabled: bool) -> &'static str {
+        if enabled {
+            return if action == Act::PlaceText && rm.text_under.is_some() { "Edit this text" } else { action.label() };
+        }
+        match action {
+            a if a.on_element() => "Right-click a line or arc to use this tool.",
+            Act::Undo => "No changes to undo.",
+            Act::Redo => "No changes to redo.",
+            Act::NextSheet => "No more sheets after this one.",
+            Act::PrevSheet => "No sheets before this one.",
+            Act::RenestSheet | Act::CutOff => "Nest parts on this sheet first.",
+            Act::Turn | Act::TurnBack => "Check the allowed angles for the selected parts.",
+            Act::MirrorLr | Act::MirrorTb => "Check whether the selected parts allow this mirror direction.",
+            _ => "Select a part first.",
         }
     }
 
@@ -252,9 +283,14 @@ impl App {
     pub fn radial_ui(&mut self, ctx: &egui::Context) {
         let Some(rm) = self.radial else { return };
         let slots = rm.ring.slots();
-        let p = ctx.pointer_latest_pos().unwrap_or(rm.center);
-        let d = p - rm.center;
-        let hover = slot_at(d).filter(|&k| d.length() <= OUTER * 1.6 && self.radial_enabled(slots[k]));
+        let c = menu_center(rm.center, rm.held, ctx.content_rect());
+        let p = ctx.pointer_latest_pos().unwrap_or(c);
+        let d = p - c;
+        let enabled = slots.map(|action| self.radial_enabled(action));
+        // Only a held flick can run a tool beyond its drawn wedge.
+        let reach = if rm.held { OUTER * 1.6 } else { OUTER };
+        let pointed = slot_at(d).filter(|_| d.length() <= reach);
+        let hover = pointed.filter(|&k| enabled[k]);
         let (right_up, left_click, right_click, esc) = ctx.input(|i| {
             (
                 i.pointer.button_released(PointerButton::Secondary),
@@ -268,11 +304,10 @@ impl App {
         let t = ((ctx.input(|i| i.time) - rm.opened) / 0.12).clamp(0.0, 1.0) as f32;
         let ease = 1.0 - (1.0 - t).powi(3);
         let scale = 0.7 + 0.3 * ease;
-        let rect = Rect::from_center_size(rm.center, Vec2::splat(OUTER * 2.0 + 40.0));
+        let rect = Rect::from_center_size(c, Vec2::splat(OUTER * 2.0 + 40.0));
         egui::Area::new(Id::unique("radial_menu")).order(Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
             let painter = ui.painter_at(r.expand(4.0));
-            let c = rm.center;
             let th = th();
             // Nearly opaque, so busy geometry under the ring doesn't show through.
             let alpha = (252.0 * ease) as u8;
@@ -298,7 +333,8 @@ impl App {
             };
             // Highlight the wedge being pointed at.
             if let Some(k) = hover {
-                wedge(k, with_alpha(th.accent, (90.0 * ease) as u8));
+                let fill = if slots[k] == Act::Delete { th.danger_bg } else { th.accent_soft };
+                wedge(k, with_alpha(fill, alpha));
             }
             // Dividers between the tools.
             for k in 0..8 {
@@ -310,29 +346,31 @@ impl App {
             for (k, a) in slots.iter().enumerate() {
                 let ang = (k as f32 * 45.0 - 90.0).to_radians();
                 let pos = c + Vec2::new(ang.cos(), ang.sin()) * ICON_R * scale;
-                let en = self.radial_enabled(*a);
+                let en = enabled[k];
                 let hot = hover == Some(k);
                 let ir = Rect::from_center_size(pos - Vec2::new(0.0, 7.0), Vec2::splat(24.0));
-                let ink = if !en { with_alpha(th.text_dim, 150) } else if hot { th.accent_fg } else { th.text };
-                let accent = if !en { with_alpha(th.text_dim, 150) } else { th.accent_fg };
+                let accent = if !en { with_alpha(th.text_dim, 168) } else if *a == Act::Delete { th.danger_fg } else { th.accent_fg };
+                let ink = if en && !hot { th.text } else { accent };
                 draw_icon_with(&painter, ir, a.icon(), ink, accent, false);
-                painter.text(pos + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, self.radial_short(*a, &rm), FontId::proportional(12.0), ink);
+                painter.text(pos + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, self.radial_short(*a, &rm), crate::design::weight(ui, 11.5), ink);
             }
-            // Middle: what will happen.
-            painter.circle_filled(c, INNER * scale, with_alpha(th.pane_header, alpha));
+            // Closing is always available. Keep Esc visible while pointing at a tool.
+            let middle = d.length() < INNER;
+            let fill = if middle { th.hover } else { th.pane_header };
+            painter.circle_filled(c, INNER * scale, with_alpha(fill, alpha));
             painter.circle_stroke(c, INNER * scale, Stroke::new(1.0, with_alpha(th.border, alpha)));
-            // The middle closes the ring: a small cross, hidden while a tool is pointed at.
-            if hover.is_none() {
-                let k = 4.5 * scale;
-                let st = Stroke::new(1.6, th.text_dim);
-                painter.line_segment([c + Vec2::new(-k, -k), c + Vec2::new(k, k)], st);
-                painter.line_segment([c + Vec2::new(-k, k), c + Vec2::new(k, -k)], st);
-            }
+            let x = c - Vec2::new(0.0, 7.0);
+            let k = 4.5 * scale;
+            let ink = if middle { th.accent_fg } else { th.text_dim };
+            let st = Stroke::new(1.6, ink);
+            painter.line_segment([x + Vec2::new(-k, -k), x + Vec2::new(k, k)], st);
+            painter.line_segment([x + Vec2::new(-k, k), x + Vec2::new(k, -k)], st);
+            painter.text(c + Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, "Esc", FontId::proportional(11.0), ink);
             if rm.held && d.length() > 4.0 {
                 painter.line_segment([c, p], Stroke::new(2.0, with_alpha(th.accent, 180)));
             }
-            if let Some(k) = hover {
-                let label = slots[k].label();
+            if let Some(k) = pointed {
+                let label = self.radial_hint(slots[k], &rm, enabled[k]);
                 let galley = painter.layout(label.to_string(), FontId::proportional(12.0), Color32::WHITE, 290.0);
                 let size = galley.size() + Vec2::new(20.0, 10.0);
                 let mut at = c + Vec2::new(-size.x / 2.0, OUTER * scale + 5.0);
@@ -349,7 +387,7 @@ impl App {
                 painter.galley(tip.min + Vec2::new(10.0, 5.0), galley, Color32::WHITE);
             }
         });
-        ctx.request_repaint();
+        if t < 1.0 { ctx.request_repaint(); }
 
         // Input.
         let run = |me: &mut App, k: Option<usize>| {
@@ -399,6 +437,42 @@ mod tests {
         assert!(Act::TextOnElement.icon() == Icon::TextOnEdge);
         assert!(Act::JointOnElement.icon() != Act::JointsAuto.icon());
         assert!(Act::TextOnElement.icon() != Act::PlaceText.icon());
+    }
+
+    #[test]
+    fn every_tool_fits_after_a_click_but_a_flick_starts_at_the_pick() {
+        let screen = Rect::from_min_size(Pos2::new(5.0, 10.0), Vec2::new(900.0, 680.0));
+        for pick in [screen.left_top(), screen.right_bottom(), screen.left_bottom(), screen.right_top(), screen.center()] {
+            let c = menu_center(pick, false, screen);
+            assert!(screen.contains_rect(Rect::from_center_size(c, Vec2::splat(2.0 * OUTER))));
+            assert_eq!(menu_center(pick, true, screen), pick);
+        }
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
+        assert_eq!(menu_center(tiny.max, false, tiny), tiny.center());
+    }
+
+    #[test]
+    fn a_quick_right_click_opens_the_ring_and_a_click_outside_cancels_it() {
+        let mut app = App::new(None);
+        let ctx = egui::Context::default();
+        let pick = Pos2::new(880.0, 660.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0));
+        let click = |pos, button| [true, false].map(|pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+        let events = click(pick, PointerButton::Secondary).to_vec();
+        ctx.run_pass(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |c| {
+            app.open_radial(c, pick, Ring::Sheet);
+            app.radial_ui(c);
+        }).textures_delta.clear();
+        let rm = app.radial.unwrap();
+        assert_eq!(rm.center, pick);
+        assert!(!rm.held);
+        // Below the circle would otherwise select Sheet stock.
+        let p = Pos2::new(350.0, 320.0);
+        app.radial = Some(Radial::new(p, Ring::Sheet));
+        let events = click(p + Vec2::new(0.0, OUTER + 10.0), PointerButton::Primary).to_vec();
+        ctx.run_pass(egui::RawInput { events, ..Default::default() }, |c| app.radial_ui(c)).textures_delta.clear();
+        assert!(app.radial.is_none());
+        assert!(!app.stockui.open);
     }
 
     #[test]

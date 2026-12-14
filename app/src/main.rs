@@ -14,6 +14,7 @@ mod startup;
 mod iconfile;
 mod cli;
 mod controls;
+mod design;
 mod cnc;
 mod engine;
 mod filewatch;
@@ -320,6 +321,52 @@ impl Job {
 pub struct ProgramText {
     from: Option<Box<ProgramFrom>>,
     text: std::cell::OnceCell<String>,
+    rows: std::cell::OnceCell<ProgramRows>,
+    /// UX8: the Settings preview expires with this sheet's program.
+    package: Option<settings_ui::PackagePreview>,
+}
+
+/// UX10: index the preview once, without a second copy of a large program.
+/// The index has exactly the same lifetime as the text, including on refresh.
+#[derive(Default)]
+struct ProgramRows {
+    lines: Vec<std::ops::Range<usize>>,
+    columns: usize,
+}
+
+impl ProgramRows {
+    fn new(text: &str) -> Self {
+        let mut rows = Self::default();
+        let mut offset = 0;
+        for raw in text.split_inclusive('\n') {
+            let line = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+            rows.lines.push(offset..offset + line.len());
+            rows.columns = rows.columns.max(line.chars().count());
+            offset += raw.len();
+        }
+        rows
+    }
+}
+
+#[test]
+fn program_preview_includes_every_row_without_changing_the_source() {
+    let text = format!("Demo\r\n\r\n{}End × 2", "Line\n".repeat(2200));
+    let program = ProgramText::said(text.clone());
+    let rows = program.rows();
+    assert_eq!(rows.lines.len(), 2203);
+    assert_eq!(rows.columns, 7);
+    let seen = rows.lines.iter().map(|range| &program.get()[range.clone()]);
+    assert!(seen.eq(text.lines()));
+    assert_eq!(program.get(), text);
+    assert!(program.notice().is_none());
+    for text in ["<!-- NO PROGRAM: check the sheet -->", "( NO PROGRAM: check the sheet )"] {
+        let message = ProgramText::said(text.into());
+        assert_eq!(message.notice().unwrap().1, "check the sheet");
+        assert_eq!(message.get(), text);
+        assert!(ProgramText::said(format!("{text}\nG01")).notice().is_none());
+    }
+    assert!(ProgramRows::new("").lines.is_empty());
+    assert_eq!(ProgramRows::new("a\nb\n").lines.len(), 2);
 }
 
 /// What the shown sheet's program is made from.
@@ -353,6 +400,23 @@ impl ProgramText {
         let t = ProgramText::default();
         let _ = t.text.set(text);
         t
+    }
+
+    /// UX10: the program panel has always represented a refusal as a
+    /// single comment. Show the full reason as text while retaining the
+    /// original comment for copying. Never interpret a line in a program.
+    fn notice(&self) -> Option<(design::Tone, &str)> {
+        let text = self.get();
+        if text == "( NO SHEET NESTED )" {
+            return Some((design::Tone::Info, "Nest a sheet to preview its program."));
+        }
+        let reason = text.strip_prefix("<!-- NO PROGRAM: ").and_then(|s| s.strip_suffix(" -->"))
+            .or_else(|| text.strip_prefix("( NO PROGRAM: ").and_then(|s| s.strip_suffix(" )")))?;
+        Some((design::Tone::Warning, reason))
+    }
+
+    fn rows(&self) -> &ProgramRows {
+        self.rows.get_or_init(|| ProgramRows::new(self.get()))
     }
 
     /// The text, made now if it wasn't yet.
@@ -432,6 +496,9 @@ pub struct App {
     pub sheet_view: view::ViewState,
     pub sheet_frame: Option<view::Frame>,
     pub tab: Tab,
+    /// UX7: a session view preference, independent of Tube's full view.
+    pub ribbon_collapsed: bool,
+    keyboard_focus: design::KeyboardFocus,
     pub bottom: BottomTab,
     pub collision: bool,
     /// Pairs of parts on the shown sheet that touch or overlap (QR6), worked
@@ -461,6 +528,9 @@ pub struct App {
     hover_name: Option<String>,
     shot: Option<PathBuf>,
     frames: u32,
+    /// Screenshot-only. The static review set needs fewer warm-up frames
+    /// than drag recordings, which still use their usual timing.
+    review_shot: bool,
     pub drag_test_on: bool,
     pub drag_test: dock::DragTest,
     color_seq: usize,
@@ -469,6 +539,7 @@ pub struct App {
     last_edit: f64,
     pub search: String,
     toasts: Vec<(String, f64)>,
+    notice_job: usize,
     last_status: String,
     anim_pending: bool,
     anim_start: f64,
@@ -699,6 +770,8 @@ pub struct App {
 #[derive(Clone)]
 pub struct Snapshot {
     parts: Vec<Part>,
+    // UX10: transient editor selection for undoing a change in product rows.
+    selected_product: Option<usize>,
     spec: SheetSpec,
     result: NestResult,
     cur_sheet: usize,
@@ -824,6 +897,12 @@ impl App {
                 eprintln!("--shop-demo: couldn't make a temporary folder for the demo Library; nothing was read.");
                 std::process::exit(2);
             };
+            // Set up the isolated demo Library before nesting the sample
+            // jobs. Otherwise the first view starts with an offline warning.
+            if let Err(why) = library::create(&d) {
+                eprintln!("--shop-demo: {why}");
+                std::process::exit(2);
+            }
             a.cfg.library_dir = d.display().to_string();
         }
         // The material list (MA14): the Library's, or this PC's own.
@@ -1264,32 +1343,86 @@ impl App {
         }
     }
 
-    /// AG10: the bar above a job that waits for review.
+    /// A question names a part. Only jump when it still identifies one
+    /// drawing in this job. A renamed or ambiguous part needs a person.
+    fn review_part(&self, name: &str) -> Option<usize> {
+        let mut matches = self.parts.iter().enumerate().filter(|(_, p)| p.name == name);
+        let (index, _) = matches.next()?;
+        (!name.is_empty() && matches.next().is_none()).then_some(index)
+    }
+
+    /// AG10, UX11: the review stays visible above the job. All questions
+    /// are available without pushing the drawing or sheet off the screen.
     fn review_banner(&mut self, ui: &mut egui::Ui) {
-        let Some(r) = self.review.clone() else { return };
+        let Some(review) = &self.review else { return };
+        let questions = &review.questions;
+        let mut inspect = None;
         let mut reviewed = false;
+        let t = th();
         egui::Panel::top("review")
-            .frame(egui::Frame::new().fill(th().accent_soft).inner_margin(egui::Margin::symmetric(10, 5)).stroke(Stroke::new(1.0, th().border)))
+            .frame(egui::Frame::new().fill(t.warn_bg).inner_margin(egui::Margin::symmetric(10, 4)).stroke(Stroke::new(1.0, t.border)))
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let asked = match r.questions.len() {
-                        0 => String::new(),
-                        1 => " It left 1 question:".into(),
-                        n => format!(" It left {n} questions:"),
-                    };
-                    ui.label(RichText::new(format!("{} was prepared by an agent and waits for your review.{asked}", self.job_name)).strong().color(th().accent_fg));
-                    reviewed |= ui.button("Mark as reviewed").on_hover_text("You checked every part's cuts and marks against its print. Until you press this, no agent writes this job's programs to a folder, books its sheets or saves it to the Library; you can do all of that yourself as always.").clicked();
+                    let compact = ui.available_width() < 760.0;
+                    let title = if compact { "Review agent work" } else { "Agent work awaiting review" };
+                    ui.label(design::heading(ui, title, 14.0).color(t.warn_fg)).on_hover_text(&self.job_name);
+                    if let Some(q) = questions.first() {
+                        let trigger = design::count_button(ui, "Questions", questions.len())
+                            .on_hover_text("See every question and inspect the affected parts.");
+                        let ctx = ui.ctx();
+                        let bounds = ctx.content_rect();
+                        let height = (bounds.bottom() - trigger.rect.bottom() - 82.0).clamp(112.0, 460.0);
+                        let show = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("review_demo"))).unwrap_or(false);
+                        let popup = egui::Popup::menu(&trigger).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                        let popup = if show { popup.open_memory(Some(egui::SetOpenCommand::Bool(true))) } else { popup };
+                        design::popup(&trigger, popup, |ui| {
+                            ui.set_width((bounds.width() - 60.0).clamp(242.0, 466.0));
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            ui.add(egui::Label::new(design::heading(ui, &self.job_name, 15.0)).wrap());
+                            ui.label(design::secondary("Check the cuts and marks against the drawing."));
+                            ui.separator();
+                            let list = egui::ScrollArea::vertical().id_salt(("questions", self.cur_job)).max_height(height)
+                                .auto_shrink([false, true]).show(ui, |ui| {
+                                for (k, question) in questions.iter().enumerate() {
+                                    if k > 0 { ui.separator(); }
+                                    let part = self.review_part(&question.part);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let name = if question.part.is_empty() { "Job" } else { &question.part };
+                                        ui.label(design::heading(ui, format!("{}  ·  {name}", k + 1), 13.5));
+                                        if let Some(i) = part
+                                            && ui.link("Inspect part").on_hover_text("Open the 2D drawing. The review stays open.").clicked()
+                                        {
+                                            inspect = Some(i);
+                                            ui.close();
+                                        }
+                                    });
+                                    if !question.contours.is_empty() {
+                                        let which = question.contours.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+                                        let label = if question.contours.len() == 1 { "Contour" } else { "Contours" };
+                                        ui.add(egui::Label::new(design::secondary(format!("{label} {which}"))).wrap());
+                                    }
+                                    ui.add(egui::Label::new(&question.text).wrap());
+                                }
+                            });
+                            ui_parts::fade_if_more(ui, &list);
+                        });
+                        let space = ui.available_width() - 166.0;
+                        if space > 104.0 {
+                            let text = format!("{}  ·  {}", q.part, q.text).replace(['\n', '\r'], " ");
+                            let (short, _) = design::elide(ui, &text, FontId::proportional(13.0), space.min(680.0));
+                            ui.label(RichText::new(short).size(13.0).color(t.warn_fg)).on_hover_text(text);
+                        }
+                    }
+                    reviewed = ui.button("Mark as reviewed").on_hover_text(
+                        "Confirm you checked the cuts and marks against the drawings. This lets agents write programs, book sheets and save the job to the Library."
+                    ).clicked();
                 });
-                for (k, q) in r.questions.iter().enumerate().take(8) {
-                    let on = if q.contours.is_empty() { String::new() } else { format!(", contour {}", q.contours.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")) };
-                    ui.label(RichText::new(format!("{}. {}{on}: {}", k + 1, q.part, q.text)).color(th().accent_fg));
-                }
-                if r.questions.len() > 8 {
-                    ui.label(RichText::new(format!("… and {} more", r.questions.len() - 8)).color(th().accent_fg));
-                }
             });
-        if reviewed {
+        if let Some(i) = inspect {
+            self.switch_workspace(Workspace::Cutting2D);
+            self.open_part(i);
+        } else if reviewed {
             self.mark_reviewed();
         }
     }
@@ -1318,7 +1451,10 @@ impl App {
 
     /// The Open job menu: recent job files, the library, or any file.
     pub fn open_job_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(380.0);
+        let width = (ui.ctx().content_rect().width() - 48.0).clamp(300.0, 458.0);
+        let height = (ui.ctx().content_rect().height() - 195.0).max(225.0);
+        ui.set_width(width);
+        ui.set_max_height(height);
         if !self.libui.loaded {
             self.lib_refresh();
         }
@@ -1329,20 +1465,19 @@ impl App {
             Lib(u64),
         }
         let mut rows: Vec<(u64, String, String, Src, bool)> = vec![];
-        for r in &self.cfg.recent_jobs {
-            let p = PathBuf::from(r);
-            let name = p.file_stem().map_or(r.clone(), |n| n.to_string_lossy().to_string());
-            let folder = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            let exists = p.exists();
-            rows.push((t, name, folder, Src::File(p), exists));
+        // The explorer and the menu share file availability and dates.
+        // Never hit a network share for each row on every paint.
+        let modified = self.libui.recent.modified(&self.cfg.recent_jobs, Some(ui.ctx()));
+        for (path, time) in self.cfg.recent_jobs.iter().zip(modified) {
+            let (folder, name) = crate::libui::recent_name(path);
+            rows.push((time.unwrap_or(0), name.into(), folder.into(), Src::File(path.into()), time.is_some()));
         }
         for e in self.libui.entries.iter().filter(|e| e.kind == library::Kind::Job) {
             // Its folder as the Library's folder tree shows it (JX10).
             let folder = self.libui.jobs.tree.path(self.libui.jobs.tree.folder_of(e.id));
             let kind = e.work_kind().unwrap_or("Job");
             let mut what = if e.count_a > 0 || e.count_b > 0 {
-                format!("{kind} · {} · {} sheet(s)", self.mat_thk(e.material, e.thickness), e.count_b)
+                format!("{kind} · {} · {}", self.mat_thk(e.material, e.thickness), design::count(e.count_b, "sheet"))
             } else {
                 kind.to_string()
             };
@@ -1352,8 +1487,10 @@ impl App {
             rows.push((e.updated, e.name.clone(), what, Src::Lib(e.id), true));
         }
         rows.sort_by(|a, b| b.0.cmp(&a.0));
-        ui.label(RichText::new("Recent jobs").strong().color(th().text_strong));
-        ui.label(RichText::new("Job files and Library jobs together, newest first").size(11.5).color(th().text_dim));
+        ui.horizontal(|ui| {
+            ui.label(design::heading(ui, "Recent jobs", 15.0));
+            ui.label(design::secondary("Files and Library · newest first"));
+        });
         // The Library's jobs are missing because it can't be reached (LB11).
         if let Some(e) = self.libui.error.clone() {
             let (again, folder) = crate::libui::unreachable_note(ui, &format!("Library jobs aren't listed: {e}"));
@@ -1361,20 +1498,26 @@ impl App {
                 self.lib_retry();
             }
             if folder {
-                self.open_settings(crate::settings_ui::Section::Folders);
+                self.open_settings_at(crate::settings_ui::Section::Folders, "Library folder");
                 ui.close();
             }
         }
-        if rows.is_empty() {
-            ui.label(RichText::new("None yet — jobs you save or open show up here.").size(12.0).color(th().text_dim));
+        if rows.is_empty() && self.libui.error.is_none() {
+            ui.label(design::secondary("Jobs appear here after you open or save them."));
         }
         let id = egui::Id::unique("open_job_search");
         let mut needle = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-        if rows.len() > 6 {
-            ui.add(egui::TextEdit::singleline(&mut needle).hint_text("🔍 Find a job…").desired_width(f32::INFINITY));
-            ui.data_mut(|d| d.insert_temp(id, needle.clone()));
+        let show_search = rows.len() > 6 || !needle.is_empty();
+        let enter = show_search && design::search(ui, &mut needle, "Find a recent job or folder", width);
+        let n = needle.trim().to_lowercase();
+        if !n.is_empty() {
+            rows.retain(|(_, name, detail, _, _)| name.to_lowercase().contains(&n) || detail.to_lowercase().contains(&n));
+            if rows.is_empty() {
+                ui.label(design::secondary("No matching jobs. Clear search or browse for a file."));
+            }
         }
-        let n = needle.to_lowercase();
+        // Only open an unambiguous result from the keyboard.
+        let unique = enter && rows.len() == 1;
         let mut open_file = None;
         let mut open_lib = None;
         let when = |t: u64| {
@@ -1388,48 +1531,44 @@ impl App {
                 d => format!("{d} days ago"),
             }
         };
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for (t, name, detail, src, exists) in rows.iter().filter(|r| n.is_empty() || r.1.to_lowercase().contains(&n) || r.2.to_lowercase().contains(&n)).take(14) {
-                let (badge, tip) = match src {
-                    Src::File(p) => ("File", if *exists { p.display().to_string() } else { format!("{}\n(moved or deleted)", p.display()) }),
-                    Src::Lib(_) => ("Library", format!("Saved to the Library ({})", self.library_dir().display())),
+        let h = (ui.available_height() - 91.0).clamp(94.0, 382.0);
+        egui::ScrollArea::vertical().max_height(h).auto_shrink([false, true]).show(ui, |ui| {
+            for (t, name, detail, src, exists) in rows.iter().take(14) {
+                let source = match src {
+                    Src::File(_) if !exists => "File unavailable",
+                    Src::File(_) => "File",
+                    Src::Lib(_) => "Library",
                 };
-                ui.horizontal(|ui| {
-                    let resp = ui.add_enabled(*exists, egui::Button::new(RichText::new(name).strong()).frame(false)).on_hover_text(tip);
-                    ui.label(RichText::new(badge).size(10.5).color(th().text_dim).background_color(th().panel));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(when(*t)).size(11.0).color(th().text_dim));
-                    });
-                    if resp.clicked() {
-                        match src {
-                            Src::File(p) => open_file = Some(p.clone()),
-                            Src::Lib(id) => open_lib = Some(*id),
-                        }
+                let line = if detail.is_empty() { source.to_owned() } else { format!("{source}   ·   {detail}") };
+                let row = ui.add_enabled_ui(*exists, |ui| design::record(ui, name, &line, &when(*t), None, false)).inner;
+                let row = row.on_disabled_hover_text("File moved, deleted or unavailable. Browse to open it from another folder.");
+                if *exists && (row.clicked() || unique) {
+                    match src {
+                        Src::File(p) => open_file = Some(p.clone()),
+                        Src::Lib(id) => open_lib = Some(*id),
                     }
-                });
-                ui.label(RichText::new(detail).size(11.5).color(th().text_dim));
-                // Another PC has it in use (CU10).
-                if let Some(n) = match src {
-                    Src::Lib(id) => self.in_use_note(*id),
-                    Src::File(_) => None,
-                } {
-                    crate::inuseui::in_use_chip(ui, &n);
                 }
-                ui.add_space(2.0);
+                if let Src::Lib(id) = src && let Some(note) = self.in_use_note(*id) {
+                    crate::inuseui::in_use_chip(ui, &note);
+                }
             }
         });
         ui.separator();
-        if ui_parts::menu_row(ui, ui_parts::Icon::Folder, "Browse for a job file…", "Ctrl + O") {
-            self.open_job_dialog();
+        let browse = ui_parts::menu_row(ui, ui_parts::Icon::Folder, "Browse for a job file…", "Ctrl + O");
+        let library = ui_parts::menu_row(ui, ui_parts::Icon::Library, "Library…", "All saved jobs and products");
+        if browse || library || open_file.is_some() || open_lib.is_some() {
+            needle.clear();
+            ui.close();
         }
-        if ui_parts::menu_row(ui, ui_parts::Icon::Library, "Library…", "all saved jobs and products") {
+        ui.data_mut(|d| d.insert_temp(id, needle));
+        if browse {
+            self.open_job_dialog();
+        } else if library {
             self.libui.open = true;
             self.libui.tab = 0;
-        }
-        if let Some(p) = open_file {
+        } else if let Some(p) = open_file {
             self.open_job_file(&p);
-        }
-        if let Some(id) = open_lib {
+        } else if let Some(id) = open_lib {
             self.open_library_job(id);
         }
     }
@@ -1464,7 +1603,7 @@ impl App {
         self.job_search.clear();
         let i = self.jobs.len() - 1;
         self.open_job(i);
-        self.status = format!("Created job {} — add sheet or tube parts.", self.job_name);
+        self.status = format!("“{}” is ready. Add sheet or tube parts.", self.job_name);
     }
 
     /// Copy the open job, products and sheets included, under the same name rule.
@@ -1503,11 +1642,9 @@ impl App {
         self.status = format!("Copied job to {}.", self.job_name);
     }
 
-    /// Identical sheets folded together, in nesting order (original: rows with
-    /// CopyIndx > 1 are hidden and Quantity counts the copies — MECHANICS.md #4).
-    /// Returns (first sheet index, number of identical sheets).
+    /// The sheet number Jobs shows for each layout and how often it is cut.
     pub fn sheet_groups(&self) -> Vec<(usize, usize)> {
-        engine::sheet_groups(&self.result, &self.spec)
+        engine::sheet_rows(&self.result, &self.spec, Some(self.cur_sheet))
     }
 
     /// Add part drawings as parts (dropped on the window, picked in the
@@ -1623,39 +1760,37 @@ impl App {
 
     fn finish_import(&mut self, added: usize, notes: Vec<String>) {
         if added > 0 {
-            self.sel_part = Some(self.parts.len() - 1);
+            self.follow_product(self.parts.len().checked_sub(1));
             self.stale = true;
             self.refresh();
         }
         if added == 0 && notes.is_empty() {
             return; // the Import drawings window shows the rest (IM12)
         }
+        let imported = format!("Imported {}", design::count(added, "drawing"));
         self.status = if notes.is_empty() {
-            format!("Imported {added} drawing(s). Set quantities, then Nest all.")
+            format!("{imported}. Check quantities, then choose Nest all.")
         } else {
-            format!("Imported {added} drawing(s). {}", notes.join(" · "))
+            format!("{imported}. {}", notes.join(" · "))
         };
         // The same, as a card on the drawing with the next steps.
         let first = self.parts.len() - added;
         let new = &self.parts[first..];
-        let pcs: u32 = new.iter().map(|p| p.qty).sum();
+        let pcs = crate::engine::ordered_pieces(new);
         let mut names: Vec<String> = new.iter().take(4).map(|p| format!("{} × {}", p.name, p.qty)).collect();
         if added > 4 {
             names.push(format!("and {} more", added - 4));
         }
-        let mut lines = vec![
-            names.join(" · "),
-            format!("Material {} — the job's; change it before nesting if it's wrong.", self.mat_thk(self.spec.material, self.spec.thickness)),
-        ];
+        let mut lines = vec![format!("{} · {}", names.join(" · "), self.mat_thk(self.spec.material, self.spec.thickness))];
         lines.extend(notes.iter().take(4).cloned());
         if added > 0 {
-            self.scroll_to_part = Some(first);
+            self.reveal_part(first);
         }
         self.result_card = Some(ResultCard {
-            title: if added == 0 { "Nothing imported".to_string() } else { format!("Imported {added} drawing(s) — {added} new part type(s), {pcs} pcs") },
+            title: if added == 0 { "Nothing imported".to_string() } else { format!("{imported} · {}", design::count(pcs, "piece")) },
             lines: if added == 0 { notes.clone() } else { lines },
             warn: added == 0 || !notes.is_empty(),
-            actions: if added == 0 { vec![] } else { vec![("Nest all".to_string(), CardAct::NestAll), ("Show new parts".to_string(), CardAct::ShowPart(first)), ("Material and sheet".to_string(), CardAct::SheetTab)] },
+            actions: if added == 0 { vec![] } else { vec![("Nest all".to_string(), CardAct::NestAll), ("Find parts".to_string(), CardAct::ShowPart(first)), ("Sheet settings".to_string(), CardAct::SheetTab)] },
         });
     }
 
@@ -1704,7 +1839,7 @@ impl App {
                 self.color_seq += 1;
                 // Placed indices keep pointing at the same parts.
                 engine::insert_part(&mut self.parts, &mut self.result.sheets, idx + 1, copy);
-                self.sel_part = Some(idx + 1);
+                self.follow_product(Some(idx + 1));
                 self.status = format!("Kept '{}' with its technology; the change went to '{}'.", base, self.parts[idx + 1].name);
             }
             TechChoice::EditPart => {
@@ -1728,7 +1863,7 @@ impl App {
             let n = self.result.sheets.len();
             self.result = NestResult::default();
             self.sel_placed = None;
-            self.status = format!("Removed {n} nested sheet(s) and freed them. Nest again for the new material.");
+            self.status = format!("Freed {}. Nest again for the new material.", design::count(n, "nested sheet"));
         } else {
             self.stale = true;
             self.status = "Kept the nested sheets; they're marked Modified.".into();
@@ -1745,7 +1880,6 @@ impl App {
             }
             return;
         }
-        let mut close = false;
         // EXP4: a machine picked in the Export review, or a machine ticked.
         let review_machine = self.cfg.active_machine;
         let (mut rebuild, mut flip): (bool, Option<(usize, bool)>) = (false, None);
@@ -1755,195 +1889,201 @@ impl App {
             Pending::JobFileChanged { .. } => "Job changed on disk",
             Pending::ExportReview { .. } => "Export CNC programs",
         };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                match p {
-                    Pending::ExportReview { problems, checks, also, earlier } => {
-                        // What will be written, for which machine and where.
-                        let n = self.result.sheets.len();
-                        let dir = self.export_dir().join(engine::safe_name(&self.job_name));
-                        let names: Vec<String> = (0..n).map(|k| self.cnc_name(k + 1)).collect();
-                        let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                        let mut more = if n > 3 { format!(" and {} more", n - 3) } else { String::new() };
-                        // BV59, BV22: a ByStar Fiber laser's .bvc files are per nest
-                        // (identical sheets share one; with B017 one for all), named
-                        // after the first sheet with something to cut (JS9).
-                        if let Some(bp) = self.post.bystar.as_deref() {
-                            shown = match (0..n).find(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k)) {
-                                None => "No .bvc: no sheet has anything to cut".into(),
-                                Some(k) if bp.on("B017") => format!("One .bvc with every nest ({})", self.cnc_name(k + 1)),
-                                Some(k) => format!("A .bvc per nest, named after its first sheet ({}, …)", self.cnc_name(k + 1)),
-                            };
-                            more = String::new();
-                        }
-                        egui::Grid::new("export_review").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                            // SR1, SR21: one program per nesting, the sheets cut counted with their cycles.
-                            grid_row(ui, RichText::new("Sheets").color(th().text_dim), |ui| ui.add(egui::Label::new(RichText::new(format!("all {} of {}", engine::sheets_text(&self.result.formats, n), self.job_name)).strong()).wrap()));
-                            // The machine can be changed here, without leaving the review;
-                            // its program format comes with it (MK1).
-                            if grid_row(ui, RichText::new("Machine").color(th().text_dim), |ui| self.machine_combo(ui, 200.0)) {
-                                self.refresh();
+        let mut close = design::escape(ctx, title);
+        use design::Tone;
+        let width = if matches!(p, Pending::ExportReview { .. }) { 684.0 } else { 534.0 };
+        design::prompt(ctx, title, title, width).show(ctx, |ui| {
+            design::window_body(ui);
+            match p {
+                Pending::ExportReview { problems, checks, also, earlier } => {
+                    // What will be written, for which machine and where.
+                    let n = self.result.sheets.len();
+                    let dir = self.export_dir().join(engine::safe_name(&self.job_name));
+                    let (programs, files) = self.review_programs();
+                    let old = std::fs::read_dir(&dir).map_or(0, |rd| rd.flatten().filter(|e| e.path().is_file()).count());
+                    let ticked: Vec<usize> = also.iter().filter(|r| r.ticked).map(|r| r.machine).collect();
+                    let max_h = (ctx.content_rect().height() - 202.0).max(164.0);
+                    let review = egui::ScrollArea::vertical().id_salt("export_details").max_height(max_h)
+                        .auto_shrink([false, true]).show(ui, |ui| {
+                        // Put findings ahead of destinations, including on short screens.
+                        if !problems.is_empty() {
+                            let mut issues = vec!["These sheets would cut parts into each other or past the sheet.".to_string()];
+                            for &(k, pairs, off) in &problems {
+                                let mut w = vec![];
+                                if pairs > 0 { w.push(design::count(pairs, "overlap")); }
+                                if off > 0 { w.push(format!("{} off the sheet", design::count(off, "part"))); }
+                                issues.push(format!("Sheet {} · {}", k + 1, w.join(", ")));
                             }
-                            // EXP4: the other machines' rows follow the machine picked.
-                            rebuild |= self.cfg.active_machine != review_machine;
-                            // Machines changed in Settings would leave the rows behind:
-                            // the review closes; Export CNC shows it again.
-                            close |= self.setui.open;
-                            grid_row(ui, RichText::new("Post").color(th().text_dim), |ui| ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—".to_string(), |m| m.post_name())));
-                            grid_row(ui, RichText::new("Files").color(th().text_dim), |ui| ui.label(format!("{shown}{more}, and a parts report (.csv)")));
-                            grid_row(ui, RichText::new("Folder").color(th().text_dim), |ui| ui.label(RichText::new(dir.display().to_string()).monospace().size(12.0)));
-                        });
-                        // EXP4: the same sheets for other machines, each into its own folder.
-                        if !also.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Also write for").color(th().text_dim)).on_hover_text("When this machine is busy: the same sheets for another machine, with its own lead-ins, micro-joints and post, into its own programs folder");
-                            for (i, row) in also.iter().enumerate() {
-                                let Some(m) = self.cfg.machines.get(row.machine) else { continue };
-                                let mut on = row.ticked;
-                                let text = format!("{}  ·  {}", m.name, m.post_name());
-                                let r = ui.add_enabled(row.ready.is_ok(), egui::Checkbox::new(&mut on, text));
-                                if r.changed() {
-                                    flip = Some((i, on));
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.add_space(24.0);
-                                    match &row.ready {
-                                        Ok(()) => ui.label(RichText::new(row.dir.display().to_string()).monospace().size(11.5).color(th().text_dim)),
-                                        Err(why) => ui.add(egui::Label::new(RichText::new(format!("Can't take this nest: {why}.")).size(11.5).color(th().text_dim)).wrap()),
-                                    };
-                                });
-                            }
+                            design::message(ui, Tone::Danger, &issues.join("\n"));
                         }
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("The programs follow each sheet's machining as Cutting path shows it — lead-ins, cut order, and your hand-picked order where you set one.").size(12.0).color(th().text_dim));
-                        // Verify machining, run for this review on every sheet.
-                        if checks.is_empty() {
-                            ui.label(RichText::new(format!("✔ Verify machining: all {n} sheet(s) pass (overlaps, part gap, off the sheet, lead-ins)")).size(12.5).color(th().ok_fg));
-                        } else {
+                        if checks.is_empty() && problems.is_empty() && programs > 0 && self.nverify.check_safe && self.plans.len() >= n {
+                            let checked = design::count(n, "sheet");
+                            design::message(ui, Tone::Good, &format!("Machining checks passed on {checked}."));
+                        }
+                        if !checks.is_empty() {
                             let total: usize = checks.iter().map(|c| c.1).sum();
                             let which = checks.iter().map(|c| (c.0 + 1).to_string()).collect::<Vec<_>>().join(", ");
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(format!("⚠ Verify machining: {total} problem(s) on sheet {which}")).size(12.5).color(th().warn_fg));
-                                if ui.link("Show them").clicked() {
+                                design::badge(ui, Tone::Warning, &design::count(total, "machining issue"));
+                                if ui.button("Review issues").on_hover_text(format!("Show the findings on sheets {which}")).clicked() {
                                     self.nverify.all_sheets = true;
                                     self.verify_nest();
                                     close = true;
                                 }
+                                let label = if checks.len() == 1 { "Sheet" } else { "Sheets" };
+                                ui.add(egui::Label::new(design::secondary(format!("{label} {which}"))).wrap());
                             });
                         }
-                        // Files of an earlier export of this job that will be replaced, said plainly.
-                        let old = std::fs::read_dir(&dir).map_or(0, |rd| rd.flatten().filter(|e| e.path().is_file()).count());
-                        if old > 0 {
-                            ui.label(RichText::new(format!("⚠ This folder already has {old} file(s) from an earlier export of this job — they will be replaced.")).size(12.5).color(th().warn_fg));
+                        // EXP6: consequences first. Keep paths and individual file names below.
+                        let warnings = review_warnings(programs, self.nverify.check_safe, old, &earlier);
+                        if !warnings.is_empty() {
+                            design::message(ui, Tone::Warning, &warnings);
                         }
-                        // EXP6: said before, so nobody is surprised a program went.
-                        for e in &earlier {
-                            ui.add(egui::Label::new(RichText::new(format!("⚠ {}", engine::overflow::earlier_line(&self.cfg, e))).size(12.5).color(th().warn_fg)).wrap());
-                        }
-                        let ticked: Vec<usize> = also.iter().filter(|r| r.ticked).map(|r| r.machine).collect();
-                        if !problems.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("These sheets would cut parts into each other or past the sheet:").color(Color32::from_rgb(185, 28, 28)));
-                            for &(k, pairs, off) in &problems {
-                                let mut w = vec![];
-                                if pairs > 0 {
-                                    w.push(format!("{pairs} overlap(s)"));
+                        design::inset(ui, "Output", |ui| {
+                            egui::Grid::new("export_review").num_columns(2).max_col_width((ui.available_width() - 108.0).max(178.0)).spacing([14.0, 6.0]).show(ui, |ui| {
+                                // SR1, SR21: one program per nesting, the sheets cut counted with their cycles.
+                                let qty = self.sheets_summary();
+                                grid_row(ui, RichText::new("Sheets").color(th().text_dim), |ui| ui.add(egui::Label::new(RichText::new(format!("{qty}  ·  {}", self.job_name)).strong()).wrap()));
+                                // The machine can be changed here, without leaving the review;
+                                // its program format comes with it (MK1).
+                                if grid_row(ui, RichText::new("Machine").color(th().text_dim), |ui| self.machine_combo(ui, 258.0)) {
+                                    self.refresh();
                                 }
-                                if off > 0 {
-                                    w.push(format!("{off} part(s) off the sheet"));
+                                // EXP4: the other machines' rows follow the machine picked.
+                                rebuild |= self.cfg.active_machine != review_machine;
+                                // Machines changed in Settings would leave the rows behind:
+                                // the review closes; Export CNC shows it again.
+                                close |= self.setui.open;
+                                grid_row(ui, RichText::new("Post").color(th().text_dim), |ui| ui.label(self.cfg.machines.get(self.cfg.active_machine).map_or("—".to_string(), |m| m.post_name())));
+                                grid_row(ui, RichText::new("Files").color(th().text_dim), |ui| ui.add(egui::Label::new(files).wrap()));
+                                grid_row(ui, RichText::new("Folder").color(th().text_dim), |ui| ui.add(egui::Label::new(RichText::new(dir.display().to_string()).monospace().size(12.0)).wrap()));
+                            });
+                            ui.label(design::secondary("Programs follow the Cutting path, including lead-ins and manually chosen cut order."));
+                        });
+                        if !earlier.is_empty() {
+                            design::inset(ui, "Earlier programs", |ui| {
+                                for (i, e) in earlier.iter().enumerate() {
+                                    if i > 0 { ui.separator(); }
+                                    let who = e.machines.iter().map(|&k| engine::overflow::machine_name(&self.cfg, k)).collect::<Vec<_>>().join(", ");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(design::heading(ui, who, 13.0));
+                                        ui.add(egui::Label::new(RichText::new(e.dir.display().to_string()).monospace().size(12.0)).wrap());
+                                    });
+                                    if let Some(why) = &e.unread {
+                                        ui.add(egui::Label::new(RichText::new(format!("Cannot check · {why}")).color(th().warn_fg)).wrap());
+                                    }
+                                    if !e.files.is_empty() {
+                                        let label = format!("Will remove {}", design::count(e.files.len(), "earlier program file"));
+                                        egui::CollapsingHeader::new(label).id_salt(&e.dir).show(ui, |ui| {
+                                            for f in &e.files {
+                                                let name = f.file_name().unwrap_or(f.as_os_str()).to_string_lossy();
+                                                ui.add(egui::Label::new(RichText::new(name).monospace().size(12.0)).wrap());
+                                            }
+                                        });
+                                    }
                                 }
-                                ui.label(RichText::new(format!("Sheet {}: {}", k + 1, w.join(", "))).strong().color(Color32::from_rgb(185, 28, 28)));
-                            }
+                            });
                         }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if problems.is_empty() {
-                                let label = match (old > 0, ticked.len()) {
-                                    (_, t) if t > 0 => format!("Export {n} program(s) for {} machines", t + 1),
-                                    (true, _) => format!("Replace and export {n} program(s)"),
-                                    (false, _) => format!("Export {n} program(s)"),
-                                };
-                                let primary = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(th().accent);
-                                close |= ui.add(primary).clicked() && self.export_from_review(&problems, &checks, &ticked);
+                        // EXP4: the same sheets for other machines, each into its own folder.
+                        if !also.is_empty() {
+                            design::inset(ui, "Additional machines", |ui| {
+                                ui.label(design::secondary("Write the same sheets with each machine’s own lead-ins, micro-joints, post and programs folder."));
+                                for (i, row) in also.iter().enumerate() {
+                                    let Some(m) = self.cfg.machines.get(row.machine) else { continue };
+                                    let mut on = row.ticked;
+                                    let text = format!("{}  ·  {}", m.name, m.post_name());
+                                    let r = ui.add_enabled(row.ready.is_ok(), egui::Checkbox::new(&mut on, text));
+                                    if r.changed() {
+                                        flip = Some((i, on));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(24.0);
+                                        match &row.ready {
+                                            Ok(()) => ui.label(RichText::new(row.dir.display().to_string()).monospace().size(11.5).color(th().text_dim)),
+                                            Err(why) => ui.add(egui::Label::new(RichText::new(format!("Unavailable · {why}")).size(12.5).color(th().warn_fg)).wrap()),
+                                        };
+                                    });
+                                }
+                            });
+                        }
+                    });
+                    crate::ui_parts::fade_if_more(ui, &review);
+                    design::actions(ui, |ui| {
+                        if problems.is_empty() {
+                            let label = if !ticked.is_empty() {
+                                format!("Export for {} machines", ticked.len() + 1)
+                            } else if old > 0 {
+                                "Replace and export".into()
+                            } else if self.post.bystar.is_some() || programs == 0 {
+                                "Export CNC".into()
                             } else {
-                                let first = problems.first().map_or(0, |s| s.0);
-                                let primary = egui::Button::new(RichText::new(format!("Show sheet {}", first + 1)).color(Color32::WHITE).strong()).fill(th().accent);
-                                if ui.add(primary).on_hover_text("Go to the sheet; the parts in the way are drawn in red").clicked() {
-                                    self.screen = Screen::Nesting;
-                                    self.select_sheet(first);
-                                    close = true;
-                                }
-                                close |= ui.button("Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked);
-                            }
-                            // EXP3: the machine's own programs folder, when it has one.
-                            let own = self.cfg.machines.get(self.cfg.active_machine).is_some_and(|m| !m.programs_dir.trim().is_empty());
-                            if ui.button("Change folder…").on_hover_text(if own { "Settings → Machines: this machine's programs folder" } else { "Settings → Folders" }).clicked() {
-                                if own {
-                                    self.setui.sel_machine = self.cfg.active_machine;
-                                    self.open_settings(settings_ui::Section::Machines);
-                                } else {
-                                    self.open_settings(settings_ui::Section::Folders);
-                                }
+                                format!("Export {}", design::count(programs, "program"))
+                            };
+                            close |= design::named_primary(ui, "Export programs", &label, true).clicked() && self.export_from_review(&problems, &checks, &ticked);
+                        } else {
+                            let first = problems.first().map_or(0, |s| s.0);
+                            if design::named_primary(ui, "Show sheet", &format!("Show sheet {}", first + 1), true).on_hover_text("Go to the sheet. The parts in the way are drawn in red.").clicked() {
+                                self.screen = Screen::Nesting;
+                                self.select_sheet(first);
                                 close = true;
                             }
-                            close |= ui.button("Cancel").clicked();
-                        });
-                    }
-                    Pending::TechPartEdit { idx, draft } => {
-                        let (name, items) = self.parts.get(idx).map_or((String::new(), 0), |q| (q.name.clone(), q.tech.map_or(0, |t| t.items())));
-                        ui.label(format!(
-                            "'{name}' has its own technology ({items} item(s): lead-ins, micro-joints, cut quality). Changing its shape or size can't keep it."
-                        ));
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut self.tech_all_box, "Use this answer for the rest of this session");
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let primary = egui::Button::new(RichText::new("Edit a copy").color(Color32::WHITE).strong()).fill(th().accent);
-                            if ui.add(primary).on_hover_text("Keep this part and its technology; make a copy with the change").clicked() {
-                                if self.tech_all_box {
-                                    self.tech_answer_all = Some(TechChoice::EditCopy);
-                                }
-                                self.apply_tech_choice(idx, draft.clone(), TechChoice::EditCopy);
-                                close = true;
+                            close |= design::danger(ui, "Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked);
+                        }
+                        // EXP3: the machine's own programs folder, when it has one.
+                        let own = self.cfg.machines.get(self.cfg.active_machine).is_some_and(|m| !m.programs_dir.trim().is_empty());
+                        if ui.button("Change folder…").on_hover_text(if own { "Settings → Machines: this machine's programs folder" } else { "Settings → Folders" }).clicked() {
+                            if own {
+                                self.open_settings_at(settings_ui::Section::Machines, "Programs folder");
+                            } else {
+                                self.open_settings_at(settings_ui::Section::Folders, "Export folder");
                             }
-                            if ui.button("Edit this part (remove technology)").clicked() {
-                                if self.tech_all_box {
-                                    self.tech_answer_all = Some(TechChoice::EditPart);
-                                }
-                                self.apply_tech_choice(idx, draft.clone(), TechChoice::EditPart);
-                                close = true;
-                            }
-                            close |= ui.button("Cancel").clicked();
-                        });
-                    }
-                    Pending::NestedSpecChange { new_spec } => {
-                        ui.label(format!(
-                            "{} sheet(s) are nested in {}. Changing to {} affects them.",
-                            self.result.sheets.len(),
-                            self.mat_thk(self.spec.material, self.spec.thickness),
-                            self.mat_thk(new_spec.material, new_spec.thickness)
-                        ));
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Keep nested sheets").clicked() {
-                                self.apply_spec_change(new_spec.clone(), false);
-                                close = true;
-                            }
-                            let primary = egui::Button::new(RichText::new("Remove nestings").color(Color32::WHITE).strong()).fill(th().accent);
-                            if ui.add(primary).on_hover_text("Take the parts off the sheets and free the sheets").clicked() {
-                                self.apply_spec_change(new_spec.clone(), true);
-                                close = true;
-                            }
-                            close |= ui.button("Cancel").clicked();
-                        });
-                    }
-                    Pending::JobFileChanged { .. } => {}
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
                 }
-            });
+                Pending::TechPartEdit { idx, draft } => {
+                    let (name, items) = self.parts.get(idx).map_or((String::new(), 0), |q| (q.name.clone(), q.tech.map_or(0, |t| t.items())));
+                    design::message(ui, Tone::Warning, &format!("“{name}” has {}. Changing the shape or size removes its lead-ins, micro-joints and cut quality.", design::count(items, "technology item")));
+                    design::inset(ui, "", |ui| {
+                        ui.checkbox(&mut self.tech_all_box, "Use this answer for the rest of this session");
+                        ui.label(design::secondary("You can reset this choice in Settings."));
+                    });
+                    design::actions(ui, |ui| {
+                        if design::primary(ui, "Edit a copy", true).on_hover_text("Keep this part and its technology. Make a copy with the change.").clicked() {
+                            if self.tech_all_box {
+                                self.tech_answer_all = Some(TechChoice::EditCopy);
+                            }
+                            self.apply_tech_choice(idx, draft.clone(), TechChoice::EditCopy);
+                            close = true;
+                        }
+                        if design::danger(ui, "Edit this part (remove technology)").clicked() {
+                            if self.tech_all_box {
+                                self.tech_answer_all = Some(TechChoice::EditPart);
+                            }
+                            self.apply_tech_choice(idx, draft.clone(), TechChoice::EditPart);
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                }
+                Pending::NestedSpecChange { new_spec } => {
+                    let before = self.mat_thk(self.spec.material, self.spec.thickness);
+                    let after = self.mat_thk(new_spec.material, new_spec.thickness);
+                    design::message(ui, Tone::Warning, &format!("Changing from {before} to {after} affects {}.", design::count(self.result.sheets.len(), "nested sheet")));
+                    if design::choice(ui, "Keep nested sheets", "Keep the current layouts and mark them as modified.", Tone::Info).clicked() {
+                        self.apply_spec_change(new_spec.clone(), false);
+                        close = true;
+                    }
+                    if design::choice(ui, "Remove nestings", "Take the parts off the sheets and free the sheets for nesting again.", Tone::Danger).clicked() {
+                        self.apply_spec_change(new_spec.clone(), true);
+                        close = true;
+                    }
+                    design::actions(ui, |ui| { close |= ui.button("Cancel").clicked(); });
+                }
+                Pending::JobFileChanged { .. } => {}
+            }
+        });
         if close {
             self.pending = None;
             self.tech_all_box = false;
@@ -1978,6 +2118,7 @@ impl App {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             parts: self.parts.clone(),
+            selected_product: self.sel_part,
             spec: self.spec.clone(),
             result: self.result.clone(),
             cur_sheet: self.cur_sheet,
@@ -2024,6 +2165,7 @@ impl App {
                 engine::stockflow::follow_stock(&stock, &mut result.formats);
             }
         }
+        let rows_changed = self.parts.len() != s.parts.len();
         self.parts = s.parts;
         self.spec = s.spec;
         self.result = result;
@@ -2043,7 +2185,10 @@ impl App {
         self.drop_sheet_picks();
         // A part on the pointer may be one the restored job doesn't have.
         self.ghost = None;
-        if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
+        if rows_changed && self.screen == Screen::Part {
+            let idx = s.selected_product.or(self.sel_part).map(|i| i.min(self.parts.len().saturating_sub(1)));
+            self.follow_product(idx);
+        } else if self.sel_part.is_some_and(|i| i >= self.parts.len()) {
             self.sel_part = None;
         }
         // Rows picked in the Product List may be other products now (PL2).
@@ -2162,6 +2307,37 @@ impl App {
         } else {
             self.post.file_name(&self.job_name, sheet)
         }
+    }
+
+    /// SR21: when the same program runs more than once, include the cycles.
+    fn sheets_summary(&self) -> String {
+        let n = self.result.sheets.len();
+        if self.sheets_cut() == n { design::count(n, "sheet") } else { engine::sheets_text(&self.result.formats, n) }
+    }
+
+    /// JS9, BV22, BV59: list only occupied sheets and keep their original
+    /// numbers. A combined or repeated nest can share one output file.
+    fn review_programs(&self) -> (usize, String) {
+        let mut work = (0..self.result.sheets.len()).filter(|&k| engine::has_work(&self.result.sheets, &self.cut_lines, k));
+        let Some(first) = work.next() else { return (0, "No sheet has anything to cut.".into()) };
+        let mut files = self.cnc_name(first + 1);
+        let n = 1 + work.clone().count();
+        if let Some(bp) = self.post.bystar.as_deref() {
+            files = if bp.on("B017") {
+                format!("One .bvc with every nest ({files})")
+            } else {
+                format!("A .bvc per nest, named after its first sheet (first file · {files})")
+            };
+        } else {
+            for k in work.take(2) {
+                files.push_str(&format!(", {}", self.cnc_name(k + 1)));
+            }
+            if n > 3 {
+                files.push_str(&format!(" and {} more", n - 3));
+            }
+        }
+        if self.blm.on { files.push_str("  ·  XML job sheets"); }
+        (n, format!("{files}  ·  parts.csv"))
     }
 
     /// Where Export CNC writes, for its tooltip: all sheets, the folder, the format.
@@ -2434,13 +2610,13 @@ impl App {
         self.stale = false;
         self.refresh();
         self.fit_sheet_view_if_off();
-        let need: u32 = self.parts.iter().map(|p| p.qty).sum();
+        let need = crate::engine::ordered_pieces(&self.parts);
         let placed = self.total_placed();
-        self.status = if placed as u32 == need {
+        self.status = if placed as u64 == need {
             // JS13: where the sheets came from, each as often as it is cut
             // (groups in zones don't use the list: not said).
             let from = if grouped { String::new() } else { engine::sheetlist::from_text(&engine::sheetlist::usage(&self.spec, &self.result.formats, &self.result.sheets)) };
-            format!("Nesting done: {} parts on {}{from} — level {}, best of {} methods.", placed, engine::sheets_text(&self.result.formats, self.result.sheets.len()), self.spec.nest_level().name, self.result.tried)
+            format!("Nested {} on {}{from}  ·  {}  ·  Best of {}.", design::count(placed, "part"), self.sheets_summary(), self.spec.nest_level().name, design::count(self.result.tried, "method"))
         } else {
             format!("{} of {} parts nested — some are larger than the sheet.", placed, need)
         };
@@ -2459,10 +2635,10 @@ impl App {
         }
         let mut lost = vec![];
         if lost_order > 0 {
-            lost.push(format!("the hand-picked cut order on {lost_order} sheet(s)"));
+            lost.push(format!("the hand-picked cut order on {}", design::count(lost_order, "sheet")));
         }
         if lost_lines > 0 {
-            lost.push(format!("{lost_lines} cut / remnant line(s)"));
+            lost.push(design::count(lost_lines, "cut / remnant line"));
         }
         if !lost.is_empty() {
             self.status += &format!(" Removed {} — Ctrl+Z brings them back.", lost.join(" and "));
@@ -2589,7 +2765,7 @@ impl App {
                     list: engine::material::current(),
                     date: crate::omax::date_now(),
                 })),
-                text: Default::default(),
+                ..ProgramText::default()
             },
             _ => ProgramText::said("( NO SHEET NESTED )".into()),
         };
@@ -2747,9 +2923,11 @@ impl App {
 
     pub fn add_part(&mut self, shape: Shape) {
         self.checkpoint();
-        self.parts.push(engine::shape_part(shape, self.parts.len() + 1, self.color_seq));
+        let part = engine::shape_part(shape, self.parts.len() + 1, self.color_seq);
+        self.status = format!("Added “{}” · {}. Edit dimensions and quantity in Part Properties.", part.name, design::count(part.qty, "piece"));
+        self.parts.push(part);
         self.color_seq += 1;
-        self.sel_part = Some(self.parts.len() - 1);
+        self.follow_product(self.parts.len().checked_sub(1));
         self.stale = true;
     }
 
@@ -2782,8 +2960,7 @@ impl App {
         self.ghost = None;
         // Points picked on it go, even when the part shown next looks the same (DR11).
         self.dv.meas.pts.clear();
-        self.sel_part = if self.parts.is_empty() { None } else { Some(first.min(self.parts.len() - 1)) };
-        self.prod_picks = Default::default();
+        self.follow_product(self.parts.len().checked_sub(1).map(|last| first.min(last)));
         self.sel_placed = None;
         self.sel_more.clear();
         // The sheets this left empty go; one added by hand to fill stays
@@ -2941,6 +3118,11 @@ impl App {
         let f = self.result.format(i, &self.spec);
         let k = self.unit().factor();
         let size = format!("{:.d$}x{:.d$}", f.w / k, f.h / k, d = decimals);
+        self.label_sheet_size(i, size)
+    }
+
+    fn label_sheet_size(&self, i: usize, size: String) -> String {
+        let f = self.result.format(i, &self.spec);
         // SR17: a sheet cut several times says how many.
         let times = if f.runs() > 1 { format!(" (×{})", f.runs()) } else { String::new() };
         match (f.remnant, f.stock_ref.is_empty()) {
@@ -2993,8 +3175,14 @@ impl App {
         }
     }
 
+    fn import_offers_nesting(&self) -> bool {
+        self.result_card.as_ref().is_some_and(|card| card.actions.iter().any(|(_, act)| matches!(act, CardAct::NestAll)))
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
-        if self.stale {
+        // UX10: the import report already offers Nest all. Keep the
+        // missing-sheet explanation with it until the report is closed.
+        if self.stale && !self.result.sheets.is_empty() && !self.import_offers_nesting() {
             egui::Frame::new()
                 .fill(th().warn_bg)
                 .stroke(Stroke::new(1.0, with_alpha(th().warn_fg, 90)))
@@ -3002,11 +3190,11 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("⚠ {}", self.stale_text())).color(th().warn_fg));
-                        let b = egui::Button::new(RichText::new("Nest all again").color(Color32::WHITE).strong()).fill(th().accent).corner_radius(CornerRadius::same(6));
-                        if ui.add(b).clicked() {
-                            self.run_nesting();
-                        }
+                        let warning = self.stale_text();
+                        let room = (ui.available_width() - 132.0).max(60.0);
+                        let (short, _) = design::elide(ui, &warning, design::weight(ui, 13.0), room);
+                        ui.label(design::heading(ui, short, 13.0).color(th().warn_fg)).on_hover_text(warning);
+                        if design::primary(ui, "Nest all again", true).clicked() { self.run_nesting(); }
                     });
                 });
             ui.add_space(3.0);
@@ -3022,13 +3210,15 @@ impl App {
         let canvas = ui.available_rect_before_wrap();
         let mut size = canvas.size();
         if self.sheet_sim_window_visible() {
-            size.y = (size.y - partview::SIM_WINDOW_BAND_PX).max(1.0);
+            size.y = (size.y - sheetsim::playback_band(canvas)).max(1.0);
         }
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         crate::theme::paint_gradient(&ui.painter_at(canvas), canvas, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
         let painter = ui.painter_at(rect);
 
-        let view = rect;
+        // UX10: fit the whole sheet alongside the zoom controls. A panned
+        // or enlarged view can still draw to every edge of the canvas.
+        let view = controls::sheet_view(rect);
         let cspec = self.cur_spec();
         let cformat = self.result.format(self.cur_sheet, &self.spec);
         let fit = view::View::fit([0.0, 0.0, cspec.w, cspec.h], view, Vec2::new(40.0, 24.0), 0.0001);
@@ -3053,7 +3243,7 @@ impl App {
             }
         }
         self.sheet_frame = Some(view::Frame { rect: view, view: v, fit });
-        let map = v.map(view);
+        let map = v.map_clip(view, rect);
         let s = map.ppm() as f32;
         let to_s = |p: P| map.pt(p);
         let to_w = |q: Pos2| -> P { map.world(q) };
@@ -3306,16 +3496,11 @@ impl App {
         }
         // Hover card next to the pointer.
         if let (Some(info), Some(hp), None, false, None, None) = (&self.hover_name, resp.hover_pos(), &self.drag, ghosting, &self.carry, &self.turn_drag) {
-            let galley = painter.layout(info.clone(), FontId::proportional(12.5), th().text, 260.0);
+            let bounds = controls::sheet_overlay(rect);
+            let galley = painter.layout(info.clone(), FontId::proportional(12.5), th().text, (bounds.width() - 22.0).clamp(60.0, 260.0));
             let size = galley.size() + Vec2::new(20.0, 14.0);
-            let mut pos = hp + Vec2::new(18.0, 18.0);
-            if pos.x + size.x > rect.right() - 6.0 {
-                pos.x = hp.x - size.x - 12.0;
-            }
-            if pos.y + size.y > rect.bottom() - 6.0 {
-                pos.y = hp.y - size.y - 12.0;
-            }
-            let card = Rect::from_min_size(pos, size);
+            let card = controls::near_pointer(bounds, hp, size);
+            let painter = painter.with_clip_rect(bounds);
             painter.rect_filled(card.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(90));
             painter.rect_filled(card, CornerRadius::same(8), th().card);
             painter.rect_filled(Rect::from_min_size(card.min + Vec2::new(0.0, 8.0), Vec2::new(3.0, size.y - 16.0)), CornerRadius::same(2), th().accent);
@@ -3334,18 +3519,7 @@ impl App {
         }
         if has_sheet {
             self.verify_canvas(&painter, &map);
-            self.overlap_canvas(&painter, rect, &map);
-            // The warning leads to each part in the way, one click at a time.
-            let bad = self.problem_parts();
-            if !bad.is_empty() {
-                let b = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 50.0), Vec2::new(170.0, 26.0));
-                let k = self.problem_cursor % bad.len();
-                let label = format!("Show problem {} of {} ▸", k + 1, bad.len());
-                if ui.put(b, egui::Button::new(RichText::new(label).strong())).on_hover_text("Zoom to the next part that overlaps another or sticks out past the sheet, and select it").clicked() {
-                    self.focus_placed = Some(bad[k]);
-                    self.problem_cursor = k + 1;
-                }
-            }
+            self.overlap_canvas(&painter, &map);
         }
         if has_sheet || self.cut_tool.is_some() {
             self.cut_canvas(ui, &painter, &resp, &map, s);
@@ -3361,120 +3535,37 @@ impl App {
         self.canvas_overlays(ui, rect, now);
     }
 
-    /// Floating zoom / sheet bar and pop-up notices on the canvas.
-    fn canvas_overlays(&mut self, ui: &mut egui::Ui, rect: Rect, now: f64) {
-        let painter = ui.painter_at(rect);
-        let n = self.result.sheets.len();
-        // --- floating upright toolbar in the right-hand margin ---
-        // (zoom in, zoom %, zoom out, fit, previous sheet, sheet n/m, next sheet)
-        let items: [(&str, f32); 7] = [("+", 32.0), ("", 22.0), ("−", 32.0), ("Fit", 32.0), ("‹", 30.0), ("", 22.0), ("›", 30.0)];
-        let total: f32 = items.iter().map(|i| i.1).sum::<f32>() + 12.0;
-        let bw = 48.0;
-        let scale = ((rect.height() - 8.0) / total).clamp(0.65, 1.0);
-        let total = total * scale;
-        let bar = Rect::from_min_size(Pos2::new(rect.right() - bw - 12.0, rect.center().y - total / 2.0), Vec2::new(bw, total));
-        painter.rect_filled(bar.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(14), Color32::from_black_alpha(60));
-        painter.rect_filled(bar, CornerRadius::same(14), th().overlay);
-        painter.rect_stroke(bar, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)), egui::StrokeKind::Inside);
-        let mut y = bar.top() + 6.0 * scale;
-        for (k, (label, h)) in items.iter().enumerate() {
-            let r = Rect::from_min_size(Pos2::new(bar.left() + 4.0, y), Vec2::new(bw - 8.0, h * scale));
-            y += h * scale;
-            let text = match k {
-                1 => self.sheet_frame.map_or_else(String::new, |f| view::zoom_label(f.ratio())),
-                5 => format!("{} / {}", if n > 0 { self.cur_sheet + 1 } else { 0 }, n),
-                _ => label.to_string(),
-            };
-            let clickable = !matches!(k, 1 | 5);
-            let enabled = match k {
-                4 => self.cur_sheet > 0,
-                6 => self.cur_sheet + 1 < n,
-                _ => true,
-            };
-            if k == 4 {
-                painter.line_segment(
-                    [Pos2::new(bar.left() + 10.0, r.top() - 1.0), Pos2::new(bar.right() - 10.0, r.top() - 1.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
-                );
-            }
-            let mut col = if enabled { Color32::WHITE } else { Color32::from_rgba_unmultiplied(255, 255, 255, 70) };
-            if clickable && enabled {
-                let resp = ui.interact(r, ui.scope_id().with(("ov", k)), Sense::click());
-                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-                if h > 0.0 {
-                    painter.rect_filled(r.shrink(1.0), CornerRadius::same(10), Color32::from_rgba_unmultiplied(255, 255, 255, (h * 45.0) as u8));
-                }
-                if resp.hovered() {
-                    col = Color32::from_rgb(199, 210, 254);
-                }
-                if resp.clicked() {
-                    match k {
-                        // About the middle of the view (V1).
-                        0 => self.sheet_zoom(None, 1.25),
-                        2 => self.sheet_zoom(None, 1.0 / 1.25),
-                        3 => self.sheet_view = view::ViewState::Fit,
-                        4 => self.select_sheet(self.cur_sheet - 1),
-                        6 => self.select_sheet(self.cur_sheet + 1),
-                        _ => {}
-                    }
-                }
-            }
-            let size = if matches!(k, 0 | 2 | 4 | 6) { 18.0 } else { 11.5 };
-            painter.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), col);
-        }
-
-        // --- what the active tool wants next, in view (not only in the status bar) ---
-        let hint = if self.ghost.is_some() {
-            Some("Click to drop the part  ·  R or Space turns it  ·  M mirrors  ·  Enter finds a free spot  ·  Esc or right-click cancels")
-        } else if self.manual_mode {
-            Some("Click the contours in the order to cut them  ·  drag across parts, or box them, to take them whole  ·  Esc ends")
-        } else {
-            match self.cut_tool {
-                Some(cutoff::CutTool::Straight) => Some("Click where the cut line starts, then where it ends  ·  Esc stops"),
-                Some(cutoff::CutTool::Path) => Some("Click the corners of the cut path  ·  double-click or Enter finishes  ·  Esc stops"),
-                Some(cutoff::CutTool::Semi(_)) => Some("Click an empty area to make it a remnant  ·  Esc stops"),
-                None => None,
-            }
-        };
-        if let Some(h) = hint {
-            let galley = painter.layout_no_wrap(h.to_string(), FontId::proportional(13.0), Color32::WHITE);
-            let size = galley.size() + Vec2::new(28.0, 14.0);
-            // At the top of the drawing, out of the way of the work; when the
-            // pointer comes near it, it moves to the bottom.
-            let top = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 12.0 + size.y / 2.0), size);
-            let near = ui.ctx().pointer_hover_pos().is_some_and(|p| top.expand(40.0).contains(p));
-            let pill = if near { Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 24.0 - size.y / 2.0), size) } else { top };
-            painter.rect_filled(pill, CornerRadius::same(10), th().overlay);
-            painter.galley(pill.min + Vec2::new(14.0, 7.0), galley, Color32::WHITE);
-        }
-
+    fn sheet_reports(&mut self, ui: &mut egui::Ui) {
         // --- what the last import / technology command did, with next steps ---
-        let mut tech_card_h = 0.0;
         if let Some(card) = self.result_card.clone() {
             let mut close = false;
             let mut act = None;
-            let r = egui::Area::new(egui::Id::unique("result_card")).order(egui::Order::Foreground).fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_max_width(360.0);
-                    let (mark, col) = if card.warn { ("⚠", th().warn_fg) } else { ("✔", th().ok_fg) };
-                    close = card_title(ui, RichText::new(format!("{mark} {}", card.title)).strong().color(col));
-                    for l in &card.lines {
-                        ui.label(RichText::new(l).size(12.0).color(th().text_dim));
-                    }
-                    if !card.actions.is_empty() {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            for (k, (label, a)) in card.actions.iter().enumerate() {
-                                let b = if k == 0 { egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(th().accent) } else { egui::Button::new(label) };
-                                if ui.add(b).on_hover_text(a.tip()).clicked() {
-                                    act = Some(*a);
-                                }
+            let compact = ui.ctx().content_rect().height() < 575.0;
+            design::surface().inner_margin(if compact { 7 } else { 10 }).show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0));
+                if compact { ui.spacing_mut().item_spacing.y = 3.0; }
+                let (mark, col) = if card.warn { ("⚠", th().warn_fg) } else { ("✔", th().ok_fg) };
+                close = card_title(ui, design::heading(ui, format!("{mark} {}", card.title), 14.0).color(col));
+                for l in &card.lines {
+                    ui.label(design::secondary(l));
+                }
+                if self.stale && self.import_offers_nesting() {
+                    let changed = self.stale_text();
+                    ui.label(design::heading(ui, "Check quantities and material, then nest again.", 12.5).color(th().warn_fg))
+                        .on_hover_text(changed);
+                }
+                if !card.actions.is_empty() {
+                    if !compact { ui.add_space(2.0); }
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, (label, a)) in card.actions.iter().enumerate() {
+                            let b = if k == 0 { design::primary(ui, label, true) } else { ui.button(label) };
+                            if b.on_hover_text(a.tip()).clicked() {
+                                act = Some(*a);
                             }
-                        });
-                    }
-                });
+                        }
+                    });
+                }
             });
-            tech_card_h = r.response.rect.height() + 8.0;
             if close {
                 self.result_card = None;
             }
@@ -3491,7 +3582,7 @@ impl App {
                     CardAct::NestAll => self.run_nesting(),
                     CardAct::ShowPart(i) => {
                         self.sel_part = Some(i);
-                        self.scroll_to_part = Some(i);
+                        self.reveal_part(i);
                         // Keep the card: it still says what came in.
                         self.result_card = Some(card.clone());
                     }
@@ -3503,37 +3594,140 @@ impl App {
         // --- the last export: where the files went, until closed ---
         if let Some((dir, files, warning, what)) = self.last_export.clone() {
             let mut close = false;
-            egui::Area::new(egui::Id::unique("last_export")).order(egui::Order::Foreground).fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0 + tech_card_h)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(th().card).stroke(Stroke::new(1.0, th().border)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_max_width(330.0);
-                    let (ok_col, title) = if warning.is_some() { (th().warn_fg, "Programs written — with a warning") } else { (th().ok_fg, "Programs written") };
-                    close = card_title(ui, RichText::new(format!("✔ {title}")).strong().color(ok_col));
-                    // What they're for: the material, thickness and gas (GS16).
-                    ui.label(RichText::new(&what).strong()).on_hover_text("The programs are cut in this material and thickness, with this gas. A gas marked \"the machine's\" is the machine's gas from Settings → Machines: this job has no gas of its own.");
-                    let shown: Vec<&String> = files.iter().take(4).collect();
-                    for f in &shown {
-                        ui.label(RichText::new(f.as_str()).monospace().size(12.0));
-                    }
-                    if files.len() > shown.len() {
-                        ui.label(RichText::new(format!("and {} more", files.len() - shown.len())).size(12.0).color(th().text_dim));
-                    }
-                    ui.label(RichText::new(dir.display().to_string()).size(11.5).color(th().text_dim));
-                    if let Some(w) = &warning {
-                        ui.label(RichText::new(w).size(12.0).color(th().warn_fg));
-                    }
-                    // EXP4, EXP6: each other machine, written or not and why.
-                    for (line, ok) in &self.export_also_lines {
-                        ui.label(RichText::new(line).size(12.0).color(if *ok { th().text_dim } else { th().warn_fg }));
-                    }
-                    ui.add_space(4.0);
-                    if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
-                        open_folder(&dir);
-                    }
-                });
+            design::surface().inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0));
+                let (ok_col, title) = if warning.is_some() { (th().warn_fg, "Programs written — with a warning") } else { (th().ok_fg, "Programs written") };
+                let mark = if warning.is_some() { "⚠" } else { "✔" };
+                close = card_title(ui, design::heading(ui, format!("{mark} {title}"), 14.0).color(ok_col));
+                // What they're for: the material, thickness and gas (GS16).
+                ui.label(RichText::new(&what).strong()).on_hover_text("The programs are cut in this material and thickness, with this gas. A gas marked \"the machine's\" is the machine's gas from Settings → Machines: this job has no gas of its own.");
+                let shown: Vec<&String> = files.iter().take(4).collect();
+                for f in &shown {
+                    ui.label(RichText::new(f.as_str()).monospace().size(12.0));
+                }
+                if files.len() > shown.len() {
+                    ui.label(RichText::new(format!("and {} more", files.len() - shown.len())).size(12.0).color(th().text_dim));
+                }
+                ui.label(RichText::new(dir.display().to_string()).size(11.5).color(th().text_dim));
+                if let Some(w) = &warning {
+                    ui.label(RichText::new(w).size(12.0).color(th().warn_fg));
+                }
+                // EXP4, EXP6: each other machine, written or not and why.
+                for (line, ok) in &self.export_also_lines {
+                    ui.label(RichText::new(line).size(12.0).color(if *ok { th().text_dim } else { th().warn_fg }));
+                }
+                ui.add_space(4.0);
+                if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
+                    open_folder(&dir);
+                }
             });
             if close {
                 self.last_export = None;
             }
+        }
+    }
+
+    /// UX10: the material and default size are a preview until there is
+    /// a sheet. Importing or selecting an order alone hasn't made a nest.
+    fn first_sheet(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let empty = self.parts.is_empty();
+        let width = (rect.width() - 12.0).min(372.0);
+        if width < 210.0 || rect.height() < 58.0 { return; }
+        let detail = rect.height() >= 125.0;
+        let title = rect.height() >= 91.0;
+        design::canvas_area(ui.ctx(), egui::Id::unique("first_sheet"))
+            .pivot(Align2::CENTER_CENTER).fixed_pos(rect.center())
+            .show(ui.ctx(), |ui| {
+                ui.set_width(width);
+                design::surface().inner_margin(10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if title {
+                        let text = if empty { "Start with a sheet part".into() }
+                            else { format!("{} to nest", design::count(self.job_work().sheet_pieces, "piece")) };
+                        ui.label(design::heading(ui, text, 16.0));
+                    }
+                    if detail {
+                        let line = if empty { "Drop a drawing here or choose a part from the Library.".into() }
+                            else { format!("{}  ·  {}", self.mat_thk(self.spec.material, self.spec.thickness), self.unit().size(self.spec.w, self.spec.h, 1)) };
+                        ui.add(egui::Label::new(design::secondary(&line)).truncate());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if empty {
+                            if design::primary(ui, "Import drawings", true).clicked() { self.import_dialog(); }
+                            let add = ui.button("Add sheet part").on_hover_text("Choose a blank shape or a Library product.");
+                            ui_parts::add_part_menu(self, &add);
+                        } else {
+                            if design::primary(ui, "Nest all", true).on_hover_text("Nest the job with the current sheet and stock settings (F5).").clicked() { self.run_nesting(); }
+                            if ui.button("Add sheets…").on_hover_text("Choose a size, a sheet in stock or a remnant to use first.").clicked() { self.open_sheet_list_add(); }
+                        }
+                    });
+                });
+            });
+    }
+
+    /// UX10: a sheet notice belongs to the workspace and job where it
+    /// occurred. The status bar always retains the latest full message.
+    fn remember_sheet_notice(&mut self, now: f64) {
+        if self.screen != Screen::Nesting || self.cur_job != self.notice_job {
+            self.toasts.clear();
+            self.notice_job = self.cur_job;
+        }
+        if self.last_status == self.status { return; }
+        self.last_status.clone_from(&self.status);
+        // A live tool already has a status line. Don't queue its prompts
+        // for later, when the placement or cut may have been cancelled.
+        if self.sheet_tool_hint().is_some() || self.moving_parts() { return; }
+        // UX10: Verify already shows the latest result in the inspector.
+        // An older count in a fading notice can contradict the new check.
+        if self.nverify.open && self.status.starts_with("Verify Machining:") {
+            self.toasts.retain(|(message, _)| !message.starts_with("Verify Machining:"));
+            return;
+        }
+        if self.screen == Screen::Nesting && !self.status.is_empty() {
+            if self.toasts.len() == 3 { self.toasts.remove(0); }
+            self.toasts.push((self.status.clone(), now));
+        }
+    }
+
+    /// Floating zoom / sheet bar and pop-up notices on the canvas.
+    fn canvas_overlays(&mut self, ui: &mut egui::Ui, rect: Rect, now: f64) {
+        let painter = ui.painter_at(rect);
+        let n = self.result.sheets.len();
+        use controls::ViewAction;
+        let zoom = self.sheet_frame.map_or_else(String::new, |f| view::zoom_label(f.ratio()));
+        match controls::view_bar(ui, rect, zoom, Some((self.cur_sheet, n))) {
+            Some(ViewAction::In) => self.sheet_zoom(None, 1.25),
+            Some(ViewAction::Out) => self.sheet_zoom(None, 1.0 / 1.25),
+            Some(ViewAction::Fit) => self.sheet_view = view::ViewState::Fit,
+            Some(ViewAction::PrevSheet) => self.select_sheet(self.cur_sheet - 1),
+            Some(ViewAction::NextSheet) => self.select_sheet(self.cur_sheet + 1),
+            _ => {}
+        }
+
+        // Messages and readouts share the space beside the view controls.
+        let rect = controls::sheet_overlay(rect);
+
+        // UX10: keep results, warnings and next actions reachable on a
+        // short drawing even with the parts tray open or two reports.
+        let mut notice_top = rect.center().y;
+        if n == 0 && self.result_card.is_none() && self.last_export.is_none()
+            && self.sheet_tool_hint().is_none() && self.radial.is_none() && !self.moving_parts()
+        {
+            self.first_sheet(ui, rect);
+            return;
+        }
+        if self.result_card.is_some() || self.last_export.is_some() {
+            let inset = if rect.height() < 200.0 { 2.0 } else { 8.0 };
+            let limit = (rect.height() * 0.56).max(190.0).min(rect.height() - 2.0 * inset).max(36.0);
+            let width = (rect.width() - 2.0 * inset).clamp(146.0, 420.0);
+            let results = design::canvas_area(ui.ctx(), egui::Id::unique("sheet_results"))
+                .fixed_pos(rect.left_top() + Vec2::splat(inset)).show(ui.ctx(), |ui| {
+                    ui.set_width(width);
+                    let out = egui::ScrollArea::vertical().id_salt("reports").min_scrolled_height(1.0)
+                        .max_height(limit).auto_shrink([false, true]).show(ui, |ui| self.sheet_reports(ui));
+                    ui_parts::fade_if_more(ui, &out);
+                });
+            notice_top = notice_top.max(results.response.rect.bottom() + 8.0);
         }
 
         // --- pop-up notices (bottom-right), fade out after a few seconds ---
@@ -3543,23 +3737,31 @@ impl App {
         let life = |m: &str| if keep { f64::INFINITY } else { (4.0 + m.len() as f64 / 40.0).min(9.0) };
         self.toasts.retain(|t| now - t.1 < life(&t.0));
         let mut y = rect.bottom() - 14.0;
-        // How long the notices shown stay as they are: they change only while
-        // fading in or out (then every frame), and a notice gone lets an
-        // older one show, which is at the end of a fade out.
+        // Repaint only the visible notices while they fade in or out.
         let mut still: Option<f64> = None;
-        for (msg, t0) in self.toasts.iter().rev().take(3) {
+        // A live readout and instructions in the status line already
+        // explain the pointer task. Keep that part of the sheet clear.
+        if self.sheet_tool_hint().is_some() || self.moving_parts() || self.import_offers_nesting() || design::dialog_active(ui.ctx()) { return; }
+        for (msg, t0) in self.toasts.iter().rev() {
             let age = (now - t0) as f32;
             let end = life(msg) as f32;
             let alpha = if age < 0.2 { age / 0.2 } else if age > end - 0.6 { ((end - age) / 0.6).max(0.0) } else { 1.0 };
             let left = if age < 0.2 || age > end - 0.6 { 0.0 } else { f64::from(end - 0.6 - age) };
-            still = Some(still.map_or(left, |s| s.min(left)));
-            let galley = painter.layout(msg.clone(), FontId::proportional(12.5), Color32::WHITE, 420.0);
+            // The galley needs a placeholder so the text fades with its backing.
+            let galley = painter.layout(msg.clone(), FontId::proportional(13.0), Color32::PLACEHOLDER, (rect.width() - 60.0).clamp(80.0, 420.0));
             let size = galley.size() + Vec2::new(28.0, 14.0);
+            // UX10: the full message is also on the status bar. Never cover
+            // a short drawing or its playback controls with a tall notice.
+            if rect.height() < 195.0 || y - size.y < notice_top || size.y > rect.height() * 0.30 { break; }
             let slide = (1.0 - alpha) * 12.0;
             let card = Rect::from_min_size(Pos2::new(rect.right() - size.x - 14.0 + slide, y - size.y), size);
+            // A message half hidden behind a floating inspector is harder
+            // to read than its full text on the status line.
+            if design::window_over(ui.ctx(), card) { break; }
+            still = Some(still.map_or(left, |s| s.min(left)));
             painter.rect_filled(card.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(10), Color32::from_black_alpha((70.0 * alpha) as u8));
-            painter.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(24, 24, 30, (240.0 * alpha) as u8));
-            painter.circle_filled(card.left_center() + Vec2::new(11.0, 0.0), 3.5, Color32::from_rgba_unmultiplied(129, 140, 248, (255.0 * alpha) as u8));
+            painter.rect_filled(card, CornerRadius::same(10), th().overlay.gamma_multiply(alpha));
+            painter.circle_filled(card.left_center() + Vec2::new(11.0, 0.0), 3.5, Color32::from_rgba_unmultiplied(118, 192, 255, (255.0 * alpha) as u8));
             painter.galley(card.min + Vec2::new(20.0, 7.0), galley, Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8));
             y -= size.y + 8.0;
         }
@@ -3585,20 +3787,26 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.keyboard_focus.begin(&ctx);
         self.catch_up_plans(&ctx);
         self.frame_ui(ui);
         self.tube_review_window(&ctx);
         self.catch_up_plans(&ctx);
+        self.keyboard_focus.finish(&ctx);
     }
 }
 
 impl App {
     /// A screenshot run (--screenshot): the window is saved as a picture at
     /// frame 120, then the program ends.
+    fn capture_frame(&self) -> u32 {
+        if self.review_shot && !self.drag_test_on { 36 } else { 120 }
+    }
+
     fn shot_tick(&mut self, ctx: &egui::Context) {
         if let Some(path) = &self.shot {
             ctx.request_repaint();
-            if self.frames == 120 {
+            if self.frames == self.capture_frame() {
                 let path = path.clone();
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;
@@ -3674,17 +3882,22 @@ impl App {
             self.shot_tick(&ctx);
             return;
         }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
-            self.save_job(false);
-        }
-        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S)) {
-            self.save_job(true);
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
-            self.open_job_dialog();
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
-            self.open_settings(settings_ui::Section::General);
+        let covered = design::dialog_active(&ctx) || self.pending.is_some() || self.tube_review.is_some();
+        if !covered {
+            self.inspector_escape(&ctx);
+            let command = |key| ctx.input(|i| design::command_press(i, key));
+            if !(self.screen == Screen::Part3D && self.tube.full) && command(egui::Key::F1).is_some() {
+                self.ribbon_collapsed = !self.ribbon_collapsed;
+            }
+            if let Some(modifiers) = command(egui::Key::S) {
+                self.save_job(modifiers.shift);
+            }
+            if command(egui::Key::O).is_some() {
+                self.open_job_dialog();
+            }
+            if command(egui::Key::Comma).is_some() {
+                self.open_settings(settings_ui::Section::General);
+            }
         }
         self.settings_window(&ctx);
         self.new_library_window(&ctx);
@@ -3700,11 +3913,12 @@ impl App {
         self.rollback_window(&ctx);
         self.whats_new_window(&ctx);
         self.library_window(&ctx);
+        // The read-only database is available from Connections in either workspace.
+        self.db_browser(&ctx);
         if !self.in_tube() {
             self.import_window(&ctx);
             self.stock_window(&ctx);
             self.erp_window(&ctx);
-            self.db_browser(&ctx);
             self.nest_verify_window(&ctx);
             self.drops_window(&ctx);
             self.sheet_list_window(&ctx);
@@ -3723,10 +3937,10 @@ impl App {
         if self.shot.is_none() {
             self.hold_frame(&ctx);
         }
+        self.restore_note_card(&ctx);
         self.reload_note_card(&ctx);
         self.crash_card(&ctx);
         self.feedback_window(&ctx);
-        self.restore_note_card(&ctx);
         self.unknown_material_card(&ctx);
         if self.follow_system {
             if let Some(t) = ctx.system_theme() {
@@ -3736,7 +3950,7 @@ impl App {
                 }
             }
         }
-        if self.shot.is_some() && self.frames == 60 {
+        if self.shot.is_some() && self.frames == self.capture_frame() / 2 {
             self.shot_arrange();
         }
         self.shot_tick(&ctx);
@@ -3761,11 +3975,12 @@ impl App {
         // changes or another tool starts (QR4); a pattern follows the sheet
         // shown while it can (HM21).
         self.check_carry();
-        if self.screen == Screen::Nesting {
+        let covered = covered || design::dialog_active(&ctx);
+        if !covered && self.screen == Screen::Nesting {
             // Alt/Ctrl + arrows, Ctrl+Q/W, M, Ctrl+E… on the selected parts.
             self.sheet_keys(&ctx);
         }
-        let typing = self.tube_review.is_some() || ctx.memory(|m| m.focused().is_some());
+        let typing = covered || ctx.memory(|m| m.focused().is_some());
         if !typing {
             let (undo, redo, dup) = ctx.input_mut(|i| {
                 let redo = i.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -3798,20 +4013,14 @@ impl App {
                 self.remove_selected();
             }
         }
-        if self.status != self.last_status {
-            self.last_status = self.status.clone();
-            if !self.status.is_empty() {
-                let now = ctx.input(|i| i.time);
-                self.toasts.push((self.status.clone(), now));
-            }
-        }
+        self.remember_sheet_notice(ctx.input(|i| i.time));
 
         egui::Panel::top("title")
-            .frame(egui::Frame::new().fill(th().chrome).inner_margin(egui::Margin::symmetric(6, 4)))
+            .frame(egui::Frame::new().fill(theme::TITLE).inner_margin(egui::Margin::symmetric(8, 5)))
             .show_separator_line(false)
             .show(ui, |ui| self.title_row(ui));
         egui::Panel::top("tabs")
-            .frame(egui::Frame::new().fill(th().chrome).inner_margin(egui::Margin { left: 0, right: 0, top: 3, bottom: 0 }))
+            .frame(egui::Frame::new().fill(th().pane_header).inner_margin(egui::Margin::symmetric(6, 0)))
             .show_separator_line(false)
             .show(ui, |ui| self.ribbon_tabs(ui));
         // One fixed height for every tab, so the drawing never jumps when
@@ -3822,7 +4031,7 @@ impl App {
             self.tube.full = false;
         }
         let full_view = self.screen == Screen::Part3D && self.tube.full;
-        if !full_view {
+        if !full_view && !self.ribbon_collapsed {
             egui::Panel::top("ribbon")
                 .exact_size(crate::ui_parts::RIBBON_H)
                 .frame(
@@ -3841,11 +4050,10 @@ impl App {
                 .show_separator_line(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("🔒 {} is read-only on this PC.", self.job_name)).strong().color(th().warn_fg));
-                        ui.label(RichText::new(why).color(th().warn_fg));
-                    })
-                    .response
-                    .on_hover_text("A newer version of the program saved this job. This PC can show it and make programs from it, but never saves over it, so nothing the newer version saved is lost. Saving it is refused until this PC is updated.");
+                        ui.label(design::heading(ui, "Read-only job", 13.5).color(th().warn_fg))
+                            .on_hover_text(format!("{} was saved in a newer version. You can view it and make programs. Update this PC to save changes.", self.job_name));
+                        ui.add(egui::Label::new(RichText::new(&why).color(th().warn_fg)).wrap());
+                    });
                 });
         }
         // AG10: the job in front was prepared by an agent and waits for a
@@ -3865,9 +4073,10 @@ impl App {
                     Screen::Part3D => self.tube_status_bar(ui),
                     Screen::Bars => {
                         ui.horizontal(|ui| {
-                            ui.label(format!("{}  ·  {} tube pieces", self.job_name, self.job_work().tube_pieces));
+                            design::badge(ui, design::Tone::Info, &design::count(self.job_work().tube_pieces, "tube piece"));
+                            design::status_item(ui, &self.job_name, 235.0);
                             ui.separator();
-                            ui.label(egui::RichText::new(&self.status).color(th().text_dim));
+                            design::status_message(ui, &self.status);
                         });
                     }
                 }
@@ -3901,35 +4110,12 @@ impl App {
             self.pending_dialog(&ctx);
             return;
         }
-        egui::Panel::bottom("bottom_tabs")
-            .frame(egui::Frame::new().fill(th().pane_header).inner_margin(egui::Margin::symmetric(6, 2)))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    use crate::controls::{Mark, view_button};
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if view_button(ui, "List", Mark::List, self.bottom == BottomTab::PartsList).clicked() {
-                        self.bottom = BottomTab::PartsList;
-                    }
-                    if view_button(ui, "Tiles", Mark::Tiles, self.bottom == BottomTab::PartsView).clicked() {
-                        self.bottom = BottomTab::PartsView;
-                    }
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space(8.0);
-                    self.parts_search_bar(ui);
-                });
-            });
-        // Sized to one row of part cards; drag the edge for more.
-        egui::Panel::bottom("parts_view")
-            .resizable(true)
-            .default_size(142.0)
-            .min_size(120.0)
-            .frame(egui::Frame::new().fill(th().panel))
-            .show(ui, |ui| self.parts_view(ui));
+        self.parts_panel(ui);
         if self.show_program {
             egui::Panel::right("program")
                 .resizable(true)
                 .default_size(320.0)
+                .size_range(232.0..=(ui.available_width() - 348.0).max(232.0))
                 .frame(egui::Frame::new().fill(th().panel))
                 .show(ui, |ui| self.program_panel(ui));
         }
@@ -3961,14 +4147,35 @@ fn xy_list(s: &str) -> Vec<P> {
 }
 
 impl App {
+    /// UX11: closing a non-modal inspector is a fallback after the
+    /// pointer operation. The one in front owns a single Escape press.
+    fn inspector_escape(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) || self.in_tube() || self.radial.is_some() { return; }
+        match self.screen {
+            Screen::Part if self.dv.modify.is_some() || self.dv.meas.on || self.dv.zoom_window
+                || self.placing_text || self.cut_panel.painting() || self.order_pick.on.is_some() => return,
+            Screen::Nesting if self.sheet_tool_hint().is_some() || self.moving_parts() => return,
+            _ => {}
+        }
+        for (title, open) in [
+            ("Times and costs", &mut self.show_times),
+            ("Verify Machining", &mut self.nverify.open),
+            ("Drop layouts", &mut self.dropsui.open),
+            ("Micro-joints", &mut self.show_joint_sizes),
+            ("Quality by size", &mut self.show_cut_ranges),
+        ] {
+            if *open && design::escape(ctx, title) {
+                *open = false;
+                break;
+            }
+        }
+    }
+
     fn times_window(&mut self, ctx: &egui::Context) {
         if self.show_times {
             let mut open = true;
-            egui::Window::new("Times and costs")
+            design::inspector(ctx, "Times and costs", 352.0, 652.0)
                 .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::RIGHT_TOP, Vec2::new(-24.0, 176.0))
                 .show(ctx, |ui| self.results(ui));
             if !open {
                 self.show_times = false;
@@ -3983,14 +4190,38 @@ pub fn open_folder(dir: &std::path::Path) {
     let _ = std::process::Command::new(prog).arg(dir).spawn();
 }
 
-/// The Export CNC tooltip: what is written (every sheet), in which format and
-/// where, so nobody has to guess before or after exporting.
+/// EXP6: a partially readable destination can have both known files and
+/// a warning. Never hide the files that will be removed in that case.
+fn review_warnings(programs: usize, check_gap: bool, existing: usize, earlier: &[engine::overflow::Earlier]) -> String {
+    let mut warnings = vec![];
+    if programs == 0 {
+        warnings.push("Nothing to export. Export can still remove this job’s earlier programs.".to_string());
+    }
+    if !check_gap {
+        warnings.push("Minimum part spacing was not checked.".into());
+    }
+    if existing > 0 && programs > 0 {
+        warnings.push("Export replaces matching files in the output folder.".into());
+    }
+    let remove = earlier.iter().map(|e| e.files.len()).sum::<usize>();
+    if remove > 0 {
+        warnings.push(format!("Export removes {} from other machines to avoid cutting the same sheet twice.", design::count(remove, "earlier program file")));
+    }
+    let unread = earlier.iter().filter(|e| e.unread.is_some()).count();
+    if unread > 0 {
+        warnings.push(format!("Check {} below for earlier programs before anyone cuts.", design::count(unread, "unreadable folder")));
+    }
+    warnings.join("\n")
+}
+
+/// The Export CNC tooltip: the machine format and destination.
 pub fn export_tip(app: &App) -> String {
     let n = app.result.sheets.len();
-    let what = if app.blm.on { "BLM LC5 program set" } else { "CNC program" };
-    // SR21: one program per nesting, run as often as the sheet is cut.
-    let each = if app.sheets_cut() == n { format!("each of the {n} sheet(s)") } else { format!("each of the {n} nesting(s) ({}; a sheet cut several times runs its program again)", engine::sheets_text(&app.result.formats, n)) };
-    format!("Writes a {what} for {each}, plus a parts report, to\n{}\n(Settings → Folders, or the machine's own programs folder in Settings → Machines, to change it).", app.export_dir().display())
+    if n == 0 { return "Nest a sheet first to review and export its CNC program.".to_owned(); }
+    let what = if app.blm.on { "BLM LC5 program sets" } else { "CNC programs" };
+    let qty = app.sheets_summary();
+    let cycles = if app.sheets_cut() == n { "" } else { "\nRepeated sheets run the same program again." };
+    format!("Review {qty} before exporting {what} and a parts report.{cycles}\n{}\nChange the destination in Settings → Machines or Folders.", app.export_dir().display())
 }
 
 fn main() -> eframe::Result {
@@ -4043,9 +4274,13 @@ fn main() -> eframe::Result {
     let first = startup::first_word(&args);
     let start_file = startup::start_file(first, jobfile::EXT);
     let maximized = shot.is_none() && first != Some(startup::HIDE_SWITCH) && startup::show_state(first) == startup::SW_SHOWMAXIMIZED;
+    let extra_large_shot = shot.is_some() && args.iter().any(|a| a == "--extra-large");
+    let size = if extra_large_shot { [900.0, 600.0] } else if shot.is_some() && args.iter().any(|a| a == "--narrow") {
+        [900.0, 680.0]
+    } else { [1440.0, 880.0] };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(if shot.is_some() && args.iter().any(|a| a == "--narrow") { [900.0, 680.0] } else { [1440.0, 880.0] })
+            .with_inner_size(size)
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(maximized)
             .with_title("Nesting and Machining - Sheet Nesting")
@@ -4070,9 +4305,18 @@ fn main() -> eframe::Result {
             } else {
                 cc.egui_ctx.system_theme() == Some(egui::Theme::Dark)
             };
+            theme::install_fonts(&cc.egui_ctx);
             theme::set_dark(&cc.egui_ctx, dark);
             let load_layout = shot.is_none();
             let mut app = App::new(shot);
+            if extra_large_shot {
+                cc.egui_ctx.set_zoom_factor(settings::UI_ZOOM_XLARGE);
+            }
+            app.ribbon_collapsed = app.shot.is_some() && flag("--hide-ribbon");
+            app.review_shot = app.shot.is_some() && flag("--ui-review");
+            if app.shot.is_some() && let Some(group) = arg("--ribbon-group=") {
+                ui_parts::show_group_for_shot(&cc.egui_ctx, &group);
+            }
             // SH9: until the first-run screen is answered, nothing saves this
             // PC's settings: a person who closes the program first gets the
             // screen again.
@@ -4186,6 +4430,13 @@ fn main() -> eframe::Result {
                     _ => General,
                 };
                 app.open_settings(sec);
+                if app.shot.is_some() {
+                    app.setui.jump = std::env::args().find_map(|a| a.strip_prefix("--settings-jump=").map(|v| v.replace('_', " ")));
+                    app.setui.filter = arg("--settings-find=").unwrap_or_default();
+                    app.setui.switch_filter = arg("--post-find=").unwrap_or_default();
+                    app.setui.switches_changed = flag("--post-changed");
+                    app.setui.materials_filter = arg("--material-find=").unwrap_or_default();
+                }
                 // Screenshots of a machine's cut order scroll down to it.
                 app.setui.show_order = s == "machines-order";
                 app.setui.show_qualities = s == "machines-qualities";
@@ -4334,6 +4585,22 @@ fn main() -> eframe::Result {
             // parts in the open job (APP-37, TUB-4).
             if std::env::args().any(|a| a == "--workspace=tube") {
                 app.demo_tubes();
+                if app.shot.is_some() {
+                    if flag("--tube-clean") {
+                        // Leave out the example with overlapping features for a valid review.
+                        if let Some(job) = app.jobs.get_mut(app.cur_job) { job.tube_parts.truncate(2); }
+                    }
+                    if let Some(kind) = ["hole", "slot", "rectangle"].into_iter().find(|k| arg("--tube-add=").as_deref() == Some(*k)) {
+                        app.open_add(kind);
+                    }
+                    app.tube.adding_part = flag("--tube-new");
+                    match arg("--tube-panel=").as_deref() {
+                        Some("details") => app.tube.panel = tubeui::TubePanel::Details,
+                        Some("unrolled") => app.tube.panel = tubeui::TubePanel::Unrolled,
+                        Some("solid") => app.tube.strip = false,
+                        _ => {}
+                    }
+                }
             }
             // --feedback (screenshots): the Feedback window open (FB1).
             if std::env::args().any(|a| a == "--feedback") {
@@ -4394,6 +4661,9 @@ fn main() -> eframe::Result {
             if flag("--library") {
                 app.screen = Screen::Jobs;
                 app.libui.open = true;
+                if app.shot.is_some() && let Some(q) = arg("--library-search=") {
+                    app.libui.search = q;
+                }
                 // --library-products: on its products tab.
                 if std::env::args().any(|a| a == "--library-products") {
                     app.libui.tab = 1;
@@ -4471,6 +4741,14 @@ fn main() -> eframe::Result {
             // --drops (screenshots): standard drops on with made-up sizes, the
             // leftover cut off and the Drop layouts window open.
             if std::env::args().any(|a| a == "--drops") {
+                // SD3: allow enough room on the example sheet to compare
+                // several standard drop layouts as well as the no-fit case.
+                if app.shot.is_some() && flag("--drops-wide") {
+                    app.spec.w = 3657.6;
+                    app.spec.h = 1828.8;
+                    app.run_nesting();
+                    app.anim_pending = false;
+                }
                 app.tab = Tab::Sheet;
                 app.cur_sheet = app.result.sheets.len().saturating_sub(1);
                 app.cfg.stock.drops = engine::drops::DropSettings { on: true, sizes: vec![[1828.8, 1219.2], [1219.2, 1219.2], [1219.2, 609.6], [609.6, 609.6]], keep_odd: false };
@@ -4489,6 +4767,11 @@ fn main() -> eframe::Result {
                     }
                     app.dropsui.open = false;
                 }
+            }
+            if app.shot.is_some() && flag("--name-remnants") {
+                app.cfg.stock.prompt_remnant_ref = true;
+                app.cfg.stock.keep_completed = true;
+                app.ready_to_save(stockui::SaveTarget::Library { stage: None });
             }
             // --stock-demo (screenshots): two made-up sheets in the stock, the
             // smaller one picked, so the window shows a real choice.
@@ -4514,6 +4797,12 @@ fn main() -> eframe::Result {
                     s.add_sheet(stock::Item::sheet("DEMO-AL1", (m + 2) % crate::engine::material::count(), 3.0, 3048.0, 1524.0, 1), true)
                 });
                 app.stockui.sel = Some("DEMO-R1".into());
+                if app.shot.is_some() && flag("--stock-review") {
+                    app.stock_reload();
+                    if let Some(shown) = app.stockui.stock.get("DEMO-R1").cloned() {
+                        app.edit_inventory(shown, engine::stockflow::InventoryEdit::Remove);
+                    }
+                }
             }
             // --sheet-list (screenshots): the sheets the job has (JS11) — a
             // made-up remnant from --stock-demo, a count of one size and one
@@ -4551,7 +4840,16 @@ fn main() -> eframe::Result {
             }
             if std::env::args().any(|a| a == "--stock") {
                 app.stockui.open = true;
-                app.stockui.show_options = std::env::args().any(|a| a == "--stock-options");
+                app.stockui.page = match arg("--stock-page=").as_deref() {
+                    Some("drops") => stockui::StockPage::Drops,
+                    Some("remnants") => stockui::StockPage::Remnants,
+                    Some("line") => stockui::StockPage::Line,
+                    _ if flag("--stock-options") => stockui::StockPage::Nesting,
+                    _ => stockui::StockPage::Stock,
+                };
+                if app.shot.is_some() && let Some(filter) = arg("--stock-find=") {
+                    app.stockui.find = filter;
+                }
                 // --stock-cards / --stock-new: the cards view, or the New sheet form open.
                 app.stockui.cards = std::env::args().any(|a| a == "--stock-cards");
                 if std::env::args().any(|a| a == "--stock-new") {
@@ -4567,8 +4865,13 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--erp") {
                 app.screen = Screen::Jobs;
                 app.erp_demo();
+                if flag("--erp-waiting") { app.erp.tab = erpui::ErpTab::Waiting; }
+                if app.shot.is_some() && let Some(view) = arg("--erp-preview=") { app.preview_connector(&view); }
                 // With --settings=erp the page is what is shown.
                 app.erp.open = !std::env::args().any(|a| a == "--settings=erp");
+            }
+            if app.shot.is_some() && let Some(page) = arg("--db-preview=") {
+                app.demo_database(&page);
             }
             if flag("--dbbrowse") {
                 app.open_db_browser();
@@ -4577,6 +4880,11 @@ fn main() -> eframe::Result {
                 app.tab = Tab::Machining;
                 app.open_settings(settings_ui::Section::Machines);
                 app.show_program = true;
+            }
+            if app.shot.is_some() {
+                app.show_program |= flag("--program-panel");
+                if flag("--parts-list") { app.bottom = BottomTab::PartsList; }
+                if let Some(query) = arg("--find-part=") { app.search = query; }
             }
             app.show_times |= flag("--times");
             // --cycles: the Sheet cycles window on the current sheet (screenshots).
@@ -4840,6 +5148,8 @@ fn main() -> eframe::Result {
                     _ => None,
                 });
                 if app.screen == Screen::Part {
+                    app.open_part(i);
+                    app.sel_part = Some(i);
                     app.tab = Tab::Technology;
                 }
             }
@@ -4870,26 +5180,40 @@ fn main() -> eframe::Result {
             // box; --material-find=<text> types in the stock shelf's.
             if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--material-open=").map(str::to_string)) {
                 let (salt, text) = v.split_once(':').unwrap_or((v.as_str(), ""));
+                if app.shot.is_some() && salt == "sheet_tab" {
+                    ui_parts::show_group_for_shot(&cc.egui_ctx, "Material & machine");
+                }
                 crate::matpick::open_for_shot(&cc.egui_ctx, salt, text);
             }
             if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--material-find=").map(str::to_string)) {
-                crate::matpick::type_for_shot(&cc.egui_ctx, "shelf", &v);
+                crate::matpick::set_find_text(&cc.egui_ctx, "shelf", &v);
             }
             if flag("--jobs") {
                 app.screen = Screen::Jobs;
+                if app.shot.is_some() && let Some(view) = arg("--job-sheets=") {
+                    app.jobs_pick_sheet = true;
+                    app.sheet_tab = if view == "list" { SheetTab::List } else { SheetTab::View };
+                }
             }
             // Review an opened demo job with the same commands as the ribbon.
-            if app.shot.is_some() && arg("--open-job=").is_some() && let Some(view) = arg("--tube-screen=") {
+            if app.shot.is_some() && (arg("--open-job=").is_some() || flag("--workspace=tube")) && let Some(view) = arg("--tube-screen=") {
                 app.workspace = Workspace::Tube;
                 app.screen = Screen::Jobs;
                 app.status.clear();
                 if !app.tube_parts().is_empty() { app.pick_tube(0); }
                 match view.as_str() {
                     "part" => app.screen = Screen::Part3D,
+                    "pending" => app.screen = Screen::Bars,
                     "part-program" => app.create_tube_program(Some(0), None),
-                    "bars" | "bar-program" => {
+                    "bars" | "bar-program" | "pieces" | "selected-bar" => {
                         app.screen = Screen::Bars;
-                        if view == "bar-program" { app.create_tube_program(None, None); }
+                        if arg("--open-job=").is_none() { app.nest_bars(Default::default()); }
+                        match view.as_str() {
+                            "bar-program" => app.create_tube_program(None, None),
+                            "selected-bar" => app.create_tube_program(None, Some(0)),
+                            "pieces" => app.preview_bar_positions(),
+                            _ => {}
+                        }
                     }
                     _ => {}
                 }
@@ -4945,7 +5269,29 @@ fn main() -> eframe::Result {
                 }
             }
             if std::env::args().any(|a| a == "--export-review") {
+                if app.shot.is_some() && flag("--spacing-off") { app.nverify.check_safe = false; }
                 app.export_checked();
+            }
+            // Visual checks use demo data only. No edit, export or save is performed.
+            if app.shot.is_some() {
+                match arg("--decision=").as_deref() {
+                    Some("technology") => {
+                        if let Some((idx, part)) = app.parts.iter().enumerate().find(|(_, p)| p.tech.is_some()) {
+                            let mut draft = part.clone();
+                            draft.w += 10.0;
+                            app.pending = Some(Pending::TechPartEdit { idx, draft });
+                        }
+                    }
+                    Some("material") => {
+                        let mut new_spec = app.spec.clone();
+                        new_spec.thickness += 2.0;
+                        app.pending = Some(Pending::NestedSpecChange { new_spec });
+                    }
+                    Some("movement") => app.step_popup = true,
+                    Some("close") => app.quit_ask = Some(vec!["DEMO-001".into(), "DEMO-002".into()]),
+                    Some("file") => app.pending = Some(Pending::JobFileChanged { path: "DEMO-001.snjob".into() }),
+                    _ => {}
+                }
             }
             if std::env::args().any(|a| a == "--part-check") {
                 app.verify_machining_now();
@@ -5123,6 +5469,7 @@ fn main() -> eframe::Result {
             if let Some(t) = std::env::args().find_map(|a| a.strip_prefix("--lead-menu=").and_then(leadmenu::named)) {
                 app.tab = Tab::Technology;
                 app.lead_menu_demo = Some(t);
+                if app.shot.is_some() { ui_parts::show_group_for_shot(&cc.egui_ctx, "Lead-ins"); }
             }
             // --lead-pick=<contour> (screenshots, with --part): that cut
             // contour's lead clicked on, its card shown (LE9); with
@@ -5149,6 +5496,46 @@ fn main() -> eframe::Result {
                 app.tech_nest_all = Some(false);
                 app.run_tech(techui::TechRerun::AutoLeads);
             }
+            if app.shot.is_some() {
+                if let Some(screen) = arg("--empty=") {
+                    app.new_job();
+                    app.screen = match screen.as_str() {
+                        "sheets" => Screen::Nesting,
+                        "part" => Screen::Part3D,
+                        "bars" => Screen::Bars,
+                        "first" => {
+                            app.add_part(Shape::Strip);
+                            Screen::Nesting
+                        }
+                        _ => Screen::Jobs,
+                    };
+                }
+                if flag("--focus-tree") {
+                    app.dock.toggle_auto_hide(dock::PaneId::NestProps);
+                }
+                if flag("--read-only") && let Some(job) = app.jobs.get_mut(app.cur_job) {
+                    job.read_only = Some("Saved in version 0.6.0. Update this PC to save changes.".into());
+                }
+                if flag("--review-questions") || flag("--review-open") {
+                    let questions = app.parts.iter().cycle().take(12).enumerate().map(|(i, part)| {
+                        let (contours, text) = match i % 3 {
+                            0 => (vec![1], "Should this outline be cut or marked?"),
+                            1 => (vec![], "Does the material match the drawing?"),
+                            _ => (vec![1, 2], "Check the hole sizes and the lead positions before cutting."),
+                        };
+                        jobfile::Question { part: part.name.clone(), contours, text: text.into() }
+                    }).collect();
+                    app.review = Some(jobfile::Review { questions });
+                    if flag("--review-open") {
+                        cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::unique("review_demo"), true));
+                    }
+                }
+            }
+            // Capture a settled view once any requested job and sheet
+            // changes have run. A separate review exercises the notice.
+            if app.review_shot && !flag("--keep-notices") {
+                app.last_status.clone_from(&app.status);
+            }
             Ok(Box::new(app))
         }),
     );
@@ -5164,11 +5551,13 @@ fn main() -> eframe::Result {
 /// A card's title row on the drawing, with ✖ Close at its right: true when
 /// Close was clicked.
 fn card_title(ui: &mut egui::Ui, title: RichText) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(title);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.small_button("✖").on_hover_text("Close").clicked()).inner
-    })
-    .inner
+    ui.horizontal_top(|ui| {
+        let width = (ui.available_width() - 32.0).max(42.0);
+        ui.allocate_ui_with_layout(Vec2::new(width, 20.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(title).wrap());
+        });
+        ui.small_button("✖").on_hover_text("Close").clicked()
+    }).inner
 }
 
 /// A short "what just happened" card on the drawing, with the next steps.
@@ -5251,6 +5640,46 @@ impl PartDraw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_do_not_follow_a_job_change_or_cross_workspaces() {
+        let mut app = App::new(None);
+        app.screen = Screen::Nesting;
+        for n in 0..9 {
+            app.status = format!("Sheet {n}");
+            app.remember_sheet_notice(n as f64);
+        }
+        assert_eq!(app.toasts.len(), 3);
+        assert_eq!(app.toasts[0].0, "Sheet 6");
+        app.cur_job += 1;
+        app.status = "Next job".into();
+        app.remember_sheet_notice(10.0);
+        assert_eq!(app.toasts, [("Next job".into(), 10.0)]);
+        for screen in [Screen::Jobs, Screen::Part, Screen::Part3D, Screen::Bars] {
+            app.screen = screen;
+            app.status.push('!');
+            app.remember_sheet_notice(11.0);
+            assert!(app.toasts.is_empty());
+        }
+        app.screen = Screen::Nesting;
+        app.remember_sheet_notice(12.0);
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.status, "Next job!!!!");
+        app.status = "Sheet 2".into();
+        app.remember_sheet_notice(13.0);
+        app.nverify.open = true;
+        app.status = "Verify Machining: sheet 2 is correct.".into();
+        app.remember_sheet_notice(14.0);
+        app.status = "Verify Machining: Clearance changed. Verify again.".into();
+        app.remember_sheet_notice(15.0);
+        assert_eq!(app.toasts, [("Sheet 2".into(), 13.0)]);
+        app.parts = demo_parts();
+        app.start_ghost(0, true);
+        app.remember_sheet_notice(16.0);
+        app.stop_ghost();
+        app.remember_sheet_notice(17.0);
+        assert_eq!(app.toasts, [("Sheet 2".into(), 13.0), (app.status.clone(), 17.0)]);
+    }
 
     impl App {
         /// Tests: every kept plan is the plan made afresh from the job as it is.
@@ -5620,6 +6049,40 @@ mod job_tests {
         assert!(a.parts.is_empty(), "undo brought the newer job's parts into the new job");
         assert!(a.jobs[read_only].read_only.is_some(), "the newer job isn't read-only any more");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_inspection_never_guesses_the_part_or_approves_the_job() {
+        let mut a = App::new(Some("demo.png".into()));
+        let mut part = a.parts[0].clone();
+        let name = part.name.clone();
+        assert_eq!(a.review_part(&name), Some(0));
+        assert_eq!(a.review_part(""), None);
+        assert_eq!(a.review_part("DEMO-MISSING"), None);
+        a.parts.push(part.clone());
+        assert_eq!(a.review_part(&name), None);
+        a.parts.pop();
+        part.name = "DEMO-REVIEW".into();
+        a.parts.push(part);
+        let questions = (0..12).map(|k| jobfile::Question {
+            part: name.clone(), contours: vec![1, 3], text: format!("Check number {}", k + 1)
+        }).collect();
+        a.review = Some(jobfile::Review { questions });
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(682.0, 462.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.review_banner(ui));
+            out.textures_delta.clear();
+            ui_parts::shown_text(&out)
+        };
+        let closed = frame(&mut a);
+        assert!(closed.contains("Questions") && closed.contains("12") && closed.contains("Check number 1"), "{closed}");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("review_demo"), true));
+        frame(&mut a);
+        let open = frame(&mut a);
+        assert!(open.contains("Inspect part") && open.contains("Contours 1, 3") && open.contains("Check number 2"), "{open}");
+        a.open_part(a.review_part(&name).unwrap());
+        assert_eq!(a.review.as_ref().unwrap().questions.len(), 12);
     }
 
     #[test]
@@ -6115,6 +6578,16 @@ mod rule_tests {
         let total: usize = groups.iter().map(|g| g.1).sum();
         assert_eq!(total, a.result.sheets.len());
         assert!(groups.len() < a.result.sheets.len());
+        // UX10: a copy opened on the nesting screen still has a selected
+        // row in Jobs. Looking at it does not change the report's numbering.
+        let report = engine::sheet_groups(&a.result, &a.spec);
+        a.cur_sheet = (0..total).find(|i| !report.iter().any(|row| row.0 == *i)).unwrap();
+        let visible = a.sheet_groups();
+        let row = visible.iter().position(|g| g.0 == a.cur_sheet).unwrap();
+        assert!(visible[row].1 > 1);
+        assert_eq!(visible[row].1, report[row].1);
+        assert_eq!(report, engine::sheet_groups(&a.result, &a.spec));
+        a.cur_sheet = 0;
         // SR13: with Deal with equal sheets on, Nest all cuts them as the
         // cycles of one sheet; the folded count is the same.
         a.cfg.stock.equal_sheets = true;
@@ -6710,6 +7183,145 @@ mod screenshot_settings_tests {
         a.refresh_after_drag();
         assert!(!a.plans_behind);
         same_as_fresh(&a, "a drag on the sheet screen");
+    }
+
+    #[test]
+    fn drawing_import_copy_and_undo_keep_properties_on_the_displayed_product() {
+        let mut a = App::new(None);
+        a.open_scope = OpenScope::All;
+        a.open_part(3);
+        a.tab = Tab::Machining;
+        let initial = a.parts.len();
+        a.sel_elems.push(0);
+        a.sel_pick = Some((0, [1.0, 1.0]));
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/drawings/DEMO-BASE-PLATE.dxf");
+        a.import_drawings(vec![file]);
+        let selected = |a: &App, i| {
+            assert_eq!(a.sel_part, Some(i));
+            assert_eq!(a.shown_part(), a.sel_part);
+            assert_eq!(a.open_set.len(), a.parts.len());
+            assert!(a.screen == Screen::Part && a.tab == Tab::Machining);
+            assert!(a.sel_elems.is_empty() && a.sel_pick.is_none());
+        };
+        selected(&a, initial);
+        assert!(a.parts[initial].custom.is_some());
+        a.order_pick_start();
+        assert_eq!(a.order_pick.on, Some(initial));
+        a.undo();
+        selected(&a, 3);
+        assert!(a.order_pick.on.is_none());
+        a.redo();
+        selected(&a, initial);
+        a.show_open_part(3);
+        a.apply_tech_choice(3, a.parts[3].clone(), TechChoice::EditCopy);
+        selected(&a, 4);
+        a.undo();
+        selected(&a, 3);
+        a.redo();
+        selected(&a, 4);
+        a.open_scope = OpenScope::Selected;
+        a.add_part(Shape::Strip);
+        assert_eq!(a.open_set, vec![a.parts.len() - 1]);
+        a.remove_part(a.parts.len() - 1);
+        assert_eq!(a.shown_part(), a.sel_part);
+        assert_eq!(a.open_set, vec![a.parts.len() - 1]);
+    }
+
+    #[test]
+    fn escape_keeps_the_inspector_when_an_operation_has_the_pointer() {
+        let mut a = App::new(None);
+        a.screen = Screen::Nesting;
+        a.show_times = true;
+        let ctx = egui::Context::default();
+        let draw = |ctx: &egui::Context| {
+            design::inspector(ctx, "Times and costs", 350.0, 320.0).show(ctx, |ui| { ui.label("Example"); });
+        };
+        for _ in 0..3 {
+            ctx.run_pass(egui::RawInput::default(), draw).textures_delta.clear();
+        }
+        for active in [true, false] {
+            a.manual_mode = active;
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+                ..Default::default()
+            };
+            ctx.run_pass(input, |ctx| {
+                a.inspector_escape(ctx);
+                assert_eq!(a.show_times, active);
+                assert_eq!(ctx.input(|i| i.key_pressed(egui::Key::Escape)), active);
+                assert!(design::window_over(ctx, ctx.content_rect()));
+                assert!(!design::window_over(ctx, egui::Rect::NOTHING));
+                draw(ctx);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn export_review_skips_unused_sheets_and_shows_each_consequence() {
+        let mut a = several_sheets();
+        a.result.sheets[0].clear();
+        a.cut_lines.clear();
+        let (n, files) = a.review_programs();
+        assert_eq!(n + 1, a.result.sheets.len());
+        assert!(files.starts_with(&a.cnc_name(2)) && files.contains("parts.csv"), "{files}");
+        assert!(review_warnings(n, true, 0, &[]).is_empty());
+        let prior = engine::overflow::Earlier {
+            machines: vec![0], dir: "example".into(), files: vec!["DEMO-1.cnc".into()], unread: Some("offline".into()),
+        };
+        let msg = review_warnings(n, false, 2, &[prior]);
+        for phrase in ["not checked", "replaces matching", "removes 1 earlier program file ", "1 unreadable folder "] {
+            assert!(msg.contains(phrase), "{msg}");
+        }
+        a.result.sheets.iter_mut().for_each(Vec::clear);
+        assert_eq!(a.review_programs().0, 0);
+        assert!(review_warnings(0, true, 0, &[]).contains("still remove"));
+    }
+
+    #[test]
+    fn verification_follows_the_checked_clearance_scope_and_layout() {
+        let mut a = several_sheets();
+        a.nverify.all_sheets = true;
+        a.verify_nest();
+        assert!(a.verification_change().is_none());
+        a.nverify.by_value = true;
+        a.nverify.value = a.spec.gap;
+        assert!(a.verification_change().is_none());
+        a.nverify.value += 10.0;
+        assert_eq!(a.verification_change(), Some("Clearance changed."));
+        a.verify_nest();
+        assert!(a.verification_change().is_none());
+        a.nverify.check_safe = false;
+        assert!(a.verification_change().is_some());
+        a.verify_nest();
+        a.nverify.value += 2.0;
+        assert!(a.verification_change().is_none());
+        a.select_sheet(1);
+        assert!(a.verification_change().is_none());
+        a.nverify.all_sheets = false;
+        assert!(a.verification_change().is_some());
+        a.verify_nest();
+        assert!(a.verification_change().is_none());
+        a.select_sheet(0);
+        assert!(a.verification_change().is_some());
+        a.select_sheet(1);
+        assert!(a.verification_change().is_none());
+        a.cur_job += 1;
+        assert!(a.verification_change().is_some());
+        a.cur_job -= 1;
+        a.result.formats[1].w += 10.0;
+        assert!(a.verification_change().is_some());
+        a.result.formats[1].w -= 10.0;
+        a.spec.margin += 1.0;
+        assert!(a.verification_change().is_some());
+        a.spec.margin -= 1.0;
+        assert!(a.verification_change().is_none());
+        a.cut_lines.resize(2, vec![]);
+        a.cut_lines[1].push(cutoff::CutLine { pts: vec![[0.0, 0.0], [0.0, 9.0]], kind: cutoff::CutKind::Free });
+        assert!(a.verification_change().is_some());
+        a.cut_lines[1].pop();
+        assert!(a.verification_change().is_none());
+        a.plans.clear();
+        assert!(a.verification_change().is_some());
     }
 
     #[test]

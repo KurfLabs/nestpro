@@ -49,15 +49,16 @@ impl App {
         let has = self.shown_part().is_some();
         let lock = self.shown_part().map_or(Lock::Free, |i| grain::lock_of(&self.parts[i]));
         ribbon_group(ui, "Grain", |ui| {
-            if ribbon_button(ui, Icon::RotateLeft, "Turn\nleft", false, has).on_hover_text("Turn the part's drawing 90° counter-clockwise, with its leads, micro-joints and texts, so its X runs along the sheet's grain (the sheet's length). Keeps the part to the grain.").clicked() {
+            if ribbon_button(ui, Icon::RotateLeft, "Turn\nleft", false, has, "Turn the part's drawing 90° counter-clockwise, with its leads, micro-joints and texts, so its X runs along the sheet's grain (the sheet's length). Keeps the part to the grain.").clicked() {
                 self.turn_open_part(90);
             }
-            if ribbon_button(ui, Icon::Rotate, "Turn\nright", false, has).on_hover_text("Turn the part's drawing 90° clockwise, with its leads, micro-joints and texts, so its X runs along the sheet's grain (the sheet's length). Keeps the part to the grain.").clicked() {
+            if ribbon_button(ui, Icon::Rotate, "Turn\nright", false, has, "Turn the part's drawing 90° clockwise, with its leads, micro-joints and texts, so its X runs along the sheet's grain (the sheet's length). Keeps the part to the grain.").clicked() {
                 self.turn_open_part(-90);
             }
-            let r = dropdown(ui, Icon::Grain, "Lock", has).on_hover_text(format!("Grain lock: {}. {}", lock.label(), lock.help()));
-            egui::Popup::menu(&r).show(|ui| {
-                ui.label(egui::RichText::new("The sheet's grain runs along its length").strong().color(th().text_strong));
+            let r = dropdown(ui, Icon::Grain, "Lock", has, format!("Grain lock: {}. {}", lock.label(), lock.help()));
+            crate::design::command_menu(&r, |ui| {
+                crate::design::menu_header(ui, "Grain lock");
+                ui.label(crate::design::secondary("The grain runs along the length of the sheet."));
                 for l in Lock::ALL {
                     if ui.selectable_label(lock == l, l.label()).on_hover_text(l.help()).clicked() {
                         self.set_open_grain(l);

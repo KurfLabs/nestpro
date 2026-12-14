@@ -8,7 +8,7 @@ use crate::theme::th;
 use crate::ui_parts::with_alpha;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, Id, Order, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, RichText, Stroke, Vec2};
 
 #[derive(Clone, Debug)]
 pub enum TextTarget {
@@ -143,7 +143,7 @@ impl App {
         at.x = at.x.min(screen.right() - size.x - 8.0).max(screen.left() + 8.0);
         at.y = at.y.min(screen.bottom() - size.y - 8.0).max(screen.top() + 8.0);
         let mut focused = ed.focused;
-        let area = egui::Area::new(Id::unique("quick_text_editor")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        let area = crate::design::canvas_area(ctx, Id::unique("quick_text_editor")).fixed_pos(at).show(ctx, |ui| {
             egui::Frame::new()
                 .fill(th().panel)
                 .stroke(Stroke::new(1.0, th().border))
@@ -164,7 +164,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .font(egui::FontId::proportional(17.0))
                             .hint_text("Type the text…"),
-                    );
+                    ).accessible_name("Part text");
                     if !focused {
                         te.request_focus();
                         focused = true;
@@ -191,20 +191,21 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Height").size(11.5).color(th().text_dim));
-                        crate::units::drag_len_in(ui, &mut self.text_height, self.cfg.nesting.units, 2.0, 100.0);
+                        crate::units::drag_len_in(ui, &mut self.text_height, self.cfg.nesting.units, 2.0, 100.0).accessible_name("Text height");
                         ui.label(RichText::new("Arc").size(11.5).color(th().text_dim));
                         ui.add(egui::DragValue::new(&mut self.text_curve).range(-2000.0..=2000.0).speed(0.5).suffix(" r"))
+                            .accessible_name("Text curve radius")
                             .on_hover_text("0 = straight; positive bends over the top, negative round the bottom");
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let ok = !self.text_draft.trim().is_empty();
                         let label = match &ed.target {
-                            TextTarget::New { on_element: false } => "Place on part ↵",
-                            TextTarget::New { on_element: true } => "Put on element ↵",
-                            TextTarget::Existing { .. } => "Done ↵",
+                            TextTarget::New { on_element: false } => "Place on part  (Enter)",
+                            TextTarget::New { on_element: true } => "Put on element  (Enter)",
+                            TextTarget::Existing { .. } => "Done  (Enter)",
                         };
-                        commit |= ui.add_enabled(ok, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(th().accent)).clicked();
+                        commit |= crate::design::named_primary(ui, "Apply text", label, ok).clicked();
                         delete |= matches!(ed.target, TextTarget::Existing { .. }) && ui.button("Delete text").clicked();
                     });
                 });

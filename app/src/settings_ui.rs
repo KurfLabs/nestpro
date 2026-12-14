@@ -2,6 +2,7 @@
 //! programs are written, material codes and folders. Every value is
 //! editable and saved (settings.rs); Lantek Expert is only an import source.
 
+use crate::design::ChoiceList;
 use crate::settings::{AppSettings, Connection, Machine, Output};
 use crate::shared::cap;
 
@@ -10,8 +11,9 @@ pub fn output_name(o: Output) -> &'static str {
     crate::engine::posts::of(o).name
 }
 use crate::theme::th;
+use crate::design::{self, Tone};
 use crate::ui_parts::*;
-use crate::widgets::{clip, grid_head, grid_row, hrow, pick_list};
+use crate::widgets::{grid_head, value_row, pick_list};
 use crate::App;
 use eframe::egui;
 use egui::{CornerRadius, RichText, Stroke};
@@ -40,19 +42,107 @@ pub enum Section {
 
 impl Section {
     /// The navigation, in groups.
-    const GROUPS: [(&'static str, &'static [Section]); 5] = [
-        ("SHOP", &[Section::Shop]),
-        ("APP", &[Section::General, Section::Appearance, Section::Shortcuts]),
-        ("PRODUCTION", &[Section::Connections, Section::Machines, Section::Posts, Section::Nesting, Section::Materials, Section::Folders]),
-        ("INTEGRATIONS", &[Section::Integrations, Section::Agents]),
-        ("INFO", &[Section::About]),
+    pub(crate) const GROUPS: [(&'static str, &'static [Section]); 3] = [
+        ("Workspace", &[Section::Shop, Section::General, Section::Appearance, Section::Shortcuts]),
+        ("Production", &[Section::Machines, Section::Posts, Section::Nesting, Section::Materials, Section::Folders]),
+        ("Connections & support", &[Section::Connections, Section::Integrations, Section::Agents, Section::About]),
     ];
+
+    /// UX8: match tasks as well as page names. Never index field values
+    /// or start a connection just to populate the navigation.
+    fn matches(self, query: &str) -> bool {
+        if query.is_empty() { return true; }
+        let keys = match self {
+            Self::Shop => "library pcs share backup restore admin version update rollback",
+            Self::General => "dxf import file name smoothing text example jobs concurrency in use database",
+            Self::Appearance => "theme size zoom text scrolling wheel",
+            Self::Shortcuts => "keyboard hotkeys gestures",
+            Self::Connections => "sql server password database login",
+            Self::Machines => "program folder cut order qualities quality size gas switches technology head post",
+            Self::Posts => "machine format output g-code waterjet",
+            Self::Nesting => "spacing margin metric inch mm snap movement turn step rotate",
+            Self::Materials => "standard density codes catalogue",
+            Self::Folders => "paths directory library programs",
+            Self::Integrations => "fulcrum erp mes connector token work order jobs stations equipment mapping drawing reporting",
+            Self::Agents => "mcp codex cursor script terminal",
+            Self::About => "release settings file locations",
+        };
+        let (name, hint, _) = self.info();
+        let text = format!("{name} {hint} {keys}").to_lowercase();
+        query.split_whitespace().all(|word| text.contains(&word.to_lowercase())) || self.target(query).is_some()
+    }
+
+    /// UX8: a search for a specific task can enter the matching section.
+    /// Only stable destinations go here. Machine-specific and conditional
+    /// cards are listed by On this page once the page has been drawn.
+    fn target(self, query: &str) -> Option<&'static str> {
+        let query = query.trim();
+        if query.len() < 3 { return None; }
+        let topics: &[(&str, &str)] = match self {
+            Self::General => &[
+                ("Part technology", "technology warnings"),
+                ("Jobs in use", "concurrency ownership"),
+                ("Part data from the file name", "dxf pattern prefix suffix naming filename"),
+                ("Smoothing on import", "arcs smooth"),
+                ("Marking text", "mark height"),
+                ("Example jobs", "sample"),
+                ("Database jobs", "startup"),
+                ("Commands", "unavailable hidden"),
+            ],
+            Self::Appearance => &[
+                ("Theme", "light dark follow system desktop windows"),
+                ("Scrolling", "wheel scroll"),
+                ("Interface size", "zoom scale larger text"),
+            ],
+            Self::Machines => &[
+                ("Machine", "gas process"),
+                ("Programs folder", "program path directory"),
+                ("Program preview", "output file contents g-code spf xml zip"),
+                ("Cut qualities", "quality names notes"),
+                ("Pick quality by size", "size bands radius"),
+                ("Cut order", "sheet sequence zones zigzag"),
+                ("Hole order", "holes sequence direction proximity small"),
+            ],
+            Self::Nesting => &[
+                ("Units", "inch millimetre metric gauge"),
+                ("New jobs start with", "part gap spacing margin"),
+                ("Moving parts by hand", "snap step rotate turn movement drag"),
+            ],
+            Self::Folders => &[
+                ("Library folder", "shared directory"),
+                ("Export folder", "output folder"),
+                ("Auto-refresh", "automatic refresh reload"),
+                ("Lantek Expert install (optional)", "installation"),
+            ],
+            Self::Integrations => &[
+                ("Connection test", "test"),
+                ("Work stations", "equipment operation mapping workstation"),
+                ("Work orders", "ownership planner"),
+                ("Nest reporting", "report send"),
+                ("Drawing import", "drawing"),
+            ],
+            Self::Agents => &[
+                ("Claude Desktop", "desktop"),
+                ("Claude Code", "terminal"),
+                ("Codex", "openai"),
+                ("Other agents", "cursor vs code windsurf"),
+                ("Scripts", "script command line"),
+            ],
+            _ => return None,
+        };
+        let words = query.to_lowercase();
+        topics.iter().find_map(|&(title, terms)| {
+            let label = title.to_lowercase();
+            words.split_whitespace().all(|word| label.contains(word) || terms.contains(word)).then_some(title)
+        })
+    }
+
     /// The title, hint and icon of its navigation entry.
-    fn info(self) -> (&'static str, &'static str, Icon) {
+    pub(crate) fn info(self) -> (&'static str, &'static str, Icon) {
         match self {
             Section::Shop => ("Shop", "This shop and its PCs", Icon::Shop),
             Section::General => ("General", "Warnings and commands", Icon::Preferences),
-            Section::Appearance => ("Appearance", "Light, dark or Windows", Icon::Appearance),
+            Section::Appearance => ("Appearance", "Light, dark or system theme", Icon::Appearance),
             Section::Shortcuts => ("Shortcuts", "Keys and mouse", Icon::Keyboard),
             Section::Connections => ("Connections", "Databases to open", Icon::Database),
             Section::Machines => ("Machines & output", "How programs are written", Icon::CutTech),
@@ -60,7 +150,7 @@ impl Section {
             Section::Nesting => ("Nesting", "Units, part gap, moving parts", Icon::NestAll),
             Section::Materials => ("Materials", "The shop's material list", Icon::Stock),
             Section::Folders => ("Folders", "Imports and exports", Icon::Folder),
-            Section::Integrations => ("ERP / MES", "Fulcrum and other systems", Icon::WorkOrders),
+            Section::Integrations => ("ERP / MES", "Work orders, work stations and reporting", Icon::WorkOrders),
             Section::Agents => ("Agents", "Connect Claude and others", Icon::Plug),
             Section::About => ("About", "Version and files", Icon::Info),
         }
@@ -94,6 +184,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl + Shift + S", "Save the job as…"),
     ("Ctrl + O", "Open a saved job"),
     ("Ctrl + ,", "Settings"),
+    ("Ctrl + F", "Find in the current list or settings window. Type to replace the selected search text."),
+    ("Ctrl + F1", "Collapse or show the ribbon"),
     ("Middle button / Space + drag", "Pan"),
     ("Mouse wheel", "Zoom"),
     ("Right-click (or S) on a part", "Quick ring: turn, turn back, copy on the pointer, mirror, delete, undo, fit (flick toward a tool, or click it)"),
@@ -101,10 +193,98 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Right-click (or S) in the Part view", "Quick ring: lead-ins, micro-joints, texts, loops, fit"),
 ];
 
+const PREVIEW_LINES: usize = 18;
+
+/// UX8: only keep the opening lines, in program order. The ZIP file list
+/// has its own picker and never consumes any of the available lines.
+struct Excerpt {
+    name: String,
+    text: String,
+    lines: usize,
+    more: bool,
+}
+
+impl Excerpt {
+    fn new(name: String, source: &str) -> Self {
+        let mut rows = source.lines();
+        let first = rows.by_ref().take(PREVIEW_LINES).collect::<Vec<_>>();
+        Self { name, text: first.join("\n"), lines: first.len(), more: rows.next().is_some() }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        if self.lines == 0 {
+            ui.label(design::secondary("This file has no program lines."));
+            return;
+        }
+        let label = if self.more { format!("First {} lines", self.lines) } else { design::count(self.lines, "line") };
+        ui.label(design::caption(ui, label));
+        let t = th();
+        egui::Frame::new().fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(5).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            ui.horizontal_top(|ui| {
+                let font = egui::FontId::monospace(12.5);
+                let numbers = (1..=self.lines).map(|n| format!("{n:>2}")).collect::<Vec<_>>().join("\n");
+                ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).color(t.text_dim)).selectable(false).extend());
+                ui.separator();
+                egui::ScrollArea::horizontal().id_salt(("excerpt", &self.name)).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.text).font(font)).extend());
+                });
+            });
+        });
+    }
+}
+
+pub(crate) struct PackagePreview {
+    settings: crate::blm::BlmSettings,
+    marks: Vec<Vec<crate::nest::P>>,
+    files: Vec<Excerpt>,
+    warning: Option<String>,
+    selected: usize,
+}
+
+impl PackagePreview {
+    fn new(settings: crate::blm::BlmSettings, marks: Vec<Vec<crate::nest::P>>, set: crate::blm::BlmSet) -> Self {
+        let mut files: Vec<_> = set.spf.into_iter().map(|(name, text)| Excerpt::new(name, &text)).collect();
+        files.push(Excerpt::new(format!("{}.XML", set.nest), &set.xml));
+        Self { settings, marks, files, warning: set.warning, selected: 0 }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        if let Some(note) = &self.warning { design::message(ui, Tone::Warning, note); }
+        let files = &self.files;
+        crate::widgets::picker_row(ui, "Preview file", |ui| {
+            let width = ui.available_width().clamp(140.0, 318.0);
+            let name = &files[self.selected].name;
+            design::filtered_picker(ui, "Find a file by name or extension", "preview_file", width, name, &mut self.selected, |query| {
+                let key = query.trim().to_lowercase();
+                files.iter().enumerate().filter(|(_, f)| f.name.to_lowercase().contains(&key)).map(|(k, f)| (k, f.name.clone())).collect()
+            }).on_hover_text(name)
+        });
+        self.files[self.selected].show(ui);
+    }
+}
+
 #[derive(Default)]
 pub struct SettingsUi {
     pub open: bool,
+    /// UX8: a second request may come from a queue or a browser in front.
+    raise: bool,
     pub section: Section,
+    pub filter: String,
+    pub jump: Option<String>,
+    /// UX8: a jump near the foot of a page cannot always put its card at
+    /// the top. Mark the destination until the next jump or manual scroll.
+    destination: Option<String>,
+    shortcuts_filter: String,
+    /// Local filters only. Editing the filter must never edit a post or material.
+    pub switch_filter: String,
+    pub switches_changed: bool,
+    pub materials_filter: String,
+    revealed: Option<(Section, i32)>,
+    /// Never hold credentials in a pending confirmation.
+    removal: Option<(Section, usize, String)>,
+    // Index of the actual cards shown, including machine-specific options.
+    contents: Option<(Section, Vec<String>)>,
     /// Connection / machine being edited.
     pub sel_conn: usize,
     pub sel_machine: usize,
@@ -361,28 +541,45 @@ pub struct RestoreAsk {
 /// machine file's value on hover (CO16, CO17).
 fn changed_tag(ui: &mut egui::Ui, changed: bool, file: &str) {
     if changed {
-        ui.label(RichText::new("changed").size(11.0).color(th().accent_fg)).on_hover_text(format!("The machine file gives: {file}. \"Use the machine file\" puts it back."));
+        design::badge(ui, Tone::Info, "Changed").on_hover_text(format!("Default   {file}. Reset cut order restores all defaults for this machine."));
     }
 }
 
-/// A rounded card with a title.
+/// UX8: collect only sections drawn by the current page. This keeps the
+/// jump menu in sync with conditional forms without running a form twice.
+#[derive(Clone, Default)]
+struct Contents {
+    titles: Vec<String>,
+    jump: Option<String>,
+    destination: Option<String>,
+    marker: Option<egui::Rect>,
+}
+
+fn contents_id() -> egui::Id {
+    egui::Id::unique("settings_contents")
+}
+
+/// Return true only while jumping here. A folded section can open on
+/// navigation and still respect a later click to close it.
+pub(crate) fn anchor(ui: &mut egui::Ui, title: &str) -> bool {
+    let at = ui.next_widget_position();
+    let jump = ui.data_mut(|data| {
+        let Some(page) = data.get_temp_mut_or_default::<Option<Contents>>(contents_id()).as_mut() else { return false };
+        page.titles.push(title.into());
+        if page.destination.as_deref() == Some(title) {
+            page.marker = Some(egui::Rect::from_min_size(at + egui::vec2(1.0, 8.0), egui::vec2(4.0, 25.0)));
+        }
+        page.jump.as_deref() == Some(title)
+    });
+    if jump { ui.scroll_to_cursor(Some(egui::Align::TOP)); }
+    jump
+}
+
 pub(crate) fn card<R>(ui: &mut egui::Ui, title: &str, sub: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let t = th();
-    egui::Frame::new()
-        .fill(t.card)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(14.5).strong().color(t.text_strong));
-            if !sub.is_empty() {
-                ui.label(RichText::new(sub).size(12.5).color(t.text_dim));
-            }
-            ui.add_space(8.0);
-            body(ui)
-        })
-        .inner
+    anchor(ui, title);
+    design::section(ui, title, sub, |ui| {
+        design::overflow(ui, ("settings_card", title), body)
+    })
 }
 
 /// A button on a Settings page. `page` and `label` name it in
@@ -393,39 +590,35 @@ pub(crate) fn page_button(ui: &mut egui::Ui, page: &str, label: &str, enabled: b
     ui.add_enabled(enabled, egui::Button::new(label))
 }
 
-/// `text` cut short with "…" to fit `width`, and whether it was.
-pub(crate) fn elide(ui: &egui::Ui, text: &str, font: egui::FontId, width: f32) -> (String, bool) {
-    let fits = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x <= width;
-    if fits(text) {
-        return (text.to_string(), false);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 0 {
-        n -= 1;
-        let s = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
-        if fits(&s) {
-            return (s, true);
-        }
-    }
-    ("…".into(), true)
-}
-
 /// A labelled row inside a card.
 pub(crate) fn row(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(150.0, 24.0), egui::Sense::hover());
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), th().text_dim);
-        body(ui);
-    });
-    ui.add_space(2.0);
+    let stacked = ui.available_width() < 460.0;
+    if stacked {
+        let label = ui.label(design::caption(ui, label));
+        ui.horizontal_wrapped(|ui| ui.label_inputs_by(label.id, body));
+    } else {
+        ui.horizontal_top(|ui| {
+            let label = ui.vertical(|ui| {
+                ui.set_width(148.0);
+                ui.add_space(5.0);
+                ui.add(egui::Label::new(design::secondary(label)).wrap())
+            }).inner;
+            ui.horizontal_wrapped(|ui| ui.label_inputs_by(label.id, body));
+        });
+    }
+}
+
+/// Leave room for Browse and Reset even while the field is empty. Typing
+/// the first character must not move the field or push an action below it.
+pub(crate) fn path_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - 160.0).clamp(115.0, 480.0)
 }
 
 /// A file path box with Browse… and a "built-in" reset.
 fn file_row(ui: &mut egui::Ui, label: &str, path: &mut String, filter: (&str, &[&str]), start: &str) -> bool {
     let mut changed = false;
     row(ui, label, |ui| {
-        changed |= ui.add(egui::TextEdit::singleline(path).desired_width(360.0).hint_text("built-in values")).changed();
+        changed |= ui.add(egui::TextEdit::singleline(path).layouter(&mut design::wrap_input).desired_width(path_width(ui)).hint_text("built-in values")).accessible_name(label).changed();
         changed |= browse_clear(ui, path, Some(filter), start, "", "Use the built-in values");
     });
     changed
@@ -433,7 +626,7 @@ fn file_row(ui: &mut egui::Ui, label: &str, path: &mut String, filter: (&str, &[
 
 /// Browse… for a file of `filter` (starting in `start` when set) or, without
 /// a filter, a folder (the dialog titled `title` when set) into `path`; and
-/// ✖ to empty `path` while it isn't (`clear_hover` on hover when set).
+/// Reset to empty `path` while it isn't (`clear_hover` on hover when set).
 /// Gives whether `path` changed.
 pub(crate) fn browse_clear(ui: &mut egui::Ui, path: &mut String, filter: Option<(&str, &[&str])>, start: &str, title: &str, clear_hover: &str) -> bool {
     let mut changed = false;
@@ -451,9 +644,8 @@ pub(crate) fn browse_clear(ui: &mut egui::Ui, path: &mut String, filter: Option<
         }
     }
     if !path.is_empty() {
-        let x = ui.small_button("✖");
-        let x = if clear_hover.is_empty() { x } else { x.on_hover_text(clear_hover) };
-        if x.clicked() {
+        let help = if clear_hover.is_empty() { "Clear this path to use the default folder." } else { clear_hover };
+        if ui.button("Reset").on_hover_text(help).clicked() {
             path.clear();
             changed = true;
         }
@@ -464,16 +656,22 @@ pub(crate) fn browse_clear(ui: &mut egui::Ui, path: &mut String, filter: Option<
 /// A clickable tile in a list of connections / machines.
 pub(crate) fn tile(ui: &mut egui::Ui, selected: bool, active: bool, title: &str, sub: &str) -> bool {
     let t = th();
-    let w = 210.0;
+    let w = 201.0;
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 54.0), egui::Sense::click());
-    let hover = resp.hovered();
-    let fill = if selected { t.accent_soft } else if hover { t.hover } else { t.card };
-    ui.painter().rect(r, CornerRadius::same(9), fill, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { t.accent } else { t.border }), egui::StrokeKind::Inside);
-    ui.painter().text(r.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, clip(title, 24), egui::FontId::proportional(13.5), if selected { t.accent_fg } else { t.text_strong });
-    ui.painter().text(r.left_top() + egui::vec2(12.0, 30.0), egui::Align2::LEFT_TOP, clip(sub, 30), egui::FontId::proportional(11.0), t.text_dim);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
+    let fill = if selected { t.accent_soft } else if resp.hovered() { t.hover } else { t.card };
+    let border = if selected || resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+    ui.painter().rect(r, design::RADIUS, fill, border, egui::StrokeKind::Inside);
+    let name = design::weight(ui, 13.5);
+    let detail = egui::FontId::proportional(12.0);
+    let (short, _) = design::elide(ui, title, name.clone(), w - if active { 70.0 } else { 24.0 });
+    let (second, _) = design::elide(ui, sub, detail.clone(), w - 24.0);
+    ui.painter().text(r.min + egui::vec2(11.0, 8.0), egui::Align2::LEFT_TOP, short, name, if selected { t.accent_fg } else { t.text_strong });
+    ui.painter().text(r.min + egui::vec2(11.0, 28.0), egui::Align2::LEFT_TOP, second, detail, t.text_dim);
     if active {
-        let c = r.right_top() + egui::vec2(-14.0, 14.0);
-        ui.painter().circle_filled(c, 4.5, t.ok_fg);
+        let c = r.right_top() + egui::vec2(-32.0, 17.0);
+        ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(45.0, 19.0)), 4, t.ok_bg);
+        ui.painter().text(c, egui::Align2::CENTER_CENTER, "In use", design::weight(ui, 11.5), t.ok_fg);
     }
     resp.on_hover_text(format!("{title}\n{sub}{}", if active { "\nIn use" } else { "" })).clicked()
 }
@@ -481,7 +679,7 @@ pub(crate) fn tile(ui: &mut egui::Ui, selected: bool, active: bool, title: &str,
 /// A group's heading on a Settings page ("IN USE").
 fn group_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text).size(11.0).strong().color(th().text_dim));
+    ui.label(design::caption(ui, text));
     ui.add_space(4.0);
 }
 
@@ -494,7 +692,7 @@ fn post_row(ui: &mut egui::Ui, name: &str, new: Option<String>, line: impl FnOnc
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).size(15.0).strong().color(t.text_strong));
+                    ui.label(design::heading(ui, name, 15.0));
                     if let Some(n) = &new {
                         chip(ui, n, t.accent_soft, t.accent_fg);
                     }
@@ -522,6 +720,41 @@ fn used_by(ui: &mut egui::Ui, cfg: &AppSettings, users: &[usize], open: &mut Opt
     }
 }
 
+/// UX8: the same live example in General and the drawing browser. Use
+/// the importer’s parser, including wildcards and reference shortening.
+fn name_example(format: &str, prefix: &str, suffix: &str) -> Result<String, String> {
+    use crate::filename::{Field, parse_format, part_reference, read};
+    let mut stem = String::new();
+    let data = if format.trim().is_empty() {
+        stem.push_str("PLATE7");
+        crate::filename::NameData::default()
+    } else {
+        let pattern = parse_format(format)?;
+        for (field, separator) in &pattern.items {
+            stem.push_str(match field {
+                Field::Reference => "PLATE7",
+                Field::Quantity => "12",
+                Field::Material => "S235",
+                Field::Thickness => "3",
+                Field::Ignore => "JOB88",
+            });
+            stem.push_str(separator);
+        }
+        read(&pattern, &stem).ok_or("Choose a separator that does not occur in the example fields.")?
+    };
+    let reference = part_reference(prefix, data.reference.as_deref().unwrap_or(&stem), suffix);
+    let quantity = data.quantity.map_or(String::new(), |q| format!(" × {q}"));
+    Ok(format!("Example   {stem}.dxf  →  {reference}{quantity}"))
+}
+
+pub(crate) fn name_preview(ui: &mut egui::Ui, format: &str, prefix: &str, suffix: &str) {
+    let (text, color) = match name_example(format, prefix, suffix) {
+        Ok(example) => (example, th().accent_fg),
+        Err(reason) => (format!("Check pattern — {reason}"), th().warn_fg),
+    };
+    ui.add(egui::Label::new(RichText::new(&text).size(12.5).color(color)).truncate());
+}
+
 /// The connection string, as Expert builds it (DB2, CN1: no user → OLE DB with Windows
 /// sign-in, otherwise the ODBC "SQL Server" driver), password masked.
 pub fn conn_string(c: &Connection) -> String {
@@ -535,11 +768,37 @@ pub fn conn_string(c: &Connection) -> String {
     db.connection_string()
 }
 
+impl SettingsUi {
+    /// UX8: an unsaved login and a server result belong to one connection.
+    fn select_connection(&mut self, index: usize) {
+        self.sel_conn = index;
+        self.pw_input.clear();
+        self.test.clear();
+        self.pending = None;
+    }
+}
+
 impl App {
+    pub fn open_settings_at(&mut self, section: Section, title: &str) {
+        self.open_settings(section);
+        self.setui.jump = Some(title.into());
+    }
+
     pub fn open_settings(&mut self, s: Section) {
+        self.setui.raise = self.setui.open;
         self.setui.open = true;
+        self.setui.filter.clear();
+        self.setui.removal = None;
+        self.setui.switch_filter.clear();
+        self.setui.switches_changed = false;
+        self.setui.materials_filter.clear();
+        self.setui.jump = None;
+        self.setui.destination = None;
+        self.setui.revealed = None;
         self.setui.section = s;
-        self.setui.sel_conn = self.cfg.active_conn;
+        if self.setui.sel_conn != self.cfg.active_conn {
+            self.setui.select_connection(self.cfg.active_conn);
+        }
         self.setui.sel_machine = self.cfg.active_machine;
         // Read the machine files again: they may have changed.
         self.setui.order_file = None;
@@ -625,107 +884,138 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if let Some(rx) = &self.setui.pending {
-            if let Ok(r) = rx.try_recv() {
-                self.setui.test = r;
-                self.setui.pending = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.setui.test = r;
+                    self.setui.pending = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.setui.test = "The server test stopped. Choose Test server to try again.".into();
+                    self.setui.pending = None;
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
             }
         }
         if !self.setui.open {
             self.apply_settings(false);
             return;
         }
-        let mut open = true;
+        design::raise(ctx, "settings_window", &mut self.setui.raise);
+        let mut open = !crate::design::escape(ctx, "settings_window");
         let post_before = self.post.clone();
-        egui::Window::new(RichText::new("Settings").size(16.0).strong())
-            .id(egui::Id::unique("settings_window"))
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(crate::ui_parts::dialog_pos(ctx))
+        design::window(ctx, "settings_window", "Settings", [1120.0, 788.0], [700.0, 390.0])
             .open(&mut open)
-            // Fits between the ribbon and the status bar on a 1440 × 900 screen.
-            .default_size([1040.0, (ctx.content_rect().height() - 176.0 - 96.0).clamp(400.0, 680.0)])
-            .min_size([820.0, 400.0])
-            .max_width(1200.0)
-            .collapsible(false)
+            .max_width(1320.0)
             .resizable(true)
             .show(ctx, |ui| {
+                design::window_body(ui);
+                let note = !self.setui.note.is_empty();
+                let h = (ui.available_height() - if note { 44.0 } else { 0.0 }).max(140.0);
                 ui.horizontal_top(|ui| {
-                    // Navigation.
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        let list_height = (ui.available_height() - 36.0).max(80.0);
-                        egui::ScrollArea::vertical().id_salt("settings_sections").max_height(list_height)
-                            .auto_shrink([false, false]).show(ui, |ui| {
-                                for (g, items) in Section::GROUPS {
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new(g).size(11.0).strong().color(th().text_dim));
-                                    ui.add_space(2.0);
-                                    for &s in items {
-                                        let (title, full_hint, icon) = s.info();
-                                        let sel = self.setui.section == s;
-                                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(192.0), 46.0), egui::Sense::click());
-                                        let t = th();
-                                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, title));
-                                        if sel || resp.hovered() || resp.has_focus() {
-                                            ui.painter().rect_filled(r, CornerRadius::same(9), if sel { t.accent_soft } else { t.hover });
-                                        }
-                                        if sel {
-                                            ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 28.0)), CornerRadius::same(2), t.accent);
-                                        }
-                                        let ir = egui::Rect::from_center_size(r.left_center() + egui::vec2(22.0, 0.0), egui::Vec2::splat(24.0));
-                                        draw_icon_with(ui.painter(), ir, icon, if sel { t.accent_fg } else { t.text }, t.accent_fg, false);
-                                        ui.painter().text(r.left_top() + egui::vec2(44.0, 7.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.5), if sel { t.accent_fg } else { t.text_strong });
-                                        // A hint longer than the column is cut short with "…"; the whole of it shows on hover.
-                                        let (hint, cut) = elide(ui, full_hint, egui::FontId::proportional(11.0), r.width() - 50.0);
-                                        ui.painter().text(r.left_top() + egui::vec2(44.0, 26.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.0), t.text_dim);
-                                        let resp = if cut { resp.on_hover_text(full_hint) } else { resp };
-                                        if resp.clicked() {
-                                            self.setui.section = s;
-                                            self.setui.mat_recheck = true;
-                                            self.setui.shop = None;
-                                            self.setui.agents.desktop = None;
-                                        }
-                                        ui.add_space(2.0);
-                                    }
-                                }
-                            });
-                        ui.add_space(12.0);
-                        if self.setui.section == Section::Materials {
-                            // MA21: the material list is kept only by Save materials.
-                            ui.label(RichText::new("Kept only by Save materials").size(11.5).color(th().text_dim));
-                        } else {
-                            ui.label(RichText::new("Changes are saved automatically").size(11.5).color(th().text_dim)).on_hover_text(AppSettings::file().display().to_string());
-                        }
+                    let rail = if ui.available_width() < 760.0 { 180.0 } else { 204.0 };
+                    ui.allocate_ui_with_layout(egui::vec2(rail, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        self.settings_navigation(ui, rail);
                     });
-                    ui.separator();
-                    let out = egui::ScrollArea::vertical().id_salt("settings_body").auto_shrink([false, false]).show(ui, |ui| ui.vertical(|ui| {
-                        ui.set_max_width(ui.available_width() - 8.0);
-                        match self.setui.section {
-                            Section::Shop => self.settings_shop(ui),
-                            Section::General => self.settings_general(ui),
-                            Section::Appearance => self.settings_appearance(ui),
-                            Section::Shortcuts => self.settings_shortcuts(ui),
-                            Section::About => self.settings_about(ui),
-                            Section::Connections => self.settings_connections(ui),
-                            Section::Machines => self.settings_machines(ui),
-                            Section::Posts => self.settings_posts(ui),
-                            Section::Nesting => self.settings_nesting(ui),
-                            Section::Materials => self.settings_materials(ui),
-                            Section::Folders => self.settings_folders(ui),
-                            Section::Integrations => self.settings_integrations(ui),
-                            Section::Agents => self.settings_agents(ui),
+                    ui.add_sized([1.0, h], egui::Separator::default().vertical());
+                    ui.vertical(|ui| {
+                        ui.set_height(h);
+                        let section = self.setui.section;
+                        // Account for type scaling and a resized window on the first
+                        // layout. A pending deep link must use the settled section heights.
+                        let mut jump = if !self.review_shot && !ui.is_sizing_pass()
+                            && self.setui.contents.as_ref().is_some_and(|p| p.0 == section)
+                        {
+                            self.setui.jump.take()
+                        } else {
+                            if self.setui.jump.is_some() { ui.ctx().request_repaint(); }
+                            self.setui.jump.clone()
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::heading(ui, section.info().0, 20.0));
+                            if let Some((page, titles)) = &self.setui.contents
+                                && *page == section && titles.len() > 1
+                            {
+                                design::menu(ui, "On this page", |ui| {
+                                    ui.set_min_width(200.0);
+                                    if ui.button("Back to top").clicked() {
+                                        jump = Some(String::new());
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    let h = (ui.ctx().content_rect().height() - 285.0).clamp(132.0, 444.0);
+                                    egui::ScrollArea::vertical().id_salt("section_menu").max_height(h).show(ui, |ui| {
+                                        ui.set_max_width(335.0);
+                                        for title in titles {
+                                            let selected = self.setui.destination.as_ref() == Some(title);
+                                            if ui.add(egui::Button::selectable(selected, title).wrap()).clicked() {
+                                                jump = Some(title.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            self.editing_profile(ui, section);
+                        });
+                        ui.add_space(5.0);
+                        // Keep a little room for the scrollbar beside the cards.
+                        let body_width = (ui.available_width() - 18.0).max(220.0);
+                        let top = jump.as_deref() == Some("") || (jump.is_none() && self.setui.contents.as_ref().is_some_and(|p| p.0 != section));
+                        if top || ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
+                            self.setui.destination = None;
                         }
-                        if !self.setui.note.is_empty() {
+                        if let Some(title) = jump.as_ref().filter(|s| !s.is_empty()) {
+                            self.setui.destination = Some(title.clone());
+                        }
+                        let contents = Contents { jump, destination: self.setui.destination.clone(), ..Default::default() };
+                        ui.data_mut(|d| d.insert_temp(contents_id(), Some(contents)));
+                        let out = egui::ScrollArea::vertical().id_salt(("settings_body", section as u8)).animated(!self.review_shot).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_width(body_width);
+                            design::form_spacing(ui);
+                            if top {
+                                ui.scroll_to_cursor(Some(egui::Align::TOP));
+                            }
+                            match self.setui.section {
+                                Section::Shop => self.settings_shop(ui),
+                                Section::General => self.settings_general(ui),
+                                Section::Appearance => self.settings_appearance(ui),
+                                Section::Shortcuts => self.settings_shortcuts(ui),
+                                Section::About => self.settings_about(ui),
+                                Section::Connections => self.settings_connections(ui),
+                                Section::Machines => self.settings_machines(ui),
+                                Section::Posts => self.settings_posts(ui),
+                                Section::Nesting => self.settings_nesting(ui),
+                                Section::Materials => self.settings_materials(ui),
+                                Section::Folders => self.settings_folders(ui),
+                                Section::Integrations => self.settings_integrations(ui),
+                                Section::Agents => self.settings_agents(ui),
+                            }
                             ui.add_space(6.0);
-                            ui.label(RichText::new(&self.setui.note).size(11.5).color(th().accent_fg));
-                        }
-                    }));
-                    crate::ui_parts::fade_if_more(ui, &out);
+                            let contents = ui.data_mut(|d| d.remove_temp::<Option<Contents>>(contents_id())).flatten().unwrap_or_default();
+                            // Paint inside the page clip, over the card and clear of its text.
+                            if let Some(rect) = contents.marker {
+                                ui.painter().rect_filled(rect, 2, th().accent_fg);
+                            }
+                            contents
+                        });
+                        let contents = &out.inner;
+                        crate::ui_parts::fade_if_more(ui, &out);
+                        if contents.marker.is_none() { self.setui.destination = None; }
+                        self.setui.contents = Some((section, out.inner.titles));
+                    });
                 });
+                if note {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Dismiss").clicked() { self.setui.note.clear(); }
+                        ui.add(egui::Label::new(&self.setui.note).truncate());
+                    });
+                }
             });
         if !open {
             self.setui.open = false;
+            self.setui.removal = None;
         }
         if self.post != post_before {
             self.refresh();
@@ -733,9 +1023,116 @@ impl App {
         self.apply_settings(false);
     }
 
+    /// UX8: the selected profile can differ from the one in use. Keep
+    /// that distinction visible even at the bottom of a long form.
+    fn editing_profile(&self, ui: &mut egui::Ui, section: Section) {
+        let (name, active) = match section {
+            Section::Machines => {
+                let Some(m) = self.cfg.machines.get(self.setui.sel_machine) else { return };
+                (m.name.as_str(), self.setui.sel_machine == self.cfg.active_machine)
+            }
+            Section::Connections => {
+                let Some(c) = self.cfg.connections.get(self.setui.sel_conn) else { return };
+                (c.name.as_str(), self.setui.sel_conn == self.cfg.active_conn)
+            }
+            _ => return,
+        };
+        let name = if name.trim().is_empty() { "Unnamed" } else { name };
+        let (status, tone, help) = if active {
+            ("In use", Tone::Neutral, "Editing the profile in use")
+        } else {
+            ("Editing", Tone::Info, "This profile is being edited. Another profile is in use")
+        };
+        let left = ui.available_size_before_wrap().x;
+        let room = if left < 144.0 { ui.max_rect().width() } else { left };
+        let label = format!("{status}  ·  {name}");
+        let (short, _) = design::elide(ui, &label, design::weight(ui, 12.0), (room - 25.0).max(90.0));
+        design::badge(ui, tone, &short).on_hover_text(format!("{name}\n{help}."));
+    }
+
+    fn settings_navigation(&mut self, ui: &mut egui::Ui, rail: f32) {
+        let t = th();
+        ui.set_width(rail);
+        let enter = design::search(ui, &mut self.setui.filter, "Find settings", rail - 4.0);
+        let h = (ui.available_height() - 49.0).max(60.0);
+        let view = (self.setui.section, h.round() as i32);
+        let reveal = self.setui.revealed != Some(view);
+        self.setui.revealed = Some(view);
+        let mut choice = None;
+        let post = self.cfg.machines.get(self.setui.sel_machine)
+            .filter(|m| m.output == Output::ByStar).and_then(|_| switch_topic(&self.setui.filter));
+        egui::ScrollArea::vertical().id_salt("settings_sections").max_height(h)
+            .auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut found = false;
+                for (group, items) in Section::GROUPS {
+                    let mut first = true;
+                    for &s in items {
+                        let extra = if s == Section::Machines { post } else { None };
+                        if extra.is_none() && !s.matches(&self.setui.filter) { continue; }
+                        if first {
+                            ui.add_space(6.0);
+                            ui.label(design::caption(ui, group));
+                            ui.add_space(2.0);
+                            first = false;
+                        }
+                        let (title, hint, icon) = s.info();
+                        let target = extra.map(|(topic, _)| topic).or_else(|| s.target(&self.setui.filter));
+                        let sel = self.setui.section == s;
+                        let row_h = if target.is_some() { 49.0 } else { 32.0 };
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 6.0, row_h), egui::Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, title));
+                        if sel || resp.hovered() || resp.has_focus() {
+                            ui.painter().rect_filled(r, 5, if sel { t.accent_soft } else { t.hover });
+                        }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(r, 5, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+                        }
+                        if sel {
+                            ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(0.0, 6.0), egui::vec2(3.0, 20.0)), 2, t.accent);
+                            if reveal { resp.scroll_to_me(Some(egui::Align::Center)); }
+                        }
+                        let ink = if sel { t.accent_fg } else { t.text };
+                        let ir = egui::Rect::from_center_size(r.left_center() + egui::vec2(20.0, 0.0), egui::Vec2::splat(20.0));
+                        draw_icon_with(ui.painter(), ir, icon, ink, t.accent_fg, false);
+                        let face = if sel { design::weight(ui, 13.5) } else { egui::FontId::proportional(13.5) };
+                        let at = r.left_top() + egui::vec2(37.0, 16.0);
+                        ui.painter().text(at, egui::Align2::LEFT_CENTER, title, face, ink);
+                        if let Some(topic) = target {
+                            let font = egui::FontId::proportional(12.0);
+                            let (short, _) = design::elide(ui, topic, font.clone(), r.width() - 43.0);
+                            ui.painter().text(at + egui::vec2(0.0, 17.0), egui::Align2::LEFT_CENTER, short, font, t.text_dim);
+                        }
+                        if resp.on_hover_text(target.unwrap_or(hint)).clicked() || (enter && !found) { choice = Some((s, target)); }
+                        found = true;
+                    }
+                }
+                if !found { design::message(ui, Tone::Info, "No settings found. Try a page name or task."); }
+            });
+        if let Some((s, target)) = choice {
+            self.setui.section = s;
+            if s == Section::Machines && let Some((_, Some(code))) = post {
+                self.setui.switch_filter = code.into();
+                self.setui.switches_changed = false;
+            }
+            self.setui.jump = target.map(str::to_owned);
+            self.setui.filter.clear();
+            self.setui.revealed = None;
+            self.setui.mat_recheck = true;
+            self.setui.shop = None;
+            self.setui.agents.desktop = None;
+        }
+        ui.separator();
+        let tip = match self.setui.section {
+            Section::Materials => "Use Save materials to keep edits.",
+            Section::Shop => "Save changes in each section.",
+            Section::Integrations => "Choose how to keep the token.",
+            _ => "Settings save automatically.",
+        };
+        ui.label(design::secondary(tip)).on_hover_text(AppSettings::file().display().to_string());
+    }
+
     fn settings_general(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("General").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
         card(ui, "Part technology", "When you change a part that has its own technology (leads, micro-joints, texts).", |ui| {
             ui.checkbox(&mut self.warn_tech, "Ask before changing a part that has technology");
             if self.tech_answer_all.is_some() {
@@ -757,37 +1154,22 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        card(ui, "Part data from the file name", "When DXF names follow a pattern, the reference and quantity are read from the name. Fields: [Reference] [Quantity] [Material] [Thickness], * skips text; the text between fields is the separator.", |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.name_format).hint_text("[Reference]_[Quantity]_[Material]").desired_width(320.0));
-                if ui.button("Example").clicked() {
+        card(ui, "Part data from the file name", "Use [Reference], [Quantity], [Material] and [Thickness] in the order they appear in the DXF name. Keep the separators and use * to skip a field.", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let width = (ui.available_width() - 132.0).clamp(140.0, 440.0);
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.name_format).hint_text("e.g. [Reference]_[Quantity]_[Material]").desired_width(width)).accessible_name("File name pattern");
+                if ui.button("Use example").on_hover_text("Replace the pattern above with [Reference]_[Quantity]_[Material].").clicked() {
                     self.cfg.name_format = "[Reference]_[Quantity]_[Material]".into();
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Reference");
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_prefix).hint_text("prefix").desired_width(90.0));
-                ui.label(RichText::new("+ name +").color(th().text_dim));
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_suffix).hint_text("suffix").desired_width(90.0));
-                ui.label(RichText::new(format!("(at most {} characters, the name is shortened)", crate::filename::REF_MAX_CHARS)).size(11.5).color(th().text_dim));
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_prefix).hint_text("prefix").desired_width(90.0)).accessible_name("Reference prefix");
+                ui.label(design::secondary("+ name +"));
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_suffix).hint_text("suffix").desired_width(90.0)).accessible_name("Reference suffix");
             });
-            if !self.cfg.name_format.trim().is_empty() {
-                match crate::filename::parse_format(&self.cfg.name_format) {
-                    Ok(f) => {
-                        let sample: Vec<String> = f.items.iter().map(|(fl, sep)| format!("{}{}", match fl {
-                            crate::filename::Field::Reference => "PLATE-7",
-                            crate::filename::Field::Quantity => "12",
-                            crate::filename::Field::Material => "S235",
-                            crate::filename::Field::Thickness => "3",
-                            crate::filename::Field::Ignore => "JOB88",
-                        }, sep)).collect();
-                        ui.label(RichText::new(format!("✔ e.g. {}.dxf", sample.concat())).size(11.5).color(th().text_dim));
-                    }
-                    Err(e) => {
-                        ui.label(RichText::new(format!("⚠ {e}")).size(11.5).color(th().warn_fg));
-                    }
-                }
-            }
+            ui.label(design::secondary(format!("The name is shortened if the reference exceeds {} characters.", crate::filename::REF_MAX_CHARS)));
+            name_preview(ui, &self.cfg.name_format, &self.cfg.ref_prefix, &self.cfg.ref_suffix);
         });
         ui.add_space(10.0);
         // SM10: smoothing on import, off as in the original.
@@ -797,9 +1179,9 @@ impl App {
             ui.checkbox(&mut sm.on_import, "Smooth every drawing when it is imported");
             ui.add_enabled_ui(sm.on_import, |ui| {
                 egui::Grid::new("smooth_import").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    grid_row(ui, "Tolerance", |ui| ui.add(crate::smoothui::tol_drag(&mut sm.import.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc, its middle included (0.05 mm by default: only finely drawn radii are smoothed)"));
-                    grid_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut sm.import.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines"));
-                    grid_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut sm.import.min_lines).range(0..=crate::engine::smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)"));
+                    value_row(ui, "Tolerance", |ui| ui.add(crate::smoothui::tol_drag(&mut sm.import.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc, its middle included (0.05 mm by default: only finely drawn radii are smoothed)"));
+                    value_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut sm.import.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines"));
+                    value_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut sm.import.min_lines).range(0..=crate::engine::smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)"));
                 });
             });
         });
@@ -808,7 +1190,7 @@ impl App {
         card(ui, "Marking text", "An agent that adds a marking text makes it smaller when the spot is tight, so it stays clear of holes and bend lines. It never goes below this height: smaller letters burn shut. Text you place yourself is not limited.", |ui| {
             let unit = self.cfg.nesting.units;
             egui::Grid::new("mark_text").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                grid_row(ui, "Smallest height an agent makes", |ui| ui.add(crate::units::len_drag(&mut self.cfg.mark_text_min, unit, 0.5, 50.0)).on_hover_text("Capital height. 2 mm (0.08 in) until you set what reads on your machine"));
+                value_row(ui, "Smallest height an agent makes", |ui| ui.add(crate::units::len_drag(&mut self.cfg.mark_text_min, unit, 0.5, 50.0)).on_hover_text("Capital height. 2 mm (0.08 in) until you set what reads on your machine"));
             });
         });
         ui.add_space(10.0);
@@ -833,65 +1215,66 @@ impl App {
     }
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Appearance").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
-        card(ui, "Theme", "Also on the sun / moon switch at the top right.", |ui| {
-            ui.horizontal(|ui| {
-                let cur = if self.follow_system { 2 } else if crate::theme::is_dark() { 1 } else { 0 };
-                let width = ((ui.available_width() - 42.0) / 3.0).clamp(160.0, 190.0);
-                for (k, (name, sub)) in [("Light", "Bright workshop screens"), ("Dark", "Easy on the eyes"), ("Follow Windows", "Matches the system")].into_iter().enumerate() {
-                    let t = th();
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(width, 84.0), egui::Sense::click());
-                    let sel = cur == k;
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, name));
-                    let edge = if sel || resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
-                    ui.painter().rect(r, 10, if sel { t.accent_soft } else if resp.hovered() { t.hover } else { t.card }, edge, egui::StrokeKind::Inside);
-                    // Show the real theme colours, both halves for Follow Windows.
-                    let preview = egui::Rect::from_min_size(r.min + egui::vec2(14.0, 10.0), egui::vec2(68.0, 26.0));
-                    for (side, theme) in [crate::theme::LIGHT, crate::theme::DARK].iter().enumerate() {
-                        if k != 2 && side != k { continue; }
-                        let mut clip = preview;
-                        if k == 2 {
-                            if side == 0 { clip.max.x = preview.center().x; } else { clip.min.x = preview.center().x; }
-                        }
-                        let p = ui.painter_at(clip);
-                        p.rect(preview, 4, theme.panel, Stroke::new(1.0, theme.control_edge), egui::StrokeKind::Inside);
-                        let at = |x, y| preview.min + egui::vec2(x, y);
-                        p.rect_filled(egui::Rect::from_min_max(at(5.0, 5.0), at(22.0, 10.0)), 2, theme.accent);
-                        p.rect_filled(egui::Rect::from_min_max(at(25.0, 5.0), at(41.0, 10.0)), 2, theme.border);
-                        p.rect_filled(egui::Rect::from_min_max(at(5.0, 14.0), at(63.0, 22.0)), 2, theme.canvas_b);
-                    }
-                    if sel {
-                        let c = r.right_top() + egui::vec2(-19.0, 19.0);
-                        ui.painter().circle_filled(c, 9.0, t.accent);
-                        crate::controls::Mark::Check.paint(ui.painter(), egui::Rect::from_center_size(c, egui::Vec2::splat(15.0)), egui::Color32::WHITE, egui::Color32::WHITE);
-                    }
-                    ui.painter().text(r.left_top() + egui::vec2(14.0, 42.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(14.0), if sel { t.accent_fg } else { t.text_strong });
-                    ui.painter().text(r.left_top() + egui::vec2(14.0, 61.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.0), t.text_dim);
-                    if resp.clicked() {
-                        match k {
-                            0 | 1 => {
-                                self.follow_system = false;
-                                crate::theme::set_dark(ui.ctx(), k == 1);
-                            }
-                            _ => self.follow_system = true,
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
+        use egui::ThemePreference::{Dark, Light, System};
+        card(ui, "Theme", "Use the sun and moon in the title bar to switch between Light and Dark.", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                // Leave room for rounding each card to physical pixels at fractional zoom.
+                let space = ui.available_width() - 2.0 * ui.spacing().item_spacing.x;
+                let width = (space / 3.0 - 1.0).floor().clamp(120.0, 190.0);
+                let desktop = if cfg!(windows) { "Match Windows" } else { "Match desktop" };
+                self.theme_choice(ui, "Light", "Bright rooms", Light, width);
+                self.theme_choice(ui, "Dark", "Low light", Dark, width);
+                self.theme_choice(ui, "Follow system", desktop, System, width);
             });
         });
         ui.add_space(10.0);
         self.settings_ui_size(ui);
     }
 
+    fn theme_choice(&mut self, ui: &mut egui::Ui, name: &str, sub: &str, mode: egui::ThemePreference, width: f32) {
+        let system = mode == egui::ThemePreference::System;
+        let dark = mode == egui::ThemePreference::Dark;
+        let sel = if system { self.follow_system } else { !self.follow_system && crate::theme::is_dark() == dark };
+        let t = th();
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(width, 84.0), egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, name));
+        let edge = if sel || resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+        ui.painter().rect(r, 10, if sel { t.accent_soft } else if resp.hovered() { t.hover } else { t.card }, edge, egui::StrokeKind::Inside);
+        // Show both palettes for a setting that can switch during the day.
+        let preview = egui::Rect::from_min_size(r.min + egui::vec2(14.0, 10.0), egui::vec2(68.0, 26.0));
+        for theme in [crate::theme::LIGHT, crate::theme::DARK] {
+            if !system && theme.dark != dark { continue; }
+            let mut clip = preview;
+            if system {
+                if !theme.dark { clip.max.x = preview.center().x; } else { clip.min.x = preview.center().x; }
+            }
+            let p = ui.painter_at(clip);
+            p.rect(preview, 4, theme.panel, Stroke::new(1.0, theme.control_edge), egui::StrokeKind::Inside);
+            let at = |x, y| preview.min + egui::vec2(x, y);
+            p.rect_filled(egui::Rect::from_min_max(at(5.0, 5.0), at(22.0, 10.0)), 2, theme.accent);
+            p.rect_filled(egui::Rect::from_min_max(at(25.0, 5.0), at(41.0, 10.0)), 2, theme.border);
+            p.rect_filled(egui::Rect::from_min_max(at(5.0, 14.0), at(63.0, 22.0)), 2, theme.canvas_b);
+        }
+        if sel {
+            let c = r.right_top() + egui::vec2(-19.0, 19.0);
+            ui.painter().circle_filled(c, 9.0, t.accent);
+            crate::controls::Mark::Check.paint(ui.painter(), egui::Rect::from_center_size(c, egui::Vec2::splat(15.0)), egui::Color32::WHITE, egui::Color32::WHITE);
+        }
+        ui.painter().text(r.left_top() + egui::vec2(14.0, 42.0), egui::Align2::LEFT_TOP, name, design::weight(ui, 14.0), if sel { t.accent_fg } else { t.text_strong });
+        ui.painter().text(r.left_top() + egui::vec2(14.0, 61.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(12.0), t.text_dim);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.follow_system = system;
+            if !system { crate::theme::set_dark(ui.ctx(), dark); }
+        }
+    }
+
     fn settings_ui_size(&mut self, ui: &mut egui::Ui) {
         card(ui, "Scrolling", "How far one turn of the mouse wheel scrolls lists and panels.", |ui| {
-            ui.add(egui::Slider::new(&mut self.cfg.scroll_speed, 1.0..=5.0).step_by(0.5).suffix("×"));
+            ui.add(egui::Slider::new(&mut self.cfg.scroll_speed, 1.0..=5.0).step_by(0.5).suffix("×")).accessible_name("Scroll speed");
         });
         ui.add_space(10.0);
         card(ui, "Interface size", "Bigger text and buttons for shop-floor screens (Expert's ribbon font sizes).", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (k, name) in crate::settings::UI_SIZES.iter().enumerate() {
                     if ui.add(egui::Button::new(*name).selected(self.cfg.ui_size as usize == k).min_size(egui::vec2(120.0, 30.0))).clicked() {
                         self.cfg.ui_size = k as u8;
@@ -903,8 +1286,6 @@ impl App {
 
     fn settings_nesting(&mut self, ui: &mut egui::Ui) {
         use crate::units::{drag_len, LenUnit};
-        ui.label(RichText::new("Nesting").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
         card(ui, "Units", "Every length in the app is shown and typed in this unit: sheet sizes, thickness, part sizes, gap and margin, the cursor position, the stock list and remnants. Inches can be typed as fractions (1/4, 1 1/2), decimals or steel gauges (10ga); either unit can be typed with its suffix (6.35mm, 1/4in). DXF and DWG drawings that don't say their unit are read in it too. Machine programs keep the unit set for the machine (Machines & output).", |ui| {
             ui.horizontal(|ui| {
                 for u in [LenUnit::Mm, LenUnit::Inch] {
@@ -947,7 +1328,7 @@ impl App {
             ui.checkbox(&mut self.cfg.nesting.snap, "Snap dragged parts to one part gap from a neighbour or to the margin (hold Alt while dragging to place freely)");
             ui.add_enabled_ui(self.cfg.nesting.snap, |ui| {
                 row(ui, "Snap reach", |ui| {
-                    ui.add(egui::DragValue::new(&mut self.cfg.nesting.snap_px).range(2.0..=60.0).speed(0.5).suffix(" px on screen"));
+                    ui.add(egui::DragValue::new(&mut self.cfg.nesting.snap_px).range(2.0..=60.0).speed(0.5).suffix(" px on screen")).accessible_name("Snap reach");
                 });
             });
             ui.checkbox(&mut self.cfg.nesting.halo, "Show the part gap as a dashed outline around parts being dragged");
@@ -961,7 +1342,7 @@ impl App {
                         }
                     }
                     let mut v = if crate::turnbar::STEPS.iter().any(|&s| (s - self.cfg.nesting.turn_step).abs() < 1e-9) { self.turn_custom } else { self.cfg.nesting.turn_step };
-                    if ui.add(egui::DragValue::new(&mut v).range(0.1..=crate::settings::TURN_STEP_MAX).speed(0.25).max_decimals(2).suffix("°")).on_hover_text("Your own step").changed() {
+                    if ui.add(egui::DragValue::new(&mut v).range(0.1..=crate::settings::TURN_STEP_MAX).speed(0.25).max_decimals(2).suffix("°")).accessible_name("Custom turn step").on_hover_text("Your own step").changed() {
                         self.turn_custom = v;
                         self.cfg.nesting.turn_step = v;
                     }
@@ -973,34 +1354,38 @@ impl App {
     }
 
     fn settings_shortcuts(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Shortcuts").size(18.0).strong().color(th().text_strong));
-            ui.add_space(16.0);
-            // Expert v44's shortcut list has Copy, keeping the list's layout.
-            if ui.button("Copy list").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            design::search(ui, &mut self.setui.shortcuts_filter, "Find a key, gesture or action", 280.0);
+            if design::copy_button(ui, "Copy list", "Copy all keyboard and mouse shortcuts", || {
                 let w = SHORTCUTS.iter().map(|s| s.0.len()).max().unwrap_or(0);
-                let text: String = SHORTCUTS.iter().map(|(k, d)| format!("{k:<w$}  {d}\n")).collect();
-                ui.ctx().copy_text(text);
+                SHORTCUTS.iter().map(|(k, d)| format!("{k:<w$}  {d}\n")).collect()
+            }) {
                 self.setui.note = "Shortcut list copied.".into();
             }
         });
-        ui.add_space(8.0);
+        let query = self.setui.shortcuts_filter.trim().to_lowercase();
         card(ui, "Keyboard and mouse", "", |ui| {
-            egui::Grid::new("shortcut_grid").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
-                for (k, what) in SHORTCUTS {
-                    egui::Frame::new().fill(th().hover).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-                        ui.label(RichText::new(*k).monospace().size(12.0).color(th().text_strong));
+            let mut count = 0;
+            for &(key, action) in SHORTCUTS {
+                if !key.to_lowercase().contains(&query) && !action.to_lowercase().contains(&query) { continue; }
+                if count > 0 { ui.separator(); }
+                let width = (ui.available_width() * 0.36).min(274.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        egui::Frame::new().fill(th().hover).corner_radius(4).inner_margin(egui::Margin::symmetric(7, 3)).show(ui, |ui| {
+                            ui.add(egui::Label::new(design::heading(ui, key, 12.5)).wrap());
+                        });
                     });
-                    ui.label(*what);
-                    ui.end_row();
-                }
-            });
+                    ui.add(egui::Label::new(action).wrap());
+                });
+                count += 1;
+            }
+            if count == 0 { ui.label(design::secondary("No shortcuts match this search.")); }
         });
     }
 
     fn settings_about(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("About").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
         card(ui, "Sheet nesting", "A rebuild of a sheet-metal CAD/CAM nesting system.", |ui| {
             // UP3: the version is the package version a release is tagged with.
             row(ui, "Version", |ui| {
@@ -1030,26 +1415,68 @@ impl App {
     pub(crate) fn import_lantek_ui(&mut self) {
         let start = if self.cfg.lantek_dir.is_empty() { crate::settings::lantek_default_dir() } else { self.cfg.lantek_dir.clone() };
         if let Some(d) = rfd::FileDialog::new().set_title("Lantek Expert folder (with LANTEKIN.CNI)").set_directory(&start).pick_folder() {
+            let before = self.cfg.conn().cloned();
             self.setui.note = self.cfg.import_lantek(&d.display().to_string());
-            self.setui.sel_conn = self.cfg.active_conn;
+            self.setui.select_connection(self.cfg.active_conn);
+            if before.as_ref() != self.cfg.conn() { self.dbb.reset_connection(); }
             self.setui.sel_machine = self.cfg.active_machine;
         }
     }
 
+    /// UX11: both the setup and Settings automatically save local changes.
+    /// Identify the exact entry and any replacement before removing it.
+    pub(crate) fn confirm_config_removal(&mut self, ctx: &egui::Context, page: Section, k: usize, ask: bool) -> bool {
+        if !ask && self.setui.removal.is_none() { return false; }
+        let machine = page == Section::Machines;
+        let (name, active, next) = if machine {
+            let list = &self.cfg.machines;
+            if k >= list.len() || list.len() <= 1 { self.setui.removal = None; return false; }
+            let next = if k + 1 < list.len() { k + 1 } else { k - 1 };
+            (&list[k].name, self.cfg.active_machine, Some(&list[next].name))
+        } else {
+            let list = &self.cfg.connections;
+            if k >= list.len() { self.setui.removal = None; return false; }
+            let other = list.get(k + 1).or_else(|| k.checked_sub(1).and_then(|i| list.get(i)));
+            (&list[k].name, self.cfg.active_conn, other.map(|c| &c.name))
+        };
+        let target = (page, k, name.clone());
+        if !ask && self.setui.removal.as_ref() != Some(&target) {
+            self.setui.removal = None;
+            return false;
+        }
+        let (title, mut message) = if machine {
+            ("Remove this machine?", "This PC will lose the machine setup. Program folders and post files stay on disk.".to_owned())
+        } else {
+            ("Remove this connection?", "This PC will lose the connection and any remembered sign-in. The database stays in place.".to_owned())
+        };
+        if active == k {
+            if let Some(next) = next {
+                message.push_str(&format!(" This PC will use “{next}” instead."));
+            } else {
+                message.push_str(" No database connection will be selected.");
+            }
+        }
+        let which = if active == k { "In use on this PC" } else { "On this PC" };
+        let answer = design::removal(ctx, "remove_config", title, name, which, &message, |ui| {
+            if machine { design::danger(ui, "Remove machine") } else { design::danger(ui, "Remove connection") }
+        });
+        self.setui.removal = answer.is_none().then_some(target);
+        answer == Some(true)
+    }
+
     fn settings_connections(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Database connections").size(18.0).strong().color(th().text_strong));
-            ui.add_space(16.0);
+        let active = self.cfg.conn().cloned();
+        let editing = self.cfg.connections.get(self.setui.sel_conn).cloned();
+        ui.horizontal_wrapped(|ui| {
             if ui.button("+ New connection").clicked() {
                 self.cfg.connections.push(Connection::default());
-                self.setui.sel_conn = self.cfg.connections.len() - 1;
-                self.setui.pw_input.clear();
+                self.setui.select_connection(self.cfg.connections.len() - 1);
             }
             if ui.button("Import from Lantek…").on_hover_text("Add the database and machines of a Lantek Expert install, and its settings for moving parts by hand (step, turn direction, gap outline)").clicked() {
                 self.import_lantek_ui();
             }
         });
-        ui.label(RichText::new("Any SQL Server database — Lantek Expert's or another. The one with a green dot opens in Browse database.").size(11.5).color(th().text_dim));
+        ui.label(design::secondary("Browse database opens the SQL Server connection marked In use. Select a connection to edit it."));
         ui.add_space(8.0);
         if self.cfg.connections.is_empty() {
             card(ui, "No connections yet", "Add one, or import the database a Lantek Expert install uses.", |_| {});
@@ -1060,9 +1487,7 @@ impl App {
                 let c = &self.cfg.connections[k];
                 let sub = if c.server.is_empty() { "not set up".to_string() } else { format!("{} · {}", c.database, c.server) };
                 if tile(ui, self.setui.sel_conn == k, self.cfg.active_conn == k, &c.name, &sub) {
-                    self.setui.sel_conn = k;
-                    self.setui.pw_input.clear();
-                    self.setui.test.clear();
+                    self.setui.select_connection(k);
                 }
             }
         });
@@ -1079,10 +1504,10 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(280.0));
             });
             row(ui, "Server", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.server).desired_width(280.0).hint_text("host\\instance, host or host,port"));
+                ui.add(egui::TextEdit::singleline(&mut c.server).desired_width(280.0).hint_text("host\\instance, host or host,port")).accessible_name("Server");
             });
             row(ui, "Database", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.database).desired_width(280.0).hint_text("database name"));
+                ui.add(egui::TextEdit::singleline(&mut c.database).desired_width(280.0).hint_text("database name")).accessible_name("Database name");
             });
             row(ui, "Sign in with", |ui| {
                 ui.radio_value(&mut c.windows, true, "My Windows account");
@@ -1090,10 +1515,10 @@ impl App {
             });
             if !c.windows {
                 row(ui, "User name", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut c.user).desired_width(200.0).hint_text("e.g. sa or lantek"));
+                    ui.add(egui::TextEdit::singleline(&mut c.user).desired_width(200.0).hint_text("e.g. sa or lantek")).accessible_name("Database user name");
                 });
                 row(ui, "Password", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.setui.pw_input).password(true).desired_width(200.0).hint_text(if c.password_enc.is_empty() { "password" } else { "remembered — type to change" }));
+                    ui.add(egui::TextEdit::singleline(&mut self.setui.pw_input).password(true).desired_width(200.0).hint_text(if c.password_enc.is_empty() { "password" } else { "remembered — type to change" })).accessible_name("Database password");
                     if ui.add_enabled(!self.setui.pw_input.is_empty(), egui::Button::new("Remember")).on_hover_text("Saved encrypted for your Windows account on this PC").clicked() {
                         match crate::settings::protect(&self.setui.pw_input) {
                             Ok(enc) => {
@@ -1112,20 +1537,37 @@ impl App {
                     }
                 });
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new(conn_string(c)).monospace().size(11.0).color(th().text_dim));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            let hint = crate::dbbrowse::connection_hint(c);
+            if let Some(text) = hint {
+                design::message(ui, design::Tone::Info, text);
+            } else {
+                ui.add(egui::Label::new(RichText::new(conn_string(c)).monospace().size(12.0).color(th().text_dim)).wrap());
+            }
+            design::actions(ui, |ui| {
                 let active = self.cfg.active_conn == k;
-                use_it |= ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use this connection" })).clicked();
-                test |= ui.add_enabled(self.setui.pending.is_none(), egui::Button::new("Test server")).on_hover_text("Checks the server answers (no sign-in)").clicked();
-                browse |= ui.button("Open database…").on_hover_text("Sign in and browse jobs and tables").clicked();
-                ui.add_space(24.0);
-                delete |= ui.button(RichText::new("Delete").color(th().warn_fg)).clicked();
+                if active { design::badge(ui, Tone::Good, "In use"); }
+                else { use_it |= ui.button("Use this connection").clicked(); }
+                let server = !c.server.trim().is_empty();
+                test |= ui.add_enabled(server && self.setui.pending.is_none(), egui::Button::new("Test server"))
+                    .on_hover_text("Check the server responds without signing in")
+                    .on_disabled_hover_text(if server { "Testing this server." } else { "Enter a server first." }).clicked();
+                browse |= design::primary(ui, "Open database…", hint.is_none())
+                    .on_hover_text("Use this connection, sign in and browse jobs and tables")
+                    .on_disabled_hover_text(hint.unwrap_or_default()).clicked();
+                delete |= design::danger(ui, "Remove connection…").clicked();
             });
-            if !self.setui.test.is_empty() {
-                let col = if self.setui.test.starts_with('✔') { th().ok_fg } else { th().warn_fg };
-                ui.label(RichText::new(&self.setui.test).color(col));
+            if editing.as_ref().is_some_and(|old| old.server != c.server || old.database != c.database || old.windows != c.windows || old.user != c.user) {
+                self.setui.pw_input.clear();
+            }
+            if editing.as_ref().is_none_or(|old| old.server != c.server || old.database != c.database) {
+                self.setui.test.clear();
+                self.setui.pending = None;
+            }
+            if self.setui.pending.is_some() {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Testing server…"); });
+            } else if !self.setui.test.is_empty() {
+                let tone = if self.setui.test.starts_with('✔') { design::Tone::Good } else { design::Tone::Warning };
+                design::message(ui, tone, &self.setui.test);
             }
         });
         if test {
@@ -1137,27 +1579,35 @@ impl App {
         if use_it || browse {
             self.cfg.active_conn = k;
         }
-        if browse {
+        let delete = self.confirm_config_removal(ui.ctx(), Section::Connections, k, delete);
+        if delete {
+            self.cfg.connections.remove(k);
+            self.setui.select_connection(k.saturating_sub(1));
+            if self.cfg.active_conn > k || self.cfg.active_conn >= self.cfg.connections.len() {
+                self.cfg.active_conn = self.cfg.active_conn.saturating_sub(1);
+            }
+        }
+        if self.cfg.conn() != active.as_ref() {
+            self.dbb.reset_connection();
+        }
+        if browse && !delete {
             if !self.setui.pw_input.is_empty() {
                 self.dbb.password = self.setui.pw_input.clone();
             }
-            self.open_db_browser();
-            self.dbb.open = true;
-            self.db_open_now();
-        }
-        if delete {
-            self.cfg.connections.remove(k);
-            self.setui.sel_conn = k.saturating_sub(1);
-            if self.cfg.active_conn >= self.cfg.connections.len() {
-                self.cfg.active_conn = self.cfg.connections.len().saturating_sub(1);
+            // Request exactly once. Opening a ready browser can itself start
+            // a read, and a login without a password should first prompt.
+            self.dbb.page = 0;
+            if self.db_ready() && self.dbb.pending.is_none() && !self.shot_mode_now() {
+                self.dbb.show();
+                self.db_open_now();
+            } else {
+                self.open_db_browser();
             }
         }
     }
 
     fn settings_machines(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Machines & output").size(18.0).strong().color(th().text_strong));
-            ui.add_space(16.0);
+        ui.horizontal_wrapped(|ui| {
             if ui.button("+ New machine").clicked() {
                 // PO3: on the first post that is on.
                 self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: crate::engine::posts::first_on(&self.cfg), ..Default::default() });
@@ -1167,7 +1617,7 @@ impl App {
                 self.import_lantek_ui();
             }
         });
-        ui.label(RichText::new("Your shop's machines: what each one does and its post. Pick the machine a job is cut on from the Sheet tab; the one with a green dot is in use.").size(11.5).color(th().text_dim));
+        ui.label(design::secondary("Select a machine to edit it. Use this machine changes which machine cuts the open job."));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for k in 0..self.cfg.machines.len() {
@@ -1198,13 +1648,15 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(280.0));
             });
             // What it does: picking the machine on the Sheet tab sets the job to it (MK1).
-            row(ui, "What it does", |ui| {
-                egui::ComboBox::from_id_salt("machine_kind").width(180.0).selected_text(m.kind.process()).show_ui(ui, |ui| {
-                    for k in crate::machine::MachineKind::ALL {
-                        ui.selectable_value(&mut m.kind, k, k.process()).on_hover_text(k.describe());
-                    }
+            row(ui, "Process", |ui| {
+                ui.vertical(|ui| {
+                    egui::ComboBox::from_id_salt("machine_kind").width(180.0).selected_text(m.kind.process()).show_choices(ui, |ui| {
+                        for k in crate::machine::MachineKind::ALL {
+                            ui.selectable_value(&mut m.kind, k, k.process()).on_hover_text(k.describe());
+                        }
+                    });
+                    ui.add(egui::Label::new(design::secondary(m.kind.describe())).wrap());
                 });
-                ui.label(RichText::new(m.kind.describe()).size(11.5).color(th().text_dim));
             });
             row(ui, "Post", |ui| {
                 ui.vertical(|ui| {
@@ -1225,13 +1677,6 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(format!("⚠ Set to the post \"{}\", which this version doesn't have: its programs are refused. Update this PC, or pick a post.", m.unknown_post)).size(11.5).color(th().warn_fg)).wrap());
                 });
             }
-            // EXP3: where this machine's programs go, the folder its control reads.
-            row(ui, "Programs folder", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut m.programs_dir).desired_width(300.0).hint_text(&export_dir)).on_hover_text(
-                    "Where Export CNC writes this machine's programs (a sub-folder per job), e.g. the folder its control reads. Empty = the export folder (Settings → Folders). With a folder of its own, the Export review can write the same sheets for it too when another machine is busy.",
-                );
-                browse_clear(ui, &mut m.programs_dir, None, "", "", "");
-            });
             // GS17: the machine's gas, a pick from the list: the gas a new
             // job starts with (GS12). A saved number and name that aren't the
             // list's pair stay as saved until a gas is picked; nothing is
@@ -1242,7 +1687,7 @@ impl App {
                 egui::ComboBox::from_id_salt("machine_gas")
                     .width(180.0)
                     .selected_text(shown)
-                    .show_ui(ui, |ui| {
+                    .show_choices(ui, |ui| {
                         for g in crate::gas::Gas::ALL {
                             let what = if g.program_name() == g.name() { format!("Gas {} in the LC5 program", g.number()) } else { format!("Gas {} in the LC5 program, written {}", g.number(), g.program_name()) };
                             if ui.selectable_label(m.gas() == Some(g), g.name()).on_hover_text(what).clicked() {
@@ -1251,21 +1696,20 @@ impl App {
                         }
                     })
                     .response
+                    .accessible_name("Default gas for new jobs")
                     .on_hover_text("The gas a new job on this machine starts with; each job keeps its own, picked on the Sheet tab. Jobs saved before jobs carried a gas are cut with this one.");
                 if let Some(g) = picked {
                     m.pick_gas(g);
                 }
             });
-            if let Some(note) = m.gas_mismatch() {
-                ui.horizontal(|ui| {
-                    ui.add_space(154.0);
-                    ui.add(egui::Label::new(RichText::new(format!("⚠ {note}")).size(11.5).color(th().warn_fg)).wrap());
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(154.0);
-                use_now |= ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use this machine" })).on_hover_text("Cut the open job on this machine (the same as picking it on the Sheet tab)").clicked();
-                delete |= can_delete && ui.button(RichText::new("Delete").color(th().warn_fg)).clicked();
+            if let Some(note) = m.gas_mismatch() { design::message(ui, Tone::Warning, &note); }
+            design::actions(ui, |ui| {
+                if active { design::badge(ui, Tone::Good, "In use"); }
+                else {
+                    use_now |= design::primary(ui, "Use this machine", true)
+                        .on_hover_text("Cut the open job on this machine, as on the Sheet tab").clicked();
+                }
+                if can_delete { delete |= design::danger(ui, "Remove machine…").clicked(); }
             });
         });
         if to_posts {
@@ -1278,12 +1722,23 @@ impl App {
             self.spec.machine = self.cfg.machines[k].kind;
             self.refresh();
         }
-        if delete {
-            self.cfg.machines.remove(k);
-            self.setui.sel_machine = k.saturating_sub(1);
-            self.cfg.active_machine = self.cfg.active_machine.min(self.cfg.machines.len() - 1);
+        if self.confirm_config_removal(ui.ctx(), Section::Machines, k, delete) {
+            self.remove_configured_machine(k);
+            self.setui.sel_machine = k.min(self.cfg.machines.len() - 1);
             return;
         }
+        ui.add_space(10.0);
+        // EXP3: the selected machine's output can have a separate destination.
+        let machine = &mut self.cfg.machines[k];
+        let hint = format!("Export writes programs for {} in a subfolder per job. Leave this blank to use the export folder in Folders.", machine.name);
+        card(ui, "Programs folder", &hint, |ui| {
+            row(ui, "Folder", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut machine.programs_dir).layouter(&mut design::wrap_input).desired_width(path_width(ui)).hint_text(&export_dir))
+                    .accessible_name("Programs folder for this machine")
+                    .on_hover_text("Give this machine a folder of its own to also write a copy of the programs for it when another machine is busy.");
+                browse_clear(ui, &mut machine.programs_dir, None, "", "", "");
+            });
+        });
         ui.add_space(10.0);
         let output = self.cfg.machines[k].output;
         if output == Output::Iso {
@@ -1301,8 +1756,8 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut p.prefix).desired_width(60.0));
                 });
                 row(ui, "First block / step", |ui| {
-                    ui.add(egui::DragValue::new(&mut p.first).range(0..=99999));
-                    ui.add(egui::DragValue::new(&mut p.step).range(1..=1000));
+                    ui.add(egui::DragValue::new(&mut p.first).range(0..=99999)).accessible_name("First block number");
+                    ui.add(egui::DragValue::new(&mut p.step).range(1..=1000)).accessible_name("Block number step");
                 });
                 row(ui, "Digits", |ui| {
                     ui.add(egui::DragValue::new(&mut p.block_digits).range(1..=9));
@@ -1333,7 +1788,7 @@ impl App {
                 });
             });
         } else if output == Output::ByStar {
-            self.settings_bystar(ui, k, &start);
+            ui.push_id(("post_parameters", k), |ui| self.settings_bystar(ui, k, &start));
         } else if output == Output::BlmSiemens {
             card(ui, "BLM / Siemens post", "The post's own settings files give the cut-off overruns, CORNER angle and arc tolerance.", |ui| {
                 let m = &mut self.cfg.machines[k];
@@ -1352,26 +1807,61 @@ impl App {
         ui.add_space(10.0);
         self.settings_cut_order(ui, k);
         ui.add_space(10.0);
-        if self.cfg.active_machine == k {
-            let sheet_no = self.cur_sheet + 1;
-            let text = if self.blm.on {
-                match (self.result.sheets.get(self.cur_sheet), self.plans.get(self.cur_sheet)) {
-                    (Some(s), Some(pl)) => {
-                        let layout = self.result.formats.get(self.cur_sheet).map(|f| f.layout_in(s)).unwrap_or_default();
-                        let set = crate::blm::sheet_set(sheet_no, &self.parts, s, &self.sheet_spec(sheet_no - 1), pl, self.cut_list(), &self.remnant_marks(sheet_no - 1), &layout, &self.blm_now(), self.runs(sheet_no - 1));
-                        format!("{}  +  {}.XML\n\n{}", set.spf.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", "), set.nest, set.spf[0].1.replace("\r\n", "\n"))
-                    }
-                    _ => "Nest a job to see its program.".into(),
+        self.settings_program_preview(ui, k);
+    }
+
+    fn settings_program_preview(&mut self, ui: &mut egui::Ui, machine: usize) {
+        let title = "Program preview";
+        anchor(ui, title);
+        design::section(ui, title, "", |ui| {
+            if self.cfg.active_machine != machine {
+                let m = self.cfg.machine();
+                ui.label(design::secondary(format!("This job uses {}. You can inspect its program without changing machines.", m.name)));
+                if ui.button("View active machine").clicked() {
+                    self.setui.sel_machine = self.cfg.active_machine;
+                    self.setui.jump = Some(title.into());
                 }
-            } else {
-                self.program_text().to_string()
+                return;
+            }
+            let k = self.cur_sheet;
+            let (Some(sheet), Some(plan)) = (self.result.sheets.get(k), self.plans.get(k)) else {
+                ui.label(design::secondary("Nest a sheet to preview its program."));
+                return;
             };
-            let name = self.cnc_name(sheet_no);
-            card(ui, &format!("Preview — {name}"), "", |ui| {
-                let preview: String = text.lines().take(18).collect::<Vec<_>>().join("\n");
-                ui.add(egui::Label::new(RichText::new(preview).monospace().size(11.0)));
+            if let Some(reason) = self.post.refusal() {
+                design::message(ui, Tone::Warning, &reason);
+                return;
+            }
+            // UX8: when unopened, keep room for the excerpt without generating
+            // a whole set of files while editing a field at the top of the page.
+            if ui.next_widget_position().y > ui.clip_rect().bottom() && self.program.package.is_none() && self.program.text.get().is_none() {
+                ui.add_space(ui.text_style_height(&egui::TextStyle::Monospace) * PREVIEW_LINES as f32 + 124.0);
+                return;
+            }
+            let name = self.cnc_name(k + 1);
+            ui.horizontal_wrapped(|ui| {
+                design::badge(ui, Tone::Info, &format!("Sheet {}", k + 1));
+                ui.label(design::heading(ui, &name, 14.0));
+                if let Some(p) = &self.program.package { design::badge(ui, Tone::Neutral, &design::count(p.files.len(), "file")); }
             });
-        }
+            ui.label(design::secondary(format!("{}  ·  Preview only. No files are written.", self.cfg.machines[machine].name)));
+            if self.blm.on {
+                // Marks can change in the Library even without a refresh.
+                let marks = self.remnant_marks_shown(ui.ctx(), k);
+                let settings = self.blm_now();
+                if self.program.package.as_ref().is_none_or(|p| p.settings != settings || p.marks != marks) {
+                    let layout = self.result.formats.get(k).map(|f| f.layout_in(sheet)).unwrap_or_default();
+                    let set = crate::blm::sheet_set(k + 1, &self.parts, sheet, &self.sheet_spec(k), plan, self.cut_list(), &marks, &layout, &settings, self.runs(k));
+                    self.program.package = Some(PackagePreview::new(settings, marks, set));
+                    ui.ctx().request_repaint();
+                }
+                if let Some(package) = &mut self.program.package { package.show(ui); }
+            } else if let Some((tone, reason)) = self.program.notice() {
+                design::message(ui, tone, reason);
+            } else {
+                Excerpt::new(name, self.program_text()).show(ui);
+            }
+        });
     }
 
     /// Settings → Posts (PO1–PO5): the posts machines use, with the machines
@@ -1379,7 +1869,6 @@ impl App {
     fn settings_posts(&mut self, ui: &mut egui::Ui) {
         use crate::engine::posts::{self, Post, POSTS};
         let t = th();
-        ui.label(RichText::new("Posts").size(18.0).strong().color(t.text_strong));
         ui.label(RichText::new("Each machine writes its programs with one of these. A machine can use a post that is on.").size(11.5).color(t.text_dim));
         ui.add_space(10.0);
         let version = crate::updates::VERSION;
@@ -1478,7 +1967,10 @@ impl App {
         // note shows at once wherever a quality is picked.
         card(ui, "Cut qualities", sub, |ui| {
             let mq = &mut self.cfg.machines[k].qualities;
-            egui::Grid::new(("machine_qualities", k)).num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+            let room = (ui.available_width() - 76.0).max(224.0);
+            let name_w = (room * 0.36).clamp(106.0, 205.0);
+            let note_w = (room - name_w).min(560.0);
+            egui::Grid::new(("machine_qualities", k)).num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("");
                 ui.label(RichText::new("Name").size(12.0).strong());
                 ui.label(RichText::new("What it is for").size(12.0).strong());
@@ -1494,14 +1986,22 @@ impl App {
                         None if lc5 && q.number() == crate::blm::QUALITY_MARK => "e.g. Etching".to_string(),
                         None => format!("Quality {}", q.number()),
                     };
-                    ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(&mut mq.names[i]).char_limit(crate::qualities::MAX_NAME).hint_text(hint));
+                    ui.add(egui::TextEdit::singleline(&mut mq.names[i])
+                        .desired_width(name_w).min_size(egui::vec2(name_w, design::CONTROL))
+                        .layouter(&mut design::wrap_input).char_limit(crate::qualities::MAX_NAME).hint_text(&hint))
+                        .accessible_name(format!("Quality {} name", q.number()))
+                        .on_hover_text(if mq.names[i].is_empty() { &hint } else { &mq.names[i] });
                     let note_hint = match q.number() {
                         n if n == crate::nest::CutQuality::FALLBACK.number() => "e.g. outsides and big holes (Auto's default)",
                         n if lc5 && n == crate::blm::QUALITY_MARK => "etchings are made at this one",
                         1 => "e.g. small holes that must be round",
                         _ => "",
                     };
-                    ui.add_sized([340.0, 22.0], egui::TextEdit::singleline(&mut mq.notes[i]).char_limit(crate::qualities::MAX_NOTE).hint_text(note_hint));
+                    let note = ui.add(egui::TextEdit::singleline(&mut mq.notes[i])
+                        .desired_width(note_w).min_size(egui::vec2(note_w, design::CONTROL))
+                        .layouter(&mut design::wrap_input).char_limit(crate::qualities::MAX_NOTE).hint_text(note_hint))
+                        .accessible_name(format!("Quality {} purpose", q.number()));
+                    if !mq.notes[i].is_empty() { note.on_hover_text(&mq.notes[i]); }
                     ui.end_row();
                 }
             });
@@ -1518,58 +2018,105 @@ impl App {
         let unit = self.cfg.nesting.units;
         let names = self.setui.quality_file.as_ref().map(|f| f.1.clone()).unwrap_or_default().with_shop(&self.cfg.machines[k].qualities);
         let materials: Vec<String> = crate::engine::material::current().materials.iter().map(|m| m.name.clone()).collect();
-        let sub = "On Auto, contours are cut at the quality of the first row that fits their sheet and size. Size is the radius of a circle with the same area as the contour. A sheet no row fits uses the machine file's sizes, or Auto's default quality.";
+        let sub = "Auto uses the first matching row. Size is the radius of a circle with the same area as the contour. If no row matches the sheet, the machine file or the default quality applies.";
         let fb = names.label(crate::nest::CutQuality::FALLBACK);
         self.scroll_once(ui, |s| &mut s.show_sizes);
         card(ui, "Pick quality by size", sub, |ui| {
+            use crate::controls::{mark_button, Mark};
+            use crate::engine::arrange::Dir;
+            use crate::qualities::SizeRule;
             let rules = &mut self.cfg.machines[k].sizes;
+            let count = rules.len();
             let mut remove = None;
-            let mut up = None;
-            if rules.is_empty() {
-                ui.label(RichText::new(format!("No rows: Auto cuts at {fb} unless the machine file picks by size.")).size(12.0).color(th().text_dim));
+            let mut swap = None;
+            let actions = |ui: &mut egui::Ui, i: usize, swap: &mut Option<(usize, usize)>, remove: &mut Option<usize>| {
+                if mark_button(ui, "Move row up", Mark::Arrow(Dir::Up), i > 0, 26.0)
+                    .on_hover_text("Check this row earlier. The first match wins.").on_disabled_hover_text("This is already the first row.").clicked() {
+                    *swap = Some((i, i - 1));
+                }
+                if mark_button(ui, "Move row down", Mark::Arrow(Dir::Down), i + 1 < count, 26.0)
+                    .on_hover_text("Check this row later. The first match wins.").on_disabled_hover_text("This is already the last row.").clicked() {
+                    *swap = Some((i, i + 1));
+                }
+                if design::danger(ui, "Remove row").on_hover_text(format!("Remove row {} from this machine's automatic quality rules.", i + 1)).clicked() {
+                    *remove = Some(i);
+                }
+            };
+            let material = |ui: &mut egui::Ui, r: &mut SizeRule, i, width| {
+                let shown = if r.material.trim().is_empty() { "Any material" } else { &r.material }.to_owned();
+                egui::ComboBox::from_id_salt(("size_material", k, i)).width(width).truncate().selected_text(&shown).show_choices(ui, |ui| {
+                    ui.selectable_value(&mut r.material, String::new(), "Any material");
+                    for m in &materials {
+                        ui.selectable_value(&mut r.material, m.clone(), m);
+                    }
+                }).response.accessible_name(format!("Rule {} material", i + 1)).on_hover_text(shown);
+            };
+            let quality = |ui: &mut egui::Ui, r: &mut SizeRule, i, width| {
+                egui::ComboBox::from_id_salt(("size_quality", k, i)).width(width).truncate()
+                    .selected_text(crate::techui::quality_text(&names, r.quality)).show_choices(ui, |ui| {
+                        for q in crate::techui::offered_qualities(&names) {
+                            let resp = ui.selectable_value(&mut r.quality, q, crate::techui::quality_text(&names, q));
+                            if let Some(note) = names.note(q).filter(|s| !s.is_empty()) { resp.on_hover_text(note); }
+                        }
+                    }).response.accessible_name(format!("Rule {} cut quality", i + 1)).on_hover_text(names.label(r.quality));
+            };
+            let limits = |ui: &mut egui::Ui, from: &mut f64, to: &mut f64, thickness: bool, compact: bool, i: usize| {
+                let field = if thickness { "thickness" } else { "radius" };
+                let max = if thickness { 999.0 } else { 99999.0 };
+                let size = [if compact { 88.0 } else { 72.0 }, design::CONTROL];
+                ui.add_sized(size, crate::units::len_drag(from, unit, 0.0, max))
+                    .accessible_name(format!("Rule {} minimum {field}", i + 1))
+                    .on_hover_text(if thickness { "Minimum sheet thickness" } else { "Minimum equivalent radius, included" });
+                if compact { ui.label(design::secondary(if thickness { "to" } else { "up to" })); }
+                ui.add_sized(size, crate::units::len_drag_word(to, unit, 0.0, max, "any", |v| v <= 0.0, 0.0))
+                    .accessible_name(format!("Rule {} upper {field} limit", i + 1))
+                    .on_hover_text(if thickness { "Maximum sheet thickness. Zero means any." } else { "Upper radius, excluded. Zero means any." });
+            };
+            if count == 0 {
+                ui.label(design::secondary(format!("No rows. Auto uses {fb} unless the machine file picks by size.")));
+            } else if ui.available_width() < 796.0 {
+                // UX8: the limits, assigned quality and priority belong together.
+                for (i, r) in rules.iter_mut().enumerate() {
+                    ui.push_id(("quality_rule", k, i), |ui| {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::heading(ui, format!("Row {}", i + 1), 13.5));
+                            actions(ui, i, &mut swap, &mut remove);
+                        });
+                        ui.columns(2, |cols| {
+                            cols[0].label(design::caption(&cols[0], "Material"));
+                            cols[1].label(design::caption(&cols[1], "Quality"));
+                            let width = cols[0].available_width();
+                            material(&mut cols[0], r, i, width);
+                            quality(&mut cols[1], r, i, width);
+                        });
+                        egui::Grid::new("limits").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label(design::secondary("Thickness"));
+                            limits(ui, &mut r.t_from, &mut r.t_to, true, true, i);
+                            ui.end_row();
+                            ui.label(design::secondary("Size"));
+                            limits(ui, &mut r.r_from, &mut r.r_to, false, true, i);
+                            ui.end_row();
+                        });
+                    });
+                }
             } else {
-                egui::Grid::new(("quality_sizes", k)).num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
-                    grid_head(ui, ["", "Material", "Thickness from", "to", "Size from", "up to", "Quality", ""], |h| RichText::new(h).size(12.0).strong());
+                let quality_w = (ui.available_width() - 650.0).clamp(128.0, 210.0);
+                egui::Grid::new(("quality_sizes", k)).num_columns(8).min_col_width(15.0).spacing([6.0, 4.0]).show(ui, |ui| {
+                    grid_head(ui, ["", "Material", "Thickness from", "to", "Size from", "up to", "Quality", ""], |h| RichText::new(h).size(12.0).color(th().text_dim));
                     for (i, r) in rules.iter_mut().enumerate() {
-                        ui.label(RichText::new(format!("{}", i + 1)).color(th().text_dim));
-                        let shown = if r.material.trim().is_empty() { "Any material".to_string() } else { r.material.clone() };
-                        egui::ComboBox::from_id_salt(("size_material", k, i)).width(150.0).selected_text(shown).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut r.material, String::new(), "Any material");
-                            for m in &materials {
-                                ui.selectable_value(&mut r.material, m.clone(), m);
-                            }
-                        });
-                        ui.add_sized([84.0, 20.0], crate::units::len_drag(&mut r.t_from, unit, 0.0, 999.0));
-                        ui.add_sized([84.0, 20.0], crate::units::len_drag_word(&mut r.t_to, unit, 0.0, 999.0, "any", |v| v <= 0.0, 0.0));
-                        ui.add_sized([84.0, 20.0], crate::units::len_drag(&mut r.r_from, unit, 0.0, 99999.0));
-                        ui.add_sized([84.0, 20.0], crate::units::len_drag_word(&mut r.r_to, unit, 0.0, 99999.0, "any", |v| v <= 0.0, 0.0));
-                        egui::ComboBox::from_id_salt(("size_quality", k, i)).width(150.0).selected_text(crate::techui::quality_text(&names, r.quality)).show_ui(ui, |ui| {
-                            for q in crate::techui::offered_qualities(&names) {
-                                let tip = names.note(q).unwrap_or("").to_string();
-                                let resp = ui.selectable_value(&mut r.quality, q, crate::techui::quality_text(&names, q));
-                                if !tip.is_empty() {
-                                    resp.on_hover_text(tip);
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            if i > 0 && crate::controls::mark_button(ui, "Move row up", crate::controls::Mark::Arrow(crate::engine::arrange::Dir::Up), true, 24.0).on_hover_text("Move this row up: the first row that fits wins").clicked() {
-                                up = Some(i);
-                            }
-                            if ui.small_button("✖").on_hover_text("Delete this row").clicked() {
-                                remove = Some(i);
-                            }
-                        });
+                        ui.label(design::secondary((i + 1).to_string()));
+                        material(ui, r, i, 120.0);
+                        limits(ui, &mut r.t_from, &mut r.t_to, true, false, i);
+                        limits(ui, &mut r.r_from, &mut r.r_to, false, false, i);
+                        quality(ui, r, i, quality_w);
+                        ui.horizontal(|ui| actions(ui, i, &mut swap, &mut remove));
                         ui.end_row();
                     }
                 });
             }
-            if let Some(i) = up {
-                rules.swap(i - 1, i);
-            }
-            if let Some(i) = remove {
-                rules.remove(i);
-            }
+            if let Some((a, b)) = swap { rules.swap(a, b); }
+            if let Some(i) = remove { rules.remove(i); }
             // A row that can never be used (a renamed material, a range that
             // ends where it starts), or one an earlier row partly hides.
             let warn = |ui: &mut egui::Ui, s: String| {
@@ -1584,18 +2131,18 @@ impl App {
                 warn(ui, format!("Rows {} and {} overlap: where both fit, row {} is used.", a + 1, b + 1, a + 1));
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("+ Add row").on_hover_text("A new row: any material and thickness, holes up to 5 mm radius at quality 1. Change it to suit.").clicked() {
                     rules.push(crate::qualities::SizeRule::default());
                 }
-                ui.label(RichText::new("\"any\" = no upper limit. The first row that fits wins.").size(11.5).color(th().text_dim));
+                ui.label(design::secondary("Any means no upper limit."));
             });
         });
     }
 
     /// Machine `k`'s sheet order and hole order (CO16, CO17): each value
     /// starts as its machine file's; a change is kept for this machine and
-    /// wins over the file; "Use the machine file" puts the file's back.
+    /// wins over the file. Reset restores both groups together.
     fn settings_cut_order(&mut self, ui: &mut egui::Ui, k: usize) {
         use crate::ct1::{HoleMode, OrderChanges, SheetOrder};
         let m = self.cfg.machines[k].clone();
@@ -1609,140 +2156,136 @@ impl App {
         let unit = self.cfg.nesting.units;
         let mut now = m.order.apply(file);
         let (mut edited, mut reset) = (false, false);
-        let dim = |ui: &mut egui::Ui, s: &str| {
-            ui.horizontal(|ui| {
-                ui.add_space(154.0);
-                ui.label(RichText::new(s).size(11.5).color(th().text_dim));
-            });
-        };
         let from = match &file_name {
-            Some(n) => format!("Each value starts as the machine file's ({n}); a change is kept for this machine and wins over the file."),
-            None => "No machine file was found, so each value starts as the default; a change is kept for this machine.".to_string(),
+            Some(n) => format!("Defaults come from {n}. Changes override that file for this machine."),
+            None => "No machine file found. Changes override the built-in defaults for this machine.".to_string(),
         };
         self.scroll_once(ui, |s| &mut s.show_order);
-        card(ui, "Cut order", &format!("How this machine orders the parts on a sheet, and a part's holes nobody has ordered by hand. {from}"), |ui| {
-            // The sheet's order (CZ1–CZ6, CO27 (c)).
-            ui.label(RichText::new("Sheet order").size(13.0).strong().color(th().text_strong));
-            let (s, f) = (&mut now.sheet, &file.sheet);
-            // CO31: the parts in their order on the sheet, else zone by zone.
-            row(ui, "Parts", |ui| {
-                edited |= ui
-                    .checkbox(&mut s.as_placed, "in the order they are on the sheet")
-                    .on_hover_text("As nested, as the program opened had them, or as placed by hand. Off: zone by zone, as set below")
-                    .changed();
-                changed_tag(ui, s.as_placed != f.as_placed, if f.as_placed { "on" } else { "off" });
-            });
-            let by_zones = !s.as_placed;
-            ui.add_enabled_ui(by_zones, |ui| {
-                row(ui, "Start corner", |ui| {
-                    egui::ComboBox::from_id_salt("sheet_start_corner").width(150.0).selected_text(cap(s.corner_label())).show_ui(ui, |ui| {
-                        for (l, b) in [(true, true), (false, true), (true, false), (false, false)] {
-                            let o = SheetOrder { start_left: l, start_bottom: b, ..*s };
-                            if ui.selectable_label(s.start_left == l && s.start_bottom == b, cap(o.corner_label())).clicked() {
-                                (s.start_left, s.start_bottom) = (l, b);
-                                edited = true;
+        card(ui, "Cut order", &from, |ui| {
+            // The sheet's order (CZ1–CZ6, CO31).
+            let f = &file.sheet;
+            design::form_columns(ui, &mut now.sheet, [472.0, 230.0], |ui, s| {
+                row(ui, "Sheet order", |ui| {
+                    edited |= ui.radio_value(&mut s.as_placed, true, "Sheet list").on_hover_text("Use the order created by nesting, opening or placing parts").changed();
+                    edited |= ui.radio_value(&mut s.as_placed, false, "By zone").on_hover_text("Follow rows or columns from a start corner").changed();
+                    changed_tag(ui, s.as_placed != f.as_placed, if f.as_placed { "Sheet list" } else { "By zone" });
+                });
+                let by_zones = !s.as_placed;
+                ui.add_enabled_ui(by_zones, |ui| {
+                    row(ui, "Start corner", |ui| {
+                        egui::ComboBox::from_id_salt("sheet_start_corner").width(150.0).selected_text(cap(s.corner_label())).show_choices(ui, |ui| {
+                            for (l, b) in [(true, true), (false, true), (true, false), (false, false)] {
+                                let o = SheetOrder { start_left: l, start_bottom: b, ..*s };
+                                if ui.selectable_label(s.start_left == l && s.start_bottom == b, cap(o.corner_label())).clicked() {
+                                    (s.start_left, s.start_bottom) = (l, b);
+                                    edited = true;
+                                }
                             }
+                        })
+                        .response
+                        .accessible_name("Sheet start corner").on_hover_text("The corner of the sheet the first zone is in");
+                        changed_tag(ui, (s.start_left, s.start_bottom) != (f.start_left, f.start_bottom), &cap(f.corner_label()));
+                    });
+                    if says_top && s.start_bottom {
+                        ui.label(design::secondary("The file specifies a top start. This machine starts at the bottom unless you choose an upper corner."));
+                    }
+                    row(ui, "Direction", |ui| {
+                        edited |= ui.radio_value(&mut s.horizontal, false, "Columns").on_hover_text("Up or down the sheet, then the next column").changed();
+                        edited |= ui.radio_value(&mut s.horizontal, true, "Rows").on_hover_text("Across the sheet, then the next row").changed();
+                        changed_tag(ui, s.horizontal != f.horizontal, if f.horizontal { "Rows" } else { "Columns" });
+                    });
+                    row(ui, "Zig-zag", |ui| {
+                        edited |= ui.checkbox(&mut s.zigzag, "Reverse every other pass").changed();
+                        changed_tag(ui, s.zigzag != f.zigzag, if f.zigzag { "on" } else { "off" });
+                    });
+                    row(ui, "Cutting zones", |ui| {
+                        let max = crate::ct1::MAX_ZONES;
+                        edited |= ui.add(egui::DragValue::new(&mut s.zones_x).range(0..=max).clamp_existing_to_range(false)).accessible_name("Zones across the sheet").on_hover_text("Zones across the sheet (0 or 1 = one)").changed();
+                        ui.label("across  ×");
+                        edited |= ui.add(egui::DragValue::new(&mut s.zones_y).range(0..=max).clamp_existing_to_range(false)).accessible_name("Zones up the sheet").on_hover_text("Zones up the sheet (0 or 1 = one)").changed();
+                        ui.label("up");
+                        changed_tag(ui, (s.zones_x, s.zones_y) != (f.zones_x, f.zones_y), &format!("{} across × {} up", f.zones_x, f.zones_y));
+                    });
+                });
+            }, |ui, s| crate::orderpick::sheet_example(ui, s));
+            ui.label(design::secondary("Parts inside a hole are cut before the hole, in either order."));
+        });
+        // The part's automatic hole order (CO14, CO15, CO20).
+        ui.add_space(10.0);
+        card(ui, "Hole order", "Applies to holes without a manual order. Choose By direction to set the start corner and direction.", |ui| {
+            let f = &file.holes;
+            design::form_columns(ui, &mut now.holes, [472.0, 230.0], |ui, h| {
+                let mode_text = |m: HoleMode| match m {
+                    HoleMode::None => "None",
+                    HoleMode::Proximity => "By proximity",
+                    HoleMode::Direction => "By direction",
+                    HoleMode::MinimumHeat => "Minimum heat",
+                };
+                row(ui, "Order mode", |ui| {
+                    egui::ComboBox::from_id_salt("hole_order_mode").width(150.0).selected_text(mode_text(h.mode)).show_choices(ui, |ui| {
+                        let mut modes = vec![
+                            (HoleMode::None, "The part's own contour order, as drawn"),
+                            (HoleMode::Proximity, "The nearest hole next, from where the head is"),
+                            (HoleMode::Direction, "In rows or columns from a start corner, every other one back"),
+                        ];
+                        // Offered while in use or set by the machine file (MAC-62), so
+                        // choosing another mode can be taken back here.
+                        if h.mode == HoleMode::MinimumHeat || f.mode == HoleMode::MinimumHeat {
+                            modes.push((HoleMode::MinimumHeat, "Not built yet: the part's own contour order"));
                         }
-                    })
-                    .response
-                    .on_hover_text("The corner of the sheet the first zone is in");
-                    changed_tag(ui, (s.start_left, s.start_bottom) != (f.start_left, f.start_bottom), &cap(f.corner_label()));
+                        for (md, tip) in modes {
+                            edited |= ui.selectable_value(&mut h.mode, md, mode_text(md)).on_hover_text(tip).changed();
+                        }
+                    });
+                    changed_tag(ui, h.mode != f.mode, mode_text(f.mode));
                 });
-                if says_top && s.start_bottom {
-                    dim(ui, "The machine file's start bottom is off, but sheets are cut from the bottom up, as programs from the machine are. Pick an upper corner to start at the top.");
-                }
-                row(ui, "Run", |ui| {
-                    edited |= ui.radio_value(&mut s.horizontal, false, "Columns").on_hover_text("Up or down the sheet, then the next column").changed();
-                    edited |= ui.radio_value(&mut s.horizontal, true, "Rows").on_hover_text("Across the sheet, then the next row").changed();
-                    changed_tag(ui, s.horizontal != f.horizontal, if f.horizontal { "Rows" } else { "Columns" });
+                let corners = ["Nearest the head", "Lower left", "Lower right", "Upper right", "Upper left"];
+                let corner = |c: u8| corners.get(c as usize).copied().unwrap_or(corners[0]);
+                ui.add_enabled_ui(h.mode == HoleMode::Direction, |ui| {
+                    row(ui, "Start corner", |ui| {
+                        edited |= pick_list(ui, "hole_start_corner", Some(150.0), corner(h.corner), &mut h.corner, 0..=4u8, |&c| corner(c)).accessible_name("Hole start corner").on_hover_text("Start from this corner of each part when ordering holes by direction").changed();
+                        changed_tag(ui, h.corner != f.corner, corner(f.corner));
+                    });
+                    row(ui, "Direction", |ui| {
+                        edited |= ui.radio_value(&mut h.columns, false, "Rows").changed();
+                        edited |= ui.radio_value(&mut h.columns, true, "Columns").changed();
+                        changed_tag(ui, h.columns != f.columns, if f.columns { "Columns" } else { "Rows" });
+                    });
+                    row(ui, "Alignment tolerance", |ui| {
+                        edited |= crate::units::drag_len(ui, &mut h.ortho_tol, unit, 100.0).accessible_name("Hole row tolerance").on_hover_text("Holes whose edges are this close are in one row or column (orthogonality tolerance)").changed();
+                        changed_tag(ui, (h.ortho_tol - f.ortho_tol).abs() > 1e-6, &unit.show(f.ortho_tol));
+                    });
                 });
-                row(ui, "Zig-zag", |ui| {
-                    edited |= ui.checkbox(&mut s.zigzag, "every other column or row runs back").changed();
-                    changed_tag(ui, s.zigzag != f.zigzag, if f.zigzag { "on" } else { "off" });
+                row(ui, "Small holes first", |ui| {
+                    edited |= ui.checkbox(&mut h.small_first, "Before a nearby big hole").on_hover_text("Cut small holes beside a big hole before cutting that big hole.").changed();
+                    changed_tag(ui, h.small_first != f.small_first, if f.small_first { "on" } else { "off" });
                 });
-                row(ui, "Cutting zones", |ui| {
-                    let max = crate::ct1::MAX_ZONES;
-                    edited |= ui.add(egui::DragValue::new(&mut s.zones_x).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones across the sheet (0 or 1 = one)").changed();
-                    ui.label("across  ×");
-                    edited |= ui.add(egui::DragValue::new(&mut s.zones_y).range(0..=max).clamp_existing_to_range(false)).on_hover_text("Zones up the sheet (0 or 1 = one)").changed();
-                    ui.label("up");
-                    changed_tag(ui, (s.zones_x, s.zones_y) != (f.zones_x, f.zones_y), &format!("{} across × {} up", f.zones_x, f.zones_y));
+                ui.add_enabled_ui(h.small_first, |ui| {
+                    row(ui, "Big hole minimum", |ui| {
+                        edited |= crate::units::drag_len(ui, &mut h.big_length, unit, 10_000.0).accessible_name("Minimum length of a big hole").on_hover_text("A hole this long along X is big (0 = every hole)").changed();
+                        ui.label("long, or");
+                        edited |= crate::units::drag_len(ui, &mut h.big_width, unit, 10_000.0).accessible_name("Minimum width of a big hole").on_hover_text("A hole this wide along Y is big (0 = every hole)").changed();
+                        ui.label("wide");
+                        let ch = (h.big_length - f.big_length).abs() > 1e-6 || (h.big_width - f.big_width).abs() > 1e-6;
+                        changed_tag(ui, ch, &format!("{} long, or {} wide", unit.show(f.big_length), unit.show(f.big_width)));
+                    });
+                    row(ui, "Nearby within", |ui| {
+                        edited |= crate::units::drag_len(ui, &mut h.big_offset, unit, 1_000.0).accessible_name("Nearby hole distance").on_hover_text("A small hole this close to a big hole's box is cut before it").changed();
+                        changed_tag(ui, (h.big_offset - f.big_offset).abs() > 1e-6, &unit.show(f.big_offset));
+                    });
                 });
-            });
-            if by_zones {
-                dim(ui, "The sheet is cut zone by zone in that order, the nearest part next inside a zone; parts sitting in a hole still go before it.");
-            } else {
-                dim(ui, "Each part is cut in its place in the sheet's list, as nested, opened or placed; a part sitting in another part's hole still goes before that hole.");
-            }
-            ui.add_space(8.0);
-            // A part's holes nobody has ordered by hand (CO14, CO15, CO20).
-            ui.label(RichText::new("Hole order").size(13.0).strong().color(th().text_strong));
-            let (h, f) = (&mut now.holes, &file.holes);
-            let mode_text = |m: HoleMode| match m {
-                HoleMode::None => "None",
-                HoleMode::Proximity => "By proximity",
-                HoleMode::Direction => "By direction",
-                HoleMode::MinimumHeat => "Minimum heat",
-            };
-            row(ui, "Order mode", |ui| {
-                egui::ComboBox::from_id_salt("hole_order_mode").width(150.0).selected_text(mode_text(h.mode)).show_ui(ui, |ui| {
-                    let mut modes = vec![
-                        (HoleMode::None, "The part's own contour order, as drawn"),
-                        (HoleMode::Proximity, "The nearest hole next, from where the head is"),
-                        (HoleMode::Direction, "In rows or columns from a start corner, every other one back"),
-                    ];
-                    // Offered while in use or set by the machine file (MAC-62), so
-                    // choosing another mode can be taken back here.
-                    if h.mode == HoleMode::MinimumHeat || f.mode == HoleMode::MinimumHeat {
-                        modes.push((HoleMode::MinimumHeat, "Not built yet: the part's own contour order"));
-                    }
-                    for (md, tip) in modes {
-                        edited |= ui.selectable_value(&mut h.mode, md, mode_text(md)).on_hover_text(tip).changed();
-                    }
-                });
-                changed_tag(ui, h.mode != f.mode, mode_text(f.mode));
-            });
-            let corners = ["Nearest the head", "Lower left", "Lower right", "Upper right", "Upper left"];
-            let corner = |c: u8| corners.get(c as usize).copied().unwrap_or(corners[0]);
-            ui.add_enabled_ui(h.mode == HoleMode::Direction, |ui| {
-                row(ui, "Start corner", |ui| {
-                    edited |= pick_list(ui, "hole_start_corner", Some(150.0), corner(h.corner), &mut h.corner, 0..=4u8, |&c| corner(c)).on_hover_text("The corner of each part's box By direction starts from").changed();
-                    changed_tag(ui, h.corner != f.corner, corner(f.corner));
-                });
-                row(ui, "Direction", |ui| {
-                    edited |= ui.radio_value(&mut h.columns, false, "Rows").changed();
-                    edited |= ui.radio_value(&mut h.columns, true, "Columns").changed();
-                    changed_tag(ui, h.columns != f.columns, if f.columns { "Columns" } else { "Rows" });
-                });
-                row(ui, "Same row within", |ui| {
-                    edited |= crate::units::drag_len(ui, &mut h.ortho_tol, unit, 100.0).on_hover_text("Holes whose edges are this close are in one row or column (orthogonality tolerance)").changed();
-                    changed_tag(ui, (h.ortho_tol - f.ortho_tol).abs() > 1e-6, &unit.show(f.ortho_tol));
-                });
-            });
-            row(ui, "Small holes first", |ui| {
-                edited |= ui.checkbox(&mut h.small_first, "cut the small holes next to a big hole before it").changed();
-                changed_tag(ui, h.small_first != f.small_first, if f.small_first { "on" } else { "off" });
-            });
-            ui.add_enabled_ui(h.small_first, |ui| {
-                row(ui, "Big from", |ui| {
-                    edited |= crate::units::drag_len(ui, &mut h.big_length, unit, 10_000.0).on_hover_text("A hole this long along X is big (0 = every hole)").changed();
-                    ui.label("long, or");
-                    edited |= crate::units::drag_len(ui, &mut h.big_width, unit, 10_000.0).on_hover_text("A hole this wide along Y is big (0 = every hole)").changed();
-                    ui.label("wide");
-                    let ch = (h.big_length - f.big_length).abs() > 1e-6 || (h.big_width - f.big_width).abs() > 1e-6;
-                    changed_tag(ui, ch, &format!("{} long, or {} wide", unit.show(f.big_length), unit.show(f.big_width)));
-                });
-                row(ui, "Next to it within", |ui| {
-                    edited |= crate::units::drag_len(ui, &mut h.big_offset, unit, 1_000.0).on_hover_text("A small hole this close to a big hole's box is cut before it").changed();
-                    changed_tag(ui, (h.big_offset - f.big_offset).abs() > 1e-6, &unit.show(f.big_offset));
-                });
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(154.0);
-                reset |= ui.add_enabled(!m.order.is_empty(), egui::Button::new("Use the machine file")).on_hover_text("Put back every sheet and hole order value of this machine from its machine file").clicked();
-                let note = if m.order.is_empty() { "Every value is the machine file's." } else { "Values marked changed are this machine's own." };
-                ui.label(RichText::new(note).size(11.5).color(th().text_dim));
+            }, |ui, h| crate::orderpick::hole_example(ui, h, unit));
+            design::actions(ui, |ui| {
+                reset = ui.add_enabled(!m.order.is_empty(), egui::Button::new("Reset cut order"))
+                    .on_disabled_hover_text("This machine already uses its default sheet and hole order.")
+                    .on_hover_text("Remove all sheet and hole order overrides on this machine.").clicked();
+                let source = if file_name.is_some() { "the machine file" } else { "built-in defaults" };
+                let note = if m.order.is_empty() {
+                    format!("Sheet and hole order follow {source}.")
+                } else {
+                    format!("Reset restores both sheet and hole order from {source}.")
+                };
+                ui.label(design::secondary(note));
             });
         });
         // A value set back to the file's follows the file again (CO16, CO17).
@@ -1801,7 +2344,7 @@ impl App {
     }
 
     fn settings_materials(&mut self, ui: &mut egui::Ui) {
-        use crate::engine::catalogue::{self, CATALOGUE};
+        use crate::engine::catalogue;
         use crate::engine::materialedit::Field;
         let t = th();
         let (home, _) = self.material_home();
@@ -1809,8 +2352,7 @@ impl App {
         if self.setui.mat_add == 0 {
             self.setui.mat_add = 100;
         }
-        ui.label(RichText::new("Materials").size(18.0).strong().color(t.text_strong));
-        ui.label(RichText::new("The shop's materials, each grade its own. Every PC that shares the Library uses this list.").size(11.5).color(t.text_dim));
+        ui.label(design::secondary("Each grade has its own settings. Save materials applies the changes to the whole list."));
         ui.add_space(8.0);
 
         enum Act {
@@ -1844,68 +2386,75 @@ impl App {
             crate::materials::Home::Library(_) => "The Library's list",
             crate::materials::Home::Pc(_) => "This PC's own list (it has no Library)",
         };
-        card(ui, "Material list", &format!("{where_}: {} materials. Pick one to edit it.", d.rows.iter().filter(|r| !r.delete).count()), |ui| {
+        let mut reveal = false;
+        let count = d.rows.iter().filter(|r| !r.delete).count();
+        card(ui, "Material list", &format!("{where_} · {}. Select a row to edit its properties.", design::count(count, "grade")), |ui| {
             ui.add_enabled_ui(can, |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("mat_add_standard").width(230.0).selected_text(catalogue::label(su.mat_add)).show_ui(ui, |ui| {
-                        for e in CATALOGUE.iter() {
-                            ui.selectable_value(&mut su.mat_add, e.number, format!("{}  ·  {}", e.label(), e.details()));
-                        }
-                    });
+                let combo_width = (ui.available_width() - 248.0).clamp(146.0, 230.0);
+                ui.horizontal_wrapped(|ui| {
+                    crate::matpick::standard(ui, "mat_add_standard", &mut su.mat_add, combo_width);
                     if page_button(ui, "Materials", "Add from standard", true).on_hover_text("A new material based on the standard picked: named as it, its weight, machine table key and codes in programs the standard's until you type its own.").clicked() {
                         if let Ok(k) = d.add_from_standard(su.mat_add) {
                             su.mat_sel = Some(k);
+                            reveal = true;
                         }
                     }
                     ui.add_space(8.0);
                     if page_button(ui, "Materials", "Add blank", true).on_hover_text("A new material with no name yet, on standard 0010 until you pick another.").clicked() {
                         su.mat_sel = Some(d.add_blank());
+                        reveal = true;
                     }
                 });
             });
-            ui.add_space(6.0);
-            egui::Grid::new("mat_list").num_columns(5).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-                grid_head(ui, ["Material", "Kind", "Standard", "Also called", ""], |h| RichText::new(h).strong());
-                for (k, r) in d.rows.iter().enumerate() {
-                    let mut name = RichText::new(if r.m.name.trim().is_empty() { "(no name yet)".to_string() } else { r.m.name.clone() });
-                    if r.delete {
-                        name = name.strikethrough().color(t.text_dim);
-                    }
-                    if ui.selectable_label(su.mat_sel == Some(k), name).clicked() {
+            if reveal { su.materials_filter.clear(); }
+            ui.separator();
+            let enter = design::search(ui, &mut su.materials_filter, "Material, alias or standard", 306.0);
+            let filter = su.materials_filter.trim().to_lowercase();
+            let rows = d.rows.iter().enumerate().filter(|(_, r)| matches_material(r, &filter)).collect::<Vec<_>>();
+            if rows.is_empty() {
+                design::message(ui, Tone::Info, "No materials match. Clear the filter to see all grades.");
+                return;
+            }
+            // Bound the picker so a long catalogue cannot bury the editor.
+            let max_h = (ui.ctx().content_rect().height() * 0.30).clamp(152.0, 290.0);
+            let out = egui::ScrollArea::vertical().id_salt(("material_rows", !filter.is_empty())).max_height(max_h)
+                .auto_shrink([false, true]).show(ui, |ui| {
+                for (index, &(k, r)) in rows.iter().enumerate() {
+                    let state = if r.delete { " · Will be deleted" } else if r.is_new() { " · New" } else if r.changed() { " · Changed" } else { "" };
+                    let name = format!("{}{state}", r.label());
+                    let standard = catalogue::label(r.m.standard);
+                    let mut detail = catalogue::kind_name(r.m.standard).to_owned();
+                    let aliases = r.other_names.trim();
+                    if !aliases.is_empty() { detail.push_str(&format!("  ·  {aliases}")); }
+                    let item = design::record(ui, &name, &detail, &standard, None, su.mat_sel == Some(k));
+                    if item.clicked() || (enter && index == 0) {
                         su.mat_sel = Some(k);
+                        reveal = true;
                     }
-                    ui.label(catalogue::kind_name(r.m.standard));
-                    ui.label(catalogue::label(r.m.standard));
-                    let other = r.other_names.trim();
-                    let short: String = if other.chars().count() > 34 { format!("{}…", other.chars().take(33).collect::<String>()) } else { other.to_string() };
-                    let l = ui.label(RichText::new(&short).color(t.text_dim));
-                    if short.ends_with('…') {
-                        l.on_hover_text(other);
-                    }
-                    let state = if r.delete { "to be deleted" } else if r.is_new() { "new" } else if r.changed() { "changed" } else { "" };
-                    ui.label(RichText::new(state).size(11.0).color(t.accent_fg));
-                    ui.end_row();
                 }
             });
+            crate::ui_parts::fade_if_more(ui, &out);
         });
 
         // The material picked, every value editable; a blank one shows its
         // standard's, greyed (MA16).
         if let Some(k) = su.mat_sel.filter(|&k| k < d.rows.len()) {
             ui.add_space(10.0);
+            if reveal { ui.scroll_to_cursor(Some(egui::Align::TOP)); }
             let r = &mut d.rows[k];
             let title = if r.is_new() { format!("{} (new)", r.label()) } else { format!("{} (material {})", r.label(), r.m.id) };
             card(ui, &title, "A blank field takes the standard's value, shown grey. Type a value to give the material its own; clear it to go back to the standard's.", |ui| {
+                if r.delete {
+                    design::message(ui, Tone::Warning, "Saving will remove this material. Choose Keep to cancel its deletion.");
+                } else if r.changed() {
+                    design::badge(ui, Tone::Info, if r.is_new() { "New · Unsaved" } else { "Unsaved changes" });
+                }
                 ui.add_enabled_ui(can && !r.delete, |ui| {
                     row(ui, "Name", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut r.m.name).desired_width(260.0).hint_text("needed"));
+                        ui.add(egui::TextEdit::singleline(&mut r.m.name).desired_width(260.0).hint_text("Required")).accessible_name("Material name");
                     });
                     row(ui, "Standard", |ui| {
-                        egui::ComboBox::from_id_salt(("mat_standard", r.key)).width(260.0).selected_text(catalogue::label(r.m.standard)).show_ui(ui, |ui| {
-                            for e in CATALOGUE.iter() {
-                                ui.selectable_value(&mut r.m.standard, e.number, format!("{}  ·  {}", e.label(), e.details()));
-                            }
-                        });
+                        crate::matpick::standard(ui, ("mat_standard", r.key), &mut r.m.standard, 260.0);
                         ui.label(RichText::new(catalogue::kind_name(r.m.standard)).color(t.text_dim));
                     });
                     let field = |ui: &mut egui::Ui, r: &mut crate::engine::materialedit::Row, label: &str, f: Field, w: f32, unit: &str| {
@@ -1914,7 +2463,7 @@ impl App {
                         let hint = r.hint(f);
                         let mut typed = r.text(f).to_string();
                         row(ui, label, |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut typed).desired_width(w).hint_text(if hint.is_empty() { "empty".to_string() } else { hint })).changed() {
+                            if ui.add(egui::TextEdit::singleline(&mut typed).desired_width(w).hint_text(if hint.is_empty() { "empty".to_string() } else { hint })).accessible_name(label).changed() {
                                 r.set(f, &typed);
                             }
                             if !unit.is_empty() {
@@ -1930,7 +2479,7 @@ impl App {
                     field(ui, r, "Code in programs", Field::ProgramCode, 80.0, "");
                     field(ui, r, "Machine table key", Field::MachineRef, 120.0, "catalogue number, or the name the machine file uses");
                     row(ui, "Also called", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut r.other_names).desired_width(400.0).hint_text("other names, comma-separated: grades, norms, shop names"));
+                        ui.add(egui::TextEdit::singleline(&mut r.other_names).desired_width(400.0).hint_text("Grades, norms or shop names, separated by commas")).accessible_name("Material aliases");
                     });
                 });
                 ui.add_space(4.0);
@@ -1947,34 +2496,44 @@ impl App {
         }
 
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Try a name:").size(11.5).color(t.text_dim));
-            ui.add(egui::TextEdit::singleline(&mut su.mat_probe).desired_width(160.0).hint_text("e.g. S355"));
-            if !su.mat_probe.trim().is_empty() {
-                let txt = match crate::engine::material::find(&su.mat_probe) {
-                    Some(k) => format!("→ {}", crate::engine::material::name_or(k, "?")),
-                    None => "→ not a known material".into(),
-                };
-                ui.label(RichText::new(txt).size(11.5));
+        anchor(ui, "Review materials");
+        design::inset(ui, "Review materials", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::secondary("Look up a saved name"));
+                ui.add(egui::TextEdit::singleline(&mut su.mat_probe).desired_width(160.0).hint_text("e.g. S355")).accessible_name("Test a material name");
+                if !su.mat_probe.trim().is_empty() {
+                    let txt = match crate::engine::material::find(&su.mat_probe) {
+                        Some(k) => format!("→ {}", crate::engine::material::name_or(k, "?")),
+                        None => "→ not a known material".into(),
+                    };
+                    ui.label(RichText::new(txt).size(11.5));
+                }
+            });
+            ui.add_space(6.0);
+            let changed = d.changed();
+            if changed {
+                let count = d.rows.iter().filter(|r| r.changed()).count();
+                design::badge(ui, Tone::Warning, &format!("{} with unsaved changes", design::count(count, "grade")));
+            }
+            design::actions(ui, |ui| {
+                if design::primary(ui, "Save materials", can && changed)
+                    .on_hover_text("Keep all changes to the shared material list. Duplicate names prevent the save.")
+                    .on_disabled_hover_text(if can { "Change a material to enable saving." } else { "Restore access to the Library to save changes." }).clicked()
+                {
+                    act = Some(Act::Save);
+                }
+                if page_button(ui, "Materials", "Undo changes", changed).on_hover_text("Throws away the changes not saved yet.").clicked() {
+                    act = Some(Act::Undo);
+                }
+                if page_button(ui, "Materials", "Reset to defaults", can).on_hover_text("Puts the first three materials' names and codes in programs, machine table keys and other names back as a new install has them. Save materials keeps it.").clicked() {
+                    act = Some(Act::Reset);
+                }
+            });
+            if let Some((ok, note)) = &su.mat_note {
+                ui.add_space(4.0);
+                design::message(ui, if *ok { Tone::Good } else { Tone::Warning }, note);
             }
         });
-        ui.add_space(6.0);
-        let changed = d.changed();
-        ui.horizontal(|ui| {
-            if page_button(ui, "Materials", "Save materials", can && changed).on_hover_text("Keeps every change on this page, in the list every PC that shares the Library uses. Nothing is kept if a name is taken.").clicked() {
-                act = Some(Act::Save);
-            }
-            if page_button(ui, "Materials", "Undo changes", changed).on_hover_text("Throws away the changes not saved yet.").clicked() {
-                act = Some(Act::Undo);
-            }
-            if page_button(ui, "Materials", "Reset to defaults", can).on_hover_text("Puts the first three materials' names and codes in programs, machine table keys and other names back as a new install has them. Save materials keeps it.").clicked() {
-                act = Some(Act::Reset);
-            }
-        });
-        if let Some((ok, note)) = &su.mat_note {
-            ui.add_space(4.0);
-            ui.label(RichText::new(note).size(11.5).color(if *ok { t.ok_fg } else { t.warn_fg }));
-        }
 
         match act {
             Some(Act::TryAgain) => {
@@ -2050,11 +2609,9 @@ impl App {
         if !self.libui.loaded {
             self.lib_refresh();
         }
-        ui.label(RichText::new("Folders").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
         card(ui, "Export folder", "Where Export CNC writes programs (a sub-folder per job). Empty = Documents\\Sheet Nesting.", |ui| {
             row(ui, "Folder", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.export_dir).desired_width(380.0).hint_text("Documents\\Sheet Nesting"));
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.export_dir).layouter(&mut design::wrap_input).desired_width(path_width(ui)).hint_text("Documents\\Sheet Nesting")).accessible_name("Export folder");
                 browse_clear(ui, &mut self.cfg.export_dir, None, "", "", "");
             });
         });
@@ -2064,7 +2621,7 @@ impl App {
                 // Typed: it's another folder once the typing is done, never
                 // while half a name is in the box (LB12).
                 let mut text = self.lib_dir_edit.clone().unwrap_or_else(|| self.cfg.library_dir.clone());
-                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(380.0).hint_text("Documents\\Sheet Nesting\\Library"));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).layouter(&mut design::wrap_input).desired_width(path_width(ui)).hint_text("Documents\\Sheet Nesting\\Library")).accessible_name("Library folder");
                 if r.has_focus() || r.changed() {
                     self.lib_dir_edit = Some(text);
                 }
@@ -2078,7 +2635,7 @@ impl App {
                         self.pick_library_folder(d.display().to_string());
                     }
                 }
-                if !self.cfg.library_dir.is_empty() && ui.small_button("✖").on_hover_text("Back to Documents\\Sheet Nesting\\Library on this PC").clicked() {
+                if !self.cfg.library_dir.is_empty() && ui.button("Reset").on_hover_text("Back to Documents\\Sheet Nesting\\Library on this PC").clicked() {
                     self.pick_library_folder(String::new());
                 }
             });
@@ -2110,7 +2667,7 @@ impl App {
             });
             row(ui, "Full reload every", |ui| {
                 let mut m = self.cfg.refresh_minutes.max(1);
-                let r = ui.add_enabled(on, egui::DragValue::new(&mut m).range(1..=crate::engine::refresh::PERIOD_MAX).speed(1.0).suffix(" min"));
+                let r = ui.add_enabled(on, egui::DragValue::new(&mut m).range(1..=crate::engine::refresh::PERIOD_MAX).speed(1.0).suffix(" min")).accessible_name("Full reload interval");
                 if on && r.changed() {
                     self.cfg.refresh_minutes = crate::engine::refresh::period(m as i64);
                 }
@@ -2128,7 +2685,7 @@ impl App {
         ui.add_space(10.0);
         card(ui, "Lantek Expert install (optional)", "Only used to import its database connection, machines and post files.", |ui| {
             row(ui, "Folder", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.lantek_dir).desired_width(380.0).hint_text("not used"));
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.lantek_dir).layouter(&mut design::wrap_input).desired_width((ui.available_width() - 95.0).clamp(150.0, 480.0)).hint_text("not used")).accessible_name("Expert installation folder");
                 if ui.button("Import…").clicked() {
                     self.import_lantek_ui();
                 }
@@ -2140,6 +2697,401 @@ impl App {
 #[cfg(test)]
 mod settings_ui_tests {
     use super::*;
+
+    #[test]
+    fn removing_a_profile_requires_a_current_selection_and_escape_cancels() {
+        let mut a = App::new(Some("demo.png".into()));
+        a.cfg.machines = ["Laser 01", "Laser 02"].map(|name| Machine { name: name.into(), ..Default::default() }).to_vec();
+        a.cfg.active_machine = 0;
+        let ctx = egui::Context::default();
+        for frame in 0..4 {
+            let mut input = egui::RawInput::default();
+            if frame == 3 {
+                input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            let mut out = ctx.run_pass(input, |ctx| {
+                assert!(!a.confirm_config_removal(ctx, Section::Machines, 0, frame == 0));
+            });
+            out.textures_delta.clear();
+            if frame == 2 {
+                let text = crate::ui_parts::shown_text(&out);
+                assert!(text.contains("Laser 01") && text.contains("Laser 02") && text.contains("Cancel"), "{text}");
+                assert!(a.setui.removal.is_some());
+            }
+        }
+        assert!(a.setui.removal.is_none() && a.cfg.machines.len() == 2);
+        a.setui.removal = Some((Section::Machines, 0, "Laser 01".into()));
+        a.cfg.machines.swap(0, 1);
+        assert!(!a.confirm_config_removal(&ctx, Section::Machines, 0, false));
+        assert!(a.setui.removal.is_none());
+        a.cfg.machines.truncate(1);
+        assert!(!a.confirm_config_removal(&ctx, Section::Machines, 0, true));
+    }
+
+    #[test]
+    fn settings_preview_preserves_file_order_empty_rows_and_xml() {
+        let set = crate::blm::BlmSet {
+            nest: "DEMO".into(),
+            spf: vec![("A.SPF".into(), "A\r\n\r\nB\r\n".into()), ("B.SPF".into(), "ROW\r\n".repeat(19))],
+            xml: "<Example/>".into(), warning: Some("Example".into()),
+        };
+        let p = PackagePreview::new(crate::blm::BlmSettings::for_machine("Demo"), vec![], set);
+        assert_eq!(p.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["A.SPF", "B.SPF", "DEMO.XML"]);
+        assert_eq!(p.files[0].text, "A\n\nB");
+        assert!(!p.files[0].more);
+        assert_eq!(p.files[1].text.lines().count(), 18);
+        assert!(p.files[1].more);
+        assert_eq!(p.files[2].text, "<Example/>");
+        assert_eq!(p.warning.as_deref(), Some("Example"));
+        assert_eq!(Excerpt::new(String::new(), "").lines, 0);
+        assert!(!Excerpt::new(String::new(), &"ROW\n".repeat(18)).more);
+    }
+
+    #[test]
+    fn file_name_preview_uses_the_importer_for_blank_skipped_and_invalid_fields() {
+        assert_eq!(name_example("", "A-", "-L").unwrap(), "Example   PLATE7.dxf  →  A-PLATE7-L");
+        assert_eq!(name_example("*-[Reference]_[Quantity]_[Material]", "", "-R").unwrap(), "Example   JOB88-PLATE7_12_S235.dxf  →  PLATE7-R × 12");
+        assert_eq!(name_example("[Quantity]_[Thickness]", "", "").unwrap(), "Example   12_3.dxf  →  12_3 × 12");
+        assert!(name_example("[Reference][Quantity]", "", "").is_err());
+    }
+
+    #[test]
+    fn material_search_includes_draft_names_aliases_and_standards() {
+        let mut d = crate::engine::materialedit::Draft::of(&crate::engine::material::current());
+        let k = d.add_blank();
+        let r = &mut d.rows[k];
+        r.m.name = "Demo Plate".into();
+        r.other_names = "P-01, Sample".into();
+        assert!(matches_material(r, "demo plate"));
+        assert!(matches_material(r, "sample"));
+        assert!(matches_material(r, &crate::engine::catalogue::label(r.m.standard).to_lowercase()));
+        assert!(!matches_material(r, "p-99"));
+    }
+
+    #[test]
+    fn post_switch_search_understands_codes_and_shop_labels() {
+        let pierce = crate::bystar::switch("B014").unwrap();
+        assert!(matches_switch(pierce, "b014"));
+        assert!(matches_switch(pierce, "piercing"));
+        assert!(matches_switch(pierce, "technology table"));
+        assert!(!matches_switch(pierce, "b015"));
+        assert_eq!(switch_topic(" b014 "), Some(("Post switches", Some("B014"))));
+        assert_eq!(switch_topic("POST CODES"), Some(("Post codes", None)));
+        assert_eq!(switch_topic("Technology table"), Some((TECHNOLOGY_TABLE, None)));
+        assert_eq!(switch_topic("program units"), Some(("Post switches", Some("program unit"))));
+        assert_eq!(switch_topic("B997"), None);
+        assert!(matches_switch(crate::bystar::switch("B001").unwrap(), "program unit"));
+        assert!(crate::bystar::SWITCHES.iter().all(|d| matches_switch(d, "")));
+    }
+
+    #[test]
+    fn post_links_fit_and_an_explicit_unit_owns_the_unit_code() {
+        let mut a = App::new(Some("demo.png".into()));
+        a.cfg.machines[0].output = Output::ByStar;
+        a.cfg.machines[0].bystar.set_unit(Some(true));
+        a.setui.switch_filter = "B001".into();
+        let before = a.cfg.machines[0].bystar.clone();
+        for width in [387.0, 446.0, 595.0, 812.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            for frame in 0..5 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    design::form_spacing(ui);
+                    a.settings_bystar(ui, 0, "");
+                });
+                out.textures_delta.clear();
+                if frame < 4 { continue; }
+                let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                for label in ["Find B015", "Find B014", "inch · Units"] {
+                    let (_, node) = nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap_or_else(|| panic!("Missing {label} at {width}"));
+                    let rect = node.bounds().unwrap();
+                    assert!(rect.x0 >= 0.0 && rect.x1 <= width as f64 + 1.0, "{label} at {width}: {rect:?}");
+                }
+                assert!(!nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with("B001 ·") || s.starts_with("Reset B001"))));
+            }
+        }
+        assert_eq!(before, a.cfg.machines[0].bystar);
+    }
+
+    #[test]
+    fn a_local_change_and_reset_leave_the_next_switch_in_place() {
+        use crate::bystar::{MachinePost, Post, switch};
+        let mut m = MachinePost::default();
+        m.set_switch("C004", "DEMO").unwrap();
+        for width in [321.0, 385.0, 528.0, 810.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let draw = |m: &mut MachinePost| {
+                let p = Post::load(m);
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    design::form_spacing(ui);
+                    for key in ["B014", "X003", "C004"] {
+                        let d = switch(key).unwrap();
+                        ui.push_id(key, |ui| switch_row(ui, m, &p, d, d.what));
+                    }
+                });
+                out.textures_delta.clear();
+                let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                let bounds = |key: &str| nodes.iter().find(|(_, n)| n.label().is_some_and(|t| t.starts_with(key))).unwrap().1.bounds().unwrap();
+                let reset = bounds("Reset C004");
+                assert!(reset.x1 <= width as f64 + 1.0, "Prefix reset at {width}: {reset:?}");
+                (bounds("B014 ·"), bounds("X003 ·"))
+            };
+            let initial = draw(&mut m);
+            m.set_switch("B014", "1").unwrap();
+            assert_eq!(draw(&mut m), initial, "first local change at {width}");
+            m.set_switch("B014", "0").unwrap();
+            assert_eq!(draw(&mut m), initial, "back to the default at {width}");
+        }
+    }
+
+    #[test]
+    fn theme_previews_stay_together_on_short_and_enlarged_displays() {
+        for (w, h) in [(692.0, 462.0), (900.0, 600.0), (1440.0, 880.0)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::new(Some("demo.png".into()));
+            app.open_settings(Section::Appearance);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            for frame in 0..6 {
+                let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+                let mut out = ctx.run_pass(input, |ctx| app.settings_window(ctx));
+                out.textures_delta.clear();
+                if frame < 5 { continue; }
+                let controls = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                let cards = ["Light", "Dark", "Follow system"].map(|label| {
+                    controls.iter().find(|(_, node)| node.label() == Some(label))
+                        .and_then(|(_, node)| node.bounds()).expect("theme choice")
+                });
+                for card in &cards {
+                    assert!((card.y0 - cards[0].y0).abs() < 1.0, "{w} {cards:?}");
+                    assert!(card.y1 < h as f64 && card.x1 < w as f64, "{w} {card:?}");
+                }
+                assert!(cards[0].x1 < cards[1].x0 && cards[1].x1 < cards[2].x0);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_directory_matches_the_work_and_has_no_duplicate_pages() {
+        let pages: Vec<_> = Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()).collect();
+        assert_eq!(pages.len(), 13);
+        for &page in &pages {
+            assert_eq!(pages.iter().filter(|&&other| other == page).count(), 1);
+            assert!(page.matches(page.info().0));
+        }
+        for (query, want) in [
+            ("  CUT  quality ", Section::Machines),
+            ("token", Section::Integrations),
+            ("backUP", Section::Shop),
+            ("materials", Section::Materials),
+            ("dxf", Section::General),
+            ("scrolling", Section::Appearance),
+            ("follow system", Section::Appearance),
+            ("Windows theme", Section::Appearance),
+            ("quality by size", Section::Machines),
+            ("equipment mapping", Section::Integrations),
+            ("file name pattern", Section::General),
+            ("keyboard", Section::Shortcuts),
+        ] {
+            let found: Vec<_> = pages.iter().copied().filter(|page| page.matches(query)).collect();
+            assert_eq!(found, [want], "{query}");
+        }
+    }
+
+    #[test]
+    fn connection_selection_keeps_temporary_input_and_tests_with_the_right_profile() {
+        let mut a = App::new(Some("demo.png".into()));
+        a.demo_database("login");
+        a.cfg.connections.push(Connection::default());
+        a.setui.select_connection(1);
+        a.setui.pw_input = "demo".into();
+        a.setui.test = "Testing…".into();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        a.setui.pending = Some(receiver);
+        a.open_settings(Section::Connections);
+        assert!(a.setui.test.is_empty() && a.setui.pw_input.is_empty());
+        assert!(sender.send("late".into()).is_err());
+        let ctx = egui::Context::default();
+        a.setui.pending = Some(std::sync::mpsc::channel().1);
+        ctx.run_pass(Default::default(), |ctx| a.settings_window(ctx)).textures_delta.clear();
+        assert!(a.setui.pending.is_none() && a.setui.test.contains("stopped"));
+    }
+
+    #[test]
+    fn opening_settings_again_brings_it_above_the_queue_only_once() {
+        let mut app = App::new(Some("demo.png".into()));
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App, raise_queue| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 680.0))), ..Default::default() };
+            ctx.run_pass(input, |ctx| {
+                app.settings_window(ctx);
+                app.erp_window(ctx);
+                if raise_queue {
+                    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("erp_window")));
+                }
+            }).textures_delta.clear();
+        };
+        app.open_settings(Section::General);
+        app.erp.open = true;
+        for _ in 0..4 { draw(&mut app, true); }
+        assert!(design::window_keys(&ctx, "erp_window"));
+        app.open_settings_at(Section::Integrations, "Work stations");
+        for _ in 0..4 { draw(&mut app, false); }
+        assert!(design::window_keys(&ctx, "settings_window"));
+        assert_eq!(app.setui.destination.as_deref(), Some("Work stations"));
+        assert!(app.erp.open && app.erp.load.is_none() && app.erp.stations_task.is_none() && app.erp.check.is_none());
+        draw(&mut app, true);
+        draw(&mut app, false);
+        assert!(design::window_keys(&ctx, "erp_window"));
+    }
+
+    #[test]
+    fn finding_a_code_from_a_short_workspace_reveals_the_switch_without_editing_it() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Some("demo.png".into()));
+        app.cfg.machines[0].output = Output::ByStar;
+        let before = app.cfg.machines[0].bystar.clone();
+        app.open_settings(Section::General);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(692.0, 462.0));
+        let mut pos = None;
+        for frame in 0..16 {
+            let key = |key, modifiers| Event::Key { key, modifiers, physical_key: None, pressed: true, repeat: false };
+            let events = match frame {
+                3 => vec![Event::ModifiersChanged(Modifiers::COMMAND), key(Key::F, Modifiers::COMMAND)],
+                4 => vec![Event::ModifiersChanged(Modifiers::NONE), Event::Text("b014".into())],
+                6 => vec![key(Key::Enter, Modifiers::NONE)],
+                _ => vec![],
+            };
+            let input = RawInput { screen_rect: Some(bounds), time: Some(frame as f64 * 0.13), events, ..Default::default() };
+            let mut out = ctx.run_pass(input, |ctx| app.settings_window(ctx));
+            out.textures_delta.clear();
+            if frame == 15 {
+                let controls = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                pos = controls.iter().find(|(_, n)| n.label().is_some_and(|s| s.starts_with("B014 ·")))
+                    .and_then(|(_, n)| n.bounds());
+            }
+        }
+        assert_eq!(app.setui.section, Section::Machines);
+        assert_eq!(app.setui.switch_filter, "B014");
+        let field = pos.expect("matching switch");
+        assert!(field.y0 > 100.0 && field.y1 < 445.0, "{field:?}");
+        assert_eq!(app.cfg.machines[0].bystar, before);
+    }
+
+    #[test]
+    fn specific_search_results_identify_the_target_before_enter() {
+        for (query, page, title) in [
+            ("  CUT  quality ", Section::Machines, "Cut qualities"),
+            ("quality by size", Section::Machines, "Pick quality by size"),
+            ("sheet order", Section::Machines, "Cut order"),
+            ("program preview", Section::Machines, "Program preview"),
+            ("spf", Section::Machines, "Program preview"),
+            ("hole order", Section::Machines, "Hole order"),
+            ("small holes", Section::Machines, "Hole order"),
+            ("equipment mapping", Section::Integrations, "Work stations"),
+            ("reporting", Section::Integrations, "Nest reporting"),
+            ("DXF", Section::General, "Part data from the file name"),
+            ("prefix", Section::General, "Part data from the file name"),
+            ("snap", Section::Nesting, "Moving parts by hand"),
+            ("Library folder", Section::Folders, "Library folder"),
+            ("scale", Section::Appearance, "Interface size"),
+        ] {
+            assert!(page.matches(query));
+            assert_eq!(page.target(query), Some(title), "{query}");
+        }
+        assert_eq!(Section::Integrations.target("ERP"), None);
+        assert_eq!(Section::Machines.target(""), None);
+    }
+
+    #[test]
+    fn quality_fields_leave_space_for_the_longer_value_in_either_column() {
+        let mut a = App::new(Some("demo.png".into()));
+        let fields = &mut a.cfg.machines[0].qualities;
+        fields.names[0] = "Quality for small and medium holes".into();
+        fields.notes[0] = "Fine contours and slots. ".repeat(7);
+        fields.names[1] = "A quality with a longer name".into();
+        fields.notes[1] = "Large contours".into();
+        for width in [405.0, 531.0, 840.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            for frame in 0..4 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    a.settings_cut_qualities(ui, 0);
+                });
+                out.textures_delta.clear();
+                if frame < 3 { continue; }
+                let controls = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                let bounds = |label: &str| controls.iter().find(|(_, node)| node.label() == Some(label)).unwrap().1.bounds().unwrap();
+                let mut bottom = 0.0;
+                for i in 1..=3 {
+                    let name = bounds(&format!("Quality {i} name"));
+                    let note = bounds(&format!("Quality {i} purpose"));
+                    assert!(name.x1 < note.x0 && note.x1 <= width as f64 + 1.0, "{width} {name:?} {note:?}");
+                    assert!(name.y0.min(note.y0) > bottom + 2.0, "{width} {bottom} {name:?} {note:?}");
+                    bottom = name.y1.max(note.y1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_jump_and_page_scroll_stay_local_on_a_small_display() {
+        let mut a = App::new(Some("demo.png".into()));
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 680.0));
+        let mut time = 0.0;
+        let mut draw = |a: &mut App| {
+            let mut text = String::new();
+            for _ in 0..8 {
+                time += 0.1;
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+                let mut out = ctx.run_pass(input, |c| a.settings_window(c));
+                out.textures_delta.clear();
+                text = crate::ui_parts::shown_text(&out);
+            }
+            let area = ctx.memory(|m| m.area_rect(egui::Id::unique("settings_window")).unwrap());
+            assert!(screen.expand(1.0).contains_rect(area), "{area:?}");
+            text
+        };
+        a.open_settings(Section::General);
+        assert!(draw(&mut a).contains("Part technology"));
+        a.setui.jump = Some("Commands".into());
+        assert!(draw(&mut a).contains("Commands"));
+        assert_eq!(a.setui.destination.as_deref(), Some("Commands"));
+        a.setui.section = Section::Integrations;
+        let text = draw(&mut a);
+        assert_eq!(a.setui.destination, None);
+        assert!(text.contains("Fulcrum connector") && text.contains("API address"), "{text}");
+        let titles = &a.setui.contents.as_ref().unwrap().1;
+        assert!(titles.iter().any(|t| t == "Work stations"));
+        assert!(!titles.iter().any(|t| t == "Part technology"));
+        assert!(a.erp.load.is_none() && a.erp.check.is_none() && a.erp.stations_task.is_none());
+        a.setui.section = Section::Shortcuts;
+        a.setui.shortcuts_filter = "redo".into();
+        let text = draw(&mut a);
+        assert!(text.contains("Undo / redo") && !text.contains("Nest all"), "{text}");
+        for (page, title) in [
+            (Section::Machines, "Programs folder"),
+            (Section::Machines, "Program preview"),
+            (Section::Integrations, "Work stations"),
+            (Section::Folders, "Library folder"),
+            (Section::Folders, "Export folder"),
+            (Section::Nesting, "Units"),
+            (Section::General, "Part data from the file name"),
+        ] {
+            a.open_settings_at(page, title);
+            let text = draw(&mut a);
+            assert_eq!(a.setui.destination.as_deref(), Some(title));
+            assert!(text.contains(title), "{title} is out of view: {text}");
+        }
+    }
 
     /// SH16: Join a shop… is offered on a PC whose Library is no shop, and
     /// on one whose Library can't be reached or used, not only on a working
@@ -2378,8 +3330,6 @@ impl App {
                 s => Ok(s),
             }));
         }
-        ui.label(RichText::new("Shop").size(18.0).strong().color(th().text_strong));
-        ui.add_space(8.0);
         let t = th();
         match self.setui.shop.clone().unwrap_or(Ok(None)) {
             // SH8 (LB11): said, naming the folder; nothing is offered that
@@ -2450,7 +3400,7 @@ impl App {
                 }
                 Some(mut name) => {
                     row(ui, "Shop name", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.0).hint_text("Acme"));
+                        ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.0).hint_text("Acme")).accessible_name("Shop name");
                         let go = page_button(ui, "Shop", "Start the shop", !name.trim().is_empty()).on_hover_text(start_hover).clicked();
                         let cancel = ui.button("Cancel").clicked();
                         if go {
@@ -2741,7 +3691,7 @@ impl App {
             let ov = match self.setui.backups.clone() {
                 Some(Ok(o)) => o,
                 Some(Err(e)) => {
-                    ui.label(RichText::new(format!("⚠ {e}")).size(12.0).color(t.warn_fg));
+                    design::message(ui, Tone::Warning, &e);
                     return;
                 }
                 None => return,
@@ -2773,27 +3723,30 @@ impl App {
                     ui.label(RichText::new(f.display().to_string()).monospace().size(11.5)).on_hover_text("Each backup is one zip, named by its day and the PC that took it. Other files kept here are never touched.");
                 }
                 Err(e) => {
-                    ui.label(RichText::new(format!("⚠ {e}")).size(11.5).color(t.warn_fg));
+                    design::message(ui, Tone::Warning, e);
                 }
             });
             let mut edit = self.setui.backup_edit.clone().unwrap_or_else(|| ov.settings.clone());
             let lock_hover = may.as_ref().err().cloned();
+            if let Some(reason) = &lock_hover {
+                design::message(ui, Tone::Info, reason);
+            }
             row(ui, "Keep", |ui| {
                 ui.add_enabled_ui(may.is_ok(), |ui| {
-                    let r = ui.add(egui::DragValue::new(&mut edit.keep_days).range(1..=crate::backup::MOST_KEEP).suffix(" days"));
+                    let r = ui.add(egui::DragValue::new(&mut edit.keep_days).range(1..=crate::backup::MOST_KEEP).suffix(" days")).accessible_name("Backup retention in days");
                     r.on_hover_text(lock_hover.clone().unwrap_or_else(|| "Older backups are removed after each new one. The newest is always kept.".into()));
                 });
             });
             row(ui, "Second place", |ui| {
                 ui.add_enabled_ui(may.is_ok(), |ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut edit.second_place).desired_width(260.0).hint_text("None (e.g. \\\\nas\\Backups)"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut edit.second_place).desired_width(260.0).hint_text("None (e.g. \\\\nas\\Backups)")).accessible_name("Second backup folder");
                     r.on_hover_text(lock_hover.clone().unwrap_or_else(|| "Another drive or a NAS: each backup is copied there too, so a dead server doesn't take the backups with it. If it can't be reached, it's said here.".into()));
                 });
             });
             let changed = edit != ov.settings;
             self.setui.backup_edit = changed.then_some(edit.clone());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if page_button(ui, "Shop", "Back up now", since.is_none() && restoring.is_none()).on_hover_text("Take a backup now, whatever was taken today: before a big change, say.").clicked() {
                     self.start_backup(crate::backup::Why::Now);
                 }
@@ -2801,6 +3754,7 @@ impl App {
                 // about who changes shop settings.
                 if shop.is_some_and(|s| s.admin.pc == self.who.pc)
                     && page_button(ui, "Shop", "Restore…", since.is_none() && restoring.is_none() && ov.count > 0)
+                        .on_disabled_hover_text(if ov.count == 0 { "Make a backup before restoring." } else { "Wait for the current backup or restore to finish." })
                         .on_hover_text("Put the shop back as it was in an earlier backup. The Library as it is now is kept first, as a backup named \"before restore\".")
                         .clicked()
                 {
@@ -2822,7 +3776,7 @@ impl App {
             });
             if let Some((ok, n)) = note {
                 ui.add_space(4.0);
-                ui.label(RichText::new(n).size(11.5).color(if ok { t.ok_fg } else { t.warn_fg }));
+                design::message(ui, if ok { Tone::Good } else { Tone::Warning }, &n);
             }
         });
     }
@@ -2936,53 +3890,51 @@ impl App {
             Some(Ok(Some(st))) => st.shop.name.clone(),
             _ => String::new(),
         };
-        let t = th();
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "restore_window");
         let (mut go, mut cancel) = (false, false);
-        crate::widgets::question_window(ctx, "restore_window", "Restore a backup", &mut open)
+        design::prompt(ctx, "restore_window", "Restore a backup", 548.0).open(&mut open)
             .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                let picked = all.iter().find(|e| Some(&e.name) == ask.pick.as_ref()).cloned();
+                design::window_body(ui);
+                let selected = |name: &Option<String>| all.iter().find(|e| Some(&e.name) == name.as_ref());
                 if ask.sure {
-                    let Some(e) = picked else {
+                    let Some(e) = selected(&ask.pick) else {
                         ask.sure = false;
                         return;
                     };
-                    ui.label(RichText::new(format!("Restore {shop} to {}?", e.shown())).size(14.0).strong().color(t.text_strong));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Every job, part and sheet saved since then is taken out of the Library, on every PC. Programmers should save and close their jobs first.").color(t.text));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("The Library as it is now is kept first, as a backup named \"before restore\", so this can be undone.").size(11.5).color(t.text_dim));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        go = ui.add(egui::Button::new(RichText::new(format!("Restore to {}", e.shown())).color(egui::Color32::WHITE)).fill(t.warn_fg).min_size(egui::Vec2::new(0.0, 30.0))).clicked();
-                        cancel = ui.add(egui::Button::new("Cancel — change nothing").min_size(egui::Vec2::new(0.0, 30.0))).clicked();
+                    design::prompt_body(ui, |ui| {
+                        ui.label(design::heading(ui, format!("Restore {shop} to {}?", e.stamp()), 16.0));
+                        ui.label(design::secondary(format!("{}   ·   {}", e.pc, e.name)));
+                        design::message(ui, Tone::Warning, "This replaces jobs, parts and sheets across the shop. Work saved since this backup will leave the Library on every PC. Have everyone save and close their jobs first.");
+                        ui.label("A new backup called “before restore” keeps the current Library so you can undo the restore.");
+                    });
+                    design::actions(ui, |ui| {
+                        go = design::danger(ui, "Restore the Library").clicked();
+                        cancel = ui.button("Cancel").clicked();
                     });
                     return;
                 }
-                ui.label(RichText::new("Pick the day to put the shop back to. Nothing changes until you confirm.").color(t.text));
+                ui.label(design::secondary("Choose a backup. You’ll review the change before restoring anything."));
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                design::prompt_body(ui, |ui| {
                     for e in &all {
-                        let mut text = format!("{}   on {}", e.shown(), e.pc);
-                        if e.before_restore {
-                            text.push_str("   (before restore)");
-                        }
+                        let source = if e.before_restore { "Before restore" } else { "Backup" };
+                        let copy = if e.seq > 1 { format!("   ·   Copy {}", e.seq) } else { String::new() };
+                        let detail = format!("{source}   ·   {}{copy}", e.pc);
+                        let bytes = if e.bytes < 100_000 { format!("{:.1} KB", e.bytes as f64 / 1e3) } else { format!("{:.1} MB", e.bytes as f64 / 1e6) };
                         let on = ask.pick.as_ref() == Some(&e.name);
-                        let r = ui.add(egui::Button::selectable(on, RichText::new(text).monospace().size(12.5)).min_size(egui::Vec2::new(480.0, 24.0)));
-                        if r.on_hover_text(format!("{} — {:.1} MB", e.name, e.bytes as f64 / 1e6)).clicked() {
+                        if design::record_with_hint(ui, &e.stamp(), &detail, &bytes, None, on, &format!("{detail}\n{}", e.name)).clicked() {
                             ask.pick = Some(e.name.clone());
                         }
                     }
                     if all.is_empty() {
-                        ui.label(RichText::new("No backups yet.").color(t.text_dim));
+                        design::message(ui, Tone::Info, "No backups are available. Check the backup folder in Settings → Shop.");
                     }
                 });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let label = picked.as_ref().map_or_else(|| "Restore…".to_string(), |e| format!("Restore {}…", e.shown()));
-                    ask.sure |= ui.add_enabled(picked.is_some(), egui::Button::new(label).min_size(egui::Vec2::new(0.0, 28.0))).clicked();
-                    cancel = ui.add(egui::Button::new("Cancel").min_size(egui::Vec2::new(0.0, 28.0))).clicked();
+                design::actions(ui, |ui| {
+                    let picked = selected(&ask.pick);
+                    ask.sure |= design::primary(ui, "Review restore…", picked.is_some()).on_disabled_hover_text("Select a backup first").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                    if let Some(e) = picked { ui.label(design::secondary(e.stamp())); }
                 });
             });
         if go {
@@ -3137,47 +4089,45 @@ impl App {
             .frame(egui::Frame::new().fill(t.accent_soft).stroke(Stroke::new(1.0, t.accent_border)).inner_margin(egui::Margin::symmetric(10, 5)))
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let v = &o.version;
+                    let compact = ui.available_width() < 820.0;
+                    if compact { ui.spacing_mut().item_spacing.x = 6.0; }
                     match &self.setui.upd.fetch {
                         Fetch::No => {
-                            ui.label(RichText::new(format!("⬆ Version {v} is out.")).strong().color(t.text_strong));
+                            let version = if compact { format!("Update {v}") } else { format!("Version {v} available") };
+                            ui.label(design::heading(ui, version, 13.5));
                         }
                         Fetch::Running(..) => {
                             ui.spinner();
-                            ui.label(RichText::new(format!("Downloading version {v}…")).strong().color(t.text_strong)).on_hover_text("It installs when you close the program, never while it's open.");
+                            ui.label(design::heading(ui, format!("Downloading {v}…"), 13.5)).on_hover_text("Installs after you close the program.");
                         }
                         Fetch::Ready(_) => {
-                            ui.label(RichText::new(format!("✔ Version {v} is ready: it installs when you close the program.")).strong().color(t.ok_fg))
-                                .on_hover_text("Finish your work and close the program when you're done. The update installs then; the program doesn't restart by itself.");
+                            design::badge(ui, Tone::Good, &format!("Version {v} ready"));
+                            ui.label("Installs when you close.");
                         }
                         Fetch::Failed(_, e) => {
-                            ui.label(RichText::new(format!("⚠ {e}")).color(t.warn_fg));
+                            ui.add(egui::Label::new(RichText::new(e).color(t.warn_fg)).wrap());
                         }
                     }
                     if !o.machine_changes.is_empty() {
-                        let n = o.machine_changes.len();
-                        ui.label(RichText::new(format!("It changes machine programs ({n}): test-cut before using it.")).color(t.warn_fg))
-                            .on_hover_text(o.machine_changes.join("\n"));
+                        let change = if compact { "CNC changes · test-cut first" } else { "Machine program changes · test-cut first" };
+                        design::badge(ui, Tone::Warning, change).on_hover_text(o.machine_changes.join("\n"));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if matches!(self.setui.upd.fetch, Fetch::No) && ui.button("Later").on_hover_text("Hide this until the next version, or until the program opens again.").clicked() {
+                    if ui.button("What's new").clicked() {
+                        self.setui.upd.whats_new = Some(o.clone());
+                    }
+                    if matches!(self.setui.upd.fetch, Fetch::No | Fetch::Failed(..)) {
+                        let again = matches!(self.setui.upd.fetch, Fetch::Failed(..));
+                        let label = if again { "Try again" } else { "Update when I close" };
+                        if design::primary(ui, label, true).on_hover_text("Downloads in the background. Installs when you close the program.").clicked() {
+                            self.setui.upd.fetch = Fetch::No;
+                            self.update_when_closed();
+                        }
+                        if !again && ui.button("Later").on_hover_text("Hide until a newer version is offered or you open the program again.").clicked() {
                             self.setui.upd.later = Some(v.clone());
                         }
-                        let again = matches!(self.setui.upd.fetch, Fetch::Failed(..));
-                        if matches!(self.setui.upd.fetch, Fetch::No | Fetch::Failed(..)) {
-                            let label = if again { "Try again" } else { "Update when I close" };
-                            let b = egui::Button::new(RichText::new(label).color(egui::Color32::WHITE)).fill(t.accent);
-                            if ui.add(b).on_hover_text("Downloads it now, in the background. It installs when you close the program, never while a job is open.").clicked() {
-                                self.setui.upd.fetch = Fetch::No;
-                                self.update_when_closed();
-                            }
-                        }
-                        // N1: the notes of the release this banner shows.
-                        if ui.button("What's new").clicked() {
-                            self.setui.upd.whats_new = Some(o.clone());
-                        }
-                    });
+                    }
                 });
             });
     }
@@ -3186,37 +4136,32 @@ impl App {
     /// first.
     pub fn whats_new_window(&mut self, ctx: &egui::Context) {
         let Some(o) = self.setui.upd.whats_new.clone() else { return };
-        let t = th();
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "whats_new");
         let mut update = false;
-        crate::widgets::question_window(ctx, "whats_new", format!("What's new in {}", o.version), &mut open)
+        let mut close = false;
+        design::prompt(ctx, "whats_new", format!("What's new in {}", o.version), 560.0).open(&mut open)
             .show(ctx, |ui| {
-                ui.set_max_width(560.0);
-                ui.label(RichText::new(format!("This PC runs {}.", crate::updates::VERSION)).size(12.0).color(t.text_dim));
-                ui.add_space(6.0);
-                if !o.machine_changes.is_empty() {
-                    egui::Frame::new().fill(t.warn_bg).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(format!("⚠ {}", crate::engine::updates::MACHINE_SECTION)).strong().color(t.warn_fg));
-                        ui.label(RichText::new("Test-cut before using this release on the machine.").size(12.0).color(t.text));
-                        for e in &o.machine_changes {
-                            ui.label(RichText::new(format!("• {e}")).size(12.0).color(t.text_strong));
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                design::window_body(ui);
+                ui.label(design::secondary(format!("Installed on this PC   ·   {}", crate::updates::VERSION)));
+                design::prompt_body(ui, |ui| {
+                    if !o.machine_changes.is_empty() {
+                        let heading = crate::engine::updates::MACHINE_SECTION;
+                        let changes = o.machine_changes.join("\n• ");
+                        design::message(ui, Tone::Warning, &format!("{heading}\nTest-cut before using this release on the machine.\n• {changes}"));
+                    }
                     notes_text(ui, &o.notes);
                 });
-                ui.add_space(8.0);
-                // Only for the public release offered to a PC of its own: in a
-                // shop the admin PC tries and rolls out (UP15).
+                // UP15: only a standalone PC may install a public release directly.
                 let offered = self.setui.upd.offer.as_ref().is_some_and(|x| x.version == o.version);
-                if offered && matches!(self.setui.upd.fetch, Fetch::No | Fetch::Failed(..)) {
-                    let b = egui::Button::new(RichText::new("Update when I close").color(egui::Color32::WHITE)).fill(t.accent);
-                    update = ui.add(b).clicked();
-                }
+                design::actions(ui, |ui| {
+                    if offered && matches!(self.setui.upd.fetch, Fetch::No | Fetch::Failed(..)) {
+                        update = design::primary(ui, "Update when I close", true)
+                            .on_hover_text("Download now and install when you close the program.").clicked();
+                    }
+                    close = ui.button("Close").clicked();
+                });
             });
+        if close { open = false; }
         if update {
             self.setui.upd.fetch = Fetch::No;
             self.update_when_closed();
@@ -3338,7 +4283,7 @@ fn notes_text(ui: &mut egui::Ui, notes: &str) {
             skip = h.eq_ignore_ascii_case(crate::engine::updates::MACHINE_SECTION);
             if !skip {
                 ui.add_space(4.0);
-                ui.label(RichText::new(h).strong().color(t.text_strong));
+                ui.label(design::heading(ui, h, 14.5));
             }
             continue;
         }
@@ -3346,7 +4291,7 @@ fn notes_text(ui: &mut egui::Ui, notes: &str) {
             continue;
         }
         let text = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).map_or(l.to_string(), |e| format!("• {e}"));
-        ui.label(RichText::new(text).size(12.0).color(t.text));
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t.text)).wrap());
     }
 }
 
@@ -3407,6 +4352,22 @@ pub fn new_temp_folder(stem: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+const TECHNOLOGY_TABLE: &str = "Technology table: ByStar Fiber columns";
+
+/// Look up a code only when the machine being edited has that post.
+/// Entering a code never changes the active machine or a program value.
+fn switch_topic(query: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let query = query.trim();
+    if let Some(d) = crate::bystar::switch(query) { return Some(("Post switches", Some(d.key))); }
+    match query.to_lowercase().as_str() {
+        "switch" | "switches" | "post switch" | "post switches" => Some(("Post switches", None)),
+        "post code" | "post codes" => Some(("Post codes", None)),
+        "program unit" | "program units" => Some(("Post switches", Some("program unit"))),
+        "technology table" | "pierce table" => Some((TECHNOLOGY_TABLE, None)),
+        _ => None,
+    }
+}
+
 impl App {
     /// BV61: a ByStar Fiber laser's post: its files, every switch with its
     /// default and what this app does with it, and the technology table's
@@ -3420,36 +4381,70 @@ impl App {
             let p = Post::load(&m.bystar);
             row(ui, "Values in use", |ui| {
                 let unit = if (p.unit - 25.4).abs() < 1e-9 { "inch".to_string() } else if (p.unit - 1.0).abs() < 1e-9 { "mm".to_string() } else { format!("{} mm per unit", p.unit) };
-                ui.label(RichText::new(format!("machine tolerance {} mm · program unit {unit} · {} switch(es) changed here", p.tol, m.bystar.set.len())).size(12.0));
+                ui.label(RichText::new(format!("Tolerance {} mm · program unit {unit} · {} changed here", p.tol, m.bystar.set.len())).size(12.0));
             });
             if let Some(e) = &p.file_error {
                 ui.label(RichText::new(format!("⚠ Can't read a post file: {e}. Programs aren't written until it reads or is cleared.")).size(11.5).color(th().warn_fg));
             }
-            if !m.bystar.set.is_empty() && ui.button("Use the files' values for every switch").clicked() {
+            if ui.add_enabled(!m.bystar.set.is_empty(), egui::Button::new("Use the files' values for every switch"))
+                .on_disabled_hover_text("All switches already follow the post files or built-in defaults.")
+                .on_hover_text("Remove this machine’s switch overrides. The technology table stays as entered.").clicked()
+            {
                 m.bystar.set.clear();
             }
         });
         ui.add_space(10.0);
         self.scroll_once(ui, |s| &mut s.show_switches);
-        // BV61: the switches grouped by what they change on the cut, in shop
-        // words; everything off writes what the original's post writes.
-        let tag = th().accent_fg;
-        ui.label(RichText::new("Everything off writes the programs the original's post wrote. Switches marked ").size(12.5).color(th().text_dim));
-        hrow(ui, RichText::new("machine's CAM").size(11.0).color(tag).strong(), |ui| ui.label(RichText::new("write what the machine maker's own CAM writes, the form your machine already runs.").size(12.5).color(th().text_dim)));
+        // UX8, BV61: the filter applies to both the grouped rows and the
+        // complete code list. A search also reaches ungrouped parameters.
+        anchor(ui, "Post switches");
+        let post = &self.cfg.machines[k].bystar;
+        let p = Post::load(post);
+        design::surface().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::heading(ui, "Post switches", 15.0));
+                if design::action_link(ui, "Post codes").on_hover_text("Show the list by code with these filters.").clicked() {
+                    self.setui.jump = Some("Post codes".into());
+                }
+                if design::action_link(ui, "Technology table").on_hover_text("Show operation mode and pierce for each quality").clicked() {
+                    self.setui.jump = Some(TECHNOLOGY_TABLE.into());
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let width = (ui.available_width() - 126.0).clamp(142.0, 254.0);
+                design::search(ui, &mut self.setui.switch_filter, "Find a switch or code", width);
+                ui.checkbox(&mut self.setui.switches_changed, "Changed here")
+                    .on_hover_text("Only values set on this PC, including values equal to the default.");
+            });
+            if self.setui.switch_filter.trim().is_empty() {
+                ui.label(design::secondary("Machine CAM identifies options that use the format written by the machine maker’s software."));
+            }
+        });
+        let query = self.setui.switch_filter.trim().to_lowercase();
+        let changed = self.setui.switches_changed;
+        let filtered = changed || !query.is_empty();
+        let matches: std::collections::HashSet<_> = SWITCHES.iter()
+            .filter(|d| (!changed || p.from.get(d.key) == Some(&"set")) && matches_switch(d, &query)).map(|d| d.key).collect();
+        let unit = (!changed || post.unit.is_some()) && ["units", "program unit", "mm", "inch", "b001"].iter().any(|s| s.contains(&query));
+        let also = matches.iter().any(|key| !crate::bystar::GROUPS.iter().any(|(_, _, rows)| rows.iter().any(|(k, _)| k == key)));
+        if matches.is_empty() && !unit {
+            design::message(ui, Tone::Info, "No matching post switches. Clear the search or turn off Changed here.");
+        }
         ui.add_space(6.0);
         for (gi, (group, sub, rows)) in crate::bystar::GROUPS.iter().enumerate() {
+            if !(gi == 0 && unit) && !rows.iter().any(|(key, _)| matches.contains(key)) { continue; }
             if gi == 0 && self.setui.show_own_switches {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
             }
             card(ui, group, sub, |ui| {
                 let m = &mut self.cfg.machines[k];
-                if gi == 0 {
+                if gi == 0 && unit {
                     // BV70: the program unit (B001 follows it).
-                    let p = Post::load(&m.bystar);
                     row(ui, "Program unit", |ui| {
                         let inch = (p.unit - 25.4).abs() < 1e-9;
                         let mut pick: Option<Option<bool>> = None;
-                        egui::ComboBox::from_id_salt(("bystar_unit", k)).width(90.0).selected_text(if inch { "inch" } else if (p.unit - 1.0).abs() < 1e-9 { "mm" } else { "other" }).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("bystar_unit", k)).width(90.0).selected_text(if inch { "inch" } else if (p.unit - 1.0).abs() < 1e-9 { "mm" } else { "other" }).show_choices(ui, |ui| {
                             if ui.selectable_label(!inch, "mm").clicked() {
                                 pick = Some(Some(false));
                             }
@@ -3471,53 +4466,143 @@ impl App {
                         }
                     });
                 }
-                let p = Post::load(&m.bystar);
                 for (key, label) in rows.iter() {
+                    if !matches.contains(key) { continue; }
                     let Some(d) = crate::bystar::switch(key) else { continue };
-                    switch_row(ui, &mut m.bystar, &p, d, label);
+                    ui.push_id(d.key, |ui| switch_row(ui, &mut m.bystar, &p, d, label));
                 }
             });
             ui.add_space(8.0);
         }
-        // Every code of the post, as its parameter file lists them.
-        egui::CollapsingHeader::new(RichText::new("All post codes (B000–R007, X001–X009), as the post's parameter file lists them").size(13.0)).id_salt(("bystar_all", k)).show(ui, |ui| {
-            ui.label(RichText::new("\"Written\": programs follow it. \"Not yet\": kept and shown; a sheet it would change is refused until it is built. \"No effect\": the post doesn't use it in the files either.").size(11.5).color(th().text_dim));
-            let m = &mut self.cfg.machines[k];
-            let p = Post::load(&m.bystar);
-            egui::Grid::new("bystar_switches").striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
-                grid_head(ui, ["Code", "What it does", "Value", "Default", ""], |h| RichText::new(h).strong().size(12.0));
-                for d in SWITCHES {
-                    let changed = p.changed(d.key);
-                    let key = if p.from.get(d.key) == Some(&"set") { format!("{} •", d.key) } else { d.key.to_string() };
-                    ui.label(RichText::new(key).monospace().size(12.0)).on_hover_text(format!("Rule {}", d.rule));
-                    ui.label(RichText::new(d.what).size(12.0));
-                    if let Some(v) = switch_control(ui, &p, d) {
-                        let _ = m.bystar.set_switch(d.key, &v);
+        let jump = anchor(ui, "Post codes");
+        let title = if filtered { format!("Matching post codes ({})", matches.len()) } else { format!("All post codes ({})", SWITCHES.len()) };
+        design::surface().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(design::heading(ui, title, 14.0)).id_salt(("bystar_all", k, filtered, also))
+                .default_open(filtered && also).open(jump.then_some(true)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if design::action_link(ui, "Filter codes").on_hover_text("Find a switch or code, or show only changes made here.").clicked() {
+                        self.setui.jump = Some("Post switches".into());
                     }
-                    ui.label(RichText::new(if d.default.is_empty() { "empty" } else { d.default }).size(12.0).color(th().text_dim));
-                    let (txt, warn) = match d.status {
-                        Status::Built => ("Written", false),
-                        Status::Later => ("Not yet", changed),
-                        Status::NoEffect => ("No effect", false),
+                    if !query.is_empty() { design::badge(ui, Tone::Info, &self.setui.switch_filter); }
+                    if changed { design::badge(ui, Tone::Info, "Changed here"); }
+                });
+                if matches.is_empty() {
+                    ui.label(design::secondary("Clear the search or turn off Changed here to see more codes."));
+                    return;
+                }
+                ui.label(design::secondary("Written options affect the program. Changing an unsupported option can prevent export. Reset returns a local change to the file or built-in value."));
+                let m = &mut self.cfg.machines[k];
+                let entries = SWITCHES.iter().filter(|d| matches.contains(d.key));
+                let mut find_unit = false;
+                let status = |ui: &mut egui::Ui, d: &crate::bystar::SwitchDef| {
+                    let (txt, tone) = match d.status {
+                        Status::Built => ("Written", Tone::Neutral),
+                        Status::Later => ("Unsupported", if p.changed(d.key) { Tone::Warning } else { Tone::Neutral }),
+                        Status::NoEffect => ("No effect", Tone::Neutral),
                     };
-                    ui.label(RichText::new(txt).size(11.5).color(if warn { th().warn_fg } else { th().text_dim }));
-                    ui.end_row();
+                    design::badge(ui, tone, txt);
+                };
+                let code = |ui: &mut egui::Ui, d: &crate::bystar::SwitchDef| {
+                    let ink = if p.from.get(d.key) == Some(&"set") { th().accent_fg } else { th().text_strong };
+                    ui.label(RichText::new(d.key).monospace().size(12.5).color(ink)).on_hover_text(format!("{} · {}", d.what, d.rule));
+                };
+                if ui.available_width() < 695.0 {
+                    // Narrow screens keep the value and its effect together.
+                    for d in entries {
+                        ui.push_id(d.key, |ui| {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                code(ui, d);
+                                status(ui, d);
+                                ui.label(design::secondary(format!("Default {}", if d.default.is_empty() { "empty" } else { d.default })));
+                                switch_reset(ui, &mut m.bystar, d);
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                find_unit |= switch_value(ui, &mut m.bystar, &p, d);
+                                ui.add(egui::Label::new(d.what).wrap());
+                            });
+                        });
+                    }
+                } else {
+                    design::overflow(ui, "all_post_codes", |ui| {
+                        let meaning_w = (ui.available_width() - 356.0).clamp(238.0, 535.0);
+                        egui::Grid::new("bystar_switches").striped(true).num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
+                            grid_head(ui, ["Code", "What it does", "Value", "Default", "Effect", "Reset"], |h| RichText::new(h).strong().size(12.0));
+                            for d in entries {
+                                code(ui, d);
+                                ui.vertical(|ui| {
+                                    ui.set_width(meaning_w);
+                                    ui.add(egui::Label::new(d.what).wrap().halign(egui::Align::Min));
+                                });
+                                ui.push_id(d.key, |ui| find_unit |= switch_value(ui, &mut m.bystar, &p, d));
+                                ui.label(design::secondary(if d.default.is_empty() { "empty" } else { d.default }));
+                                status(ui, d);
+                                ui.push_id(("restore", d.key), |ui| switch_reset(ui, &mut m.bystar, d));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+                if find_unit {
+                    self.setui.switch_filter = "program unit".into();
+                    self.setui.switches_changed = false;
+                    self.setui.jump = Some("Post switches".into());
                 }
             });
         });
         ui.add_space(10.0);
-        card(ui, "Technology table: ByStar Fiber columns", "The operation mode (the machine's technology column) and pierce mode of each cut quality, used when switches B015 and B014 are on. Unchanged, they give what the switches give when off.", |ui| {
+        card(ui, TECHNOLOGY_TABLE, "Set an operation mode and pierce for each quality. The two switches control the columns independently.", |ui| {
             let m = &mut self.cfg.machines[k];
             let p = Post::load(&m.bystar);
-            egui::Grid::new("bystar_table").striped(true).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                grid_head(ui, ["Quality", "Operation mode", "Pierce"], |h| RichText::new(h).strong().size(12.0));
+            // BV32, BV33: these are links, not toggles. Reading the table
+            // must never enable a column or alter a machine setting.
+            let mut find = None;
+            let stack = ui.available_width() < 480.0;
+            ui.horizontal_wrapped(|ui| {
+                for (key, title) in [("B015", "Operation mode"), ("B014", "Pierce")] {
+                    if stack && key == "B014" { ui.end_row(); }
+                    let on = p.on(key);
+                    ui.horizontal(|ui| {
+                        design::badge(ui, if on { Tone::Info } else { Tone::Neutral },
+                            &format!("{title} table {}", if on { "on" } else { "off" }));
+                        if design::named_button(ui, "Find table switch", &format!("Find {key}"))
+                            .on_hover_text(format!("Show {key} in Post switches. Leave its value unchanged.")).clicked()
+                        {
+                            find = Some(key);
+                        }
+                    });
+                }
+            });
+            if let Some(key) = find {
+                self.setui.switch_filter = key.into();
+                self.setui.switches_changed = false;
+                self.setui.jump = Some("Post switches".into());
+            }
+            ui.separator();
+            let wide = ui.available_width() >= 510.0;
+            let show_names = ui.available_width() >= 645.0 && m.qualities.names.iter().any(|s| !s.is_empty());
+            let cols = 3 + usize::from(wide) + usize::from(show_names);
+            let space = if wide { 22.0 } else { 10.0 };
+            egui::Grid::new(("bystar_table", cols)).striped(true).num_columns(cols).spacing([space, 4.0]).show(ui, |ui| {
+                let mut heads = vec!["Quality", "Operation mode", "Pierce"];
+                if wide { heads.push("Built-in table"); }
+                if show_names { heads.push("Shop name"); }
+                let font = design::weight(ui, 12.0);
+                grid_head(ui, heads, |h| RichText::new(h).font(font.clone()).color(th().text_dim));
                 for q in 0..=12usize {
-                    ui.label(RichText::new(if q == 0 { "Marking".to_string() } else { format!("Quality {q}") }).size(12.0));
+                    let name = if q == 0 { "Marking".to_string() } else { format!("Quality {q}") };
+                    let own = m.bystar.modes.contains_key(&(q as u8)) || m.bystar.pierces.contains_key(&(q as u8));
+                    let mode = if q == 0 { 2 } else { crate::bystar::seed_mode(q) };
+                    let original = format!("{mode}  ·  {}", crate::bystar::seed_pierce(q));
+                    let label = if own { format!("{name} •") } else { name.clone() };
+                    let ink = if own { th().accent_fg } else { th().text_strong };
+                    ui.label(design::heading(ui, label, 12.5).color(ink)).on_hover_text(format!("Built-in table for {name}  ·  {original}"));
                     if q == 0 {
                         ui.label(RichText::new("2").size(12.0).color(th().text_dim));
                     } else {
                         let mut mode = p.modes[q];
-                        if ui.add(egui::DragValue::new(&mut mode).range(0..=99)).changed() {
+                        if ui.add(egui::DragValue::new(&mut mode).range(0..=99)).accessible_name(format!("{name} operation mode")).changed() {
                             if mode == crate::bystar::seed_mode(q) {
                                 m.bystar.modes.remove(&(q as u8));
                             } else {
@@ -3526,7 +4611,7 @@ impl App {
                         }
                     }
                     let cur = p.pierces[q].clone();
-                    egui::ComboBox::from_id_salt(("bystar_pierce", q)).width(110.0).selected_text(if cur.is_empty() { "no pierce".to_string() } else { cur.clone() }).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("bystar_pierce", q)).width(110.0).selected_text(if cur.is_empty() { "no pierce".to_string() } else { cur.clone() }).show_choices(ui, |ui| {
                         for o in PIERCES.iter().map(|s| s.to_string()).chain(std::iter::once(String::new())) {
                             let label = if o.is_empty() { "no pierce".to_string() } else { o.clone() };
                             if ui.selectable_label(cur == o, label).clicked() {
@@ -3537,39 +4622,115 @@ impl App {
                                 }
                             }
                         }
-                    });
+                    }).response.accessible_name(format!("{name} pierce"));
+                    if wide { ui.label(design::secondary(original)); }
+                    if show_names {
+                        let label = if q == 0 { "" } else { &m.qualities.names[q - 1] };
+                        let font = egui::FontId::proportional(12.5);
+                        let (shown, _) = design::elide(ui, label, font, 148.0);
+                        ui.label(design::secondary(shown)).on_hover_text(label);
+                    }
                     ui.end_row();
                 }
             });
+            if !m.bystar.modes.is_empty() || !m.bystar.pierces.is_empty() {
+                ui.label(design::secondary("A dot marks a local value. Set it back to the built-in value to remove the override."));
+            }
         });
+    }
+}
+
+fn matches_material(r: &crate::engine::materialedit::Row, query: &str) -> bool {
+    use crate::engine::catalogue;
+    query.is_empty()
+        || r.label().to_lowercase().contains(query)
+        || r.other_names.to_lowercase().contains(query)
+        || catalogue::label(r.m.standard).to_lowercase().contains(query)
+        || catalogue::kind_name(r.m.standard).to_lowercase().contains(query)
+}
+
+/// Search both names. The shop label can be more useful than the shorter
+/// description in the complete code list.
+fn matches_switch(d: &crate::bystar::SwitchDef, query: &str) -> bool {
+    query.is_empty() || d.key.to_lowercase().contains(query) || d.what.to_lowercase().contains(query)
+        || (d.key == "B001" && ["units", "program unit", "mm", "inch"].iter().any(|s| s.contains(query)))
+        || crate::bystar::GROUPS.iter().any(|(group, _, rows)| rows.iter().any(|(key, label)| {
+            *key == d.key && (group.to_lowercase().contains(query) || label.to_lowercase().contains(query))
+        }))
+}
+
+/// UX8, BV61: the grouped view and full list edit the same value.
+/// BV70: when the program unit sets B001, link to its controlling field.
+fn switch_value(ui: &mut egui::Ui, m: &mut crate::bystar::MachinePost, p: &crate::bystar::Post, d: &crate::bystar::SwitchDef) -> bool {
+    if d.key == "B001" && p.unit_from == "set" {
+        let label = if p.on(d.key) { "inch · Units" } else { "mm · Units" };
+        return design::named_button(ui, "Program unit source", label)
+            .on_hover_text("B001 follows this machine’s program unit. Show it in Post switches.").clicked();
+    }
+    let warning = ui.scope_id().with(("switch_problem", d.key));
+    if let Some(v) = switch_control(ui, p, d) {
+        let result = m.set_switch(d.key, &v);
+        let until = ui.input(|i| i.time) + 6.0;
+        ui.data_mut(|data| {
+            if let Err(why) = result { data.insert_temp(warning, (until, why)); }
+            else { data.remove::<(f64, String)>(warning); }
+        });
+    }
+    if let Some((until, why)) = ui.data(|data| data.get_temp::<(f64, String)>(warning))
+        && let left = until - ui.input(|i| i.time) && left > 0.0
+    {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        ui.label(RichText::new("Value not saved").color(th().warn_fg)).on_hover_text(why);
+    }
+    false
+}
+
+/// Only an override needs an action. Reserve its place so resetting or
+/// changing a value does not displace the next switch.
+fn switch_reset(ui: &mut egui::Ui, m: &mut crate::bystar::MachinePost, d: &crate::bystar::SwitchDef) {
+    if !m.set.contains_key(d.key) || (d.key == "B001" && m.unit.is_some()) {
+        ui.allocate_space(egui::Vec2::splat(23.0));
+        return;
+    }
+    let fallback = if d.default.is_empty() { "empty" } else { d.default };
+    if crate::controls::mark_button(ui, "Reset to post value", crate::controls::Mark::Reset, true, 23.0)
+        .accessible_name(format!("Reset {} to post value", d.key))
+        .on_hover_text(format!("Reset {} to the post file’s value or the built-in default ({fallback}).", d.key)).clicked()
+    {
+        m.set.remove(d.key);
     }
 }
 
 /// A switch's control for its kind (BV61); the new value when changed.
 fn switch_control(ui: &mut egui::Ui, p: &crate::bystar::Post, d: &crate::bystar::SwitchDef) -> Option<String> {
     use crate::bystar::Kind;
+    let short = d.what.split_once(':').map_or(d.what, |(title, _)| title);
+    let name = format!("{} · {short}", d.key);
     match d.kind {
         Kind::OnOff => {
             let mut on = p.on(d.key);
-            ui.checkbox(&mut on, "").changed().then(|| if on { "1" } else { "0" }.to_string())
+            let r = ui.checkbox(&mut on, "");
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, r.enabled(), on, &name));
+            r.on_hover_text(d.what).changed().then(|| if on { "1" } else { "0" }.to_string())
         }
         Kind::Quality => {
             let mut q = p.num(d.key).trunc().clamp(0.0, 12.0) as i64;
             let dv = egui::DragValue::new(&mut q).range(0..=12).custom_formatter(|v, _| if v < 0.5 { "none".into() } else { format!("{v:.0}") }).custom_parser(|s| if s.trim().eq_ignore_ascii_case("none") { Some(0.0) } else { s.trim().parse().ok() });
-            ui.add(dv).on_hover_text("A cut quality 1–12; none = no quality").changed().then(|| q.to_string())
+            ui.add(dv).accessible_name(name).on_hover_text("A cut quality 1–12; none = no quality").changed().then(|| q.to_string())
         }
         Kind::Choice => {
             let mut c = p.num(d.key).round().clamp(0.0, 2.0) as i64;
-            ui.add(egui::DragValue::new(&mut c).range(0..=2)).changed().then(|| c.to_string())
+            ui.add(egui::DragValue::new(&mut c).range(0..=2)).accessible_name(name).on_hover_text(d.what).changed().then(|| c.to_string())
         }
         Kind::Length | Kind::Size => {
             let unit = if (p.unit - 25.4).abs() < 1e-9 { " in" } else { " mm" };
             let mut v = p.num(d.key);
-            ui.add(egui::DragValue::new(&mut v).speed(0.1).max_decimals(4).suffix(unit)).changed().then(|| crate::bystar::num(v))
+            ui.add(egui::DragValue::new(&mut v).speed(0.1).max_decimals(4).suffix(unit)).accessible_name(name).changed().then(|| crate::bystar::num(v))
         }
         Kind::Text => {
             let mut t = p.raw(d.key).to_string();
-            ui.add(egui::TextEdit::singleline(&mut t).desired_width(120.0)).changed().then_some(t)
+            ui.add(egui::TextEdit::singleline(&mut t).desired_width(120.0)).accessible_name(name)
+                .on_hover_text("One line without quotation marks.").changed().then_some(t)
         }
     }
 }
@@ -3578,19 +4739,25 @@ fn switch_control(ui: &mut egui::Ui, p: &crate::bystar::Post, d: &crate::bystar:
 /// control, a mark when it writes the machine maker's CAM form, its post
 /// code in grey, and a reset when it is changed here.
 fn switch_row(ui: &mut egui::Ui, m: &mut crate::bystar::MachinePost, p: &crate::bystar::Post, d: &crate::bystar::SwitchDef, label: &str) {
-    ui.horizontal(|ui| {
-        let (r, resp) = ui.allocate_exact_size(egui::vec2(470.0, 24.0), egui::Sense::hover());
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), th().text_strong);
-        resp.on_hover_text(format!("{} ({}, rule {})", d.what, d.key, d.rule));
-        if let Some(v) = switch_control(ui, p, d) {
-            let _ = m.set_switch(d.key, &v);
-        }
-        if crate::bystar::cam_form(d.key) {
-            ui.label(RichText::new("machine's CAM").size(11.0).color(th().accent_fg).strong()).on_hover_text("Writes what the machine maker's own CAM writes. Off: the original's post form.");
-        }
-        ui.label(RichText::new(d.key).monospace().size(11.0).color(th().text_dim));
-        if p.from.get(d.key) == Some(&"set") && crate::controls::mark_button(ui, "Reset to post value", crate::controls::Mark::Reset, true, 23.0).on_hover_text(format!("Back to the post file's value (else the default, {})", if d.default.is_empty() { "empty" } else { d.default })).clicked() {
-            m.set.remove(d.key);
-        }
+    let width = ui.available_width();
+    // Leave room for the longest editor, its code and Reset. The
+    // description on the left can wrap without hiding the last action.
+    let left = (width * 0.57).clamp(132.0, 470.0).min((width - 211.0).max(102.0));
+    let tip = format!("{} ({}, rule {})", d.what, d.key, d.rule);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(left);
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(label).size(13.0).color(th().text_strong)).wrap()).on_hover_text(&tip);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            switch_value(ui, m, p, d);
+            ui.label(RichText::new(d.key).monospace().size(11.5).color(th().text_dim)).on_hover_text(tip);
+            switch_reset(ui, m, d);
+            if crate::bystar::cam_form(d.key) {
+                design::badge(ui, Tone::Info, "Machine CAM").on_hover_text("Writes the format used by the machine maker’s own software.");
+            }
+        });
     });
 }

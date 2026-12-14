@@ -7,6 +7,7 @@
 //! (`engine::imports::chosen_part`, `set_layer`); this module only draws and
 //! passes clicks along.
 
+use crate::design::ChoiceList;
 use crate::cutpanel::{self, CutPanel, PaintTarget, Row};
 use crate::dxf::LayerRole;
 use crate::engine::contours;
@@ -16,7 +17,8 @@ use crate::qualities::CutQualities;
 use crate::formats::Format;
 use crate::settings::AppSettings;
 use crate::theme::th;
-use crate::ui_parts::{darker, dialog_pos, paint_part, part_color};
+use crate::design::{self, Tone};
+use crate::ui_parts::{darker, paint_part, part_color};
 use crate::units::LenUnit;
 use crate::App;
 use eframe::egui;
@@ -28,9 +30,22 @@ use std::sync::{mpsc, Arc};
 
 /// Folders kept in the window's Recent list.
 pub const RECENT_DIRS: usize = 6;
-const ROW_H: f32 = 24.0;
 /// Previews kept in memory before the oldest are dropped.
 const MAX_CACHED: usize = 48;
+
+/// IM11. Trading Places for the layer inspector keeps a full file list and
+/// an editable preview on screen even when the technology panel is open.
+fn browser_widths(usable: f32, technology: bool) -> (f32, f32, f32) {
+    if technology {
+        let panel = (usable * 0.29).clamp(244.0, 304.0);
+        let list = (usable * 0.30).clamp(220.0, 408.0);
+        (panel, list, usable - panel - list)
+    } else {
+        let places = (usable * 0.18).clamp(138.0, 190.0);
+        let preview = (usable * 0.39).clamp(298.0, 466.0).min((usable - places - 218.0).max(192.0));
+        (places, usable - places - preview, preview)
+    }
+}
 
 /// Which files the list shows ("Files of type").
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -782,6 +797,7 @@ enum Act {
     System,
     Close,
     Settings,
+    Units,
 }
 
 impl App {
@@ -859,7 +875,7 @@ impl App {
         let mut act = Act::None;
 
         // Keys move in the list unless a text box has them (they don't reach the sheet behind).
-        if !ctx.egui_wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() && design::window_keys(ctx, "import_browser") {
             let at = self.importui.focus.as_ref().and_then(|f| rows.iter().position(|e| &e.path == f));
             let (mut down, mut up, mut home, mut end, mut enter, mut back, mut all, mut space, mut esc, mut undo) = (false, false, false, false, false, false, false, false, false, false);
             let shift = ctx.input(|i| i.modifiers.shift);
@@ -930,41 +946,34 @@ impl App {
         let mut open = true;
         let unit = self.cfg.nesting.units;
         let panel = self.importui.panel.open;
-        egui::Window::new(RichText::new("Import part drawings").size(16.0).strong())
-            .id(egui::Id::unique("import_browser"))
-            .pivot(Align2::CENTER_TOP)
-            .default_pos(dialog_pos(ctx))
-            .default_size([if panel { 1240.0 } else { 1040.0 }, if panel { 680.0 } else { 620.0 }])
-            .min_size([if panel { 980.0 } else { 760.0 }, 440.0])
+        design::window(ctx, "import_browser", "Import part drawings", [1248.0, 708.0], [788.0, 438.0])
+            .default_height((ctx.content_rect().height() - 98.0).clamp(298.0, 708.0))
             .open(&mut open)
-            .collapsible(false)
             .show(ctx, |ui| {
+                design::window_body(ui);
                 self.import_toolbar(ui, &mut act);
-                ui.add_space(4.0);
-                let bottom_h = 82.0;
-                let body_h = (ui.available_height() - bottom_h).max(200.0);
+                // UX11: allocate the file name, type and action rows first.
+                // Extra lines for snap tools or a folder error cost preview
+                // height, never the Import and Cancel buttons.
+                let body_h = (ui.available_height() - 90.0).max(132.0);
                 let full_w = ui.available_width();
                 ui.allocate_ui_with_layout(Vec2::new(full_w, body_h), egui::Layout::left_to_right(Align::Min), |ui| {
-                    // 2 px to spare: at a screen size that isn't 100 % the columns
-                    // round to whole pixels and can come out a fraction wider, and a
-                    // body wider than the window makes it grow every frame.
+                    // Leave two pixels for rounding on fractional display scales.
                     let gap = ui.spacing().item_spacing.x;
-                    let fill_w = full_w - 2.0;
+                    let usable = full_w - 2.0 * gap - 2.0;
+                    let (side_w, list_w, prev_w) = browser_widths(usable, panel);
+                    let top = || egui::Layout::top_down(Align::Min);
+                    if !panel {
+                        ui.allocate_ui_with_layout(Vec2::new(side_w, body_h), top(), |ui| {
+                            design::inset(ui, "", |ui| self.import_places(ui));
+                        });
+                    }
+                    ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), top(), |ui| self.import_list(ui, &rows, list_w, body_h, &mut act));
+                    ui.allocate_ui_with_layout(Vec2::new(prev_w, body_h), top(), |ui| {
+                        design::inset(ui, "", |ui| self.import_preview_pane(ui, unit));
+                    });
                     if panel {
-                        // IM11: the preview grows and the cut technology panel sits on
-                        // its right; the places column makes room for them.
-                        let (list_w, panel_w) = (330.0, 270.0);
-                        let prev_w = (fill_w - list_w - panel_w - 2.0 * gap).max(300.0);
-                        ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_list(ui, &rows, list_w, body_h, &mut act));
-                        ui.allocate_ui_with_layout(Vec2::new(prev_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_preview_pane(ui, prev_w, unit, &mut act));
-                        ui.allocate_ui_with_layout(Vec2::new(panel_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_cut_panel(ui, panel_w, body_h));
-                    } else {
-                        let side_w = 170.0;
-                        let prev_w = 300.0;
-                        let list_w = (fill_w - side_w - prev_w - 2.0 * gap).max(240.0);
-                        ui.allocate_ui_with_layout(Vec2::new(side_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_places(ui));
-                        ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_list(ui, &rows, list_w, body_h, &mut act));
-                        ui.allocate_ui_with_layout(Vec2::new(prev_w, body_h), egui::Layout::top_down(Align::Min), |ui| self.import_preview_pane(ui, prev_w, unit, &mut act));
+                        ui.allocate_ui_with_layout(Vec2::new(side_w, body_h), top(), |ui| self.import_cut_panel(ui, side_w, body_h));
                     }
                 });
                 ui.separator();
@@ -985,7 +994,8 @@ impl App {
                 self.importui.open = false;
                 self.apply_settings(false);
             }
-            Act::Settings => self.open_settings(crate::settings_ui::Section::General),
+            Act::Settings => self.open_settings_at(crate::settings_ui::Section::General, "Part data from the file name"),
+            Act::Units => self.open_settings_at(crate::settings_ui::Section::Nesting, "Units"),
         }
     }
 
@@ -999,10 +1009,11 @@ impl App {
             if crate::controls::mark_button(ui, "Refresh drawings", crate::controls::Mark::Refresh, true, 26.0).on_hover_text("Read the folder again").clicked() {
                 iu.refresh();
             }
-            let search_w = 190.0;
-            let sys_w = 120.0;
-            let w = (ui.available_width() - search_w - sys_w - 3.0 * ui.spacing().item_spacing.x).max(120.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut iu.path_text).desired_width(w).hint_text("Folder"));
+            let search_w = 200.0;
+            let sys_w = 126.0;
+            let w = (ui.available_width() - search_w - sys_w - 3.0 * ui.spacing().item_spacing.x - 18.0).max(120.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut iu.path_text).desired_width(w).hint_text("Folder")).accessible_name("Drawing folder")
+                .on_hover_text(format!("{}\nPress Enter to open the folder or import a drawing.", iu.path_text));
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let p = PathBuf::from(iu.path_text.trim());
                 if p.is_file() {
@@ -1011,13 +1022,35 @@ impl App {
                     iu.go(p);
                 }
             }
-            ui.add(egui::TextEdit::singleline(&mut iu.search).desired_width(search_w).hint_text("🔍 Search this folder"));
-            if ui.add_sized([sys_w, 20.0], egui::Button::new("System dialog…")).on_hover_text("Pick the files with the system's own window instead (network places, its search) — without the preview").clicked() {
+            design::search(ui, &mut iu.search, "Search this folder", search_w);
+            if ui.button("System dialog…").on_hover_text("Pick the files with the system's own window instead (network places, its search) — without the preview").clicked() {
                 *act = Act::System;
             }
         });
-        if let Some(e) = &iu.list_error {
-            ui.label(RichText::new(format!("⚠ {e}")).color(th().warn_fg));
+        ui.horizontal(|ui| {
+            let r = ui.checkbox(&mut self.cfg.import_preview, "Show preview").on_hover_text("Turn off previews to browse large folders on a slow network.");
+            if r.changed() {
+                self.importui.loading = None;
+            }
+            let open = self.importui.panel.open;
+            if design::tab(ui, "Cut technology", open).on_hover_text("Set layers and individual contours before importing the drawing.").clicked() {
+                self.importui.panel.open = !open;
+                self.importui.panel.row = None;
+            }
+            ui.separator();
+            // Measure the drawing against its print before it comes in (DR7–DR11).
+            if let Some(st) = self.importui.meas.toolbar(ui) {
+                self.importui.meas_note = st;
+                // One pointer tool at a time: measuring ends contour painting.
+                if self.importui.meas.on {
+                    self.importui.panel.row = None;
+                }
+            }
+        });
+        if let Some(e) = &self.importui.list_error {
+            egui::ScrollArea::vertical().id_salt("folder_error").min_scrolled_height(1.0).max_height(50.0).show(ui, |ui| {
+                design::message(ui, Tone::Warning, e);
+            });
         }
     }
 
@@ -1036,17 +1069,18 @@ impl App {
             })
             .collect();
         egui::ScrollArea::vertical().id_salt("import_places").auto_shrink([false, false]).show(ui, |ui| {
-            for (title, list) in [("PLACES", &iu.places), ("RECENT FOLDERS", &recent), (if cfg!(windows) { "DRIVES" } else { "COMPUTER" }, &iu.drives)] {
+            for (title, list) in [("Places", &iu.places), ("Recent folders", &recent), ("Drives", &iu.drives)] {
                 if list.is_empty() {
                     continue;
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new(title).size(10.5).strong().color(th().text_dim));
+                ui.label(design::caption(ui, title));
                 for pl in list {
                     let w = ui.available_width();
-                    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::click());
                     let here = pl.path == iu.dir;
-                    let bg = if here { th().accent_soft } else if r.hovered() { th().hover } else { Color32::TRANSPARENT };
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), here, &pl.label));
+                    let bg = if here { th().accent_soft } else if r.hovered() || r.has_focus() { th().hover } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(rect, 4.0, bg);
                     let p = ui.painter_at(rect);
                     if pl.icon.is_empty() {
@@ -1054,7 +1088,9 @@ impl App {
                     } else {
                         p.text(rect.left_center() + Vec2::new(14.0, 0.0), Align2::CENTER_CENTER, pl.icon, FontId::proportional(13.0), th().text_dim);
                     }
-                    p.text(rect.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER, &pl.label, FontId::proportional(13.0), if here { th().accent_fg } else { th().text });
+                    let font = FontId::proportional(13.0);
+                    let (title, _) = design::elide(ui, &pl.label, font.clone(), w - 30.0);
+                    p.text(rect.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER, title, font, if here { th().accent_fg } else { th().text });
                     if r.on_hover_text(pl.path.display().to_string()).clicked() {
                         go = Some(pl.path.clone());
                     }
@@ -1070,16 +1106,20 @@ impl App {
     fn import_list(&mut self, ui: &mut egui::Ui, rows: &[Entry], w: f32, h: f32, act: &mut Act) {
         let iu = &mut self.importui;
         let mut go: Option<PathBuf> = None;
-        let frame = egui::Frame::new().fill(th().field).stroke(Stroke::new(1.0, th().border)).corner_radius(4.0).inner_margin(1.0);
+        let frame = design::surface().inner_margin(1);
         frame.show(ui, |ui| {
             // The frame adds its margin and line around this (2 px a side).
             ui.set_min_size(Vec2::new(w - 4.0, h - 4.0));
             ui.set_max_width(w - 4.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             let cw = ui.available_width();
-            let (date_w, size_w, box_w) = (96.0, 70.0, 26.0);
+            // In the narrower list the sort buttons remain available and
+            // dates and sizes move below the name, preserving the reference.
+            let compact = cw < 426.0;
+            let row_h = if compact { 46.0 } else { 32.0 };
+            let (date_w, size_w, box_w) = if compact { (60.0, 54.0, 28.0) } else { (112.0, 76.0, 28.0) };
             // Header: pick all, and the columns that sort the list.
-            let (hr, _) = ui.allocate_exact_size(Vec2::new(cw, 24.0), Sense::hover());
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(cw, 32.0), Sense::hover());
             ui.painter().rect_filled(hr, 0.0, th().pane_header);
             // Columns line up with the rows, which leave room for the scroll bar.
             let rw_id = egui::Id::unique("import_row_w");
@@ -1088,15 +1128,28 @@ impl App {
             let files: Vec<&Entry> = rows.iter().filter(|e| !e.dir).collect();
             let all_picked = !files.is_empty() && files.iter().all(|e| iu.picked.contains(&e.path));
             let box_rect = Rect::from_center_size(Pos2::new(hr.left() + box_w / 2.0, hr.center().y), Vec2::splat(14.0));
-            if paint_check(ui, box_rect, all_picked, egui::Id::unique("import_all")).clicked() {
+            if paint_check(ui, box_rect, all_picked, egui::Id::unique("import_all"), "Select all visible drawings").on_hover_text("Select all visible drawings (Ctrl + A)").clicked() {
                 iu.picked = if all_picked { BTreeSet::new() } else { files.iter().map(|e| e.path.clone()).collect() };
             }
-            let cols = [(SortBy::Name, "Name", Rect::from_min_max(Pos2::new(hr.left() + box_w, hr.top()), Pos2::new(hr.right() - date_w - size_w, hr.bottom()))), (SortBy::Date, "Date modified", Rect::from_min_max(Pos2::new(hr.right() - date_w - size_w, hr.top()), Pos2::new(hr.right() - size_w, hr.bottom()))), (SortBy::Size, "Size", Rect::from_min_max(Pos2::new(hr.right() - size_w, hr.top()), hr.max))];
+            let cols = [(SortBy::Name, "Name", Rect::from_min_max(Pos2::new(hr.left() + box_w, hr.top()), Pos2::new(hr.right() - date_w - size_w, hr.bottom()))), (SortBy::Date, if compact { "Date" } else { "Date modified" }, Rect::from_min_max(Pos2::new(hr.right() - date_w - size_w, hr.top()), Pos2::new(hr.right() - size_w, hr.bottom()))), (SortBy::Size, "Size", Rect::from_min_max(Pos2::new(hr.right() - size_w, hr.top()), hr.max))];
             for (s, label, r) in cols {
                 let resp = ui.interact(r, egui::Id::unique(("import_sort", label)), Sense::click());
-                let arrow = if iu.sort == s { if iu.desc { " ▼" } else { " ▲" } } else { "" };
-                let (anchor, pos) = if s == SortBy::Size { (Align2::RIGHT_CENTER, r.right_center() - Vec2::new(10.0, 0.0)) } else { (Align2::LEFT_CENTER, r.left_center() + Vec2::new(6.0, 0.0)) };
-                ui.painter().text(pos, anchor, format!("{label}{arrow}"), FontId::proportional(12.0), if resp.hovered() { th().text_strong } else { th().text_dim });
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Sort by {label}")));
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_filled(r.shrink(1.0), 4, th().hover);
+                }
+                let sorted = iu.sort == s;
+                let ink = if sorted { th().accent_fg } else { th().text_dim };
+                let end = if sorted { 24.0 } else { 10.0 };
+                let (anchor, pos) = if s == SortBy::Size { (Align2::RIGHT_CENTER, r.right_center() - Vec2::new(end, 0.0)) } else { (Align2::LEFT_CENTER, r.left_center() + Vec2::new(6.0, 0.0)) };
+                ui.painter().text(pos, anchor, label, crate::design::weight(ui, 12.0), ink);
+                if sorted {
+                    use crate::engine::arrange::Dir;
+                    let arrow = crate::controls::Mark::Chevron(if iu.desc { Dir::Down } else { Dir::Up });
+                    let button = Rect::from_center_size(r.right_center() - Vec2::new(11.0, 0.0), Vec2::splat(15.0));
+                    arrow.paint(ui.painter(), button, ink, ink);
+                }
+                let resp = resp.on_hover_text(format!("Sort by {label} · {}", if sorted && !iu.desc { "descending" } else if sorted || s == SortBy::Name { "ascending" } else { "descending" }));
                 if resp.clicked() {
                     if iu.sort == s {
                         iu.desc = !iu.desc;
@@ -1106,7 +1159,7 @@ impl App {
                 }
             }
             if rows.is_empty() {
-                ui.add_space(30.0);
+                ui.add_space((ui.available_height() - 78.0).clamp(2.0, 30.0));
                 ui.vertical_centered(|ui| {
                     let msg = if iu.search.trim().is_empty() { "No drawings in this folder." } else { "Nothing here matches the search." };
                     ui.label(RichText::new(msg).color(th().text_dim));
@@ -1117,29 +1170,31 @@ impl App {
                 return;
             }
             // Keep the focused row in view when the keyboard moved it.
-            let mut sa = egui::ScrollArea::vertical().id_salt(("import_rows", iu.dir.clone())).auto_shrink([false, false]);
+            let mut sa = egui::ScrollArea::vertical().id_salt(("import_rows", iu.dir.clone(), compact)).auto_shrink([false, false]);
             if iu.scroll_to_focus {
                 iu.scroll_to_focus = false;
                 if let Some(i) = iu.focus.as_ref().and_then(|f| rows.iter().position(|e| &e.path == f)) {
                     let view_h = ui.available_height();
-                    let y = i as f32 * ROW_H;
+                    let y = i as f32 * row_h;
                     let cur = ui.data(|d| d.get_temp::<f32>(egui::Id::unique("import_rows_off"))).unwrap_or(0.0);
                     if y < cur {
                         sa = sa.vertical_scroll_offset(y);
-                    } else if y + ROW_H > cur + view_h {
-                        sa = sa.vertical_scroll_offset(y + ROW_H - view_h);
+                    } else if y + row_h > cur + view_h {
+                        sa = sa.vertical_scroll_offset(y + row_h - view_h);
                     }
                 } else {
                     sa = sa.vertical_scroll_offset(0.0);
                 }
             }
-            let out = sa.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            let out = sa.show_rows(ui, row_h, rows.len(), |ui, range| {
                 let rw = ui.available_width();
                 ui.data_mut(|d| d.insert_temp(rw_id, rw));
                 for e in &rows[range] {
-                    let (rect, r) = ui.allocate_exact_size(Vec2::new(rw, ROW_H), Sense::click());
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(rw, row_h), Sense::click());
                     let picked = iu.picked.contains(&e.path);
                     let focused = iu.focus.as_ref() == Some(&e.path);
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, &e.name));
+                    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&e.name);
                     let bg = if picked || (focused && e.dir) { th().accent_soft } else if r.hovered() { th().hover } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(rect, 0.0, bg);
                     if focused {
@@ -1148,7 +1203,7 @@ impl App {
                     let box_rect = Rect::from_center_size(Pos2::new(rect.left() + box_w / 2.0, rect.center().y), Vec2::splat(14.0));
                     let mut box_hit = false;
                     if !e.dir {
-                        box_hit = paint_check(ui, box_rect, picked, egui::Id::unique(("import_pick", &e.path))).clicked();
+                        box_hit = paint_check(ui, box_rect, picked, egui::Id::unique(("import_pick", &e.path)), &e.name).clicked();
                     }
                     let p = ui.painter_at(rect);
                     let x = rect.left() + box_w;
@@ -1157,12 +1212,18 @@ impl App {
                     } else {
                         ext_tag(&p, Rect::from_center_size(Pos2::new(x + 15.0, rect.center().y), Vec2::new(30.0, 15.0)), &e.path);
                     }
-                    let name_clip = Rect::from_min_max(Pos2::new(x + 34.0, rect.top()), Pos2::new(rect.right() - date_w - size_w - 4.0, rect.bottom()));
-                    ui.painter_at(name_clip).text(name_clip.left_center(), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), th().text_strong);
+                    let left = x + 34.0;
+                    let right = rect.right() - if compact { 6.0 } else { date_w + size_w + 4.0 };
+                    let font = if picked { design::weight(ui, 13.0) } else { FontId::proportional(13.0) };
+                    let (name, _) = design::elide(ui, &e.name, font.clone(), right - left);
+                    let name_y = if compact { rect.center().y - 9.0 } else { rect.center().y };
+                    p.text(Pos2::new(left, name_y), Align2::LEFT_CENTER, name, font, if picked { th().accent_fg } else { th().text_strong });
                     let date = e.modified.map(crate::jobtree::civil_date).unwrap_or_default();
-                    p.text(Pos2::new(rect.right() - date_w - size_w + 6.0, rect.center().y), Align2::LEFT_CENTER, date, FontId::proportional(12.0), th().text_dim);
+                    let meta_y = if compact { rect.center().y + 9.0 } else { rect.center().y };
+                    let date_x = if compact { left } else { rect.right() - date_w - size_w + 6.0 };
+                    p.text(Pos2::new(date_x, meta_y), Align2::LEFT_CENTER, date, FontId::proportional(12.0), th().text_dim);
                     if !e.dir {
-                        p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, size_text(e.size), FontId::proportional(12.0), th().text_dim);
+                        p.text(Pos2::new(rect.right() - 10.0, meta_y), Align2::RIGHT_CENTER, size_text(e.size), FontId::proportional(12.0), th().text_dim);
                     }
                     // The box and Ctrl turn one file's pick on or off, Shift
                     // picks a range, a plain click picks only that file.
@@ -1203,36 +1264,15 @@ impl App {
     /// The right column: the focused drawing as it will come in, its size and
     /// what the import will say about it; Preview on/off, the cut technology
     /// panel (IM11) and the import settings.
-    fn import_preview_pane(&mut self, ui: &mut egui::Ui, w: f32, unit: LenUnit, act: &mut Act) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Preview").strong().color(th().text_strong));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let r = ui.checkbox(&mut self.cfg.import_preview, "Show").on_hover_text("Read and draw the picked drawing (turn off to browse large folders on a slow network faster)");
-                if r.changed() {
-                    self.importui.loading = None;
-                }
-                let open = self.importui.panel.open;
-                let tip = "Set the drawing's layers and paint its contours (cut, mark, no cut, bend line, leave out) before it is imported";
-                if ui.selectable_label(open, "Cut technology").on_hover_text(tip).clicked() {
-                    self.importui.panel.open = !open;
-                    self.importui.panel.row = None;
-                }
-            });
-        });
-        // Measure the drawing against its print before it comes in (DR7–DR11).
-        if let Some(st) = self.importui.meas.toolbar(ui) {
-            self.importui.meas_note = st;
-            // One pointer tool at a time: measuring ends contour painting.
-            if self.importui.meas.on {
-                self.importui.panel.row = None;
-            }
-        }
+    fn import_preview_pane(&mut self, ui: &mut egui::Ui, unit: LenUnit) {
+        let w = ui.available_width();
         let panel = self.importui.panel.open;
-        let side = if panel { (ui.available_height() - 130.0).max(160.0) } else { w.min(ui.available_height() - 150.0).max(160.0) };
+        let room = ui.available_height();
+        let side = (room - if panel { 116.0 } else { 104.0 }).max((room * 0.53).clamp(60.0, 116.0));
         // Measuring takes the press, so the window doesn't take it as a drag.
         let sense = if panel || self.importui.meas.on { Sense::click_and_drag() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, side), sense);
-        ui.painter().rect_filled(rect, 6.0, th().card);
+        ui.painter().rect_filled(rect, 6.0, th().field);
         ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, th().border), StrokeKind::Inside);
         // The drawing as it will come in, with what was set for it (IM11).
         let cur = self.importui.current(&self.cfg, &self.spec);
@@ -1294,9 +1334,11 @@ impl App {
                     self.importui.meas_note = st;
                 }
                 let made = cur.filter(|c| c.ix == ix).map_or_else(|| pp.part.clone(), |c| c.made);
-                self.paint_preview(ui, &resp, pp, &made, ix, unit, rect);
+                let readings = self.paint_preview(ui, &resp, pp, &made, ix, unit, rect);
                 info.extend(preview_lines(pp, &made, d.format, unit, panel));
-                if self.importui.meas.on && !self.importui.meas_note.is_empty() {
+                if !readings.is_empty() {
+                    info.splice(..0, readings.into_iter().map(|r| (r, th().accent_fg)));
+                } else if self.importui.meas.on && !self.importui.meas_note.is_empty() {
                     info.insert(info.len().min(1), (self.importui.meas_note.clone(), th().accent_fg));
                 }
                 // What the last paint or layer change did, or why not (IM11).
@@ -1319,64 +1361,75 @@ impl App {
         } else {
             ui.add_space(4.0);
         }
-        egui::ScrollArea::vertical().id_salt("import_info").max_height((ui.available_height() - 34.0).max(40.0)).auto_shrink([false, true]).show(ui, |ui| {
+        let area = egui::ScrollArea::vertical().id_salt(("import_info", &iu.focus, iu.part_ix, iu.meas.on))
+            .min_scrolled_height(1.0).max_height(ui.available_height().max(14.0)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for (i, (t, c)) in info.iter().enumerate() {
-                let rt = RichText::new(t).color(*c);
-                ui.add(egui::Label::new(if i == 0 { rt.strong().size(14.0) } else { rt.size(12.0) }).wrap());
+                let rt = if i == 0 { design::heading(ui, t, 14.0).color(*c) } else { RichText::new(t).size(12.5).color(*c) };
+                ui.add(egui::Label::new(rt).wrap());
             }
         });
-        ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-            let r = ui.button("Configure…").on_hover_text("How drawings are read: part data from the file name, reference prefix and suffix");
-            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                ui.set_min_width(300.0);
-                ui.label(RichText::new("Part data from the file name").strong());
-                ui.label(RichText::new("Fields: [Reference] [Quantity] [Material] [Thickness]; * skips text.").size(11.5).color(th().text_dim));
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.name_format).hint_text("[Reference]_[Quantity]_[Material]").desired_width(280.0));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Reference prefix");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_prefix).desired_width(60.0));
-                    ui.label("suffix");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.ref_suffix).desired_width(60.0));
-                });
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("Drawings that don't say their unit are read in {} (Settings → Nesting → Units).", unit.label())).size(11.5).color(th().text_dim));
-                ui.add_space(4.0);
-                if ui.button("All settings…").clicked() {
-                    *act = Act::Settings;
-                }
-            });
-        });
+        crate::ui_parts::fade_if_more(ui, &area);
     }
 
-    /// File name, files of type, Import and Cancel (as the system's Open window lays them out).
+    /// Keep the import target, selection and action visible during preview edits.
     fn import_bottom(&mut self, ui: &mut egui::Ui, act: &mut Act) {
         let iu = &mut self.importui;
-        let (label_w, btn) = (96.0, Vec2::new(110.0, 26.0));
-        let field_w = (ui.available_width() - label_w - btn.x - 2.0 * ui.spacing().item_spacing.x - 4.0).max(200.0);
+        let cfg = &mut self.cfg;
+        let label_w = 88.0;
+        let field_w = (ui.available_width() - label_w - 204.0).max(200.0);
         let n = iu.picked.len();
-        let typed = iu.name_text != iu.name_auto && !iu.name_text.trim().is_empty();
         let mut go = false;
         ui.horizontal(|ui| {
-            ui.add_sized([label_w, btn.y], egui::Label::new("File name:"));
-            let r = ui.add_sized([field_w, btn.y - 4.0], egui::TextEdit::singleline(&mut iu.name_text).hint_text("Pick drawings above, or type a name"));
+            let label = ui.add_sized([label_w, 28.0], egui::Label::new(design::caption(ui, "File name")));
+            let r = ui.add_sized([field_w, 28.0], egui::TextEdit::singleline(&mut iu.name_text).hint_text("Pick drawings above, or type a name")).labelled_by(label.id);
             go |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let label = if n > 1 { format!("Import {n}") } else { "Import".into() };
-            let primary = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(th().accent).min_size(btn);
-            go |= ui.add_enabled(n > 0 || typed, primary).on_hover_text("Add the picked drawings to the job (Enter)").clicked();
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let r = ui.button("Drawing options…").on_hover_text("Read part data from the name and set a reference prefix or suffix.");
+                design::form_popup(&r, 370.0, |ui| {
+                    ui.label(design::heading(ui, "Part data from the file name", 15.0));
+                    ui.label(design::secondary("Use [Reference], [Quantity], [Material] and [Thickness]. Keep the separators. Use * to skip a field."));
+                    let pattern = ui.label(design::caption(ui, "File name pattern (optional)"));
+                    ui.add(egui::TextEdit::singleline(&mut cfg.name_format).hint_text("e.g. [Reference]_[Quantity]_[Material]").desired_width(f32::INFINITY))
+                        .labelled_by(pattern.id);
+                    ui.columns(2, |cols| {
+                        let prefix = cols[0].label(design::caption(&cols[0], "Reference prefix"));
+                        cols[0].add(egui::TextEdit::singleline(&mut cfg.ref_prefix).desired_width(f32::INFINITY)).labelled_by(prefix.id);
+                        let suffix = cols[1].label(design::caption(&cols[1], "Reference suffix"));
+                        cols[1].add(egui::TextEdit::singleline(&mut cfg.ref_suffix).desired_width(f32::INFINITY)).labelled_by(suffix.id);
+                    });
+                    crate::settings_ui::name_preview(ui, &cfg.name_format, &cfg.ref_prefix, &cfg.ref_suffix);
+                    ui.label(design::secondary(format!("Drawings without units use {}.", cfg.nesting.units.label())));
+                    design::actions(ui, |ui| {
+                        if ui.button("Change units…").on_hover_text("Open the units used for lengths throughout the app.").clicked() {
+                            *act = Act::Units;
+                            ui.close();
+                        }
+                        if ui.button("All settings…").on_hover_text("Open Settings at the file name pattern.").clicked() {
+                            *act = Act::Settings;
+                            ui.close();
+                        }
+                    });
+                });
+            });
         });
+        let typed = iu.name_text != iu.name_auto && !iu.name_text.trim().is_empty();
         ui.horizontal(|ui| {
-            ui.add_sized([label_w, btn.y], egui::Label::new("Files of type:"));
+            let label = ui.add_sized([label_w, 28.0], egui::Label::new(design::caption(ui, "Files of type")));
             let before = iu.filter;
-            crate::widgets::pick_list(ui, "import_filter", Some(field_w), iu.filter.label(), &mut iu.filter, Filter::list(), |f| f.label());
+            crate::widgets::pick_list(ui, "import_filter", Some(field_w), iu.filter.label(), &mut iu.filter, Filter::list(), |f| f.label()).labelled_by(label.id);
             // Files the new type hides aren't imported.
             if iu.filter != before {
                 let filter = iu.filter;
                 iu.picked.retain(|p| filter.accepts(p));
             }
-            if ui.add(egui::Button::new("Cancel").min_size(btn)).clicked() {
-                *act = Act::Close;
-            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Cancel").clicked() { *act = Act::Close; }
+                let label = if n > 1 && !typed { format!("Import {n}") } else { "Import".into() };
+                go |= design::named_primary(ui, "Import drawings", &label, n > 0 || typed)
+                    .on_hover_text("Add the picked drawings to the job (Enter)")
+                    .on_disabled_hover_text("Pick one or more files or type a name first.").clicked();
+            });
         });
         if !go {
             return;
@@ -1400,8 +1453,12 @@ impl App {
 }
 
 /// A check box drawn at `r` that answers clicks.
-fn paint_check(ui: &mut egui::Ui, r: Rect, on: bool, id: egui::Id) -> egui::Response {
+fn paint_check(ui: &mut egui::Ui, r: Rect, on: bool, id: egui::Id, label: &str) -> egui::Response {
     let resp = ui.interact(r.expand(4.0), id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(3.0), 4, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+    }
     let p = ui.painter();
     if on {
         p.rect_filled(r, 3.0, th().accent);
@@ -1491,12 +1548,15 @@ impl App {
     /// lines. With a row of the cut technology panel chosen, clicks, boxes
     /// and sweeps on it paint the part (IM11, CS6); `ix` is its place in the file.
     #[allow(clippy::too_many_arguments)]
-    fn paint_preview(&mut self, ui: &egui::Ui, resp: &egui::Response, pp: &PreviewPart, made: &Result<(Part, Vec<String>), String>, ix: usize, unit: LenUnit, rect: Rect) {
+    fn paint_preview(&mut self, ui: &egui::Ui, resp: &egui::Response, pp: &PreviewPart, made: &Result<(Part, Vec<String>), String>, ix: usize, unit: LenUnit, rect: Rect) -> Vec<String> {
+        let mut readings = Vec::new();
         let p = ui.painter_at(rect);
         match made {
             Ok((part, _)) => {
                 let (w, h) = (part.w.max(1e-6), part.h.max(1e-6));
-                let (o, s) = fit(rect.shrink(30.0), w, h);
+                // Only the right and lower edges carry dimensions.
+                let inner = Rect::from_min_max(rect.min + Vec2::splat(10.0), rect.max - Vec2::splat(25.0));
+                let (o, s) = fit(inner, w, h);
                 let map = crate::view::Map::scaled(o, s, rect);
                 let to_w = |q: Pos2| map.world(q);
                 let col = part_color(self.color_seq);
@@ -1544,7 +1604,7 @@ impl App {
                     if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
                         self.importui.meas_note = st;
                     }
-                    self.importui.meas.paint(&p, &map, unit);
+                    self.importui.meas.paint_markers(&p, &map, unit, |_, text| readings.push(text));
                 }
             }
             Err(_) => {
@@ -1586,10 +1646,11 @@ impl App {
                     if let Some(st) = self.importui.meas.canvas(ui, resp, &list, &to_w, s, unit) {
                         self.importui.meas_note = st;
                     }
-                    self.importui.meas.paint(&p, &map, unit);
+                    self.importui.meas.paint_markers(&p, &map, unit, |_, text| readings.push(text));
                 }
             }
         }
+        readings
     }
 
     /// The preview's cut technology panel (IM11): the drawing's layer rows,
@@ -1601,7 +1662,7 @@ impl App {
         let names = mt.qualities.clone();
         let guide = crate::engine::qualityguide::guide(&self.spec, &mt, &self.cfg.machine());
         let cur = self.importui.current(&self.cfg, &self.spec);
-        let frame = egui::Frame::new().fill(th().panel).stroke(Stroke::new(1.0, th().border)).corner_radius(4.0);
+        let frame = design::surface().inner_margin(0);
         let mut set: Option<(String, LayerRole)> = None;
         frame.show(ui, |ui| {
             ui.set_min_size(Vec2::new(w - 2.0, h - 2.0));
@@ -1616,50 +1677,50 @@ impl App {
             }
             egui::ScrollArea::vertical().id_salt("import_cut_panel").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(6.0);
-                let section = |ui: &mut egui::Ui, t: &str| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(t).size(10.5).strong().color(th().text_dim));
-                    });
-                };
-                section(ui, "LAYERS");
+                ui.horizontal(|ui| {
+                    ui.add_space(3.0);
+                    ui.label(design::heading(ui, "Layers", 14.0));
+                });
                 match &cur {
                     None => {
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Pick a drawing to set its layers and contours.").size(11.5).color(th().text_dim));
-                        });
+                        design::message(ui, Tone::Info, "Pick a drawing to set its layers and contours.");
+                        return;
                     }
                     Some(c) => {
                         for row in layer_rows(&c.d, &c.choices) {
                             ui.horizontal(|ui| {
                                 ui.add_space(8.0);
-                                let pick_w = 96.0;
+                                let pick_w = 100.0;
                                 let name_w = (ui.available_width() - pick_w - 14.0).max(40.0);
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(name_w, 22.0), Sense::hover());
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(name_w, 28.0), Sense::hover());
                                 let p = ui.painter_at(r);
-                                p.text(r.left_center(), Align2::LEFT_CENTER, &row.name, FontId::proportional(12.5), th().text_strong);
+                                let font = FontId::proportional(12.5);
+                                let (layer, _) = design::elide(ui, &row.name, font.clone(), (name_w - 36.0).max(22.0));
+                                p.text(r.left_center(), Align2::LEFT_CENTER, layer, font, th().text_strong);
                                 p.text(r.right_center() - Vec2::new(4.0, 0.0), Align2::RIGHT_CENTER, row.objects.to_string(), FontId::proportional(11.0), th().text_dim);
                                 let why = row.why.as_ref().map_or(String::new(), |w| format!("\nStarts as Leave out: {w}."));
                                 resp.on_hover_text(format!("{}: {} object(s){why}", row.name, row.objects));
-                                egui::ComboBox::from_id_salt(("import_layer_role", &row.name)).width(pick_w).selected_text(row.role.label()).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt(("import_layer_role", &row.name)).width(pick_w).selected_text(row.role.label()).show_choices(ui, |ui| {
                                     for role in LayerRole::ALL {
                                         if ui.selectable_label(row.role == role, role.label()).clicked() && row.role != role {
                                             set = Some((row.name.clone(), role));
                                         }
                                     }
-                                });
+                                }).response.accessible_name(format!("Role for layer {}", row.name));
                             });
                         }
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
-                            ui.add(egui::Label::new(RichText::new("Setting a layer sets all its lines. Rows in [ ] hold what the drawing hides or draws as centre / dashed lines; they start as Leave out.").size(11.0).color(th().text_dim)).wrap());
+                            ui.add(egui::Label::new(RichText::new("A layer choice affects every line. Hidden, centre and dashed lines in [ ] start as Leave out.").size(11.0).color(th().text_dim)).wrap());
                         });
                     }
                 }
                 ui.add_space(6.0);
                 ui.separator();
-                section(ui, "CONTOURS");
+                ui.horizontal(|ui| {
+                    ui.add_space(3.0);
+                    ui.label(design::heading(ui, "Contours", 14.0));
+                });
                 let locked = match &cur {
                     None => Some("Pick a drawing first."),
                     Some(c) if c.made.is_err() => Some("No part can be made from this drawing with these layers: set the layers above."),
@@ -2034,6 +2095,18 @@ mod tests {
     }
 
     #[test]
+    fn import_columns_fit_with_and_without_technology() {
+        for width in [740.0, 796.5, 942.0, 1100.25, 1280.0, 1823.5] {
+            for technology in [false, true] {
+                let (side, list, preview) = browser_widths(width, technology);
+                assert!((side + list + preview - width).abs() < 0.01);
+                assert!(side >= if technology { 244.0 } else { 138.0 });
+                assert!(list >= 220.0 && preview >= 270.0);
+            }
+        }
+    }
+
+    #[test]
     fn the_window_lists_a_folder_and_previews_a_drawing() {
         let d = crate::testdir::TestDir::new("importui");
         std::fs::create_dir_all(d.join("INCH")).unwrap();
@@ -2064,6 +2137,28 @@ mod tests {
         iu.up();
         assert_eq!(iu.dir, *d);
         assert_eq!(iu.focus.as_deref(), Some(d.join("INCH").as_path()));
+    }
+
+    #[test]
+    fn import_actions_fit_at_the_largest_interface_size_even_with_a_folder_warning() {
+        let (mut app, _dir, _) = window_on_layered_plate("compact_size");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(692.0, 461.0));
+        for panel in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::set_dark(&ctx, false);
+            app.importui.panel.open = panel;
+            for k in 0..12 {
+                if k == 6 { app.importui.list_error = Some("Choose an available folder.".into()); }
+                let raw = egui::RawInput { time: Some(k as f64 * 0.05), screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(raw, |ui| app.import_window(ui.ctx())).textures_delta.clear();
+                if k == 5 || k == 11 {
+                    let area = ctx.memory(|m| m.area_rect(egui::Id::unique("import_browser"))).unwrap();
+                    assert!(screen.expand(1.0).contains_rect(area), "{area:?} must fit inside {screen:?} (panel {panel})");
+                }
+            }
+            app.importui.list_error = None;
+        }
     }
 
     /// The window keeps its size while it is open: nothing in it is wider

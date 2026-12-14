@@ -15,7 +15,7 @@ use crate::theme::th;
 use crate::ui_parts::{menu_pick, with_alpha};
 use crate::{App, Screen};
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Order, Pos2, Rect, Sense, Shape as EShape, Stroke, UiBuilder, Vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Key, LayerId, Order, Pos2, Rect, Sense, Shape as EShape, Stroke, UiBuilder, Vec2};
 
 // Option 4 (not floatable) marks only the main work panes, never these
 // side panes (D4). The docking-manager switches the original sets up are
@@ -143,9 +143,19 @@ pub struct Dock {
     area: Rect,
 }
 
-pub const HEADER_H: f32 = 26.0;
+pub const HEADER_H: f32 = 30.0;
 const SPLIT_H: f32 = 6.0;
 const MIN_BODY: f32 = 70.0;
+
+// UX10: under the default split keep a job, its folder and both search
+// and stage controls visible. The summary can still scroll to all fields.
+fn lower_pane_reserve(pair: Option<(PaneId, PaneId)>, avail: f32, minimum: f32) -> f32 {
+    match pair {
+        Some((PaneId::JobTree, PaneId::JobSummary)) => minimum.min((avail - 151.0).max(42.0)),
+        Some((_, PaneId::NestProps | PaneId::PartProps)) => minimum.max((avail * 0.46).min(155.0)),
+        _ => minimum,
+    }
+}
 const STICKER: f32 = 34.0;
 const STRIP_W: f32 = 24.0;
 
@@ -211,6 +221,21 @@ impl Dock {
                 s.open && !s.floating && s.auto_hide == auto_hide && s.side == side
             })
             .collect()
+    }
+
+    /// UX10: preserve the saved pin positions when a program or the
+    /// cut panel needs more space. Floating panes stay independent.
+    fn pane_columns(&self, ws: Screen, tabs_only: bool) -> ([Vec<PaneId>; 2], [Vec<PaneId>; 2]) {
+        let sides = [Side::Left, Side::Right];
+        if tabs_only {
+            let tabs = sides.map(|side| self.in_ws(ws).filter(|&id| {
+                let st = self.get(id);
+                st.open && !st.floating && st.side == side
+            }).collect());
+            (tabs, Default::default())
+        } else {
+            (sides.map(|side| self.side_panes(ws, side, true)), sides.map(|side| self.side_panes(ws, side, false)))
+        }
     }
 
     pub fn floating(&self, ws: Screen) -> Vec<PaneId> {
@@ -522,11 +547,16 @@ impl App {
         self.dock.tab_rects.clear();
         self.dock.side_rects = [None, None];
         self.dock.area = ui.available_rect_before_wrap();
-        self.dock_keys(ui.ctx());
+        let width = self.dock.area.width();
+        // Two headings and splitters would leave no useful room in a
+        // short sheet window with the parts tray expanded.
+        let short = ws == Screen::Nesting && self.dock.area.height() < 174.0;
+        let temporary_tabs = short || (ws == Screen::Nesting && self.show_program && width < 580.0)
+            || (ws == Screen::Part && self.cut_panel.open && width < 670.0);
+        self.dock_keys(ui.ctx(), temporary_tabs);
         // Take the layout as it is now; changes made while drawing show next frame.
         self.dock.drawn.clear();
-        let snap_auto = [self.dock.side_panes(ws, Side::Left, true), self.dock.side_panes(ws, Side::Right, true)];
-        let snap_docked = [self.dock.side_panes(ws, Side::Left, false), self.dock.side_panes(ws, Side::Right, false)];
+        let (snap_auto, snap_docked) = self.dock.pane_columns(ws, temporary_tabs);
         let snap_float = self.dock.floating(ws);
         let snap_slide = self.dock.slide;
         // Auto-hide tab strips on the outer edges.
@@ -542,10 +572,19 @@ impl App {
             panel.resizable(false).exact_size(STRIP_W).frame(egui::Frame::new().fill(th().pane_header)).show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let mut y = full.top() + 6.0;
+                let max_height = ((full.height() - 6.0) / ids.len() as f32 - 6.0).max(22.0);
                 for id in ids {
-                    let g = ui.painter().layout_no_wrap(id.title().to_string(), FontId::proportional(12.5), th().text);
-                    let r = Rect::from_min_size(Pos2::new(full.left() + 2.0, y), Vec2::new(STRIP_W - 4.0, g.size().x + 16.0));
+                    let font = crate::design::weight(ui, 12.5);
+                    let (label, _) = crate::design::elide(ui, id.title(), font.clone(), max_height - 16.0);
+                    let g = ui.painter().layout_no_wrap(label, font, th().text);
+                    let r = Rect::from_min_size(Pos2::new(full.left() + 2.0, y), Vec2::new(STRIP_W - 4.0, (g.size().x + 16.0).min(max_height)));
                     let resp = ui.interact(r, Id::unique(("autohide_tab", id)), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, id.title()));
+                    let hint = if temporary_tabs && !self.dock.get(id).auto_hide {
+                        let restore = if short { "Make the drawing taller" } else if ws == Screen::Part { "Close Cut technology" } else { "Close the program" };
+                        format!("{} · {restore} to restore the pinned panel.", id.title())
+                    } else { id.title().to_owned() };
+                    let resp = resp.on_hover_text(hint);
                     let on = self.dock.slide == Some(id) || resp.hovered();
                     ui.painter().rect_filled(r, CornerRadius::same(5), if on { th().accent_soft } else { th().panel });
                     ui.painter().rect_filled(
@@ -576,7 +615,11 @@ impl App {
                 Side::Right => egui::Panel::right(("dock_right", ws as u8)),
             };
             let width = if ids.contains(&PaneId::JobTree) { 292.0 } else { NEW_PANE_W };
-            panel.resizable(true).default_size(width).min_size(180.0).frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
+            // A wider saved panel must still leave useful room for the
+            // main drawing or job list after the window is resized.
+            let reserve = if side == Side::Left && !snap_docked[1].is_empty() { 500.0 } else { 348.0 };
+            let max_width = (ui.available_width() - reserve).max(180.0);
+            panel.resizable(true).default_size(width).size_range(180.0..=max_width).frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 self.dock.side_rects[k] = Some(full);
                 self.dock_column(ui, side, &ids, full);
@@ -584,15 +627,15 @@ impl App {
             });
         }
         let ctx = ui.ctx().clone();
-        self.slide_out(&ctx, snap_slide);
+        self.slide_out(&ctx, snap_slide, temporary_tabs);
         for id in snap_float {
             self.floating_pane(&ctx, id);
         }
     }
 
     /// Ctrl+Tab / Alt+F6 step through the panes (Shift goes back).
-    fn dock_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+    fn dock_keys(&mut self, ctx: &egui::Context, temporary_tabs: bool) {
+        if !crate::design::workspace_keys(ctx) {
             return;
         }
         let (step, back) = ctx.input(|i| {
@@ -606,7 +649,7 @@ impl App {
         let ws = self.screen;
         if let Some(id) = self.dock.next_pane(ws, back) {
             self.dock.active = Some(id);
-            if self.dock.get(id).auto_hide {
+            if self.dock.get(id).auto_hide || (temporary_tabs && !self.dock.get(id).floating) {
                 self.dock.slide = Some(id);
                 self.dock.slide_seen = ctx.input(|i| i.time) + 2.0;
             }
@@ -624,8 +667,17 @@ impl App {
         let fixed_total: f32 = expanded.iter().filter(|&&k| Some(k) != fill).map(|&k| self.dock.get(ids[k]).height).sum();
         let chrome = n as f32 * HEADER_H + n.saturating_sub(1) as f32 * SPLIT_H;
         let avail = (full.height() - chrome).max(0.0);
-        let fill_min = if fill.is_some() { MIN_BODY } else { 0.0 };
-        let scale = if fixed_total > 0.0 && fixed_total > avail - fill_min { ((avail - fill_min).max(0.0) / fixed_total).max(0.0) } else { 1.0 };
+        // On shorter screens keep the first two fields of the inspector
+        // visible. An explicit splitter position still takes precedence.
+        // Both panels must retain a usable scroll area when a second tray
+        // opens. Share the remaining space if two minimums no longer fit.
+        let fill_min = if fill.is_none() { 0.0 } else { MIN_BODY.min(avail / expanded.len() as f32) };
+        let default_pair = match expanded.as_slice() {
+            &[first, last] if ids[first].default_height() == fixed_total => Some((ids[first], ids[last])),
+            _ => None,
+        };
+        let reserve = lower_pane_reserve(default_pair, avail, fill_min);
+        let scale = if fixed_total > 0.0 && fixed_total > avail - reserve { ((avail - reserve).max(0.0) / fixed_total).max(0.0) } else { 1.0 };
         let fill_h = (avail - fixed_total * scale).max(0.0);
         let mut y = full.top();
         for (k, &id) in ids.iter().enumerate() {
@@ -681,21 +733,22 @@ impl App {
     fn pane_body_in(&mut self, ui: &mut egui::Ui, id: PaneId, body: Rect) {
         let mut child = ui.new_child(UiBuilder::new().max_rect(body).id_salt(("pane_body", id)));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
-        self.pane_footer(&mut child, id);
-        if id == PaneId::JobTree {
+        let inline = self.pane_footer(&mut child, id);
+        if matches!(id, PaneId::JobTree | PaneId::PartList) {
             self.pane_body(&mut child, id);
             return;
         }
-        let out = egui::ScrollArea::vertical().id_salt(("pane_scroll", id)).auto_shrink([false, false]).show(&mut child, |ui| {
+        let out = egui::ScrollArea::vertical().id_salt(("pane_scroll", id)).min_scrolled_height(1.0).auto_shrink([false, false]).show(&mut child, |ui| {
             ui.add_space(4.0);
             self.pane_body(ui, id);
+            if let Some(h) = inline { self.nest_plan_bar(ui, h); }
             ui.add_space(6.0);
         });
         crate::ui_parts::fade_if_more(&child, &out);
     }
 
     /// An auto-hidden pane slid out over the work area from its tab.
-    fn slide_out(&mut self, ctx: &egui::Context, slide: Option<PaneId>) {
+    fn slide_out(&mut self, ctx: &egui::Context, slide: Option<PaneId>, temporary_tabs: bool) {
         self.dock.slide_rect = None;
         let Some(id) = slide.filter(|_| self.dock.slide == slide) else { return };
         if self.dock.drawn.contains(&id) {
@@ -704,7 +757,7 @@ impl App {
         self.dock.drawn.push(id);
         let ws = self.screen;
         let st = self.dock.get(id);
-        if !st.open || !st.auto_hide || !PaneId::for_screen(ws).contains(&id) {
+        if !st.open || !(st.auto_hide || temporary_tabs) || !PaneId::for_screen(ws).contains(&id) {
             self.dock.slide = None;
             return;
         }
@@ -767,14 +820,15 @@ impl App {
                 let acts = self.pane_title_bar(ui, hdr, id);
                 self.handle_header(ctx, id, hdr, Vec2::ZERO, acts);
                 if !self.dock.get(id).collapsed {
-                    self.pane_footer(ui, id);
-                    if id == PaneId::JobTree {
+                    let inline = self.pane_footer(ui, id);
+                    if matches!(id, PaneId::JobTree | PaneId::PartList) {
                         self.pane_body(ui, id);
                         return;
                     }
                     let out = egui::ScrollArea::vertical().id_salt(("float_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
                         ui.add_space(4.0);
                         self.pane_body(ui, id);
+                        if let Some(h) = inline { self.nest_plan_bar(ui, h); }
                         ui.add_space(6.0);
                     });
                     crate::ui_parts::fade_if_more(ui, &out);
@@ -808,7 +862,7 @@ impl App {
             } else if was.floating && !now.floating {
                 self.status = format!("'{}' docked on the {}.", id.title(), if now.side == Side::Left { "left" } else { "right" });
             } else if was.no_dock {
-                self.status = format!("'{}' is set to Floating — choose Docking in its ▾ menu first.", id.title());
+                self.status = format!("'{}' is set to Floating — choose Docking in its panel menu first.", id.title());
             }
         }
         match a.menu {
@@ -994,17 +1048,24 @@ impl App {
         for (dx, dy) in [(0.0, -4.0), (0.0, 0.0), (0.0, 4.0), (4.0, -4.0), (4.0, 0.0), (4.0, 4.0)] {
             p.circle_filled(Pos2::new(hdr.left() + 8.0 + dx, hdr.center().y + dy), 1.1, if hovered { t.text } else { t.text_dim });
         }
-        p.text(hdr.left_center() + Vec2::new(22.0, 0.0), Align2::LEFT_CENTER, id.title(), FontId::proportional(13.0), if active { t.accent_fg } else { t.text_strong });
+        let face = crate::design::weight(ui, 13.5);
+        let room = hdr.width() - if st.floating { 76.0 } else { 100.0 };
+        let (title, cut) = crate::design::elide(ui, id.title(), face.clone(), room);
+        p.text(hdr.left_center() + Vec2::new(22.0, 0.0), Align2::LEFT_CENTER, title, face, if active { t.accent_fg } else { t.text_strong });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, id.title()));
+        let resp = if cut { resp.on_hover_text(id.title()) } else { resp };
 
         // Buttons right to left: × (hide), pin (auto hide; not on floating panes), ▾ menu.
         let y = hdr.center().y;
         let mut slot = 0.0;
         let mut button = |tag: &str, tip: &str, enabled: bool| -> (bool, Rect, bool, egui::Response) {
-            let r = Rect::from_center_size(Pos2::new(hdr.right() - 13.0 - slot * 22.0, y), Vec2::splat(20.0));
+            let r = Rect::from_center_size(Pos2::new(hdr.right() - 14.0 - slot * 24.0, y), Vec2::splat(23.0));
             slot += 1.0;
             let b = ui.interact(r, Id::unique(("pane_btn", id, tag)), if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
-            if b.hovered() && enabled {
-                p.rect_filled(r, CornerRadius::same(5), with_alpha(t.accent, 40));
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+            if (b.hovered() || b.has_focus()) && enabled {
+                p.rect_filled(r, CornerRadius::same(5), if tag == "close" { t.danger_bg } else { t.accent_soft });
+                if b.has_focus() { p.rect_stroke(r, 5, Stroke::new(1.0, t.accent_fg), egui::StrokeKind::Inside); }
             }
             (b.clicked() && enabled, r, b.hovered() && enabled, b)
         };
@@ -1036,9 +1097,9 @@ impl App {
         let mut menu = None;
         let (_, rm, hm, b) = button("menu", "Window position", true);
         let c = rm.center();
-        p.add(EShape::convex_polygon(vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 2.5)], col(hm, true).color, Stroke::NONE));
-        egui::Popup::menu(&b).show(|ui| {
-            menu = pane_menu_items(ui, st, opts);
+        crate::controls::Mark::Chevron(crate::engine::arrange::Dir::Down).paint(&p, Rect::from_center_size(c, Vec2::splat(16.0)), col(hm, true).color, t.accent_fg);
+        crate::design::command_menu(&b, |ui| {
+            menu = pane_menu_items(ui, id, st, opts);
         });
 
         acts.close = close;
@@ -1046,7 +1107,7 @@ impl App {
         acts.toggle_docking = resp.double_clicked();
         acts.activate = resp.clicked() || resp.drag_started();
         acts.menu = menu;
-        if resp.hovered() && !(hc) {
+        if resp.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|pt| pt.x < rm.left()) {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if resp.drag_started() {
@@ -1058,13 +1119,13 @@ impl App {
         // A right-click on a pane shows the same pane menu at the pointer
         // (D7).
         resp.context_menu(|ui| {
-            ctx_menu = pane_menu_items(ui, st, opts);
+            ctx_menu = pane_menu_items(ui, id, st, opts);
             ui.separator();
-            ui.label(egui::RichText::new("Side panels").strong());
+            ui.label(crate::design::caption(ui, "Side panels"));
             for &pid in PaneId::for_screen(ws) {
                 let on = self.dock.get(pid).open;
                 let last = self.dock.options(ws, pid) & OPT_NO_CLOSEABLE != 0;
-                menu_pick(ui.add_enabled(!last, egui::Checkbox::new(&mut on.clone(), pid.title())).clicked(), ui, &mut ctx_menu, || MenuAct::Toggle(pid));
+                menu_pick(ui.add_enabled(!last, egui::Checkbox::new(&mut on.clone(), pid.title())).on_disabled_hover_text(KEEP_PANEL).clicked(), ui, &mut ctx_menu, || MenuAct::Toggle(pid));
             }
             ui.separator();
             menu_pick(ui.button("Reset panel layout").clicked(), ui, &mut ctx_menu, || MenuAct::Reset);
@@ -1078,19 +1139,35 @@ impl App {
     /// What stays at the bottom of a pane while its contents scroll above it:
     /// the Nesting Explorer's "Nest all will use" bar (JS10), so it is in
     /// view however long the sheet tree gets.
-    fn pane_footer(&mut self, ui: &mut egui::Ui, id: PaneId) {
+    /// A very short panel returns its height so the plan can scroll with the
+    /// tree. A fixed footer would otherwise cover the rows above it.
+    fn pane_footer(&mut self, ui: &mut egui::Ui, id: PaneId) -> Option<f32> {
         if id == PaneId::NestTree {
+            let height = ui.available_height();
+            if height < 165.0 { return Some(height); }
             egui::Panel::bottom(("pane_footer", id))
                 .frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 4, top: 4, bottom: 4 }))
                 .show_separator_line(false)
-                .show(ui, |ui| self.nest_plan_bar(ui));
+                .show(ui, |ui| self.nest_plan_bar(ui, height));
         }
+        None
     }
 
     /// The contents of each pane.
     pub fn pane_body(&mut self, ui: &mut egui::Ui, id: PaneId) {
         match id {
-            PaneId::NestProps | PaneId::PartProps => egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| self.part_editor(ui)).inner,
+            PaneId::NestProps | PaneId::PartProps => {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
+                    if ui.available_width() < 225.0 {
+                        crate::design::overflow(ui, "narrow_fields", |ui| {
+                            ui.set_width(225.0);
+                            self.part_editor(ui);
+                        });
+                    } else {
+                        self.part_editor(ui);
+                    }
+                });
+            }
             _ => {
                 egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 4, top: 0, bottom: 0 }).show(ui, |ui| match id {
                     PaneId::NestTree => self.nest_tree_body(ui),
@@ -1106,6 +1183,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_job_split_keeps_room_for_the_first_job_and_only_adjusts_the_default() {
+        let jobs = Some((PaneId::JobTree, PaneId::JobSummary));
+        assert_eq!(lower_pane_reserve(jobs, 194.0, 70.0), 43.0);
+        assert_eq!(lower_pane_reserve(jobs, 360.0, 70.0), 70.0);
+        assert_eq!(lower_pane_reserve(None, 194.0, 70.0), 70.0);
+        assert_eq!(lower_pane_reserve(Some((PaneId::JobSummary, PaneId::JobTree)), 194.0, 70.0), 70.0);
+        assert_eq!(lower_pane_reserve(jobs, 32.0, 16.0), 16.0);
+    }
+
+    #[test]
+    fn painting_on_a_small_display_keeps_the_parts_pane_available_and_restores_its_position() {
+        let mut dock = Dock::default();
+        dock.apply_drop(Screen::Part, PaneId::PartProps, Drop::Dock(Side::Right, 0));
+        let saved = dock.to_text();
+        let (tabs, pinned) = dock.pane_columns(Screen::Part, true);
+        assert_eq!(tabs[0], [PaneId::PartList]);
+        assert_eq!(tabs[1], [PaneId::PartProps]);
+        assert!(pinned.iter().all(Vec::is_empty));
+        let (tabs, pinned) = dock.pane_columns(Screen::Part, false);
+        assert!(tabs.iter().all(Vec::is_empty));
+        assert_eq!(pinned[0], [PaneId::PartList]);
+        assert_eq!(pinned[1], [PaneId::PartProps]);
+        assert_eq!(dock.to_text(), saved);
+    }
+
+    #[test]
+    fn program_tabs_preserve_docking_order_and_pin_choices() {
+        let ws = Screen::Nesting;
+        let mut dock = Dock::default();
+        dock.toggle_auto_hide(PaneId::NestProps);
+        let before = dock.to_text();
+        let (tabs, pinned) = dock.pane_columns(ws, true);
+        assert_eq!(tabs[0], [PaneId::NestTree, PaneId::NestProps]);
+        assert!(pinned.iter().all(Vec::is_empty));
+        let (tabs, pinned) = dock.pane_columns(ws, false);
+        assert_eq!(tabs[0], [PaneId::NestProps]);
+        assert_eq!(pinned[0], [PaneId::NestTree]);
+        assert_eq!(before, dock.to_text());
+    }
 
     #[test]
     fn panes_reorder_move_sides_float_and_reset() {
@@ -1302,27 +1420,37 @@ impl App {
     }
 }
 
+const KEEP_PANEL: &str = "Open another panel first. At least one panel stays visible.";
+
+fn pane_pick(ui: &mut egui::Ui, title: &str, selected: bool, enabled: bool, hint: &str) -> bool {
+    ui.add_enabled(enabled, egui::Button::selectable(selected, title))
+        .on_hover_text(hint)
+        .on_disabled_hover_text("Turn off Auto Hide to change the panel position.")
+        .clicked()
+}
+
 /// The original's pane menu (D2, D3): Floating / Docking are a radio pair,
 /// Auto Hide is ticked when on, Hide is greyed out for panes that can't close.
 /// Collapse/Expand is the rebuild's extra.
-fn pane_menu_items(ui: &mut egui::Ui, st: PaneState, opts: u32) -> Option<MenuAct> {
+fn pane_menu_items(ui: &mut egui::Ui, id: PaneId, st: PaneState, opts: u32) -> Option<MenuAct> {
+    crate::design::menu_header(ui, id.title());
     let mut act = None;
     let hidden = st.auto_hide;
     let can_close = opts & OPT_NO_CLOSEABLE == 0;
-    if ui.add_enabled(!hidden, egui::Button::selectable(st.no_dock && !hidden, "Floating")).clicked() {
+    if pane_pick(ui, "Floating", st.no_dock && !hidden, !hidden, "Keep this panel in its own window") {
         act = Some(MenuAct::Floating);
     }
-    if ui.add_enabled(!hidden, egui::Button::selectable(!st.no_dock && !hidden, "Docking")).clicked() {
+    if pane_pick(ui, "Docking", !st.no_dock && !hidden, !hidden, "Allow this panel to dock beside the drawing") {
         act = Some(MenuAct::Docking);
     }
-    if ui.add(egui::Button::selectable(hidden, "Auto Hide")).clicked() {
+    if pane_pick(ui, "Auto Hide", hidden, true, "Slide the panel away when you return to the drawing") {
         act = Some(MenuAct::AutoHide);
     }
-    if ui.add_enabled(can_close, egui::Button::new("Hide")).clicked() {
+    if ui.add_enabled(can_close, egui::Button::new("Hide")).on_disabled_hover_text(KEEP_PANEL).clicked() {
         act = Some(MenuAct::Hide);
     }
     ui.separator();
-    if ui.add_enabled(!hidden, egui::Button::new(if st.collapsed { "Expand" } else { "Collapse" })).clicked() {
+    if ui.add_enabled(!hidden, egui::Button::new(if st.collapsed { "Expand" } else { "Collapse" })).on_disabled_hover_text("Turn off Auto Hide first.").clicked() {
         act = Some(MenuAct::Collapse);
     }
     if act.is_some() {

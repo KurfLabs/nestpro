@@ -6,3 +6,6 @@
 - The symbol fonts bundled through egui's `monochrome_emoji_fonts` feature:
   Noto Emoji (© Google, SIL Open Font License 1.1) and emoji-icon-font
   (https://github.com/jslegers/emoji-icon-font, MIT).
+- [IBM Plex Sans](https://github.com/IBM/plex/tree/master/packages/plex-sans/fonts/complete/ttf)
+  Regular and SemiBold, © IBM Corp., bundled unchanged under the
+  [SIL Open Font License 1.1](OFL-Plex.txt). Used only for the desktop interface.

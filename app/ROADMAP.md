@@ -17,6 +17,20 @@ live box selection, distinct lead and micro-joint commands, and a labelled lead
 position diagram (MECHANICS UX1–UX6). Compact windows keep the screen tabs clear. Settings navigation scrolls separately,
 selection spans product and stock rows, and sheet playback sits below the drawing.
 
+**Have** — A common header and ribbon, illustrated command help, searchable
+Settings with section links, connector status and order filters, and shared
+controls for lists, editing, review and confirmation (MECHANICS UX7–UX11).
+The part, sheet, Part 3D and Bars views adapt to the drawing space. Find a
+reference from the drawing, stock or bar layout. Compare sheet usage and
+pending tube orders in Jobs. Check the scope and validity of machining results
+and read size range warnings in the app or through `cut-tech`. Review
+prompts identify the affected records, unsaved edits and sheet bookings.
+A part missing after a restore keeps its drawing reference for review.
+Shared stock counts are checked
+against the latest Library record before changes go through.
+See the [interface guide](../docs/interface.md) for the audit, component choices
+and desktop checks.
+
 ## Jobs manager (Home / Manage / Utilities / View)
 
 | Original | Rebuild | Pri |

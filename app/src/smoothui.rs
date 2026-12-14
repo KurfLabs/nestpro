@@ -2,12 +2,10 @@
 //! small window. The rule itself is `engine::smooth`; agents use `smooth`.
 
 use crate::engine::smooth::{self, Smooth};
-use crate::theme::th;
-use crate::widgets::grid_row;
+use crate::widgets::value_row;
 use crate::units::LenUnit;
 use crate::App;
 use eframe::egui;
-use egui::RichText;
 
 /// A tolerance box: mm to 3 decimals, inches to 4.
 pub(crate) fn tol_drag(mm: &mut f64, unit: LenUnit) -> egui::DragValue<'_> {
@@ -62,18 +60,17 @@ impl App {
         let custom = self.shown_part().is_some_and(|i| matches!(self.parts[i].shape, crate::nest::Shape::Custom) && self.parts[i].custom.is_some());
         let unbuilt = self.dv.show_unbuilt;
         ribbon_group(ui, "Edit geometry", |ui| {
-            let r = ribbon_button(ui, Icon::Smooth, "Smooth", self.dv.smooth.is_some(), custom)
-                .on_hover_text("Smooth the drawing: radii and round holes drawn as many short straight lines become true arcs, so they cut smooth instead of in facets. Straight edges and sharp corners stay as they are.")
-                .on_disabled_hover_text("Smooth is for imported drawings: a built-in shape's arcs are exact already.");
+            let r = ribbon_button(ui, Icon::Smooth, "Smooth", self.dv.smooth.is_some(), custom,
+                if custom { "Smooth the drawing: radii and round holes drawn as many short straight lines become true arcs, so they cut smooth instead of in facets. Straight edges and sharp corners stay as they are." } else { "Smooth is for imported drawings: a built-in shape's arcs are exact already." });
             if r.clicked() {
                 self.dv.smooth = if self.dv.smooth.is_some() { None } else { Some(self.cfg.smooth.command) };
             }
             if unbuilt {
-                let r = dropdown(ui, Icon::Joint, "Modify", true);
+                let r = dropdown(ui, Icon::Joint, "Modify", true, "See the planned modify commands. These tools are not available yet.");
                 soon_menu(&r, "Modify", &["Fillets", "Chamfer", "Offset", "Lengthen elements", "Join elements", "Fitting: By points, Make tangent, Reduce overlappings", "Shorten-lengthen", "Join and fillet"]);
-                let r = dropdown(ui, Icon::Rotate, "Transform", true);
+                let r = dropdown(ui, Icon::Rotate, "Transform", true, "See the planned transform commands. These tools are not available yet.");
                 soon_menu(&r, "Transform", &["Copy", "Move", "Stretch", "Rotate", "Scale", "Place Near", "Mirror", "Break Parts", "Union", "Subtraction", "Intersection", "Change Cutting Direction", "Contour Ordering", "Transform One-Touch Figures"]);
-                let r = dropdown(ui, Icon::Grid, "Figures", true);
+                let r = dropdown(ui, Icon::Grid, "Figures", true, "See the planned figures commands. These tools are not available yet.");
                 soon_menu(&r, "One-touch Figures", &["One-touch figures 1–12"]);
             }
         });
@@ -84,25 +81,27 @@ impl App {
     pub fn smooth_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.dv.smooth else { return };
         let unit = self.cfg.nesting.units;
-        let mut open = true;
+        let mut open = !crate::design::escape(ctx, "smooth");
         let mut run = false;
         let mut close = false;
-        egui::Window::new("Smooth")
+        use crate::design;
+        design::window(ctx, "smooth", "Smooth", [410.0, 310.0], [330.0, 210.0])
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
-            .default_width(340.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Runs of short straight lines that lie on one circle become true arcs, each less than a half circle and ending on the drawing's own points. Every line, its middle included, must stay within the tolerance of its arc.").size(12.5).color(th().text_dim));
-                ui.add_space(6.0);
+                design::window_body(ui);
+                design::form_spacing(ui);
+                ui.set_width(410.0);
+                ui.label(design::secondary("Replace short lines on a circle with arcs smaller than half a circle. Each arc keeps its end points. Every line, including its middle, must fall within the tolerance."));
+                design::inset(ui, "Arc limits", |ui| {
                 egui::Grid::new("smooth_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    grid_row(ui, "Tolerance", |ui| ui.add(tol_drag(&mut o.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc. The drawing's lines sag between their points; a coarse radius needs more."));
-                    grid_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut o.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines."));
-                    grid_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut o.min_lines).range(0..=smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)."));
+                    value_row(ui, "Tolerance", |ui| ui.add(tol_drag(&mut o.tol, unit)).on_hover_text("The largest gap allowed between a line and its arc. The drawing's lines sag between their points; a coarse radius needs more."));
+                    value_row(ui, "Largest radius", |ui| ui.add(crate::units::len_drag(&mut o.max_r, unit, 1.0, 1_000_000.0)).on_hover_text("Lines that would need a larger radius stay straight lines."));
+                    value_row(ui, "Fewest lines per arc", |ui| ui.add(egui::DragValue::new(&mut o.min_lines).range(0..=smooth::MAX_MIN_LINES).speed(0.2)).on_hover_text("An arc replaces at least this many lines (never fewer than 2)."));
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    run |= ui.button("Smooth the part").on_hover_text("Smooth every contour of the open part (Ctrl+Z takes it back)").clicked();
+                });
+                design::actions(ui, |ui| {
+                    run |= design::primary(ui, "Smooth the part", true).on_hover_text("Smooth every contour of the open part (Ctrl+Z takes it back)").clicked();
                     close |= ui.button("Close").clicked();
                 });
             });
