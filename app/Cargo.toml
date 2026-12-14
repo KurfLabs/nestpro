@@ -6,6 +6,10 @@ description = "Sheet-nesting CAM for laser, plasma, oxyfuel and waterjet cutting
 license = "PolyForm-Small-Business-1.0.0"
 repository = "https://github.com/KurfLabs/nestpro"
 
+[features]
+# The desktop CI helper exercises the real application. Never enabled by a release build.
+ui-checks = []
+
 [dependencies]
 eframe = "0.37.0"
 # egui's own monochrome emoji fonts, bundled, so the few symbols in labels

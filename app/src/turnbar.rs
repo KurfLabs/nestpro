@@ -431,7 +431,9 @@ impl App {
                                 ui.label(RichText::new(hint).size(11.0).color(t.text_dim));
                             }
                             ui.add_space(2.0);
-                            if ui.add(egui::Button::new(RichText::new("×").size(14.0).color(t.text_dim)).frame(false)).on_hover_text("Hide the turn bar (Ctrl+T or Settings → Nesting shows it again)").clicked() {
+                            if ui.add_sized([24.0, 24.0], egui::Button::new(RichText::new("×").size(14.0).color(t.text_dim)).frame(false))
+                                .accessible_name("Hide turn bar")
+                                .on_hover_text("Hide the turn bar (Ctrl+T or Settings → Nesting shows it again)").clicked() {
                                 act = Some(BarAct::Hide);
                             }
                         });

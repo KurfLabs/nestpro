@@ -615,6 +615,7 @@ Parked: a later workspace, after tube cutting.
 
 | ID | What | Built |
 |---|---|---|
+| APP-40 | **Desktop checks for 2D and Tube** (UX12). Test shared controls, keyboard paths, job and stock changes, high DPI, compact windows and visual differences. Keep the focused grade, stock card or Library action in view and the ERP machine picker within reach. See [desktop checks](docs/desktop-checks.md). | 2026-12-14 |
 | JOB-114 | **WIP and Saved in the Job Explorer**. Each job appears once. Drag it to a tab, use its move button or move a whole order from its folder menu. Moving a Library job preserves its folder and record, and other PCs see the stage after refresh. Agents use `job-folders mode=stage`. | 2026-12-12 (MECHANICS JX22–JX24) |
 | APP-39 | **Desktop design across 2D and Tube** (UX7–UX11). Shared navigation, searchable Settings and section links, work orders, list and drawing controls, inspectors, reviews, setup and confirmations. See the [interface guide](docs/interface.md). | 2026-12-13 |
 | APP-4 | **Ribbon help** (UX7). Hover cards show the command icon, name and purpose, including on disabled commands. | 2026-12-13 |

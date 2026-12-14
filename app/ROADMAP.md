@@ -28,8 +28,12 @@ prompts identify the affected records, unsaved edits and sheet bookings.
 A part missing after a restore keeps its drawing reference for review.
 Shared stock counts are checked
 against the latest Library record before changes go through.
-See the [interface guide](../docs/interface.md) for the audit, component choices
-and desktop checks.
+
+**Have** — Shared controls and the desktop review suite protect keyboard
+access, contrast, active selections and the space available for the drawing
+in both workspaces (MECHANICS UX12). The [interface guide](../docs/interface.md)
+covers the audit and component choices. The [desktop checks guide](../docs/desktop-checks.md)
+explains how to add scenes, reproduce a failure and review a visual change.
 
 ## Jobs manager (Home / Manage / Utilities / View)
 

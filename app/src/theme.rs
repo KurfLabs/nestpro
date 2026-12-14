@@ -3,6 +3,7 @@
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Stroke, Vec2};
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The dark title bar anchors both themes. It never changes drawing colours.
@@ -22,6 +23,7 @@ pub struct Theme {
     /// Pane title bars.
     pub pane_header: Color32,
     pub border: Color32,
+    /// UX12: keep at least 3:1 against the field, card and hover fills.
     /// Outline of fields, check boxes and plain buttons: dark enough that an
     /// empty check box is still clearly a box.
     pub control_edge: Color32,
@@ -62,7 +64,7 @@ pub const LIGHT: Theme = Theme {
     chrome: Color32::from_rgb(255, 255, 255),
     pane_header: Color32::from_rgb(241, 245, 250),
     border: Color32::from_rgb(213, 222, 234),
-    control_edge: Color32::from_rgb(156, 171, 191),
+    control_edge: Color32::from_rgb(123, 138, 158),
     text: Color32::from_rgb(34, 50, 71),
     text_strong: Color32::from_rgb(17, 33, 55),
     text_dim: Color32::from_rgb(81, 101, 125),
@@ -96,7 +98,7 @@ pub const DARK: Theme = Theme {
     chrome: Color32::from_rgb(22, 31, 45),
     pane_header: Color32::from_rgb(32, 44, 61),
     border: Color32::from_rgb(52, 67, 87),
-    control_edge: Color32::from_rgb(99, 120, 145),
+    control_edge: Color32::from_rgb(105, 126, 151),
     text: Color32::from_rgb(220, 229, 241),
     text_strong: Color32::from_rgb(244, 248, 255),
     text_dim: Color32::from_rgb(169, 186, 208),
@@ -123,15 +125,23 @@ pub const DARK: Theme = Theme {
     shadow: 90,
 };
 
+// Independent test desktops can render both themes concurrently.
+#[cfg(test)]
+thread_local! { static TEST_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(not(test))]
 static IS_DARK: AtomicBool = AtomicBool::new(false);
 
 /// The colour scheme in use right now.
 pub fn th() -> &'static Theme {
-    if IS_DARK.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
+    if is_dark() { &DARK } else { &LIGHT }
 }
 
 pub fn is_dark() -> bool {
-    th().dark
+    #[cfg(test)]
+    { TEST_DARK.get() }
+    #[cfg(not(test))]
+    { IS_DARK.load(Ordering::Relaxed) }
 }
 
 /// Bundle both faces so headings have a distinct weight on every PC.
@@ -154,6 +164,9 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// Switch scheme and restyle egui's own widgets to match.
 pub fn set_dark(ctx: &egui::Context, dark: bool) {
+    #[cfg(test)]
+    TEST_DARK.set(dark);
+    #[cfg(not(test))]
     IS_DARK.store(dark, Ordering::Relaxed);
     let t = th();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -200,9 +213,9 @@ pub fn set_dark(ctx: &egui::Context, dark: bool) {
     w.inactive.fg_stroke = Stroke::new(1.0, t.text);
     w.hovered.bg_stroke = Stroke::new(1.0, t.accent_fg);
     w.hovered.fg_stroke = Stroke::new(1.5, t.text_strong);
-    w.active.bg_stroke = Stroke::new(1.0, t.accent);
+    w.active.bg_stroke = Stroke::new(1.0, t.accent_fg);
     w.active.fg_stroke = Stroke::new(1.5, t.text_strong);
-    w.open.bg_stroke = Stroke::new(1.0, t.accent_border);
+    w.open.bg_stroke = Stroke::new(1.0, t.accent_fg);
     w.open.fg_stroke = Stroke::new(1.0, t.text_strong);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.all_styles_mut(|s| {
@@ -234,6 +247,8 @@ pub fn set_dark(ctx: &egui::Context, dark: bool) {
         s.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
+        // egui sizes the window close button from the icon width.
+        s.spacing.icon_width = 18.0;
         s.spacing.interact_size.y = 24.0;
     });
 }

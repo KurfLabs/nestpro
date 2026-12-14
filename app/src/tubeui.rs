@@ -1146,6 +1146,8 @@ impl App {
         // The room the cards leave: the name or the part card above, the
         // play bar below, in full view the inspector on the right.
         let free = model_area(rect, v.full);
+        #[cfg(feature = "ui-checks")]
+        crate::ui_checks::canvas(ui.ctx(), free);
         let origin = free.center();
         if v.zoom <= 0.0 {
             v.zoom = model_zoom(free, w, h);

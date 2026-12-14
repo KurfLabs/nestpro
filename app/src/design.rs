@@ -190,6 +190,27 @@ pub fn reveal_row(ui: &Ui, response: &Response) {
     ui.scroll_to_rect(row_bounds(ui, response), None);
 }
 
+/// A list inside another scrolling page needs two reveals. First make
+/// the list visible on its page. Once it has its full height, center the
+/// focused row inside it. Only follow a new focus, never a manual scroll.
+pub fn reveal_nested_row(ui: &Ui, row: &Response) -> bool {
+    if !row.has_focus() { return false; }
+    let key = row.id.with("reveal_in_list");
+    let through = ui.data_mut(|d| d.remove_temp::<u64>(key));
+    let pass = ui.ctx().cumulative_pass_nr();
+    if (!row.gained_focus() && through.is_none_or(|end| end < pass))
+        || row.interact_rect.expand(1.0).contains_rect(row.rect)
+        || ui.input(|i| i.pointer.any_pressed() || i.smooth_scroll_delta.y != 0.0)
+    { return false; }
+    // The page scroll settles one pass after ScrollIntoView. A row which
+    // started entirely off screen must be positioned using that new clip.
+    if row.gained_focus() { ui.data_mut(|d| d.insert_temp(key, pass + 2)); }
+    else if let Some(end) = through { ui.data_mut(|d| d.insert_temp(key, end)); }
+    ui.scroll_to_rect_animation(row.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+    ui.ctx().request_repaint();
+    true
+}
+
 fn row_bounds(ui: &Ui, response: &Response) -> egui::Rect {
     let mut rect = response.rect;
     rect.max.y += 22.0_f32.min(ui.clip_rect().height() * 0.13);
@@ -666,10 +687,27 @@ pub fn window<'a>(ctx: &egui::Context, key: &str, title: impl Into<String>, size
 /// A short decision in front of the current task. Keep the question's id
 /// stable even when the title names a different job. Each caller decides
 /// whether a close control is appropriate and what closing means.
+// ui-check recovery-save unsaved
 pub fn prompt<'a>(ctx: &egui::Context, id: &str, title: impl Into<String>, width: f32) -> egui::Window<'a> {
+    // UX12: the modal layer limits keyboard focus. A backdrop on that same
+    // layer, registered before the window, also catches clicks and drags
+    // outside it. Keep the normal window title, scrolling and close policy.
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(id));
+    ctx.memory_mut(|m| m.set_modal_layer(layer));
+    let bounds = ctx.content_rect();
+    let mut backdrop = Ui::new(ctx.clone(), layer.id.with("backdrop"),
+        egui::UiBuilder::new().layer_id(layer).max_rect(bounds)
+            .sense(egui::Sense::CLICK | egui::Sense::DRAG));
+    backdrop.set_min_size(bounds.size());
+    backdrop.painter().rect_filled(bounds, 0, egui::Modal::new(layer.id).backdrop_color);
+    short_window(ctx, id, title, width).order(egui::Order::Foreground)
+}
+
+/// A compact form like Feedback leaves the rest of the workspace available.
+// ui-check jobs-feedback
+pub fn short_window<'a>(ctx: &egui::Context, id: &str, title: impl Into<String>, width: f32) -> egui::Window<'a> {
     let width = width.min((ctx.content_rect().width() - 56.0).max(260.0));
     center_window(ctx, id, title)
-        .order(egui::Order::Foreground)
         .resizable(false)
         .min_width(width)
         .max_width(width)
@@ -727,7 +765,7 @@ pub fn record_with_hint(ui: &mut Ui, name: &str, detail: &str, value: &str, icon
     if !ui.is_rect_visible(r) { return response; }
     let ink = if selected { t.accent_fg } else { t.text_strong };
     let bg = if selected { t.accent_soft } else if response.hovered() { t.hover } else { t.card };
-    let stroke = if selected || response.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+    let stroke = if selected || response.has_focus() { Stroke::new(1.5, t.accent_fg) } else { Stroke::new(1.0, t.border) };
     let painter = ui.painter_at(r);
     painter.rect(r, 6, bg, stroke, egui::StrokeKind::Inside);
     let left = if let Some(icon) = icon {
@@ -766,8 +804,8 @@ pub fn check_record(ui: &mut Ui, name: &str, sub: &str, attention: &str, on: boo
     resp.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, format!("{name} {sub} {attention}")));
     if ui.is_rect_visible(r) {
         let fill = if on { t.accent_soft } else if resp.hovered() { t.hover } else { t.card };
-        let border = if resp.has_focus() || resp.hovered() { Stroke::new(1.5, t.accent_fg) }
-            else if on { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+        let border = if resp.has_focus() || resp.hovered() || on { Stroke::new(1.5, t.accent_fg) }
+            else { Stroke::new(1.0, t.border) };
         let p = ui.painter_at(r);
         p.rect(r, 6, fill, border, StrokeKind::Inside);
         let mark = Rect::from_center_size(r.left_top() + vec2(21.0, 19.0), egui::Vec2::splat(17.0));
@@ -795,7 +833,7 @@ pub fn choice(ui: &mut Ui, label: &str, detail: &str, tone: Tone) -> Response {
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{label}. {detail}")));
     let active = r.hovered() || r.has_focus();
-    let edge = if active { Stroke::new(1.5, if tone == Tone::Neutral { t.accent } else { ink }) } else { Stroke::new(1.0, t.border) };
+    let edge = if active { Stroke::new(1.5, if tone == Tone::Neutral { t.accent_fg } else { ink }) } else { Stroke::new(1.0, t.border) };
     let bg = if r.is_pointer_button_down_on() { fill } else if active { t.hover } else { t.card };
     ui.painter().rect(rect, 6, bg, edge, egui::StrokeKind::Inside);
     let at = rect.left_top() + vec2(12.0, 8.0);
@@ -1164,7 +1202,7 @@ pub fn table_row(ui: &Ui, row: &Response, selected: bool, alternate: bool) {
         else if alternate { t.pane_header } else { t.panel };
     painter.rect_filled(r, 3, bg);
     if selected {
-        painter.rect_filled(egui::Rect::from_min_size(r.min, vec2(3.0, r.height())), 2, t.accent);
+        painter.rect_filled(egui::Rect::from_min_size(r.min, vec2(3.0, r.height())), 2, t.accent_fg);
     }
     if row.has_focus() {
         painter.rect_stroke(r, 3, Stroke::new(1.5, t.accent_fg), egui::StrokeKind::Inside);
@@ -1943,6 +1981,63 @@ mod tests {
     }
 
     #[test]
+    fn questions_capture_outside_clicks_and_release_the_workspace_on_close() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let frame = |question: bool, event: Option<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                events: event.into_iter().collect(), ..Default::default()
+            };
+            let mut workspace = (Pos2::ZERO, false);
+            let mut decision = (Pos2::ZERO, false);
+            ctx.run_ui(input, |ui| {
+                if question {
+                    prompt(&ctx, "save", "Changed on disk", 300.0).show(&ctx, |ui| {
+                        let cancel = ui.button("Cancel");
+                        decision = (cancel.rect.center(), cancel.clicked());
+                    });
+                } else {
+                    short_window(&ctx, "feedback_form", "Feedback", 300.0).show(&ctx, |ui| {
+                        ui.label("Describe what happened");
+                    });
+                }
+                let background = ui.allocate_response(vec2(92.0, 25.0), egui::Sense::click_and_drag());
+                workspace = (background.rect.center(), background.clicked() || background.dragged());
+            }).textures_delta.clear();
+            (workspace, decision)
+        };
+        let click = |question, pos| {
+            frame(question, Some(Event::PointerMoved(pos)));
+            let button = |pressed| Some(Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            });
+            frame(question, button(true));
+            frame(question, button(false))
+        };
+        let drag = |question, pos| {
+            frame(question, Some(Event::PointerMoved(pos)));
+            let end = pos + vec2(30.0, 0.0);
+            let button = |pos, pressed| Some(Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            });
+            frame(question, button(pos, true));
+            let moving = frame(question, Some(Event::PointerMoved(end)));
+            frame(question, button(end, false));
+            moving.0.1
+        };
+        for _ in 0..5 { frame(true, None); }
+        let ((tab, _), (cancel, _)) = frame(true, None);
+        let ((_, switched), (_, dismissed)) = click(true, tab);
+        assert!(!switched && !dismissed);
+        assert!(!drag(true, tab));
+        assert!(click(true, cancel).1.1);
+        for _ in 0..5 { frame(false, None); }
+        assert!(click(false, tab).0.1);
+        assert!(drag(false, tab));
+    }
+
+    #[test]
     fn escape_belongs_to_the_front_child_and_workspace_keys_resume_after_close() {
         let ctx = egui::Context::default();
         let size = vec2(640.0, 430.0);
@@ -1990,6 +2085,48 @@ mod tests {
         let result = truncate(&"x".repeat(16_384), 0, |s| { calls.set(calls.get() + 1); fit(s) });
         assert_eq!(result, "xxxx…");
         assert!(calls.get() < 20);
+    }
+
+    #[test]
+    fn controls_remain_distinct_in_both_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::set_dark(&ctx, dark);
+            let t = th();
+            let style = ctx.global_style();
+            let w = &style.visuals.widgets;
+            for (name, widget) in [
+                ("idle", &w.inactive), ("hovered", &w.hovered),
+                ("pressed", &w.active), ("open", &w.open),
+            ] {
+                let edge = widget.bg_stroke;
+                let fill = widget.weak_bg_fill;
+                assert!(edge.width >= 1.0 && contrast(edge.color, fill) >= 3.0,
+                    "{name} outline on {fill:?} in dark={dark}");
+                assert!(contrast(widget.fg_stroke.color, fill) >= 4.5,
+                    "{name} text on {fill:?} in dark={dark}");
+            }
+            for surface in [t.field, t.panel, t.card, t.pane_header, t.hover] {
+                assert!(contrast(t.control_edge, surface) >= 3.0, "control outline on {surface:?}");
+                assert!(contrast(t.accent_fg, surface) >= 3.0, "focus ring on {surface:?}");
+            }
+            assert!(contrast(t.accent_fg, t.accent_soft) >= 3.0, "selected row marker");
+            for fill in [0.91, 0.79] {
+                assert!(contrast(Color32::WHITE, crate::ui_parts::darker(t.accent, fill)) >= 4.5);
+            }
+            for state in [Tone::Neutral, Tone::Info, Tone::Good, Tone::Warning, Tone::Danger] {
+                let (fill, ink) = state.colors();
+                assert!(contrast(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
+            }
+            for (ink, fill) in [
+                (crate::theme::TITLE_MUTED, crate::theme::TITLE),
+                (crate::theme::TITLE_ACCENT, crate::theme::TITLE_HOVER),
+                (t.text_dim, t.field), (t.text, t.pressed), (t.danger_fg, t.field),
+                (t.text_strong, t.accent_soft), (t.text_dim, t.card),
+            ] {
+                assert!(contrast(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
+            }
+        }
     }
 
     #[test]

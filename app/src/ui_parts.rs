@@ -3136,7 +3136,7 @@ impl App {
                                 }
                             }
                             if ui
-                                .small_button(RichText::new("Stock…").size(12.0))
+                                .add(egui::Button::new(RichText::new("Stock…").size(12.0)).small().min_size(Vec2::new(0.0, 18.0)))
                                 .on_hover_text("Open the sheet stock: the sheets and remnants Nest all takes first, and its options")
                                 .clicked()
                             {
@@ -3886,7 +3886,8 @@ impl App {
         let mut open_tile: Option<usize> = None;
         let needle = self.search.to_lowercase();
         let (_, _, trouble) = self.sheet_problems();
-        let tile_h = (ui.available_height() - 8.0).clamp(66.0, 92.0);
+        // Leave room for the horizontal scrollbar at 130% scaling too.
+        let tile_h = (ui.available_height() - 12.0).clamp(66.0, 92.0);
         let visible: Vec<_> = self.parts.iter().enumerate().filter(|(_, part)| matches_part(part, &needle)).collect();
         let reveal = self.scroll_to_part.take().and_then(|wanted| visible.iter().position(|(i, _)| *i == wanted));
         tile_strip(ui, visible.len(), reveal, tile_h, |ui, width, new_width| {
@@ -3992,6 +3993,7 @@ impl App {
             ));
             ui.painter().text(r.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, "+", FontId::proportional(28.0), g);
             ui.painter().text(r.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "New part", FontId::proportional(11.0), g);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Add a part"));
             add_resp = Some(resp.on_hover_text("Add a part"));
         });
         if let Some(r) = add_resp {
@@ -4156,7 +4158,7 @@ impl App {
             if design::copy_button(ui, "Copy", hint, || self.program_text().to_string()) {
                 self.status = if message { "Program message copied." } else { "Program copied to the clipboard." }.into();
             }
-            if ui.button("×").on_hover_text("Close the program panel").clicked() { self.show_program = false; }
+            if ui.button("×").accessible_name("Close the program panel").on_hover_text("Close the program panel").clicked() { self.show_program = false; }
         });
         egui::Frame::new().inner_margin(8).show(ui, |ui| {
             if let Some((tone, reason)) = self.program.notice() {
@@ -4176,7 +4178,9 @@ impl App {
                     ui.set_min_width(rows.columns as f32 * cell.x);
                     let text = self.program_text();
                     let visible = rows.lines[range].iter().map(|r| &text[r.clone()]).collect::<Vec<_>>().join("\n");
-                    ui.add(egui::Label::new(RichText::new(visible).font(font)).extend());
+                    let _line = ui.add(egui::Label::new(RichText::new(visible).font(font)).extend());
+                    #[cfg(feature = "ui-checks")]
+                    crate::ui_checks::program_view(ui, _line.rect);
                 });
         });
     }

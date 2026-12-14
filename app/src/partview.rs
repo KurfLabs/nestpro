@@ -320,7 +320,11 @@ impl App {
         self.screen = Screen::Part;
         self.tab = Tab::Home;
         self.follow_product(Some(idx));
-        self.status = format!("Opened “{}” · {} in this drawing.", self.parts[idx].name, crate::design::count(self.open_set.len(), "part"));
+        self.status = self.opened_part_message(idx);
+    }
+
+    fn opened_part_message(&self, idx: usize) -> String {
+        format!("Opened “{}” · {} in this drawing.", self.parts[idx].name, crate::design::count(self.open_set.len(), "part"))
     }
 
     /// UX10: an import, insertion or removal can change both the product
@@ -370,6 +374,11 @@ impl App {
     pub(crate) fn show_open_part(&mut self, k: usize) {
         let Some(&i) = self.open_set.get(k).filter(|&&i| i < self.parts.len()) else { return };
         if self.sel_part != Some(i) {
+            // UX12: keep the opening message with the displayed drawing.
+            // A subsequent warning or result belongs to the operator.
+            if self.shown_part().is_some_and(|old| self.status == self.opened_part_message(old)) {
+                self.status = self.opened_part_message(i);
+            }
             self.sel_elems.clear();
             self.sel_elem_info.clear();
             self.sel_texts.clear();
@@ -550,6 +559,8 @@ impl App {
         let plan = self.part_plan(idx);
 
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        #[cfg(feature = "ui-checks")]
+        crate::ui_checks::canvas(ui.ctx(), rect);
         // The last check of this part stays in view (top right) until closed.
         if let Some((_, title, ok, lines)) = self.dv.check.clone().filter(|c| c.0 == idx) {
             let mut close = false;
@@ -1741,7 +1752,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Lead on contour {no}")).strong().color(th().text_strong));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui.add(egui::Button::new(RichText::new("✖").color(th().text_dim)).frame(false)).on_hover_text("Close (Esc)").clicked();
+                        close = ui.add(egui::Button::new(RichText::new("✖").color(th().text_dim)).frame(false).min_size(Vec2::splat(22.0))).accessible_name("Close lead options").on_hover_text("Close (Esc)").clicked();
                     });
                 });
                 ui.add_space(2.0);

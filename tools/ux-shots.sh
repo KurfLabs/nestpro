@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Repeatable desktop review with demo data. See docs/interface.md.
-# tools/ux-shots.sh [--list] [--narrow|--extra-large] [--dark] [--out DIR] [--only CASE] [GROUP...]
+# tools/ux-shots.sh [--list | --cases] [--narrow|--extra-large] [--dark] [--out DIR] [--only CASE] [GROUP...]
 set -euo pipefail
 tools="$(cd "$(dirname "$0")" && pwd)"
 out="$tools/../app/shots/interface"
 size=desktop
 theme=light
 list=false
+cases=false
 groups=()
 flags=(--ui-review)
 run=
@@ -15,6 +16,7 @@ captured=0
 while (($#)); do
   case "$1" in
     --list) list=true ;;
+    --cases) list=true; cases=true; run=. ;;
     --out) shift; out="${1:?missing output folder}" ;;
     --only) shift; only="${1:?missing case name}" ;;
     --narrow) size=compact ;;
@@ -40,13 +42,7 @@ if ! $list; then
   run="$(mktemp -d)"
   run="$(cd "$run" && pwd)"
   trap 'rm -rf "$run"' EXIT
-  cat > "$run/releases.json" <<'RELEASES'
-[
-  {"version":"0.6.0","notes":"## Tube work\n- Review the selected bar before export.\n## Changes machine programs\n- Demonstration change to the mark sequence.\n## Sheet work\n- Check sheet quantities before nesting."},
-  {"version":"0.5.0","notes":"## Jobs and parts\n- Find a job by its reference.\n## Drawing\n- Keep the last tool visible."},
-  {"version":"0.0.9","notes":"## Updates\n- Sample release."}
-]
-RELEASES
+  cp "$tools/ui/releases.json" "$run/releases.json"
 fi
 shot() {
   local group=$1 name="$1-$2"
@@ -54,14 +50,22 @@ shot() {
   if ((${#groups[@]})) && [[ " ${groups[*]} " != *" $group "* ]]; then return; fi
   if [[ -n $only && $only != "$name" ]]; then return; fi
   ((captured+=1))
-  if $list; then echo "$name"; return; fi
-  local demo="$run/$name"
-  mkdir "$demo" "$demo/Library"
-  printf 'Capturing %s\n' "$name"
   local base=()
   case "$group" in
     jobs|sheets|part|tube) base=(--shop-demo=none) ;;
   esac
+  # The same cases drive headless tests, CI captures and individual screenshots.
+  # One field per argument preserves spaces and quotes without shell evaluation.
+  if $cases; then
+    printf '%s' "$name"
+    printf '\t%s' "${flags[@]}" "${base[@]}" "$@"
+    printf '\n'
+    return
+  fi
+  if $list; then echo "$name"; return; fi
+  local demo="$run/$name"
+  mkdir "$demo" "$demo/Library"
+  printf 'Capturing %s\n' "$name"
   # Use a fresh PNG. A stale file left over from yesterday must never pass.
   if ! TMPDIR="$demo" NESTPRO_SHOT_HOME="$demo" LANTEK_DIR="$demo/no-install" \
     "$tools/shot.sh" "$demo/frame.png" "--library-dir=$demo/Library" "${flags[@]}" "${base[@]}" "$@" > "$demo/log" 2>&1 ||

@@ -992,6 +992,8 @@ impl App {
                                 Section::Agents => self.settings_agents(ui),
                             }
                             ui.add_space(6.0);
+                            #[cfg(feature = "ui-checks")]
+                            crate::ui_checks::settings_body(ui);
                             let contents = ui.data_mut(|d| d.remove_temp::<Option<Contents>>(contents_id())).flatten().unwrap_or_default();
                             // Paint inside the page clip, over the card and clear of its text.
                             if let Some(rect) = contents.marker {
@@ -2388,6 +2390,7 @@ impl App {
         };
         let mut reveal = false;
         let count = d.rows.iter().filter(|r| !r.delete).count();
+        let mut focused_list = None;
         card(ui, "Material list", &format!("{where_} · {}. Select a row to edit its properties.", design::count(count, "grade")), |ui| {
             ui.add_enabled_ui(can, |ui| {
                 let combo_width = (ui.available_width() - 248.0).clamp(146.0, 230.0);
@@ -2417,7 +2420,8 @@ impl App {
             }
             // Bound the picker so a long catalogue cannot bury the editor.
             let max_h = (ui.ctx().content_rect().height() * 0.30).clamp(152.0, 290.0);
-            let out = egui::ScrollArea::vertical().id_salt(("material_rows", !filter.is_empty())).max_height(max_h)
+            let mut focus_list = false;
+            let out = egui::ScrollArea::vertical().id_salt(("material_rows", !filter.is_empty())).max_height(max_h).animated(false)
                 .auto_shrink([false, true]).show(ui, |ui| {
                 for (index, &(k, r)) in rows.iter().enumerate() {
                     let state = if r.delete { " · Will be deleted" } else if r.is_new() { " · New" } else if r.changed() { " · Changed" } else { "" };
@@ -2427,14 +2431,21 @@ impl App {
                     let aliases = r.other_names.trim();
                     if !aliases.is_empty() { detail.push_str(&format!("  ·  {aliases}")); }
                     let item = design::record(ui, &name, &detail, &standard, None, su.mat_sel == Some(k));
+                    focus_list |= design::reveal_nested_row(ui, &item);
                     if item.clicked() || (enter && index == 0) {
                         su.mat_sel = Some(k);
                         reveal = true;
                     }
                 }
             });
+            if focus_list { focused_list = Some(out.inner_rect); }
             crate::ui_parts::fade_if_more(ui, &out);
         });
+        // The card's horizontal scroll area consumes both scroll axes.
+        // Reveal the list on the page after leaving that area.
+        if let Some(rect) = focused_list {
+            ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+        }
 
         // The material picked, every value editable; a blank one shows its
         // standard's, greyed (MA16).
@@ -3617,6 +3628,12 @@ impl App {
         }
         let now = self.clock.now();
         let at = |ago: u64| Clock::at(now - ago);
+        // A backup's label includes the first eight digits of its Library id.
+        // Seed only this just-created demo Library, before its first backup.
+        if self.review_shot && let Ok(lock) = crate::shared::WriteLock::take(&dir) {
+            let _ = crate::shared::write_existing(&dir.join(crate::backup::ID_FILE),
+                b"0123456789abcdef0123456789abcdef", &lock);
+        }
         let _ = crate::engine::shop::start(&dir, "Acme", &Who::new("sam", "PC-A"), &at(40 * 86400), "0.1.0");
         let _ = crate::engine::shop::record_pc(&dir, &Who::new("sam", "PC-A"), &at(25 * 60), "0.1.0");
         if what != "unrecorded" {
@@ -4338,6 +4355,16 @@ pub fn shop_demo_dir() -> Option<std::path::PathBuf> {
 /// folder had: made with create-dir, so a folder already there (another
 /// run's, whatever it holds) is never used, and nothing is deleted.
 pub fn new_temp_folder(stem: &str) -> Option<std::path::PathBuf> {
+    // In desktop CI each process starts in a new, disposable directory.
+    // Keep folder labels stable and still refuse any existing directory.
+    #[cfg(feature = "ui-checks")]
+    if std::env::var_os("NESTPRO_UI_FIXTURE").is_some()
+        && std::env::args().any(|s| s == "--ui-review")
+        && std::env::args().any(|s| s == "--screenshot")
+    {
+        let dir = std::path::PathBuf::from(if stem == "nestpro-shop-demo" { "Demo shop" } else { "Demo setup" });
+        return std::fs::create_dir(&dir).ok().map(|_| dir);
+    }
     // A test's demo shop goes in the test run's folder, deleted after the run.
     let base = if cfg!(test) { crate::testdir::run_dir().to_path_buf() } else { std::env::temp_dir() };
     for n in 0..1000u32 {

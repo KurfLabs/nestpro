@@ -10711,6 +10711,12 @@
   "source": "UX11"
  },
  {
+  "name": "Keyboard access and contrast",
+  "group": "Controls",
+  "value": "Show enabled text at a contrast of at least 4.5 to 1 and essential control outlines and focus marks at 3 to 1 on their working surfaces. Keep focus distinct from selection. A decision blocks clicks, drags and keyboard actions in the workspace behind it. Feedback remains available alongside the work. When a keyboard action reaches a hidden grade or stock card, reveal both the row and its list. Keep Library actions with their record while scrolling. When changing drawings, keep the opening message with the selected part and preserve newer feedback. At large text sizes keep the machine picker, sheet thumbnails and selected bar within reach.",
+  "source": "UX12"
+ },
+ {
   "name": "Job contents",
   "group": "Jobs",
   "value": "Sheet work means sheet parts or at least one sheet, including a blank added by hand. Tube work means at least one tube part. The job shows Sheet, Tube, Sheet + Tube or Empty. Each side counts designs and ordered pieces separately. The Library records the tube design count when it saves or rescans a job.",
