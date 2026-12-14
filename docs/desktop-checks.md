@@ -105,8 +105,9 @@ python3 -B tools/ui/desktop.py --profile compact --only erp-waiting \
 
 Give each run a **new output directory** under `app/shots/`. Without
 `--headless`, use a display large enough for the window and for the resize
-steps. On Ubuntu the native run uses Xvfb, xauth, Vulkan and Mesa's software
-driver. This command runs the full large-text profile.
+steps. On Ubuntu the native run needs `xvfb`, `xauth`, `libxkbcommon-x11-0`,
+`libvulkan1` and `mesa-vulkan-drivers` in addition to the build dependencies.
+This command runs the full large-text profile.
 
 ```bash
 icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)

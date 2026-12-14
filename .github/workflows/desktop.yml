@@ -130,11 +130,13 @@ jobs:
         id: renderer
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers libvulkan1 libgtk-3-dev libxkbcommon-dev
+          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers libvulkan1 libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-0
+          # The window backend loads this at runtime, after headless checks pass.
+          python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0")'
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           test -f "${icds[0]}"
           echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
-          version=$(dpkg-query -W mesa-vulkan-drivers libvulkan1 xvfb libxkbcommon0 | sha256sum | cut -c1-20)
+          version=$(dpkg-query -W mesa-vulkan-drivers libvulkan1 xvfb libxkbcommon0 libxkbcommon-x11-0 | sha256sum | cut -c1-20)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           chmod +x build/*/nestpro
       - uses: actions/cache/restore@v4
