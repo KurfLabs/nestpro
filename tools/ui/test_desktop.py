@@ -41,6 +41,21 @@ class Inventory(unittest.TestCase):
             self.assertTrue(all(set(cases.DISPLAYS[profile].flags) <= set(args)
                                 for args in views.values()))
 
+    def test_long_windows_fixture_list_survives_crlf_and_command_line_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tools").mkdir()
+            script = Path("tools/ux-shots.sh")
+            source = (cases.ROOT / script).read_text(encoding="utf-8")
+            source += "\nshot updates last '--label=End of list'\n"
+            (root / script).write_bytes(source.replace("\n", "\r\n").encode())
+            with patch("cases.subprocess.check_output", wraps=subprocess.check_output) as run:
+                views = cases.cases("windows", root)
+            self.assertLess(len(subprocess.list2cmdline(run.call_args.args[0])), 8192)
+            self.assertEqual(views.pop("updates-last"), ["--ui-review", "--label=End of list", "--ui-2x"])
+            self.assertEqual(views, {name: [*args, "--ui-2x"]
+                                     for name, args in self.views["desktop"].items()})
+
     def test_omitted_added_and_silently_removed_cases(self):
         changed = {k: dict(v) for k, v in self.views.items()}
         changed["compact"].pop("jobs-explorer")
@@ -79,7 +94,7 @@ class Inventory(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     verify.registry(path)
-        with patch("cases.subprocess.check_output", return_value="jobs-home\njobs-home\n"):
+        with patch("cases.subprocess.check_output", return_value=b"jobs-home\njobs-home\n"):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 cases.cases("desktop", names_only=True)
 

@@ -67,13 +67,9 @@ def cases(profile, root=ROOT, *, names_only=False):
         if not shell:
             raise RuntimeError("Git Bash was not found beside git.exe")
         bash = str(shell)
-    command = [bash, "tools/ux-shots.sh", "--list" if names_only else "--cases"]
-    if os.name == "nt":
-        # Convert CRLF checkouts to LF before Git Bash parses the fixture list.
-        source = (root / "tools/ux-shots.sh").read_text(encoding="utf-8")
-        command = [bash, "-c", source, "tools/ux-shots.sh", command[-1]]
+    mode = "--list" if names_only else "--cases"
+    script = (root / "tools/ux-shots.sh").read_text(encoding="utf-8")
     if not names_only and root != ROOT and bootstrap(root):
-        script = (root / "tools/ux-shots.sh").read_text(encoding="utf-8")
         script = script.replace("run=\n", "run=.\n").replace(
             'if $list; then echo "$name"; return; fi', r'''
             local base=()
@@ -82,9 +78,13 @@ def cases(profile, root=ROOT, *, names_only=False):
             printf '\t%s' "${flags[@]}" "${base[@]}" "$@"
             printf '\n'
             return''')
-        command = [bash, "-c", script, "tools/ux-shots.sh", "--list"]
+        mode = "--list"
+    # Git Bash can truncate a long -c argument. Feed the whole script on
+    # stdin as bytes so Windows cannot turn the normalized LF back into CRLF.
+    command = [bash, "-s", "--", mode]
     command.extend(flag for flag in display.flags if flag != "--ui-2x")
-    rows = subprocess.check_output(command, cwd=root, encoding="utf-8").splitlines()
+    output = subprocess.check_output(command, cwd=root, input=script.encode("utf-8"))
+    rows = output.decode("utf-8").splitlines()
     result = {}
     for row in rows:
         name, *args = row.split("\t")
