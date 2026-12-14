@@ -152,7 +152,8 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args=(--before build/target/nestpro --reference reference --cache app/shots/reference)
           fi
-          xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp' \
+          # A fresh process opens each view. Keep Xvfb available between clients.
+          xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp -noreset' \
             python3 -B tools/ui/desktop.py --binary build/candidate/nestpro \
             --profile "$PROFILE" --revision "$REFERENCE" --renderer "$RENDERER" --plan build/plan.json \
             --out app/shots/desktop "${args[@]}"

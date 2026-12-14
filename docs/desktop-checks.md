@@ -107,12 +107,13 @@ Give each run a **new output directory** under `app/shots/`. Without
 `--headless`, use a display large enough for the window and for the resize
 steps. On Ubuntu the native run needs `xvfb`, `xauth`, `libxkbcommon-x11-0`,
 `libvulkan1` and `mesa-vulkan-drivers` in addition to the build dependencies.
-This command runs the full large-text profile.
+Use `-noreset` so the next process can connect even when the last window
+has just closed. This command runs the full large-text profile.
 
 ```bash
 icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
 export VK_DRIVER_FILES="${icds[0]}" WGPU_BACKEND=vulkan LP_NUM_THREADS=2
-xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp' \
+xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp -noreset' \
   python3 -B tools/ui/desktop.py --profile xl --full \
   --binary app/target/debug/nestpro --out app/shots/large-text
 ```
@@ -135,7 +136,7 @@ in `../reference`, run the following on the same Linux display as above.
 ```bash
 base=$(git -C ../reference rev-parse HEAD)
 python3 -B tools/ui/policy.py --base "$base" --out app/shots/plan.json
-xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp' \
+xvfb-run -a -s '-screen 0 2200x1400x24 -nolisten tcp -noreset' \
   python3 -B tools/ui/desktop.py --profile desktop --plan app/shots/plan.json \
   --revision "$base" --reference ../reference --before ../reference/app/target/debug/nestpro \
   --binary app/target/debug/nestpro --out app/shots/desktop-comparison
