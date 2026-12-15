@@ -9087,6 +9087,60 @@
   "source": "MECHANICS AG17; estimate"
  },
  {
+  "name": "ready: parts short of their quantity named on its nested line, at most",
+  "group": "agents",
+  "value": "6 (then how many more)",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "ready: Verify Machining problems named on its machining line, at most",
+  "group": "agents",
+  "value": "5 (then how many more)",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "ready: verdict",
+  "group": "agents",
+  "value": "fix while the agent has something to fix, else person while a person has, else ready",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "answers that say what is left on a sheet job (next)",
+  "group": "agents",
+  "value": "every change to a sheet job, new, info and verify",
+  "source": "MECHANICS AG19"
+ },
+ {
+  "name": "export with ordered pieces not on a sheet, or a job changed since its nest",
+  "group": "agents",
+  "value": "written, and the answer says so (not refused)",
+  "source": "MECHANICS AG20"
+ },
+ {
+  "name": "MCP guidance sent at connect, at most",
+  "group": "agents",
+  "value": "2000 characters, the rules first",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "MCP tool description: the short form, at most",
+  "group": "agents",
+  "value": "300 characters, then where the rest is (help operation=)",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "MCP tool list, at most",
+  "group": "agents",
+  "value": "1300 bytes a tool on average",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "help topics",
+  "group": "agents",
+  "value": "rules, sheet-job, work-order, marks, tube, set-up",
+  "source": "MECHANICS AG21"
+ },
+ {
   "name": "Tube frame",
   "group": "Tube parts",
   "value": "x along the bar from the left end, y across level, z up, origin on the axis; faces Top +z, Side -y, Bottom, Other side; round tube by angle from the top (0 top, 90 side)",
