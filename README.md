@@ -17,7 +17,7 @@ can move its work over, and aims to match that program's features and behaviour.
 | Folder | What's in it |
 |---|---|
 | `app/` | The app. `ROADMAP.md` = done and missing features, `MECHANICS.md` / `mechanics.json` = the behaviour rules the app follows |
-| `tools/` | `check.sh` (public check + Linux tests + Windows type-check; `--boat` runs the tests on a boat.dev cloud machine via `boat-check.sh`), `shot.sh out.png` (build + screenshot on a virtual display), `public-check.sh`, `install-hooks.sh` |
+| `tools/` | `check.sh` runs the public and coverage checks, Linux tests and Windows type-check. `--boat` runs the builds and tests on a boat.dev cloud machine. Also includes `shot.sh` for screenshots, `public-check.sh` and `install-hooks.sh`. |
 | `FEATURES.md` | The list of what isn't built yet (IDs, status, priority) |
 | `examples/drawings/` | Made-up part drawings (DXF) to try Import drawings and nesting; `DEMO-OPEN-SKETCH` can't make a part, to show what the import window says then; `DEMO-BEND-PLATE` has a bend line, a stray open line and four equal holes, to try the cut technology panel |
 | `research/` | Not in this repo: a private checkout of the research notes (see `AGENTS.md`) |
@@ -26,12 +26,14 @@ can move its work over, and aims to match that program's features and behaviour.
 
 ```bash
 cd app && cargo run --release          # Windows or Linux
-tools/check.sh                         # public check + Linux tests + Windows compile check
+tools/check.sh                         # public and desktop checks + Linux tests + Windows compile check
 tools/check.sh --boat                  # the same, with the tests on a boat.dev cloud machine
 ```
 
 Linux needs GTK 3 for file dialogs (`libgtk-3-dev` on Debian/Ubuntu). To read an existing
 Lantek install, set `LANTEK_DIR` to its folder (default `C:\Lantek\Expert`).
+The local checks use Python 3.10 or newer. The [desktop checks guide](docs/desktop-checks.md)
+explains how to test one screen or compare a pull request with its target.
 
 ## Finding tools
 

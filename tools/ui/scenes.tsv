@@ -1,0 +1,290 @@
+# scene	displays	view	popup	selection	landmarks
+erp-connector	dcx	Nesting/Home/Settings:Integrations	0	-	~Fulcrum connector|~Paste a token
+erp-drawing	dcx	Jobs/Home/Settings:Integrations	0	-	~Unitless drawings
+erp-failed	dcx	Jobs/Home/Settings:Integrations	0	-	~Test failed
+erp-import	dcx	Jobs/Home/Orders:Waiting	0	order-1 picked-1	=Import 1 into a new job
+erp-jobs	dcx	Jobs/Home	0	-	~Frames-A
+erp-linked	dcx	Jobs/Home/Orders:WorkOrders	0	order-1 picked-0	~Needs nesting
+erp-linked-sheets	dcx	Nesting/Sheet	0	-	~4 pending
+erp-mapping	dcx	Jobs/Home/Settings:Integrations	0	-	=Machine for Laser Cut
+erp-no-results	dcx	Jobs/Home/Orders:WorkOrders	0	order-1 picked-0	=Work orders 0
+erp-ownership	dcx	Jobs/Home/Settings:Integrations	0	-	~2 mapped
+erp-passed	dcx	Jobs/Home/Settings:Integrations	0	-	~Test passed
+erp-profile	dcx	Jobs/Home/Settings:Integrations	0	-	~Token source
+erp-queue	dcx	Jobs/Home/Orders:WorkOrders	0	order-1 picked-0	=Work orders 4
+erp-reporting	dcx	Jobs/Home/Settings:Integrations	0	-	~Nest reporting|=inches
+erp-tube	dcx	Jobs/Home/Tube/Settings:Integrations	0	tube-1	~New work orders
+erp-waiting	dcx	Jobs/Home/Orders:Waiting	0	order-1 picked-0	=Waiting for a work order 2|=Import into a new job
+files-database-error	dcx	Jobs/Home/Database	0	job-1	=Open database|*server was not found
+files-database-jobs	dcx	Jobs/Home/Database	0	-	~DEMO-P2
+files-database-tables	dcx	Jobs/Home/Database	0	job-1	~Showing sample records|~1000 mm
+files-database-tube	dcx	Part3D/Home/Tube/Database	0	tube-1	~Gusset
+files-edited	dcx	Nesting/Home/Import	0	-	~Contour 1: Mark.
+files-empty	dcx	Jobs/Home/Library	0	-	~No jobs in the Library yet
+files-import	dcx	Nesting/Home/Import	0	-	~DEMO-BEND-PLATE|~2026-11-09
+files-layers	dcx	Nesting/Home/Import	0	-	=Role for layer ETCH
+files-library	dcx	Jobs/Home/Library	0	-	~1 job · Most recently saved first
+files-mark	dcx	Nesting/Home/Import	0	-	=Sort by Date
+files-measure	dcx	Nesting/Home/Import	0	-	~DEMO-FLANGE-200
+files-missing-folder	dcx	Nesting/Home/Import	0	-	~No drawings in this folder.
+files-open-sketch	dcx	Nesting/Home/Import	0	-	~DEMO-OPEN-SKETCH
+files-products	dcx	Jobs/Home/Library	0	-	~SHP000001
+files-result	dcx	Nesting/Home	0	-	~DEMO-102
+files-search	dcx	Jobs/Home/Library	0	-	~plate
+files-unavailable	dcx	Jobs/Home/Library	0	-	=Try again
+jobs-check	dcx	Jobs/Home	0	job-1	~Layout|~Check sheet
+jobs-empty	dcx	Jobs/Home	0	-	~No sheet parts ordered
+jobs-empty-tube	dcx	Jobs/Home/Tube	0	-	~Switch to 2D cutting
+jobs-explorer	dcx	Jobs/Home	0	job-1	=Job Explorer|=Job Summary
+jobs-feedback	dcx	Nesting/Home	0	job-1	=What gets saved
+jobs-feedback-tube	dcx	Part3D/Home/Tube	0	tube-1	=What gets saved
+jobs-floating	dcx	Nesting/Home	0	floating job-1 sheet-1	=Height|=Width|~Orientation
+jobs-hidden	dcx	Jobs/Home/Folded	0	job-1	=Sheet parts 10 designs · 105 pcs
+jobs-issues	dcx	Jobs/Home	0	job-1	~Check sheet
+jobs-layouts	dcx	Jobs/Home	0	job-1	~Layout
+jobs-options	dcx	Jobs/Home	0	options	@Options|~Ctrl + ,
+jobs-products	dcx	Jobs/Home	1	job-1	~2 selected
+jobs-recent	dcx	Jobs/Home	0	job-1	~Recent jobs|~today|~yesterday|~Ctrl + O
+jobs-saved	dcx	Jobs/Home	0	job-1	=To WIP
+jobs-switch	dcx	Jobs/Home/Tube	0	tube-1	=Open DEMO-TUBE-1 in Part 3D
+jobs-wip	dcx	Jobs/Home	0	job-1	@Library
+part-break	dcx	Part/Home	0	modify-Break part-4	~Esc or right-click puts the tool down
+part-bridge	dcx	Part/Home	0	modify-Bridge part-4	*bridge width
+part-check	dcx	Part/Home	0	part-4	~✔ Verify machining
+part-check-machining	dcx	Part/Machining	0	part-4	~✔ Verify machining
+part-clear	dcx	Part/Machining	0	cleared part-4	~Standard shapes
+part-contour-box	dcx	Part/Machining	0	part-11	~Contours 1, 2 and 5 added to the cut order.
+part-contour-click	dcx	Part/Machining	0	part-11	~Contour 4 added to the cut order.
+part-contour-guide	dcx	Part/Machining	0	part-4	=All Cut|=All Marks
+part-contour-ready	dcx	Part/Machining	0	cut-order part-11	~Pick contours in cut order — Esc ends
+part-contour-sweep	dcx	Part/Machining	0	cut-order part-11	~Pick contours in cut order — Esc ends
+part-contours	dcx	Part/Machining	0	part-4	=Quality 4 0 contours
+part-drawing	dcx	Part/Home	0	part-4	=Find drawing by reference
+part-hidden	dcx	Part/Home/Folded	0	part-4	=Part group
+part-hole-leads	dcx	Part/Technology	0	part-8	~Lead-ins removed for 'Clip'.
+part-inspect	dcx	Part/Machining	0	part-4	=All Cut|=All Marks
+part-joints	dcx	Nesting/Technology	0	-	=Joint lead-in|=Angled leads
+part-lead-offer	dcx	Part/Home	0	part-8	=Share lead
+part-lead-position	dcx	Part/Technology	0	part-4	=Back to automatic
+part-lead-same	dcx	Part/Home	0	part-8	~Part 8 of 10
+part-lead-type	dcx	Part/Technology	0	part-4	~Start near
+part-leads	dcx	Part/Technology	0	part-4	~Fixed shapes
+part-machining	dcx	Part/Machining	0	part-4	~Standard shapes
+part-manual	dcx	Part/Machining	0	part-4	~Standard shapes
+part-measure	dcx	Part/Home	0	part-4	*dX 190.00
+part-missing	dcx	Part/Home	0	part-4	*planned
+part-notes	dcx	Part/Notes	0	part-4	=Texts
+part-paint	dcx	Part/Technology	0	part-10	~Plate-R60 (DXF) · Contours 3
+part-paint-guide	dcx	Part/Technology	0	part-10	~Mark
+part-pan	dcx	Part/Home	0	part-zoom part-4	~Draw
+part-pitch	dcx	Nesting/Technology	0	-	=Joint lead-in
+part-playback	dcx	Part/Simulation	0	part-4	*10.8 /
+part-quality-help	dcx	Nesting/Technology	0	-	~What is a quality?
+part-ranges	dcx	Nesting/Technology	0	-	=Row 1 cut quality
+part-ring	dcx	Part/Home	0	ring part-4	~Add text
+part-simulation	dcx	Part/Simulation	0	part-4	=Simulation speed
+part-smooth	dcx	Part/Home	0	part-4	~Arc limits
+part-spacing	dcx	Nesting/Technology	0	-	=Large from Width
+part-technology	dcx	Part/Technology	0	part-4	~Loops
+part-technology-detail	dcx	Part/Technology	0	part-10	*Plate-R60
+part-text	dcx	Part/Home	0	part-4	=Part text
+part-utilities	dcx	Part/Utilities	0	part-4	~Help
+part-view	dcx	Part/View	0	part-4	=Axis
+part-zoom	dcx	Part/View	0	part-zoom part-4	=Axis
+recovery-agent	dcx	Nesting/Home	0	-	=Mark as reviewed
+recovery-close	dcx	Nesting/Home	0	-	~Unsaved changes|=Go back and save
+recovery-confirm-restore	dcx	Nesting/Home/Settings:Shop	0	-	=Restore the Library
+recovery-crash	dcx	Nesting/Home	0	-	~A short note on what you were doing helps fix it.
+recovery-file	dcx	Nesting/Home/Question	0	-	~DEMO-001.snjob
+recovery-in-use	dcx	Nesting/Home	0	-	=Cancel. Don't open it.
+recovery-in-use-note	dcx	Nesting/Home/Library	0	-	~JOB000002
+recovery-in-use-warning	dcx	Nesting/Home	0	-	=Back. Don't take it over.
+recovery-interrupted	dcx	Nesting/Home/Settings:Shop	0	-	~Last restore
+recovery-material	dcx	Nesting/Home/Question	0	-	~Remove nestings
+recovery-merged	dcx	Nesting/Home	0	-	~5 pending
+recovery-movement	dcx	Nesting/Home	0	-	=0.1 mm
+recovery-product	dcx	Nesting/Home	0	-	~Keep theirs
+recovery-questions	dcx	Part/Home	1	part-4	~Contour 1
+recovery-read-only	dcx	Nesting/Home	0	-	~Read-only job
+recovery-reload	dcx	Nesting/Home	0	-	~Someone else saved a job you edited
+recovery-restore	dcx	Nesting/Home/Settings:Shop	0	-	*Backup · PC-A
+recovery-restored	dcx	Nesting/Home	0	-	~↻ DEMO-7 was reloaded
+recovery-restoring	dcx	Nesting/Home	0	-	=Keep the program open
+recovery-save	dcx	Nesting/Home	0	-	~Someone else saved this job|=Cancel
+recovery-takeover	dcx	Nesting/Home	0	-	~Someone else has taken over this job
+recovery-technology	dcx	Nesting/Home/Question	0	-	=Edit a copy
+recovery-unknown-material	dcx	Nesting/Home	0	-	*Unknown material
+settings-about	dcx	Nesting/Home/Settings:About	0	-	~Settings file
+settings-agent-commands	dcx	Nesting/Home/Settings:Agents	0	-	~Claude Code
+settings-agent-script	dcx	Nesting/Home/Settings:Agents	0	-	~Scripts
+settings-agents	dcx	Nesting/Home/Settings:Agents	0	-	~One click
+settings-alias	dcx	Nesting/Home/Settings:Materials	0	-	=Test a material name
+settings-appearance	dcx	Nesting/Home/Settings:Appearance	0	-	~Theme|=Scroll speed
+settings-backup	dcx	Nesting/Home/Settings:Shop	0	-	=Backup retention in days
+settings-blm	dcx	Nesting/Home/Settings:Machines	0	-	~BLM / Siemens post
+settings-changed	dcx	Nesting/Home/Settings:Machines	0	-	=X003 · This app's own
+settings-codex	dcx	Nesting/Home/Settings:Agents	0	-	~Codex
+settings-columns	dcx	Nesting/Home/Settings:Machines	0	-	=Marking pierce
+settings-commands	dcx	Nesting/Home/Settings:General	0	-	~Commands
+settings-connection	dcx	Nesting/Home/Settings:Connections	0	-	=Database name
+settings-connections	dcx	Nesting/Home/Settings:Connections	0	-	~No connections yet
+settings-create	dcx	Nesting/Home/Settings:Folders	0	-	~Make a new Library?
+settings-defaults	dcx	Nesting/Home/Settings:Nesting	0	-	=Use for the open job too
+settings-equipment	dcx	Nesting/Home/Settings:General	0	filter-equipment	~equipment|~Work stations
+settings-fiber	dcx	Nesting/Home/Settings:Machines	0	-	=Reset cut order
+settings-find	dcx	Nesting/Home/Settings:Machines	0	filter-quality	~quality
+settings-folders	dcx	Nesting/Home/Settings:Folders	0	-	=Export folder
+settings-gcode	dcx	Nesting/Home/Settings:Machines	0	-	~First 18 lines
+settings-general	dcx	Nesting/Home/Settings:General	0	-	~Jobs in use
+settings-grade	dcx	Nesting/Home/Settings:Materials	0	-	=Material name
+settings-hide-post	dcx	Nesting/Home/Settings:Posts	0	-	~Off
+settings-holes	dcx	Nesting/Home/Settings:Machines	0	-	=Hole start corner
+settings-import	dcx	Nesting/Home/Settings:General	0	-	~0.05 mm
+settings-in-use	dcx	Nesting/Home/Settings:General	0	-	=Reference prefix
+settings-iso	dcx	Nesting/Home/Settings:Machines	0	-	=Block number step
+settings-library	dcx	Nesting/Home/Settings:Folders	0	-	=Library folder
+settings-local	dcx	Nesting/Home/Settings:Shop	0	-	=Shop name
+settings-location	dcx	Nesting/Home/Settings:Folders	0	-	=Expert installation folder
+settings-login	dcx	Nesting/Home/Settings:Connections	0	-	=Database user name
+settings-machine-details	dcx	Nesting/Home/Settings:Machines	0	-	=Default gas for new jobs
+settings-machines	dcx	Nesting/Home/Settings:Machines	0	-	=+ New machine|~Laser · BLM LC5
+settings-materials	dcx	Nesting/Home/Settings:Materials	0	-	~0200 Al99
+settings-moving	dcx	Nesting/Home/Settings:Nesting	0	-	~px on screen
+settings-naming	dcx	Nesting/Home/Settings:General	0	-	=File name pattern
+settings-nesting	dcx	Nesting/Home/Settings:Nesting	0	-	~New jobs start with
+settings-order	dcx	Nesting/Home/Settings:Machines	0	-	=Sheet start corner
+settings-pcs	dcx	Nesting/Home/Settings:Shop	0	-	~PC
+settings-post-code	dcx	Nesting/Home/Settings:Machines	0	-	=Matching post codes (1)
+settings-post-local	dcx	Nesting/Home/Settings:Machines	0	-	=Reset B015 to post value
+settings-posts	dcx	Nesting/Home/Settings:Posts	0	-	~Used by
+settings-preview	dcx	Nesting/Home/Settings:Machines	0	-	~42 files
+settings-programs	dcx	Nesting/Home/Settings:Machines	0	-	=Programs folder for this machine
+settings-qualities	dcx	Nesting/Home/Settings:Machines	0	-	=Quality 1 name
+settings-refresh	dcx	Nesting/Home/Settings:Folders	0	-	=Full reload interval
+settings-review	dcx	Nesting/Home/Settings:Materials	0	-	=Material aliases
+settings-rules	dcx	Nesting/Home/Settings:General	0	-	=Smallest height an agent makes
+settings-scale	dcx	Nesting/Home/Settings:Appearance	0	-	~Interface size|=Extra large
+settings-shop	dcx	Nesting/Home/Settings:Shop	0	-	~PC-A
+settings-shortcuts	dcx	Nesting/Home/Settings:Shortcuts	0	-	~Undo / redo
+settings-sizes	dcx	Nesting/Home/Settings:Machines	0	-	=Move row up|=Move row down
+settings-switches	dcx	Nesting/Home/Settings:Machines	0	-	=Post codes
+settings-table	dcx	Nesting/Home/Settings:Machines	0	-	~B000
+settings-unrecorded	dcx	Nesting/Home/Settings:Shop	0	-	~PC-A
+setup-backups	dcx	Nesting/Home/Setup:Backups	0	-	~Daily backup
+setup-finish	dcx	Nesting/Home/Setup:Finish	0	-	~Machines
+setup-join	dcx	Nesting/Home/Setup:Library	0	-	~Join your shop
+setup-leave	dcx	Nesting/Home	0	-	~Folder checks
+setup-machines	dcx	Nesting/Home/Setup:Machines	0	-	=What it does
+setup-ownership	dcx	Nesting/Home/Settings:Shop	0	-	~Make this PC the admin PC?
+setup-programs	dcx	Nesting/Home/Setup:Programs	0	-	~Each machine
+setup-start	dcx	Nesting/Home/Setup:Library	0	-	~The shop
+setup-this-pc	dcx	Nesting/Home/Setup:Library	0	-	~This PC's Library
+setup-way	dcx	Nesting/Home/Setup:Way	0	-	=Just this PC|=Start a shop
+setup-welcome	dcx	Nesting/Home/Setup:Welcome	0	-	=Get started
+sheets-both-results	dcx	Nesting/Technology	0	sheet-1	=Apply to all 12 part types
+sheets-cutoff	dcx	Nesting/Sheet	0	sheet-1	~Cut line added — it is cut after the parts.
+sheets-cycles	dcx	Nesting/Home	0	sheet-1	~Cut now
+sheets-drag	dcx	Nesting/Home	0	turn placed-1	*145° left|*Turning — the step snaps
+sheets-drops	dcx	Nesting/Sheet	0	sheet-1	~Sheet 1 · Standard drops
+sheets-drops-choices	dcx	Nesting/Sheet	0	sheet-1	~Auto
+sheets-drops-layout	dcx	Nesting/Sheet	0	sheet-1	*Usage
+sheets-empty	dcx	Nesting/Home	0	sheet-1	~No sheets yet
+sheets-export	dcx	Nesting/Home/Question	0	sheet-1	=Export 1 program
+sheets-export-issues	dcx	Nesting/Home/Question	0	sheet-1	=Show sheet 1|*machining issues
+sheets-export-spacing	dcx	Nesting/Home/Question	0	sheet-1	~Minimum part spacing was not checked.
+sheets-first	dcx	Nesting/Home	0	sheet-1	~Drilled strip 1
+sheets-hidden	dcx	Nesting/Home/Folded	0	sheet-1	=810, 4 of 4 placed
+sheets-home	dcx	Nesting/Home	0	sheet-1	=Sheet nests|*Nested 105 parts
+sheets-inches	dcx	Nesting/Home	0	ghost sheet-1	~in|*78.7402 × 39.3701
+sheets-issues	dcx	Nesting/Home	0	sheet-1	*overlaps
+sheets-list	dcx	Nesting/Home	0	sheet-1	~Rotation
+sheets-machining	dcx	Nesting/Machining	0	sheet-1	~CNC
+sheets-manual	dcx	Nesting/Machining	0	manual	~M2
+sheets-material	dcx	Nesting/Sheet	1	sheet-1	@Material|=Mild steel|~steel
+sheets-modify-menu	cx	Nesting/Home	0	sheet-1	@Modify|=Mirror
+sheets-notice	dcx	Nesting/Home	0	notice sheet-1	*Nested 105 parts
+sheets-path	dcx	Nesting/Home	0	path	=Sheet nests
+sheets-pattern	dcx	Nesting/Home	0	pattern placed-1	*Click to place each copy
+sheets-place	dcx	Nesting/Home	0	ghost	*snapped
+sheets-play-tray	x	Nesting/Simulation	0	sheet-1	=More parts|~Simulation speed
+sheets-pocket	dcx	Nesting/Home	0	ghost	*no room
+sheets-program	dcx	Nesting/Home	0	program	~Machine program|=Copy
+sheets-program-held	dcx	Nesting/Home	0	program sheet-1	~No program|~Machine program
+sheets-remnant	dcx	Nesting/Sheet	0	sheet-1	*Staircase: remnant
+sheets-remnant-tools	dcx	Nesting/Sheet	0	sheet-1	@Remnants & cut lines|=Semi-automatic
+sheets-report	dcx	Nesting/Home	0	sheet-1	~Sheets 1
+sheets-ring	dcx	Nesting/Home	0	placed-1 ring	~Turn
+sheets-search	dcx	Nesting/Home	0	sheet-1	=Square, 2 of 2 placed|=Clear search
+sheets-sheet	dcx	Nesting/Sheet	0	sheet-1	~Material & machine
+sheets-sheet-ring	dcx	Nesting/Home	0	ring	~Cut off
+sheets-simulation	dcx	Nesting/Simulation	0	sheet-1	=Follow head
+sheets-sweep	dcx	Nesting/Machining	0	manual sheet-1	~Manual cuts|*Drag across parts
+sheets-technique	dcx	Nesting/Technology	0	sheet-1	=Apply to all 10 part types
+sheets-technology	dcx	Nesting/Technology	0	sheet-1	~Apply to
+sheets-tray-result	x	Nesting/Home	0	sheet-1	*Imported 2 drawings|=More parts
+sheets-tray-tech	x	Nesting/Technology	0	sheet-1	*Auto lead-ins · 1210|=More parts
+sheets-turn	dcx	Nesting/Home	0	placed-1	=Hide turn bar|=15°|=Free
+sheets-verify	dcx	Nesting/Machining	0	sheet-1	=Verify
+sheets-view	dcx	Nesting/View	0	sheet-1	~Panes
+sheets-window	dcx	Nesting/Home	0	window	=Sheet nests
+sheets-zoom	dcx	Nesting/Home	0	sheet-zoom	=Sheet nests
+stock-absent	dcx	Nesting/Home/Stock:Stock	0	-	=Try again
+stock-add	dcx	Nesting/Home/Sheets	0	-	~1 free
+stock-cards	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	*1.200 m²
+stock-committed	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	~Remove this stock item?|=Use on sheet 1
+stock-drops	dcx	Nesting/Home/Stock:Drops	0	-	=+ Add a size
+stock-empty	dcx	Nesting/Home	0	-	~Sheet 4
+stock-fields	dcx	Nesting/Home/Stock:Stock	0	-	=Sheet reference
+stock-find	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	~steel
+stock-first	dcx	Nesting/Home/Stock:Stock	0	-	~Add your first sheet
+stock-line	dcx	Nesting/Home/Stock:Line	0	-	=Minimum X
+stock-list	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1 stock-added-2026-11-09	=Lock DEMO-R1|=Lock DEMO-S1
+stock-material	dcx	Nesting/Home/Stock:Stock	1	-	@Material|=Stock quantity
+stock-names	dcx	Nesting/Home	0	-	=Remnant reference for sheet 1
+stock-new	dcx	Nesting/Home/Stock:Stock	0	-	=Stock quantity
+stock-no-matches	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1 stock-added-2026-11-09	~alu
+stock-options	dcx	Nesting/Home/Stock:Nesting	0	-	~Stock selection
+stock-other	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1 stock-added-2026-11-09	=Lock DEMO-SS1
+stock-remnants	dcx	Nesting/Home/Stock:Remnants	0	-	=Minimum remnant area
+stock-remove	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	=Remove from stock|=Cancel
+stock-sheets	dcx	Nesting/Home	0	-	=DEMO-R1 ×1 · 1 used
+stock-size	dcx	Nesting/Home/Sheets	0	-	=Swap length and width
+tube-bar-review	dcx	Bars/Home/Tube/Program	0	bar-1 programs-2 tube-1	=Next bar|=Save review…
+tube-bars	dcx	Bars/Home/Tube	0	bar-1 tube-1	=Find piece by reference|~3 bars · 7 pieces
+tube-check	cx	Part3D/Home/Tube	0	feature-1 tube-3	~Feature 1 · Ø30 hole
+tube-details	cx	Part3D/Home/Tube	0	feature-2 tube-1	~Checks passed
+tube-during	dcx	Part3D/Home/Tube	0	feature-3 tube-1 tube-run	=✔ Start cut
+tube-end	dcx	Part3D/Home/Tube	0	feature-3 tube-1 tube-run	=✔ Separation cut
+tube-features	x	Part3D/Home/Tube	0	tube-1	=Hole
+tube-full	dcx	Part3D/Home/Tube	0	full tube-1	=The next tube part
+tube-held	dcx	Bars/Home/Tube/Program	0	bar-1 tube-1	~Check the tube program
+tube-hidden	dcx	Part3D/Home/Tube/Folded	0	feature-2 tube-1	=Separation cut
+tube-hole	dcx	Part3D/Home/Tube	0	tube-1	=Diameter|~Round hole
+tube-new	dcx	Part3D/Home/Tube	0	new-tube tube-1	~Square tube
+tube-no-bars	dcx	Bars/Home/Tube	0	bar-1	~Add a tube part to nest on bars
+tube-part	dcx	Part3D/Home/Tube	0	feature-2 tube-1	=DEMO-TUBE-1
+tube-pending	dcx	Bars/Home/Tube	0	bar-1 tube-1	~Tube order
+tube-playback	dcx	Part3D/Home/Tube	0	tube-1 tube-run	*Start cut
+tube-positions	x	Bars/Home/Tube	0	bar-1 tube-1	~Bar 1 of 3
+tube-profile-material	dcx	Part3D/Home/Tube	1	new-tube tube-1	@Material|=Brass
+tube-program	dcx	Jobs/Home/Tube/Program	0	programs-1 tube-1	~Cut (mm)|=Close
+tube-rectangle	dcx	Part3D/Home/Tube	0	tube-1	=Kind|~Rectangle
+tube-rectangular	dcx	Part3D/Home/Tube	0	feature-1 tube-3	=1 Ø30 hole · Side · 60
+tube-round	dcx	Part3D/Home/Tube	0	feature-2 tube-2	=1 Ø16 hole · 0° round · 80
+tube-seam	cx	Part3D/Home/Tube	0	feature-1 tube-2	~0° to 360°
+tube-selected	dcx	Bars/Home/Tube/Program	0	bar-1 programs-1 tube-1	=Save review…|~Bar 1
+tube-slot	dcx	Part3D/Home/Tube	0	tube-2	~Slot|=Around
+tube-solid	d	Part3D/Home/Tube	0	feature-2 tube-1	=Left end bevel
+tube-start	dcx	Part3D/Home/Tube	0	-	~Create the first tube part
+tube-unrolled	cx	Part3D/Home/Tube	0	feature-2 tube-1	~Flat faces
+updates-notes	dcx	Nesting/Home/Settings:About	0	-	~Tube work|~Sheet work
+updates-offer	dcx	Nesting/Home/Settings:Shop	0	-	=Check now
+updates-public	dcx	Nesting/Home/Settings:Shop	0	-	~Installs when you close.
+updates-ready	dcx	Nesting/Home	0	-	*Update ready
+updates-rollback	dcx	Nesting/Home	0	-	*Roll the shop back
+updates-rollback-refused	dcx	Nesting/Home/Settings:Shop	0	-	~(the shop version)
+updates-shop	dcx	Nesting/Home/Settings:Shop	0	-	~None rolled out yet
+updates-trial	dcx	Nesting/Home	0	-	=Stop trying
+updates-trial-stop	dcx	Nesting/Home	0	-	=Stop trying
+updates-tube	dcx	Part3D/Home/Tube	0	feature-2 tube-1	=Later
+updates-warning	dcx	Nesting/Home	0	-	=Roll out to the shop

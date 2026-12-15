@@ -237,14 +237,14 @@ fn stepper(ui: &mut egui::Ui, q: &mut u32, top: u32) -> Option<u32> {
 
 /// A stock item as a card to pick: the sheet drawn to a shared scale, its
 /// reference, kind, size, what is free and what the list already asks of it.
-fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, on: bool, listed: Option<Option<u32>>, u: crate::units::LenUnit) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(200.0, 122.0), Sense::click());
+fn stock_card(ui: &mut egui::Ui, it: &Item, scale: f32, drawing_h: f32, on: bool, listed: Option<Option<u32>>, u: crate::units::LenUnit) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(200.0, drawing_h + 68.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &it.reference));
     let p = ui.painter();
     p.rect_filled(rect, 7.0, if on { th().accent_soft } else if r.hovered() || r.has_focus() { th().hover } else { th().card });
     let edge = if on { Stroke::new(2.0, th().accent) } else if r.hovered() { Stroke::new(1.0, th().accent_border) } else { Stroke::new(1.0, th().border) };
     p.rect_stroke(rect, 7.0, edge, egui::StrokeKind::Inside);
-    let band = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 54.0));
+    let band = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(rect.width() - 20.0, drawing_h));
     let d = vec2(it.length as f32 * scale, it.width as f32 * scale);
     let origin = pos2(band.left(), band.center().y + d.y / 2.0);
     stockpics::paint_item(&p.with_clip_rect(band.expand(1.0)), origin, scale, it);
@@ -677,15 +677,18 @@ impl App {
                             .iter()
                             .filter(|i| s.filter.includes(i))
                             .collect();
-                        let scale = stockpics::common_scale(shown.iter().copied(), vec2(180.0, 54.0));
+                        // Keep a whole stock card in view at large text sizes.
+                        let list_h = (body_h - 30.0).max(100.0);
+                        let drawing_h = (list_h - 74.0).min(54.0);
+                        let scale = stockpics::common_scale(shown.iter().copied(), vec2(180.0, drawing_h));
                         let mut pick = None;
                         let mut quick = None;
-                        egui::ScrollArea::vertical().id_salt(("sheet_options", s.filter as u8)).max_height(body_h - 30.0).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(("sheet_options", s.filter as u8)).max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                             let columns = ((ui.available_width() + 10.0) / 210.0).floor().max(1.0) as usize;
                             egui::Grid::new("sheet_list_cards").spacing([10.0, 10.0]).show(ui, |ui| {
                                 for (k, it) in shown.iter().enumerate() {
                                     let on = s.pick_ref.as_deref() == Some(it.reference.as_str());
-                                    let r = stock_card(ui, it, scale, on, on_list(&it.reference), u);
+                                    let r = stock_card(ui, it, scale, drawing_h, on, on_list(&it.reference), u);
                                     if r.clicked() {
                                         pick = Some(it.reference.clone());
                                     }

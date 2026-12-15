@@ -18,6 +18,11 @@ pub struct BarsUi {
     draft: Settings,
 }
 
+#[cfg(feature = "ui-checks")]
+impl BarsUi {
+    pub(crate) fn selected_piece(&self) -> usize { self.piece }
+}
+
 impl App {
     /// Loading a job and Undo/Redo can change the saved layout independently
     /// of the controls in this workspace.
@@ -253,7 +258,7 @@ impl App {
                     ui.label(design::secondary("Pick a piece for its position. Double-click to open Part 3D."));
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(if compact { 5.0 } else { 10.0 });
             ui.spacing_mut().item_spacing.y = 8.0;
             let height = if ui.available_width() < 650.0 { 116.0_f32 } else { 96.0 };
             let changed = design::reveal_selection(ui, (selected, bars.len(), height.to_bits()));

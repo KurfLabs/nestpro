@@ -598,7 +598,7 @@ impl App {
         }
         let mut open = !crate::design::escape(ctx, "erp_window");
         let name = self.erp.provider.name();
-        design::window(ctx, "erp_window", format!("{name} · Work to nest"), [1100.0, 730.0], [665.0, 370.0])
+        design::window(ctx, "erp_window", format!("{name} · Work to nest"), [1100.0, 730.0], [652.0, 370.0])
             .open(&mut open)
             .vscroll(true)
             .show(ctx, |ui| {
@@ -829,7 +829,8 @@ impl App {
             });
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
+                // Leave room for both column edges after scaling to pixels.
+                ui.set_width((ui.available_width() - 2.0).max(1.0));
                 self.erp_group_detail(ui, h);
             });
         });
@@ -1195,18 +1196,21 @@ impl App {
             }
             if ops.is_empty() { return; }
             ui.add_space(4.0);
+            // The grid must also fit when opened from a compact work queue.
+            // Give the labels two columns and keep the picker arrow in view.
+            let picker = (ui.available_width() - 262.0).clamp(108.0, 180.0);
             let pick = |ui: &mut egui::Ui, salt: String, cur: &str, none: &str, name: String| -> Option<String> {
                 let mut v = cur.to_string();
                 let shown = if v.is_empty() { none.to_string() } else { v.clone() };
-                egui::ComboBox::from_id_salt(salt).width(180.0).truncate().selected_text(shown).show_choices(ui, |ui| {
+                egui::ComboBox::from_id_salt(salt).width(picker).truncate().selected_text(&shown).show_choices(ui, |ui| {
                     ui.selectable_value(&mut v, String::new(), none);
                     for m in &machines {
                         ui.selectable_value(&mut v, m.clone(), m);
                     }
-                }).response.accessible_name(name);
+                }).response.accessible_name(name).on_hover_text(shown);
                 (v != cur).then_some(v)
             };
-            let column = ((ui.available_width() - 210.0) / 2.0).clamp(115.0, 300.0);
+            let column = ((ui.available_width() - picker - 30.0) / 2.0).clamp(92.0, 300.0);
             egui::Grid::new("erp_stations").striped(true).max_col_width(column).spacing([12.0, 7.0]).show(ui, |ui| {
                 let font = design::weight(ui, 12.0);
                 grid_head(ui, [format!("{} operation", p.name()), "Equipment".into(), "Nest on".into()], |c| RichText::new(c).font(font.clone()).color(t.text_dim));

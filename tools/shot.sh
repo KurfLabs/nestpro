@@ -13,6 +13,13 @@ export PATH="$HOME/.cargo/bin:$PATH"
 R="$HOME/.local/opt/xvfb/root"
 APP="$(cd "$(dirname "$0")/../app" && pwd)"
 
+cleanup() {
+  if [ -n "${xvfb:-}" ]; then kill "$xvfb" 2>/dev/null || true; fi
+  if [ -n "${num:-}" ]; then rm -f "$num"; fi
+  if [ -n "${cfg:-}" ]; then rm -rf "$cfg"; fi
+}
+xvfb= num= cfg=
+trap cleanup EXIT
 display="${SHOT_DISPLAY:-}"
 if [ -z "$display" ]; then
   mkdir -p /tmp/xkb && { [ -e /tmp/xkb/xkbcomp ] || ln -sf "$R/usr/bin/xkbcomp" /tmp/xkb/xkbcomp 2>/dev/null || true; }
@@ -21,7 +28,6 @@ if [ -z "$display" ]; then
   LD_LIBRARY_PATH="$R/usr/lib/x86_64-linux-gnu" "$R/usr/bin/Xvfb.patched" -displayfd 3 \
     -screen 0 2200x1400x24 -nolisten tcp 3>"$num" >/dev/null 2>&1 &
   xvfb=$!
-  trap 'kill "$xvfb" 2>/dev/null; rm -f "$num"' EXIT
   for _ in $(seq 40); do [ -s "$num" ] && break; sleep 0.25; done
   [ -s "$num" ] || { echo "shot.sh: Xvfb did not start" >&2; exit 1; }
   display=":$(tr -d '[:space:]' < "$num")"
@@ -37,6 +43,8 @@ lantek="${LANTEK_DIR:-}"
 [ -z "$lantek" ] && [ -d "$APP/../vendor/Expert" ] && lantek="$(cd "$APP/../vendor/Expert" && pwd)"
 # The interface sweep also isolates Documents and local agent settings.
 HOME="${NESTPRO_SHOT_HOME:-$HOME}" DISPLAY="$display" WAYLAND_DISPLAY= LANTEK_DIR="$lantek" XDG_CONFIG_HOME="$cfg" \
-  timeout 120 ./target/debug/nestpro --screenshot "$out" "$@" 2>&1 | grep -v -e MESA -e DRI3 || true
-rm -rf "$cfg"
+  timeout 120 ./target/debug/nestpro --screenshot "$cfg/frame.png" "$@" 2>&1 | sed '/MESA/d; /DRI3/d'
+test -s "$cfg/frame.png" || { echo "shot.sh: the desktop produced no frame" >&2; exit 1; }
+mkdir -p "$(dirname "$out")"
+mv "$cfg/frame.png" "$out"
 ls -la "$out"

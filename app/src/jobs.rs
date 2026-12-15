@@ -1360,7 +1360,7 @@ impl App {
                     row(ui, "Cut time", format!("{} min {:02} s", s / 60, s % 60));
                 }
                 if self.cam_changed.is_some() {
-                    row(ui, "Changed", crate::jobtree::cam_date_label(self.cam_changed));
+                    row(ui, "Changed", crate::jobtree::cam_date_label(self.cam_changed, &self.clock));
                 }
             });
         });
