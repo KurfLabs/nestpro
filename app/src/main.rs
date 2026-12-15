@@ -1525,11 +1525,12 @@ impl App {
         let unique = enter && rows.len() == 1;
         let mut open_file = None;
         let mut open_lib = None;
+        let now = self.clock.now();
         let when = |t: u64| {
             if t == 0 {
                 return String::new();
             }
-            let days = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(t)) / 86_400;
+            let days = now.saturating_sub(t) / 86_400;
             match days {
                 0 => "today".to_string(),
                 1 => "yesterday".to_string(),
@@ -5385,7 +5386,17 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--open-job-menu") {
                 let dir = library::documents_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                app.save_job_to(&dir.join("DEMO-002 base plates.snjob"));
+                let file = dir.join("DEMO-002 base plates.snjob");
+                app.save_job_to(&file);
+                #[cfg(feature = "ui-checks")]
+                if app.review_shot && app.job_path.as_ref() == Some(&file)
+                    && std::env::var("NESTPRO_UI_FIXTURE").as_deref() == Ok("1")
+                {
+                    // The isolated file was saved yesterday, the Library job today.
+                    let yesterday = std::time::UNIX_EPOCH + std::time::Duration::from_secs(app.clock.now() - 86_400);
+                    std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(yesterday))
+                        .expect("date the recent job fixture");
+                }
                 app.save_job_to_library();
                 app.demo_open_menu = true;
             }

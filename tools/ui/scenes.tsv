@@ -44,7 +44,7 @@ jobs-issues	dcx	Jobs/Home	0	job-1	~Check sheet
 jobs-layouts	dcx	Jobs/Home	0	job-1	~Layout
 jobs-options	dcx	Jobs/Home	0	options	@Options|~Ctrl + ,
 jobs-products	dcx	Jobs/Home	1	job-1	~2 selected
-jobs-recent	dcx	Jobs/Home	0	job-1	~Ctrl + O
+jobs-recent	dcx	Jobs/Home	0	job-1	~Recent jobs|~today|~yesterday|~Ctrl + O
 jobs-saved	dcx	Jobs/Home	0	job-1	=To WIP
 jobs-switch	dcx	Jobs/Home/Tube	0	tube-1	=Open DEMO-TUBE-1 in Part 3D
 jobs-wip	dcx	Jobs/Home	0	job-1	@Library
