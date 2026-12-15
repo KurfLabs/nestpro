@@ -18219,3 +18219,241 @@ fn the_part_check_proves_nothing_it_cant_read() {
     let e = err(&mut s, "check-part", json!({"part": 1, "drawing": d.join("one-drawing.dxf").to_str().unwrap(), "roles": "aci:7=engrave"}));
     assert!(e.contains("cut, etch or ignore"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// What an agent is told: `ready` (AG18), `next` (AG19), the export caution
+// (AG20) and `help` (AG21).
+// ---------------------------------------------------------------------------
+
+/// One line of `ready`'s list, by its name.
+fn ready_line<'a>(r: &'a Value, check: &str) -> &'a Value {
+    r["data"]["checks"].as_array().unwrap().iter().find(|c| c["check"] == check).unwrap_or_else(|| panic!("no '{check}' line in {r}"))
+}
+
+#[test]
+fn ready_lists_what_is_left_and_who_fixes_it() {
+    let d = dir("ready_list");
+    let mut s = Session::new(stock_ctx(&d));
+    // No job open: this PC alone. Its Library is there, its machine writes programs.
+    let r = call(&mut s, "ready", None, json!({}));
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready"].as_bool()), (Some("ready"), Some(true)), "{r}");
+    assert_eq!(ready_line(&r, "library")["state"], "ok", "{r}");
+    assert!(r["message"].as_str().unwrap().contains("no job is open") && r["data"]["checks"].as_array().unwrap().iter().all(|c| c["area"] == "pc"), "{r}");
+    // The built-in machine has no technology file: a note for the person, not a stop.
+    let files = ready_line(&r, "machine_files");
+    assert_eq!((files["state"].as_str(), files["who"].as_str()), (Some("note"), Some("person")), "{r}");
+    assert!(files["says"].as_str().unwrap().contains("built-in values") && files["fix"].as_str().unwrap().contains("Settings → Machines"), "{r}");
+    // A job with no parts: the agent's to fix, with the operations to use.
+    let job = d.join("DEMO-001.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 3000, "h": 1500, "thickness": 3}));
+    let r = call(&mut s, "ready", None, json!({}));
+    let parts = ready_line(&r, "parts");
+    assert_eq!((r["data"]["verdict"].as_str(), parts["state"].as_str(), parts["who"].as_str()), (Some("fix"), Some("fix"), Some("agent")), "{r}");
+    assert!(parts["fix"].as_str().unwrap().contains("import-drawing") && r["message"].as_str().unwrap().starts_with("NOT READY"), "{r}");
+    // Parts, one larger than the sheet: nesting leaves it off, and verify still passes.
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 4000, "h": 100, "qty": 3, "name": "DEMO-LONG"}));
+    call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 300, "h": 200, "qty": 4, "name": "DEMO-PLATE"}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert!(ready_line(&r, "nested")["says"].as_str().unwrap().contains("Nothing is on a sheet"), "{r}");
+    call(&mut s, "nest", None, json!({}));
+    let v = call(&mut s, "verify", None, json!({}));
+    assert!(v["message"].as_str().unwrap().contains("1 sheet(s) correct, 0 incorrect"), "{v}");
+    let r = call(&mut s, "ready", None, json!({}));
+    let nested = ready_line(&r, "nested");
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready"].as_bool(), r["data"]["to_fix"].as_u64()), (Some("fix"), Some(false), Some(1)), "{r}");
+    assert_eq!((nested["state"].as_str(), nested["who"].as_str()), (Some("fix"), Some("agent")), "{r}");
+    let says = nested["says"].as_str().unwrap();
+    assert!(says.contains("3 of 7 ordered piece(s) aren't on a sheet") && says.contains("DEMO-LONG 0 of 3 (larger than the sheet)"), "{r}");
+    assert!(nested["fix"].as_str().unwrap().contains("larger sheet") && r["data"]["next"].as_str().unwrap().contains("DEMO-LONG"), "{r}");
+    // What is on the sheet is still checked: machining and the programs read back.
+    assert_eq!((ready_line(&r, "machining")["state"].as_str(), ready_line(&r, "programs")["state"].as_str()), (Some("ok"), Some("ok")), "{r}");
+    // The whole order on a sheet: ready, and the programs were written and read back.
+    call(&mut s, "remove-part", None, json!({"part": "DEMO-LONG"}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready"].as_bool(), r["data"]["to_fix"].as_u64(), r["data"]["for_a_person"].as_u64()), (Some("ready"), Some(true), Some(0), Some(0)), "{r}");
+    assert!(r["message"].as_str().unwrap().starts_with("READY: job 'DEMO-001'") && r["data"]["next"].as_str().unwrap().contains("export"), "{r}");
+    assert!(ready_line(&r, "programs")["says"].as_str().unwrap().contains("8 contour(s) cut"), "{r}");
+    assert!(ready_line(&r, "nested")["says"].as_str().unwrap().contains("4 on 1 sheet(s)"), "{r}");
+    // It changed nothing: the job file is as it was.
+    let before = std::fs::read(&job).unwrap();
+    call(&mut s, "ready", None, json!({}));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    // More ordered after the nest: not ready again.
+    call(&mut s, "edit-part", None, json!({"part": "DEMO-PLATE", "qty": 40}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert!(r["data"]["verdict"] == "fix" && ready_line(&r, "nested")["says"].as_str().unwrap().contains("36 of 40"), "{r}");
+    assert_eq!(ready_line(&r, "changed_since_nest")["state"], "note", "{r}");
+    // A machine that isn't in Settings is refused, as export refuses it.
+    assert!(err(&mut s, "ready", json!({"machine": "DEMO-NO-SUCH"})).contains("DEMO-NO-SUCH"));
+}
+
+#[test]
+fn ready_says_what_only_a_person_can_fix() {
+    let d = dir("ready_person");
+    // A Library folder set on this PC that isn't there (the server is down).
+    let mut ctx = Ctx::builtin();
+    ctx.library_dir = d.join("gone").join("Library");
+    let mut s = Session::new(ctx);
+    let r = call(&mut s, "ready", None, json!({}));
+    let lib = ready_line(&r, "library");
+    assert_eq!((r["data"]["verdict"].as_str(), lib["state"].as_str(), lib["who"].as_str()), (Some("person"), Some("fix"), Some("person")), "{r}");
+    assert!(lib["says"].as_str().unwrap().contains("can't be reached") && r["data"]["next"].as_str().unwrap().contains("Stop and tell the person"), "{r}");
+    // A whole job there: nothing for the agent to fix, and still not ready.
+    let job = d.join("DEMO-002.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 2000, "h": 1000}));
+    call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 150, "qty": 4}));
+    call(&mut s, "nest", None, json!({}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready"].as_bool(), r["data"]["to_fix"].as_u64(), r["data"]["for_a_person"].as_u64()), (Some("person"), Some(false), Some(0), Some(1)), "{r}");
+    assert!(r["message"].as_str().unwrap().contains("need a person"), "{r}");
+    // The job set for another kind of machine than the one in use: the agent's to fix.
+    call(&mut s, "set-sheet", None, json!({"machine": "plasma"}));
+    let r = call(&mut s, "ready", None, json!({}));
+    let m = ready_line(&r, "machine");
+    assert_eq!((r["data"]["verdict"].as_str(), m["state"].as_str(), m["who"].as_str()), (Some("fix"), Some("fix"), Some("agent")), "{r}");
+    assert!(m["says"].as_str().unwrap().contains("The job is set for plasma") && m["fix"].as_str().unwrap().contains("set-sheet machine=laser"), "{r}");
+    // Its programs aren't written for the wrong machine to read them back.
+    assert!(r["data"]["checks"].as_array().unwrap().iter().all(|c| c["check"] != "programs"), "{r}");
+    // A folder for the programs on a disk that isn't there: a person's.
+    let mut ctx = stock_ctx(&d);
+    ctx.cfg.machines[0].programs_dir = "no-such-disk/DEMO/CNC".into();
+    let mut s = Session::new(ctx);
+    let r = call(&mut s, "ready", None, json!({}));
+    let f = ready_line(&r, "programs_folder");
+    assert_eq!((r["data"]["verdict"].as_str(), f["state"].as_str(), f["who"].as_str()), (Some("person"), Some("fix"), Some("person")), "{r}");
+}
+
+#[test]
+fn a_job_in_review_is_ready_for_review_not_for_export() {
+    let d = dir("ready_review");
+    let mut s = Session::new(stock_ctx(&d));
+    let job = practice_job(&mut s, &d, 1);
+    call(&mut s, "nest", Some(&job), json!({}));
+    let r = call(&mut s, "ready", None, json!({}));
+    let review = ready_line(&r, "review");
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready"].as_bool(), r["data"]["ready_for_review"].as_bool(), r["data"]["to_fix"].as_u64()), (Some("person"), Some(false), Some(true), Some(0)), "{r}");
+    assert_eq!((review["state"].as_str(), review["who"].as_str()), (Some("fix"), Some("person")), "{r}");
+    assert!(r["message"].as_str().unwrap().starts_with("READY FOR REVIEW") && review["fix"].as_str().unwrap().contains("Mark as reviewed"), "{r}");
+    assert!(r["data"]["next"].as_str().unwrap().contains("Don't export"), "{r}");
+    // A question left for the programmer is counted on the line.
+    call(&mut s, "work-order", None, json!({"mode": "ask", "part": 1, "question": "Is the square a cut?"}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert!(ready_line(&r, "review")["says"].as_str().unwrap().contains("1 question left"), "{r}");
+    // Something of the agent's own left: not ready for review yet.
+    call(&mut s, "clear-sheets", None, json!({}));
+    let r = call(&mut s, "ready", None, json!({}));
+    assert_eq!((r["data"]["verdict"].as_str(), r["data"]["ready_for_review"].as_bool()), (Some("fix"), Some(false)), "{r}");
+}
+
+#[test]
+fn export_says_when_its_programs_are_not_the_whole_order() {
+    let (d, _job, mut s) = made_job("export_short", "DEMO-003.snjob", json!({"w": 3000, "h": 1500}));
+    let out = d.join("cnc");
+    let dir = json!({"dir": out.to_str().unwrap()});
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 4000, "h": 100, "qty": 3, "name": "DEMO-LONG"}));
+    call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 300, "h": 200, "qty": 4, "name": "DEMO-PLATE"}));
+    call(&mut s, "nest", None, json!({}));
+    // The programs are written, as the window writes them, and say they are short.
+    let r = call(&mut s, "export", None, dir.clone());
+    let m = r["message"].as_str().unwrap();
+    assert!(m.contains("1 program written") && m.contains("NOT THE WHOLE ORDER: 3 of 7 ordered piece(s) aren't on a sheet"), "{m}");
+    assert!(!m.contains("changed since the last nest"), "{m}");
+    // The whole order nested: nothing is added.
+    call(&mut s, "remove-part", None, json!({"part": "DEMO-LONG"}));
+    call(&mut s, "nest", None, json!({}));
+    let m = call(&mut s, "export", None, dir.clone())["message"].as_str().unwrap().to_string();
+    assert!(!m.contains("NOT THE WHOLE ORDER") && !m.contains("changed since"), "{m}");
+    // A quantity raised after the nest: short, and changed since the nest.
+    call(&mut s, "edit-part", None, json!({"part": "DEMO-PLATE", "qty": 40}));
+    let m = call(&mut s, "export", None, dir.clone())["message"].as_str().unwrap().to_string();
+    assert!(m.contains("NOT THE WHOLE ORDER: 36 of 40") && m.contains("changed since the last nest"), "{m}");
+    // The same when the machines are named in a list.
+    let m = call(&mut s, "export", None, json!({"machines": "1", "dir": out.to_str().unwrap()}))["message"].as_str().unwrap().to_string();
+    assert!(m.contains("NOT THE WHOLE ORDER: 36 of 40"), "{m}");
+}
+
+#[test]
+fn answers_say_what_is_left_on_a_sheet_job() {
+    let d = dir("next_step");
+    let mut s = Session::new(Ctx::builtin());
+    let job = d.join("DEMO-004.snjob");
+    let next = |r: &Value| r["next"].as_str().unwrap_or_default().to_string();
+    let r = call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 3000, "h": 1500}));
+    assert!(next(&r).contains("import-drawing") && next(&r).contains("add-shape"), "{r}");
+    let r = call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 4000, "h": 100, "qty": 3, "name": "DEMO-LONG"}));
+    assert!(next(&r).starts_with("Nothing is on a sheet yet") && next(&r).contains("nest"), "{r}");
+    call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 150, "qty": 4, "name": "DEMO-DISC"}));
+    let r = call(&mut s, "nest", None, json!({}));
+    assert!(next(&r).starts_with("3 of 7 ordered piece(s) aren't on a sheet"), "{r}");
+    // verify passes on what is on the sheet, and still says the order is short.
+    let r = call(&mut s, "verify", None, json!({}));
+    assert!(r["message"].as_str().unwrap().contains("0 incorrect") && next(&r).starts_with("3 of 7"), "{r}");
+    assert!(next(&call(&mut s, "info", None, json!({}))).starts_with("3 of 7"));
+    let r = call(&mut s, "remove-part", None, json!({"part": "DEMO-LONG"}));
+    assert!(next(&r).starts_with("Everything ordered is on a sheet") && next(&r).contains("ready"), "{r}");
+    // A call that only reads says nothing of its own; one that says its own next keeps it.
+    assert!(call(&mut s, "part-info", None, json!({"part": 1})).get("next").is_none());
+    let r = call(&mut s, "work-order", None, json!({}));
+    assert!(r.get("next").is_none() && r["data"]["next"].is_string(), "{r}");
+    // A job the agent left a question on says so.
+    call(&mut s, "work-order", None, json!({"mode": "ask", "part": 1, "question": "Which side up?"}));
+    let r = call(&mut s, "rename", None, json!({"name": "DEMO-004b"}));
+    assert!(next(&r).contains("waits for a programmer's review"), "{r}");
+    // A job of tube parts only has its checks in tube-info.
+    let tube = d.join("DEMO-TUBE.snjob");
+    call(&mut s, "new", Some(tube.to_str().unwrap()), json!({}));
+    let r = call(&mut s, "tube-add", None, json!({"section": "square", "width": 50, "wall": 3, "length": 800, "qty": 2}));
+    assert!(r.get("next").is_none(), "{r}");
+    let r = call(&mut s, "ready", None, json!({}));
+    assert!(ready_line(&r, "parts")["says"].as_str().unwrap().contains("tube work isn't checked here"), "{r}");
+}
+
+#[test]
+fn a_job_that_was_never_in_review_is_not_called_reviewed() {
+    // AGT-56: a job made with `new` has no review; nobody reviewed it.
+    let (_d, _job, mut s) = made_job("never_reviewed", "DEMO-005.snjob", json!({}));
+    call(&mut s, "add-shape", None, json!({"shape": "disc", "w": 150, "qty": 2}));
+    let r = call(&mut s, "work-order", None, json!({}));
+    let (m, n) = (r["message"].as_str().unwrap(), r["data"]["next"].as_str().unwrap());
+    assert!(m.contains("not waiting for a review") && !m.contains("reviewed by a programmer"), "{m}");
+    assert!(n.contains("isn't waiting for a programmer's review") && !n.contains("A programmer reviewed"), "{n}");
+    assert_eq!(r["data"]["waits_for_review"], false);
+}
+
+#[test]
+fn help_gives_the_topics_and_an_operations_whole_text() {
+    let mut s = Session::new(Ctx::builtin());
+    // Alone: every topic and every operation, a line each.
+    let all = call(&mut s, "help", None, json!({}))["message"].as_str().unwrap().to_string();
+    for t in help::TOPICS {
+        assert!(all.contains(&format!("    {:<16} {}", t.name, t.about)), "topic {} isn't listed", t.name);
+    }
+    for o in ops::OPS {
+        assert!(all.lines().any(|l| l.starts_with(&format!("    {} ", o.name)) || l.trim() == o.name), "{} isn't listed", o.name);
+    }
+    assert!(all.lines().all(|l| l.chars().count() <= 135), "a line of the list is too long: {:?}", all.lines().find(|l| l.chars().count() > 135));
+    // A topic, by its name.
+    let rules = call(&mut s, "help", None, json!({"topic": "rules"}))["message"].as_str().unwrap().to_string();
+    assert!(rules.contains("Numbers are from 1") && rules.contains("only a person can fix it") && rules.contains("Nothing is ever sent to a machine"), "{rules}");
+    assert!(call(&mut s, "help", None, json!({"topic": "Work-Order"}))["message"].as_str().unwrap().contains("READY FOR REVIEW"));
+    // An operation's whole help with every option, by either spelling of its name.
+    let nest = ops::find("nest").unwrap();
+    let h = call(&mut s, "help", None, json!({"operation": "nest"}))["message"].as_str().unwrap().to_string();
+    assert!(h.contains(nest.help) && nest.args.iter().all(|a| h.contains(&format!("--{}", a.name))), "{h}");
+    let h = call(&mut s, "help", None, json!({"operation": "contour_tech"}))["message"].as_str().unwrap().to_string();
+    assert!(h.contains(ops::find("contour-tech").unwrap().help), "{h}");
+    assert!(call(&mut s, "help", None, json!({"topic": "nest"}))["message"].as_str().unwrap().contains(nest.help));
+    // What isn't there is refused, with what is.
+    let e = err(&mut s, "help", json!({"topic": "DEMO-NONE"}));
+    assert!(e.contains("rules, sheet-job, work-order, marks, tube, set-up"), "{e}");
+    assert!(err(&mut s, "help", json!({"operation": "DEMO-NONE"})).contains("no operation"));
+    assert!(err(&mut s, "help", json!({"topic": "rules", "operation": "nest"})).contains("not both"));
+    // Every operation a topic names is one of the operations.
+    for t in help::TOPICS {
+        for w in t.text.split(|c: char| !(c.is_ascii_lowercase() || c == '-')).filter(|w| w.contains('-') && !w.starts_with('-') && !w.ends_with('-')) {
+            // Words with a hyphen that aren't operations: contour states, topics, plain words.
+            let known = ["bend-line", "built-in", "leave-out", "made-up", "no-cut", "set-up", "sheet-job", "step-by-step"];
+            assert!(ops::find(w).is_some() || known.contains(&w), "topic {} names '{w}', which is no operation", t.name);
+        }
+    }
+}

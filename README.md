@@ -106,7 +106,8 @@ nestpro compensation jobs/frames.snjob --system=on   # kerf: offset path instead
 nestpro remnant jobs/frames.snjob --mode=auto --sheet=1
 nestpro verify jobs/frames.snjob
 nestpro render jobs/frames.snjob --sheet=1          # PNG next to the job
-nestpro export jobs/frames.snjob                    # programs + parts.csv
+nestpro ready jobs/frames.snjob                     # is this PC and the job ready? each line says who fixes it: the agent or a person
+nestpro export jobs/frames.snjob                    # programs + parts.csv; says when ordered parts aren't on a sheet
 nestpro export jobs/frames.snjob --machine=2        # for machine 2 in Settings (number or name), this call only
 nestpro stock-book jobs/frames.snjob --mode=book    # sheets out of stock, remnants in
 nestpro work-orders                                 # the planner's work orders waiting for a nest (ERP link)
@@ -118,11 +119,13 @@ nestpro check-part jobs/frames.snjob --part=DEMO-001 --drawing=drawings/DEMO-001
 nestpro work-order-open --work_order=DEMO-WO-3 --past  # a work order the shop cut already, to try an agent on; never sent back
 nestpro check-answers jobs/DEMO-WO-3.snjob --answers=shop-cut.snjob   # score it against the job the shop cut
 nestpro ops            # every operation;  nestpro help <operation>  for its options
+nestpro help sheet-job # step by step; the topics: rules, sheet-job, work-order, marks, tube, set-up
 nestpro ops --gui      # which GUI ribbon command each operation stands for
 ```
 
 - Answers are JSON on stdout (`--text` for plain lines). Exit code 0 = done,
-  1 = refused/failed (the JSON says why), 2 = bad command.
+  1 = refused/failed (the JSON says why), 2 = bad command. An answer that
+  changed a sheet job carries `next`: what is left before it is ready.
 - **The job file is the truth.** Every change is saved straight into the
   `.snjob`; the previous version is kept as `<job>.snjob~` and `undo` goes back.
   The app opens the same file (Open job), so a person can check or finish what
@@ -179,8 +182,11 @@ nestpro ops --gui      # which GUI ribbon command each operation stands for
   settings (machines, posts, materials are set in the app).
 
 **MCP server** (`nestpro mcp`, stdio): every operation is a tool, `render`
-also returns the picture, and the server tells the agent how a CAM programmer
-works through a job. **Settings → Agents** in the app does the set-up: it adds
+also returns the picture, and the server tells the agent the rules for every
+call and the order a job is worked through. Tool descriptions are a sentence
+or two so the list stays small; the `help` tool gives an operation's whole
+text and the step-by-step topics, and `ready` says what is left on this PC and
+in the job before its programs are written. **Settings → Agents** in the app does the set-up: it adds
 nestpro to Claude Desktop in one click, gives the command or settings block for
 Claude Code, Codex and other agents with this PC's path filled in, and tests the
 connection. By hand, register it with the agent, for example:

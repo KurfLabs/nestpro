@@ -331,7 +331,7 @@ pub fn run(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
                 data["order_notes_on"] = json!(noted);
             }
             data["next"] = json!(if !waiting {
-                "A programmer reviewed this job: export, stock-book and saving it to the Library work."
+                "This job isn't waiting for a programmer's review: export, stock-book and saving it to the Library work. ready checks it first."
             } else if job.sheets.is_empty() || !short.is_empty() {
                 NEXT_PROGRAM
             } else {
@@ -342,7 +342,8 @@ pub fn run(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
                 None => format!("Job '{}' (not from a work order)", job.name),
             };
             let review = match (waiting, asked) {
-                (false, _) => "reviewed by a programmer".to_string(),
+                // A job that was never in review isn't a reviewed one: both only don't wait (AG19).
+                (false, _) => "not waiting for a review".to_string(),
                 (true, 0) => "waiting for a programmer's review".to_string(),
                 (true, 1) => "waiting for a programmer's review, 1 question".to_string(),
                 (true, n) => format!("waiting for a programmer's review, {n} questions"),

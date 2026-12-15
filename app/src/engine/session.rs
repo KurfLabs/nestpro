@@ -350,6 +350,10 @@ impl Session {
             }
             return Ok(done(outcome));
         }
+        // AG18: with no job open or named, `ready` looks at this PC alone.
+        if op.job_optional() && job.is_none() && self.path.is_none() {
+            return ops::run_global(&self.ctx, op, &args, None).map(done);
+        }
         match op.kind {
             Kind::Global => {
                 // The open job as its file is now (the window or another
@@ -380,7 +384,9 @@ impl Session {
                 self.read_only = None;
                 self.undo.clear();
                 self.save(None, lock.as_ref(), false)?;
-                return Ok(done(Outcome::msg(message).with_files(vec![p])));
+                let mut reply = done(Outcome::msg(message).with_files(vec![p]));
+                self.say_next(&mut reply);
+                return Ok(reply);
             }
             _ => {}
         }
@@ -498,7 +504,11 @@ impl Session {
             refuse_if!(out.data.get("saved") == Some(&json!(false)), format!("{} Undo can't go back past it: this job file holds what was booked.", out.message));
             out.message.push_str(" Undo can't go back past this save: the record keeps it.");
         }
+        let said = (out.changed && op.kind == Kind::Write) || matches!(op.name, "info" | "verify");
         let mut reply = done(out);
+        if said {
+            self.say_next(&mut reply);
+        }
         if let Some(p) = &self.path {
             reply.json["job"] = json!(p.display().to_string());
         }
@@ -506,6 +516,18 @@ impl Session {
             reply.json["read_only"] = json!(format!("This job is read-only on this PC. {}", n.message()));
         }
         Ok(reply)
+    }
+
+    /// AG19: an answer that changed a sheet job, and `info` and `verify`,
+    /// says what is left before the job is ready (`next`), unless the
+    /// operation says its own (`work-order`, `check-part`).
+    fn say_next(&self, reply: &mut Reply) {
+        if reply.json.get("next").is_some() || reply.json["data"].get("next").is_some() {
+            return;
+        }
+        if let Some(n) = self.job.as_ref().and_then(super::ready::next_step) {
+            reply.json["next"] = json!(n);
+        }
     }
 
     fn undo_step(&mut self) -> Result<Outcome, String> {

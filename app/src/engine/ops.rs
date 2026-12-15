@@ -110,6 +110,12 @@ impl Op {
         matches!(self.kind, Kind::Write | Kind::Create) || matches!(self.name, "stock" | "material" | "library-check" | "job-folders" | "part-folders" | "shop" | "setup" | "feedback" | "work-order-open" | "import-xml" | "export" | "program" | "export-part-dxf" | "machine-switches")
     }
 
+    /// Works on the job that is open or named, and without one (`ready`
+    /// then looks at this PC alone).
+    pub fn job_optional(&self) -> bool {
+        self.name == "ready"
+    }
+
     /// MCP tool name (underscores).
     pub fn tool_name(&self) -> String {
         self.name.replace('-', "_")
@@ -476,6 +482,7 @@ pub static OPS: &[Op] = &[
     Op { name: "cut-line", group: "Machining", kind: Kind::Write, help: "Draw a cut path through the gaps (edge to opposite edge = remnant line); or delete one.", args: &[
         SHEET, a("points", Ty::Points, "Path \"x,y;x,y;…\" in sheet mm"), a("delete", Ty::Int, "Delete cut line number N instead"),
     ] },
+    Op { name: "ready", group: "Machining", kind: Kind::Read, help: "Is this PC, and the job, ready for its programs to be written? One list (AG18). For this PC: the Library, the machine the programs are written for and its files, the folder its programs go to, the order system. For the job (the open one, or job=; none: this PC alone): its material and the machine's table for it, every ordered piece on a sheet, Verify Machining on every sheet, every sheet's program written and read back (the mark check: no mark, bend line or uncut line cut), and the programmer's review. Each line is ok, a note to pass on to the person, or to fix, and says who fixes it: you, with the operation to use, or a person, with where in the window. verdict: ready (nothing left to fix), fix (yours to fix) or person (your part is done and a person has to act; ready_for_review when only the programmer's review is left). Run it before export, which writes what is on the sheets even when ordered parts aren't on one: verify alone doesn't know what was ordered. It changes nothing.", args: &[MACHINE] },
     Op { name: "verify", group: "Machining", kind: Kind::Read, help: "Verify Machining: pierces in the scrap, holes before outsides, missing leads, parts outside the sheet, parts closer than the safe distance.", args: &[
         a("sheet", Ty::Str, "Sheet number or \"all\" (default all)"), a("safe", Ty::Num, "Safe distance, mm (default: the part gap; 0 = don't check)"),
     ] },
@@ -549,6 +556,9 @@ pub static OPS: &[Op] = &[
         a("name", Ty::Str, "start: the shop's name (e.g. Acme)"),
     ] },
     Op { name: "app-folders", group: "Library", kind: Kind::Global, help: "Every folder the program keeps for this PC's set-up, as the last screen of the set-up lists them (SH19): in the Library (the shop folder in a shop: Jobs, Products, Sheets, Holds, Feedback, and Shop, Updates and Backups in a shop, or Backups beside a Library of this PC's own), on this PC (its settings folder, Releases and Trials on the admin PC, Documents\\Sheet Nesting and its Feedback folder) and where each machine's programs go; for each what it holds, when it is made and whether it is there now. Also each machine's post files and where each is (SH18): on the server (a \\\\server\\share path every PC can read), on a mapped drive, on this PC only, can't be opened, or none (built-in values). Read-only: it only looks at the paths. As with every call, the first in a Library joins this PC's materials to its list first (MA28), which can make the Library's Sheets folder and this PC's settings folder.", args: &[] },
+    Op { name: "help", group: "Help", kind: Kind::Global, help: "How to use the operations (AG21). Alone: the topics and every operation with a line each. topic=: a step-by-step topic (rules, sheet-job, work-order, marks, tube, set-up). operation=: one operation's whole help and every option; the MCP tool list gives a long operation's short form only.", args: &[
+        a("topic", Ty::Str, "A topic's name (help alone lists them)"), a("operation", Ty::Str, "An operation's name, e.g. nest or contour-tech"),
+    ] },
     Op { name: "feedback", group: "Help", kind: Kind::Global, help: "Feedback from the people who use the program (the Feedback button on every screen). mode=send saves a note (kind problem, idea or question, and the text) in the Library's Feedback folder, in a folder of its own named by its time, PC and kind, holding note.txt to read and note.json; it records who, when, the version and system, the active machine and \"agent\" as the screen. attach_job= adds a job file to it (job.snjob). It never needs the Library's write lock. A Library that can't be reached or holds no Library saves it in this PC's Documents\\Sheet Nesting\\Feedback instead, and says so. An empty text is refused. Every send also gives github_link: a link that opens a new public issue on GitHub with only the kind, the text and the version (never the PC, user, machine, job or attachments; text over 4000 characters cut and marked). Agents never open it; give it to a person, who decides whether to post. mode=list gives the notes in the Library's Feedback folder (or this PC's when the Library can't be used), newest first: folder, kind, when, who, version, screen, machine, job name, text, a crash's details and the files attached; limit= keeps the newest that many.", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["send", "list"] },
         a("kind", Ty::Str, "send: problem, idea or question (default problem)"),
@@ -1151,13 +1161,9 @@ pub fn info(job: &JobFile, ctx: &Ctx, detail_sheet: Option<usize>) -> Value {
     if job.stale {
         warnings.push("Parts or the sheet changed since the last nest — nest again (or check the sheets).".to_string());
     }
-    for (i, p) in job.parts.iter().enumerate() {
-        let n = nest::placed_on(&job.sheets, &job.formats, i);
-        if n < p.qty as usize && !job.sheets.is_empty() {
-            let (w, h) = p.bbox();
-            let fits = |a: f64, b: f64| a <= job.spec.w - 2.0 * job.spec.margin && b <= job.spec.h - 2.0 * job.spec.margin;
-            let why = if !fits(w, h) && !(p.may_turn_90() && fits(h, w)) { " — larger than the sheet" } else { "" };
-            warnings.push(format!("{}: {} of {} nested{why}", p.name, n, p.qty));
+    if !job.sheets.is_empty() {
+        for (name, n, qty, big) in super::ready::short_parts(job) {
+            warnings.push(format!("{name}: {n} of {qty} nested{}", if big { " — larger than the sheet" } else { "" }));
         }
     }
     let mut sheet = spec_json(&job.spec, &ctx.blm);
@@ -1740,6 +1746,54 @@ pub fn check_args(op: &Op, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// AG15: what reading the written programs back found.
+pub(crate) struct MarkCheck {
+    /// Each sheet's result, as `mark-check` gives it.
+    pub sheets: Vec<Value>,
+    /// Every difference between the programs and the job, by sheet.
+    pub wrong: Vec<String>,
+    /// A program cuts where the job says it must not.
+    pub danger: bool,
+    pub cut: usize,
+    pub marks: usize,
+    pub never: usize,
+    pub strokes: usize,
+}
+
+/// AG15: the sheets `ks` written as the call's machine writes them and read
+/// back by the programs' own words. Refused with false when a program
+/// can't be written (the stops an export has), with true when it was
+/// written but this machine's programs aren't read back for marks.
+pub(crate) fn mark_check(job: &JobFile, ctx: &Ctx, ks: &[usize], on: &super::CallMachine) -> Result<MarkCheck, (bool, String)> {
+    let (mut sheets, mut wrong, mut danger) = (vec![], vec![], false);
+    let (mut cut, mut marks, mut never, mut strokes) = (0, 0, 0, 0);
+    for &s in ks {
+        // AG15: the program as it would be written, read by its own words.
+        let runs = match written_program(job, ctx, s, on).map_err(|e| (false, e))? {
+            Written::Lc5(set) => super::markproof::lc5_runs(&set),
+            Written::Text(t) => super::markproof::gcode_runs(&t, on.post.units, [on.post.sign_x, on.post.sign_y]),
+            Written::Omax(_) => Err("an OMAX path file isn't read back for marks yet".into()),
+            Written::Bvc(_) => Err("a ByStar Fiber cut program isn't read back for marks yet".into()),
+        }
+        .map_err(|e| (true, format!("Sheet {}'s program couldn't be read back for the mark check: {e}. Nothing is proven about its marks: a programmer checks them on the screen.", s + 1)))?;
+        let lines = super::markproof::sheet_lines(&job.parts, &job.sheets[s], &job.spec_at(s));
+        let proof = super::markproof::check(&runs, &lines, crate::kerf::kerf_mm(&job.spec_at(s)));
+        cut += proof.cut;
+        marks += proof.marks;
+        never += proof.never;
+        strokes += proof.text_strokes;
+        danger |= !proof.safe();
+        wrong.extend(proof.issues.iter().map(|i| format!("sheet {}: {}", s + 1, i.text)));
+        sheets.push(json!({
+            "sheet": s + 1, "parts": job.sheets[s].len(), "safe": proof.safe(), "right": proof.issues.is_empty(),
+            "job_has": {"cut": proof.cut, "marks": proof.marks, "marking_text_strokes": proof.text_strokes, "never_machined": proof.never},
+            "program_has": {"cuts": proof.cut_runs, "marks": proof.mark_runs},
+            "issues": proof.issues.iter().map(|i| json!({"kind": i.kind, "part": i.part, "position": i.position, "contour": i.contour, "text": i.text})).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(MarkCheck { sheets, wrong, danger, cut, marks, never, strokes })
+}
+
 /// A new job from `new`'s arguments.
 /// A new job for an operation that makes one (`new`, `import-program`), and the
 /// line to say about it.
@@ -1880,6 +1934,9 @@ pub fn run_global(ctx: &Ctx, op: &Op, args: &Value, open: Option<&JobFile>) -> R
     let a = Args(args);
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
+        "help" => super::help::run(&a),
+        // AG18: with no job open, this PC alone.
+        "ready" => super::ready::run(ctx, None, &a),
         "tube-bench" => tube_bench(&a),
         "tube-bpf" => {
             let review = tubeplan::lt8_review(Path::new(&a.need_str("file")?))?;
@@ -4265,6 +4322,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         }
         "work-order" => super::workorderops::run(job, &a),
         "check-answers" => super::workorderops::check_answers(job, &a),
+        "ready" => super::ready::run(ctx, Some(job), &a),
         "program" => {
             let s = sheet_idx(job, &a)?;
             // AG4: the machine named for this call (before the plans: its technology file).
@@ -4310,32 +4368,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let ks = sheets_arg(job, &a)?;
             let on = super::CallMachine::of(ctx, a.str("machine").as_deref(), job.spec.machine)?;
             on.post.refusal().map_or(Ok(()), Err)?;
-            let (mut sheets, mut wrong, mut danger) = (vec![], vec![], false);
-            let (mut cut, mut marks, mut never, mut strokes) = (0, 0, 0, 0);
-            for &s in &ks {
-                // AG15: the program as it would be written, read by its own words.
-                let runs = match written_program(job, ctx, s, &on)? {
-                    Written::Lc5(set) => super::markproof::lc5_runs(&set),
-                    Written::Text(t) => super::markproof::gcode_runs(&t, on.post.units, [on.post.sign_x, on.post.sign_y]),
-                    Written::Omax(_) => Err("an OMAX path file isn't read back for marks yet".into()),
-                    Written::Bvc(_) => Err("a ByStar Fiber cut program isn't read back for marks yet".into()),
-                }
-                .map_err(|e| format!("Sheet {}'s program couldn't be read back for the mark check: {e}. Nothing is proven about its marks: a programmer checks them on the screen.", s + 1))?;
-                let lines = super::markproof::sheet_lines(&job.parts, &job.sheets[s], &job.spec_at(s));
-                let proof = super::markproof::check(&runs, &lines, crate::kerf::kerf_mm(&job.spec_at(s)));
-                cut += proof.cut;
-                marks += proof.marks;
-                never += proof.never;
-                strokes += proof.text_strokes;
-                danger |= !proof.safe();
-                wrong.extend(proof.issues.iter().map(|i| format!("sheet {}: {}", s + 1, i.text)));
-                sheets.push(json!({
-                    "sheet": s + 1, "parts": job.sheets[s].len(), "safe": proof.safe(), "right": proof.issues.is_empty(),
-                    "job_has": {"cut": proof.cut, "marks": proof.marks, "marking_text_strokes": proof.text_strokes, "never_machined": proof.never},
-                    "program_has": {"cuts": proof.cut_runs, "marks": proof.mark_runs},
-                    "issues": proof.issues.iter().map(|i| json!({"kind": i.kind, "part": i.part, "position": i.position, "contour": i.contour, "text": i.text})).collect::<Vec<_>>(),
-                }));
-            }
+            let MarkCheck { sheets, wrong, danger, cut, marks, never, strokes } = mark_check(job, ctx, &ks, &on).map_err(|(_, e)| e)?;
             let which = if ks.len() == 1 { format!("sheet {}", ks[0] + 1) } else { format!("{} sheets", ks.len()) };
             let read = format!("The program of {which} was read back as it would be written{}: the job has {cut} contour(s) to cut, {marks} mark(s) ({strokes} of them strokes of marking text) and {never} line(s) never machined.", on.note);
             let msg = if wrong.is_empty() {
@@ -4377,6 +4410,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             if a.str("dir").is_none() {
                 msg += &remove_earlier_from(ctx, job, &[ex.dir.clone()]);
             }
+            // AG20: programs that aren't the whole order say so.
+            msg += &super::ready::export_caution(job);
             Ok(Outcome::read(msg, Value::Null).with_files(ex.files))
         }
         "tube-nest" => {
@@ -4864,6 +4899,7 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
     if dir.is_none() {
         msg += &remove_earlier_from(ctx, job, &written);
     }
+    msg += &super::ready::export_caution(job);
     Ok(Outcome::read(msg, json!(rows)).with_files(files))
 }
 
