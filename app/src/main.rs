@@ -4833,35 +4833,38 @@ fn main() -> eframe::Result {
                 app.cfg.stock.keep_completed = true;
                 app.ready_to_save(stockui::SaveTarget::Library { stage: None });
             }
+            // Both stock demos use the review clock, including the sheet that
+            // can be added on its own to exercise the material filter.
+            let review_date = app.review_shot.then(|| jobtree::civil_date(app.clock.now()));
+            let demo_sheet = |reference: &str, material, thickness, length, width, qty| {
+                let mut item = stock::Item::sheet(reference, material, thickness, length, width, qty);
+                if let Some(date) = &review_date {
+                    item.created.clone_from(date);
+                }
+                item
+            };
             // --stock-demo (screenshots): two made-up sheets in the stock, the
             // smaller one picked, so the window shows a real choice.
             if std::env::args().any(|a| a == "--stock-demo") {
                 let (m, t) = (app.spec.material, app.spec.thickness);
                 let _ = stock::Stock::update(&app.library_at(), |s| {
-                    let start = s.items.len();
-                    s.add_sheet(stock::Item::sheet("DEMO-S1", m, t, 2000.0, 1000.0, 5), true)?;
-                    let mut r = stock::Item::sheet("DEMO-R1", m, t, 1200.0, 1000.0, 1);
+                    s.add_sheet(demo_sheet("DEMO-S1", m, t, 2000.0, 1000.0, 5), true)?;
+                    let mut r = demo_sheet("DEMO-R1", m, t, 1200.0, 1000.0, 1);
                     r.kind = stock::Kind::UserRemnant;
                     s.add_sheet(r, true)?;
                     // More made-up stock, so the material shelf and the cards
                     // have something to show: another size, an L-shaped
                     // remnant, another thickness and the other materials.
-                    s.add_sheet(stock::Item::sheet("DEMO-S2", m, t, 3048.0, 1219.2, 8), true)?;
-                    let mut l = stock::Item::sheet("DEMO-001-R1", m, t, 2032.0, 1067.0, 1);
+                    s.add_sheet(demo_sheet("DEMO-S2", m, t, 3048.0, 1219.2, 8), true)?;
+                    let mut l = demo_sheet("DEMO-001-R1", m, t, 2032.0, 1067.0, 1);
                     l.kind = stock::Kind::NestRemnant;
                     l.origin = "3".into();
                     l.from_job = "DEMO-001".into();
                     l.outline = Some(stock::Outline { outer: vec![[0.0, 0.0], [2032.0, 0.0], [2032.0, 457.0], [1016.0, 457.0], [1016.0, 1067.0], [0.0, 1067.0]], holes: vec![] });
                     s.add_sheet(l, true)?;
-                    s.add_sheet(stock::Item::sheet("DEMO-S3", m, 5.0, 3657.6, 1524.0, 3), true)?;
-                    s.add_sheet(stock::Item::sheet("DEMO-SS2", (m + 1) % crate::engine::material::count(), 2.0, 2438.4, 1219.2, 4), true)?;
-                    let last = s.add_sheet(stock::Item::sheet("DEMO-AL1", (m + 2) % crate::engine::material::count(), 3.0, 3048.0, 1524.0, 1), true)?;
-                    if app.review_shot {
-                        for item in &mut s.items[start..] {
-                            item.created = jobtree::civil_date(app.clock.now());
-                        }
-                    }
-                    Ok(last)
+                    s.add_sheet(demo_sheet("DEMO-S3", m, 5.0, 3657.6, 1524.0, 3), true)?;
+                    s.add_sheet(demo_sheet("DEMO-SS2", (m + 1) % crate::engine::material::count(), 2.0, 2438.4, 1219.2, 4), true)?;
+                    s.add_sheet(demo_sheet("DEMO-AL1", (m + 2) % crate::engine::material::count(), 3.0, 3048.0, 1524.0, 1), true)
                 });
                 app.stockui.sel = Some("DEMO-R1".into());
                 if app.shot.is_some() && flag("--stock-review") {
@@ -4901,7 +4904,7 @@ fn main() -> eframe::Result {
             // picked, so the window offers to switch the job to it (ST16).
             if std::env::args().any(|a| a == "--stock-other") {
                 let (m, t) = ((app.spec.material + 1) % crate::engine::material::count(), app.spec.thickness);
-                let _ = stock::Stock::update(&app.library_at(), |s| s.add_sheet(stock::Item::sheet("DEMO-SS1", m, t, 1486.0, 724.0, 1), true));
+                let _ = stock::Stock::update(&app.library_at(), |s| s.add_sheet(demo_sheet("DEMO-SS1", m, t, 1486.0, 724.0, 1), true));
                 app.stockui.sel = Some("DEMO-SS1".into());
                 app.stockui.shelf = Some(crate::stockui::Shelf::Thickness(m, t));
             }

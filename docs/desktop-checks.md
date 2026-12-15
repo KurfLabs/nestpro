@@ -183,7 +183,10 @@ name in the reported controls, text or task results fails the run.
 Demo orders, database entries and release responses are local. The child
 process environment excludes tokens and configured shop locations. The app
 uses bundled fonts, a fixed demo clock, stable display names, fixed simulation
-time and scripted input. Do not use real shop data or commit the artifacts.
+time and scripted input. The demo sheets and temporary copies of example
+drawings use the review date. Recent jobs shows one Library job saved today
+and one file saved yesterday. These dates stay the same when a later run
+compares against cached images. Do not use real shop data or commit the artifacts.
 
 The Linux jobs build the candidate and target separately and use the same
 software renderer for both. New and changed images get a second capture.

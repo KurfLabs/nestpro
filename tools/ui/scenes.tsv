@@ -21,7 +21,7 @@ files-database-tables	dcx	Jobs/Home/Database	0	job-1	~Showing sample records|~10
 files-database-tube	dcx	Part3D/Home/Tube/Database	0	tube-1	~Gusset
 files-edited	dcx	Nesting/Home/Import	0	-	~Contour 1: Mark.
 files-empty	dcx	Jobs/Home/Library	0	-	~No jobs in the Library yet
-files-import	dcx	Nesting/Home/Import	0	-	~DEMO-BEND-PLATE
+files-import	dcx	Nesting/Home/Import	0	-	~DEMO-BEND-PLATE|~2026-11-09
 files-layers	dcx	Nesting/Home/Import	0	-	=Role for layer ETCH
 files-library	dcx	Jobs/Home/Library	0	-	~1 job · Most recently saved first
 files-mark	dcx	Nesting/Home/Import	0	-	=Sort by Date
@@ -238,13 +238,13 @@ stock-fields	dcx	Nesting/Home/Stock:Stock	0	-	=Sheet reference
 stock-find	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	~steel
 stock-first	dcx	Nesting/Home/Stock:Stock	0	-	~Add your first sheet
 stock-line	dcx	Nesting/Home/Stock:Line	0	-	=Minimum X
-stock-list	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	=Lock DEMO-R1|=Lock DEMO-S1
+stock-list	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1 stock-added-2026-11-09	=Lock DEMO-R1|=Lock DEMO-S1
 stock-material	dcx	Nesting/Home/Stock:Stock	1	-	@Material|=Stock quantity
 stock-names	dcx	Nesting/Home	0	-	=Remnant reference for sheet 1
 stock-new	dcx	Nesting/Home/Stock:Stock	0	-	=Stock quantity
-stock-no-matches	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1	~alu
+stock-no-matches	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1 stock-added-2026-11-09	~alu
 stock-options	dcx	Nesting/Home/Stock:Nesting	0	-	~Stock selection
-stock-other	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1	=Lock DEMO-SS1
+stock-other	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-SS1 stock-added-2026-11-09	=Lock DEMO-SS1
 stock-remnants	dcx	Nesting/Home/Stock:Remnants	0	-	=Minimum remnant area
 stock-remove	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	=Remove from stock|=Cancel
 stock-sheets	dcx	Nesting/Home	0	-	=DEMO-R1 ×1 · 1 used

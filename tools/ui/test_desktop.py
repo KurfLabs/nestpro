@@ -266,6 +266,27 @@ class Host(unittest.TestCase):
                     cases.demo(self.binary, [], **flags)
                 self.assertFalse(self.out.exists())
 
+    def test_import_dates_only_change_on_the_disposable_copies(self):
+        root = self.home / "target"
+        drawings = root / "examples/drawings"
+        drawings.mkdir(parents=True)
+        source = drawings / "DEMO-PLATE.dxf"
+        source.write_bytes(b"demo")
+        os.utime(source, (1_700_000_000, 1_700_000_000))
+        for path in ("tools/ux-shots.sh", "tools/ui/releases.json"):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).touch()
+
+        def inspect(command, *, cwd, **options):
+            copy = cwd.parent / "examples/drawings" / source.name
+            self.assertEqual(copy.read_bytes(), source.read_bytes())
+            self.assertEqual(copy.stat().st_mtime, 1_794_216_000)
+            return subprocess.CompletedProcess(command, 0, '{"actions":[]}', "")
+
+        with patch("cases.subprocess.run", side_effect=inspect):
+            cases.demo(self.binary, ["--import=../examples/drawings"], check="scan", root=root)
+        self.assertEqual(source.stat().st_mtime, 1_700_000_000)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "the Linux gallery uses Xvfb")
     def test_shot_script_cannot_report_yesterdays_frame_or_a_failed_process(self):
         # Exercise the real pipeline and cleanup without a compiler or a display.

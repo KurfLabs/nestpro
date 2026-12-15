@@ -122,6 +122,10 @@ fn selection(app: &App) -> BTreeSet<String> {
         && let Some(reference) = &app.stockui.sel
     {
         tags.insert(format!("stock-{reference}"));
+        // The compact card can hide the date even when the item is selected.
+        if let Some(item) = app.stockui.stock.get(reference) {
+            tags.insert(format!("stock-added-{}", item.created));
+        }
     }
     if app.erp.open {
         tags.insert(format!("picked-{}", app.erp.picked.len()));

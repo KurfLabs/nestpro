@@ -12,6 +12,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+DRAWING_TIME = 1_794_216_000  # 2026-11-09 09:20 UTC, the desktop review clock.
 SAMPLE = frozenset("""
 jobs-explorer jobs-options sheets-export-issues sheets-home sheets-material
 part-contours part-joints tube-bar-review tube-bars tube-part files-database-jobs
@@ -143,7 +144,10 @@ def demo(binary, args, *, check=None, png=None, root=ROOT):
             drawings = home / "examples" / "drawings"
             drawings.mkdir(parents=True)
             for source in (root / "examples" / "drawings").glob("DEMO-*.dxf"):
-                shutil.copyfile(source, drawings / source.name)
+                # Import displays each file's modification date. Neither the
+                # checkout time nor the time of this copy is part of the demo.
+                drawing = shutil.copyfile(source, drawings / source.name)
+                os.utime(drawing, (DRAWING_TIME, DRAWING_TIME))
         if legacy:
             script = (root / "tools/ux-shots.sh").read_text(encoding="utf-8")
             data = script.split("<<'RELEASES'\n")[1].split("\nRELEASES")[0]
