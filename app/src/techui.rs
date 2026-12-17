@@ -589,10 +589,10 @@ impl App {
         joint_hint(ui, "Pick edges in Part or edit a row below. Choose Part to follow the part settings. Off also clears hand picks.");
         if !selected.is_empty() {
             let title = if selected.len() == 1 { format!("Selected feature {}", selected[0] + 1) } else { format!("{} selected features", selected.len()) };
-            ui.label(design::heading(ui, title, 14.0));
+            ui.label(design::heading(ui, &title, 14.0));
             let first = tech.joint_rule(self.sel_elem_info[0].0);
             let common = self.sel_elem_info.iter().all(|e| tech.joint_rule(e.0) == first);
-            if let Some(rule) = feature_controls(ui, common.then_some(first), every, unit) {
+            if let Some(rule) = feature_controls(ui, &title, common.then_some(first), every, unit) {
                 change = Some((i, selected.clone(), rule));
             }
         }
@@ -604,11 +604,12 @@ impl App {
                     let picked = selected.binary_search(&k).is_ok();
                     let n = planned[ci];
                     let rule = tech.joint_rule(ci);
-                    let title = format!("{kind} {}{}  ·  {n} planned", k + 1, if picked { " (selected)" } else { "" });
+                    let feature = format!("{kind} {}", k + 1);
+                    let title = format!("{feature}{}  ·  {n} planned", if picked { " (selected)" } else { "" });
                     ui.label(design::heading(ui, title, 14.0));
                     let [x, y, x1, y1] = crate::nest::bbox_of(&list[k].pts);
                     joint_hint(ui, &format!("{}  ·  Centre X {}  Y {}", unit.size(x1 - x, y1 - y, 1), unit.num((x + x1) / 2.0), unit.num((y + y1) / 2.0)));
-                    if let Some(rule) = feature_controls(ui, Some(rule), every, unit) {
+                    if let Some(rule) = feature_controls(ui, &feature, Some(rule), every, unit) {
                         change = Some((i, vec![k], rule));
                     }
                 });
@@ -621,7 +622,7 @@ impl App {
 /// Mixed picks have no active button. Return only explicit edits, including
 /// choosing Part (None) to remove the override.
 // ui-check part-joint-features edit_feature_joints
-fn feature_controls(ui: &mut egui::Ui, current: Option<Option<JointRule>>, every: f64, unit: crate::units::LenUnit) -> Option<Option<JointRule>> {
+fn feature_controls(ui: &mut egui::Ui, feature: &str, current: Option<Option<JointRule>>, every: f64, unit: crate::units::LenUnit) -> Option<Option<JointRule>> {
     use JointRule::*;
     let mut change = None;
     ui.horizontal(|ui| {
@@ -638,7 +639,7 @@ fn feature_controls(ui: &mut egui::Ui, current: Option<Option<JointRule>>, every
             change = Some(Some(Count(1)));
         }
         if let Some(Count(mut n)) = rule {
-            if ui.add(egui::DragValue::new(&mut n).range(1..=999)).changed() {
+            if ui.add(egui::DragValue::new(&mut n).range(1..=999)).accessible_name(format!("{feature} joint count")).changed() {
                 change = Some(Some(Count(n)));
             }
         }
@@ -647,7 +648,7 @@ fn feature_controls(ui: &mut egui::Ui, current: Option<Option<JointRule>>, every
             change = Some(Some(Every(every.clamp(0.1, 5000.0))));
         }
         if let Some(Every(mut d)) = rule {
-            if ui.add(crate::units::len_drag(&mut d, unit, 0.1, 5000.0)).changed() {
+            if ui.add(crate::units::len_drag(&mut d, unit, 0.1, 5000.0)).accessible_name(format!("{feature} joint spacing")).changed() {
                 change = Some(Some(Every(d)));
             }
         }
@@ -1110,7 +1111,9 @@ mod picker_tests {
         app.sel_part = Some(i);
         app.tech_all = false;
         app.show_joint_sizes = true;
+        app.parts[i].tech.as_mut().unwrap().joint_every = 80.0;
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut time = 0.0;
         let mut frame = |app: &mut crate::App, events| {
             time += 0.1;
@@ -1119,7 +1122,7 @@ mod picker_tests {
             out.textures_delta.clear();
             out
         };
-        for (label, want) in [("Features", None), ("Count", Some(JointRule::Count(1))), ("Off", Some(JointRule::Off)), ("Part", None)] {
+        for (label, want) in [("Features", None), ("Count", Some(JointRule::Count(1))), ("Every", Some(JointRule::Every(80.0))), ("Off", Some(JointRule::Off)), ("Part", None)] {
             for _ in 0..4 {
                 frame(&mut app, vec![]);
             }
@@ -1134,6 +1137,14 @@ mod picker_tests {
             assert_eq!(t.joint_rule(0), want, "{label}");
             assert_eq!(t.joint_rule(1), None);
             assert_eq!(t.micro_joints, 4);
+            let field = match want {
+                Some(JointRule::Count(_)) => "Hole 1 joint count",
+                Some(JointRule::Every(_)) => "Hole 1 joint spacing",
+                _ => continue,
+            };
+            let out = frame(&mut app, vec![]);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            assert!(tree.nodes.iter().any(|(_, n)| egui::accessibility::is_input(n.role()) && n.label() == Some(field)), "Missing {field}");
         }
     }
 
