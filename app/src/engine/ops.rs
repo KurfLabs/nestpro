@@ -7637,6 +7637,12 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Settings → Shop/Make this PC the admin PC", "gui: a person changes the admin PC, after a warning (SH7); shop mode=admin refuses agents with the reason"),
     // --- Settings → Agents (AG5–AG8): connecting an agent is a person's
     // choice on this PC; an agent that is connected already has every operation.
+    ("agentsui.rs/Claude Desktop", "view: jump to setup instructions on the Agents page"),
+    ("agentsui.rs/Claude Code", "view: jump to setup instructions on the Agents page"),
+    ("agentsui.rs/Codex", "view: jump to setup instructions on the Agents page"),
+    ("agentsui.rs/Cursor", "view: jump to setup instructions on the Agents page"),
+    ("agentsui.rs/VS Code", "view: jump to setup instructions on the Agents page"),
+    ("agentsui.rs/Windsurf", "view: jump to setup instructions on the Agents page"),
     ("agentsui.rs/Add it by hand", "view: show the settings block for manual setup"),
     ("agentsui.rs/Copy", "view: copies a command or settings block to paste into an agent"),
     ("Settings → Agents/Test the connection", "gui: starts `nestpro mcp` as an agent would; an agent connected to it is the same test"),
@@ -7966,6 +7972,17 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/Light", "view: use the light theme on this PC"),
     ("settings_ui.rs/Dark", "view: use the dark theme on this PC"),
     ("settings_ui.rs/Follow system", "view: follow this PC’s light or dark appearance"),
+    ("settings_ui.rs/Copper", "view: choose Copper for the active desktop theme on this PC"),
+    ("settings_ui.rs/Gold", "view: choose Gold for the active desktop theme on this PC"),
+    ("settings_ui.rs/Leaf", "view: choose Leaf for the active desktop theme on this PC"),
+    ("settings_ui.rs/Teal", "view: choose Teal for the active desktop theme on this PC"),
+    ("settings_ui.rs/Blue", "view: choose Blue for the active desktop theme on this PC"),
+    ("settings_ui.rs/Violet", "view: choose Violet for the active desktop theme on this PC"),
+    ("settings_ui.rs/Rose", "view: choose Rose for the active desktop theme on this PC"),
+    ("settings_ui.rs/Silver", "view: choose Silver for the active desktop theme on this PC"),
+    ("settings_ui.rs/Accent hex", "view: edit the active desktop accent on this PC"),
+    ("Settings → Appearance/Apply color", "view: apply a custom accent on this PC"),
+    ("Settings → Appearance/Reset color", "view: restore this theme’s default accent"),
     ("ui_parts.rs/Dark mode", "view: switch between light and dark on this PC"),
     ("settings_ui.rs/Copy list", "view: copy keyboard shortcuts to the clipboard"),
     ("settings_ui.rs/+ New connection", "gui: configure a local database connection"),
@@ -8427,6 +8444,14 @@ mod parity {
         const DIALOG: &[&str] = &["OK", "Cancel", "Close", "Yes", "No", "✖", "×"];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out: Vec<(String, String)> = vec![];
+        // These labels come from the same tables that draw the controls.
+        for (label, _) in crate::theme::ACCENTS {
+            out.push((format!("settings_ui.rs/{label}"), "settings_ui.rs".into()));
+        }
+        out.push((format!("settings_ui.rs/{}", crate::settings_ui::ACCENT_FIELD), "settings_ui.rs".into()));
+        for label in crate::agentsui::link_labels() {
+            out.push((format!("agentsui.rs/{label}"), "agentsui.rs".into()));
+        }
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
         for sub in ["barsui", "tubeoutput", "tubeui"] {
             files.extend(std::fs::read_dir(dir.join(sub)).unwrap().flatten().map(|e| e.path())

@@ -3991,7 +3991,7 @@ impl App {
             if let Some(t) = ctx.system_theme() {
                 let dark = t == egui::Theme::Dark;
                 if dark != theme::is_dark() {
-                    theme::set_dark(&ctx, dark);
+                    theme::apply(&ctx, dark, self.cfg.accents[dark as usize]);
                 }
             }
         }
@@ -4061,7 +4061,7 @@ impl App {
         self.remember_sheet_notice(ctx.input(|i| i.time));
 
         egui::Panel::top("title")
-            .frame(egui::Frame::new().fill(theme::TITLE).inner_margin(egui::Margin::symmetric(8, 5)))
+            .frame(egui::Frame::new().fill(th().title).inner_margin(egui::Margin::symmetric(8, 5)))
             .show_separator_line(false)
             .show(ui, |ui| self.title_row(ui));
         egui::Panel::top("tabs")
@@ -4361,9 +4361,9 @@ fn main() -> eframe::Result {
                 ctx.system_theme() == Some(egui::Theme::Dark)
             };
             theme::install_fonts(ctx);
-            theme::set_dark(ctx, dark);
             let load_layout = shot.is_none();
             let mut app = App::new(shot);
+            theme::apply(ctx, dark, app.cfg.accents[dark as usize]);
             if extra_large_shot {
                 ctx.set_zoom_factor(settings::UI_ZOOM_XLARGE);
             }
@@ -4445,7 +4445,8 @@ fn main() -> eframe::Result {
                 match app.cfg.theme.as_str() {
                     "light" | "dark" => {
                         app.follow_system = false;
-                        theme::set_dark(ctx, app.cfg.theme == "dark");
+                        let dark = app.cfg.theme == "dark";
+                        theme::apply(ctx, dark, app.cfg.accents[dark as usize]);
                     }
                     _ => app.follow_system = true,
                 }

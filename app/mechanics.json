@@ -5589,7 +5589,7 @@
   "source": "MECHANICS AG4"
  },
  {
-  "name": "Settings → Agents gives this program's path and, from it, the Claude Code command, Codex config.toml block and mcpServers JSON, each with Copy; every one starts <program> mcp",
+  "name": "Settings → Agents uses local client logos to open setup. Copy the program path, Claude Code command, Codex TOML, VS Code workspace servers JSON or mcpServers JSON. Each runs <program> mcp locally.",
   "group": "agents",
   "value": true,
   "source": "MECHANICS AG5"
@@ -12899,6 +12899,12 @@
   "group": "Controls",
   "value": "Show enabled text at a contrast of at least 4.5 to 1 and essential control outlines and focus marks at 3 to 1 on their working surfaces. Keep focus distinct from selection. A decision blocks clicks, drags and keyboard actions in the workspace behind it. Feedback remains available alongside the work. When a keyboard action reaches a hidden grade or stock card, reveal both the row and its list. Keep Library actions with their record while scrolling. When changing drawings, keep the opening message with the selected part and preserve newer feedback. At large text sizes keep the machine picker, sheet thumbnails and selected bar within reach.",
   "source": "UX12"
+ },
+ {
+  "name": "Desktop accent colors",
+  "group": "Controls",
+  "value": "Keep one accent per mode on this PC. Light defaults to blue and Dark to copper with #030303 and #0E0E0E surfaces. Pick one of eight swatches or apply six hex digits with an optional #. Invalid input leaves the current color in place. Reset affects only the active mode. Adjust control and text shades for contrast. Preserve drawing, cut and status colors.",
+  "source": "UX13"
  },
  {
   "name": "Job contents",

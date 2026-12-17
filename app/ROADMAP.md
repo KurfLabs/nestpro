@@ -12,6 +12,10 @@ is **`FEATURES.md`** at the top of the repo; keep both in step.
 
 ## Controls across the workspaces
 
+**Have** — Settings remembers a separate accent for Light and Dark on this PC.
+Choose a swatch or enter a hex color. Agent logos open the corresponding setup
+instructions, including the VS Code workspace example (MECHANICS UX13, AG5).
+
 **Have** — Painted direction and view controls, part settings and placement counts,
 live box selection, distinct lead and micro-joint commands, and a labelled lead
 position diagram (MECHANICS UX1–UX6). Compact windows keep the screen tabs clear. Settings navigation scrolls separately,

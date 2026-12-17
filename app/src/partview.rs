@@ -719,7 +719,7 @@ impl App {
                 let at = to_w(hp);
                 let preview = self.text_at_click(at);
                 for s in preview.strokes(&preview.text) {
-                    map.line(&painter, &s, false, Stroke::new(1.6, th().accent));
+                    map.line(&painter, &s, false, Stroke::new(1.6, th().selected_path));
                 }
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 if resp.clicked() {
@@ -1026,7 +1026,7 @@ impl App {
                     let h = to_s(back[0]);
                     let hr = ui.interact(Rect::from_center_size(h, Vec2::splat(14.0)), ui.scope_id().with(("joint_lead", k, jk)), Sense::drag());
                     if hr.hovered() || hr.dragged() {
-                        painter.circle_stroke(h, 6.0, Stroke::new(1.5, th().accent));
+                        painter.circle_stroke(h, 6.0, Stroke::new(1.5, th().selected_path));
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
                     if hr.drag_started() {
@@ -1070,7 +1070,7 @@ impl App {
                     let active = hr.hovered() || hr.dragged();
                     if has_lead || active || sel_ci == Some(c.contour) {
                         let r = Rect::from_center_size(h, Vec2::splat(if active { 9.0 } else { 6.0 }));
-                        painter.rect_filled(r, CornerRadius::same(1), if active { th().accent } else { Color32::WHITE });
+                        painter.rect_filled(r, CornerRadius::same(1), if active { th().selected_path } else { Color32::WHITE });
                         painter.rect_stroke(r, CornerRadius::same(1), Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
                     }
                     let hr = hr.on_hover_text(if has_lead {
@@ -1128,7 +1128,7 @@ impl App {
                     );
                     let hr = ui.interact(Rect::from_center_size(h, Vec2::splat(14.0)), ui.scope_id().with(("lead_end", c.contour, end == LeadEnd::In)), Sense::click_and_drag()).on_hover_text(tip);
                     if hr.hovered() || hr.dragged() {
-                        painter.circle_stroke(h, 6.0, Stroke::new(1.5, th().accent));
+                        painter.circle_stroke(h, 6.0, Stroke::new(1.5, th().selected_path));
                         ui.ctx().set_cursor_icon(if hr.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                     }
                     if hr.drag_started() {
@@ -1549,7 +1549,7 @@ impl App {
         if rect.height() < 375.0 || rect.width() < 500.0 { space.max.x -= 64.0; }
         let wrap = (space.width() - 36.0).clamp(90.0, 720.0);
         let mut job = egui::text::LayoutJob::default();
-        job.append(&head, 0.0, egui::TextFormat { font_id: crate::design::weight(ui, 12.5), color: crate::theme::TITLE_ACCENT, valign: egui::Align::Center, ..Default::default() });
+        job.append(&head, 0.0, egui::TextFormat { font_id: crate::design::weight(ui, 12.5), color: th().title_accent(), valign: egui::Align::Center, ..Default::default() });
         job.append(m.prompt(picks.len()), 0.0, egui::TextFormat { font_id: FontId::proportional(14.0), color: Color32::WHITE, valign: egui::Align::Center, ..Default::default() });
         job.wrap.max_width = wrap;
         let g_ask = painter.layout_job(job);

@@ -843,11 +843,11 @@ fn opening_detail(ui: &mut egui::Ui, stock: &Section, f: &Feature) {
         let s = (size.x / w as f32).min(size.y / h as f32);
         let place = |v: [f64; 2]| centre + Vec2::new((v[0] - origin[0]) as f32, (origin[1] - v[1]) as f32) * s;
         let ring = f.kind.outline(tube::TOL).into_iter().map(place).collect();
-        let stroke = Stroke::new(1.7, th().accent);
+        let stroke = Stroke::new(1.7, th().selected_path);
         if f.kind.contour() {
             paint.add(egui::Shape::line(ring, stroke));
         } else {
-            paint.add(egui::Shape::convex_polygon(ring, with_alpha(th().accent, 28), stroke));
+            paint.add(egui::Shape::convex_polygon(ring, with_alpha(th().selected_path, 28), stroke));
         }
         for point in joins.into_iter().flatten().chain(caps.into_iter().flatten()) {
             let rect = egui::Rect::from_center_size(place(point), Vec2::splat(if enlarged { 8. } else { 6. }));
@@ -984,7 +984,7 @@ fn section_reference_view(ui: &mut egui::Ui, s: &Section, feature: Option<&Featu
                 let a = face.across();
                 let out = if n[1] == 0.0 { s.height } else { s.width } * 0.5;
                 let edge = [lo, hi].map(|v| at([n[1] * out + a[1] * v, n[2] * out + a[2] * v]));
-                paint.line_segment(edge, Stroke::new(3.0, th().accent));
+                paint.line_segment(edge, Stroke::new(3.0, th().selected_path));
             }
         }
         if let Some(f) = picked {
@@ -997,10 +997,10 @@ fn section_reference_view(ui: &mut egui::Ui, s: &Section, feature: Option<&Featu
     if let Some(q) = reference {
         let pos = at([q.outside_mm[1], q.outside_mm[2]]);
         let tool = Vec2::new(q.tool[1] as f32, -q.tool[2] as f32);
-        let stroke = Stroke::new(1.8, th().accent);
+        let stroke = Stroke::new(1.8, th().selected_path);
         paint.line_segment([pos - tool * 10., pos + tool * 8.], stroke);
         paint.circle_filled(pos, 4.4, th().text);
-        paint.circle_filled(pos, 3.0, th().accent);
+        paint.circle_filled(pos, 3.0, th().selected_path);
     }
 }
 
@@ -1038,7 +1038,7 @@ fn preview(ui: &egui::Ui, r: Rect, part: &TubePart, cam: &Camera, selected: Opti
     let sp = |q: [f64; 2]| r.center() + Vec2::new((q[0] - mid[0]) as f32, (mid[1] - q[1]) as f32) * scale;
     paint_solid(&painter, &pic, sp, selected, |_| true);
     for path in &pic.paths {
-        let pen = if selected == Some(path.feature) { Stroke::new(2.5, th().accent) } else { Stroke::new(1.5, CUT) };
+        let pen = if selected == Some(path.feature) { Stroke::new(2.5, th().selected_path) } else { Stroke::new(1.5, CUT) };
         painter.add(egui::Shape::line(path.pts.iter().copied().map(sp).collect(), pen));
     }
 }
@@ -1325,7 +1325,7 @@ impl App {
                         Cut::Feature(k) => (format!("{mark}{}  {}", k + 1, row_text(&p.features[k])), self.tube.sel_feature == Some(k), problems.iter().any(|x| x.feature == k)),
                         cut => (format!("{mark}{}", cut.name(p)), false, false),
                     };
-                    // Keep the blue feature being edited distinct from the
+                    // Keep the selected feature distinct from the
                     // moving head. The active cut has its own mark and tint.
                     let current = active_cut == Some(n);
                     let col = if warn { th().warn_fg } else if current { th().ok_fg } else if picked { th().accent_fg } else { th().text };
@@ -2262,7 +2262,7 @@ impl App {
                         let d = if !line && br.contains(pos) && inside(pos, &ring) { 0.0 } else { path_distance(pos, &ring) };
                         if d <= 6.0 && hit.is_none_or(|(_, dist)| d < dist) { hit = Some((*k, d)); }
                     }
-                    let stroke = Stroke::new(if picked { 2.4 } else { 1.3 }, if picked { th().accent } else if marking{SURFACE_MARK}else { CUT });
+                    let stroke = Stroke::new(if picked { 2.4 } else { 1.3 }, if picked { th().selected_path } else if marking{SURFACE_MARK}else { CUT });
                     if line{clip.add(egui::Shape::line(ring,stroke));}else{
                         clip.add(egui::Shape::convex_polygon(ring, if open { hole_fill } else { Color32::TRANSPARENT }, stroke));
                     }
@@ -2283,7 +2283,7 @@ impl App {
                 let Some(r) = number_box(bounds, br, size, &occupied) else { continue };
                 let inside_hole = bounds.contains_rect(r);
                 let color = if picked {
-                    painter.rect_filled(r, 4, th().accent);
+                    painter.rect_filled(r, 4, th().selected_path);
                     Color32::WHITE
                 } else if inside_hole && open {
                     Color32::WHITE
@@ -2519,7 +2519,7 @@ impl App {
             }
             let on = Some(r.feature) == sel;
             let (col, wid) = match now {
-                _ if on => (th().accent, 3.2),
+                _ if on => (th().selected_path, 3.2),
                 _ if part.features[r.feature].kind.marking() => (SURFACE_MARK,2.1),
                 None => (CUT, 2.0),
                 Some(t) if run.feature_done(r.feature, t) => (DONE, 1.6),

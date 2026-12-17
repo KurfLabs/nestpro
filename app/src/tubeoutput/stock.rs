@@ -250,7 +250,7 @@ pub(super) fn show(ui: &mut egui::Ui, r: &Stock, selected: &mut usize, edge: &mu
             let pair = |[neg, pos]: [f64; 2]| format!("−{}° / +{}°", fmt(neg), fmt(pos));
             ui.label(format!("Contact angles  {}     ·     Outer angles  {}", pair(p.local_deg), pair(p.global_deg)));
             ui.label(design::secondary(concat!(
-                "0° faces down, 90° right. The blue line joins the two ",
+                "0° faces down, 90° right. The bold line joins the two ",
                 "supporting points. The ring shows the outer radius."
             )));
         }

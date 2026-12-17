@@ -4,11 +4,11 @@
 
 use crate::design::{self, Tone};
 use crate::engine::agents::{self, Desktop};
-use crate::settings_ui::{page_button, row};
+use crate::settings_ui::page_button;
 use crate::theme::th;
 use crate::App;
 use eframe::egui;
-use egui::{Color32, CornerRadius, RichText};
+use egui::{CornerRadius, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
@@ -63,38 +63,71 @@ fn copy_button(ui: &mut egui::Ui, text: &str) {
     design::copy_button(ui, "Copy", "Copy to the clipboard", || text.to_string());
 }
 
-/// A card's coloured badge: its colour and the sign in it. Our own simple
-/// marks in each maker's colour, not their logos.
+// AG5: keep the product artwork local and share a texture between the
+// navigation row and the instructions, including both Claude clients.
 #[derive(Clone, Copy)]
-struct Badge {
-    fill: Color32,
-    sign: &'static str,
-    ink: Color32,
-    mono: bool,
+struct Logo(&'static str, &'static [u8]);
+
+const CLAUDE: Logo = Logo("Claude", include_bytes!("../assets/agents/claude.png"));
+const OPENAI: Logo = Logo("OpenAI", include_bytes!("../assets/agents/openai.png"));
+const CURSOR: Logo = Logo("Cursor", include_bytes!("../assets/agents/cursor.png"));
+const VSCODE: Logo = Logo("VS Code", include_bytes!("../assets/agents/vscode.png"));
+const WINDSURF: Logo = Logo("Windsurf", include_bytes!("../assets/agents/windsurf.png"));
+
+const CLIENT_LINKS: [(&str, Logo, &str); 6] = [
+    ("Claude Desktop", CLAUDE, "Claude Desktop"),
+    ("Claude Code", CLAUDE, "Claude Code"),
+    ("Codex", OPENAI, "Codex"),
+    ("Cursor", CURSOR, "Other agents"),
+    ("VS Code", VSCODE, "VS Code"),
+    ("Windsurf", WINDSURF, "Other agents"),
+];
+
+#[cfg(test)]
+pub(crate) fn link_labels() -> impl Iterator<Item = &'static str> {
+    CLIENT_LINKS.iter().map(|&(label, _, _)| label)
 }
 
-/// Claude's terracotta.
-const CLAUDE: Color32 = Color32::from_rgb(217, 119, 87);
-
-/// A badge with its sign in white (`mono`: in a fixed-width font).
-fn badge(fill: Color32, sign: &'static str, mono: bool) -> Badge {
-    Badge { fill, sign, ink: Color32::WHITE, mono }
+impl Logo {
+    fn image(self, ui: &egui::Ui, size: f32) -> egui::Image<'static> {
+        let pixels = (size * ui.ctx().pixels_per_point()).round().clamp(1.0, 256.0) as u32;
+        let key = egui::Id::unique(("agent_logo", self.0, pixels));
+        let texture = ui.data(|d| d.get_temp::<egui::TextureHandle>(key)).unwrap_or_else(|| {
+            let png = image::load_from_memory(self.1).expect("bundled agent logo")
+                .resize(pixels, pixels, image::imageops::FilterType::Lanczos3).into_rgba8();
+            let size = [png.width() as usize, png.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &png);
+            let texture = ui.ctx().load_texture(self.0, pixels, egui::TextureOptions::LINEAR);
+            ui.data_mut(|d| d.insert_temp(key, texture.clone()));
+            texture
+        });
+        egui::Image::new((texture.id(), egui::Vec2::splat(size)))
+    }
 }
 
-/// A card as Settings draws them, with a coloured badge and a strip of its
-/// colour down the left edge.
+enum Badge {
+    Clients(&'static [Logo]),
+    Local(&'static str),
+}
+
 fn agent_card<R>(ui: &mut egui::Ui, badge: Badge, title: &str, tag: Option<&str>, sub: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = th();
     crate::settings_ui::anchor(ui, title);
-    let out = crate::design::surface()
+    crate::design::surface()
         .inner_margin(egui::Margin { left: 18, right: 14, top: 14, bottom: 14 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(8), badge.fill);
-                let font = if badge.mono { egui::FontId::monospace(12.5) } else { egui::FontId::proportional(16.0) };
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, badge.sign, font, badge.ink);
+                match badge {
+                    Badge::Clients(logos) => {
+                        for logo in logos { ui.add(logo.image(ui, 30.0)); }
+                    }
+                    Badge::Local(sign) => {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(7), t.accent_soft);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, sign, egui::FontId::monospace(16.0), t.accent_fg);
+                    }
+                }
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -108,12 +141,7 @@ fn agent_card<R>(ui: &mut egui::Ui, badge: Badge, title: &str, tag: Option<&str>
             });
             ui.add_space(8.0);
             body(ui)
-        });
-    // The strip, inside the card's rounded left edge.
-    let r = out.response.rect;
-    let strip = egui::Rect::from_min_max(r.left_top() + egui::vec2(1.0, 10.0), egui::pos2(r.left() + 4.0, r.bottom() - 10.0));
-    ui.painter().rect_filled(strip, CornerRadius::same(2), badge.fill);
-    out.inner
+        }).inner
 }
 
 fn note(ui: &mut egui::Ui, ok: bool, text: &str) {
@@ -121,6 +149,7 @@ fn note(ui: &mut egui::Ui, ok: bool, text: &str) {
 }
 
 impl App {
+    // ui-check settings-agents accent_and_agent_shortcuts_work_on_the_desktop
     pub(crate) fn settings_agents(&mut self, ui: &mut egui::Ui) {
         let demo = self.shot.is_some();
         let exe = if demo { PathBuf::from(r"C:\Apps\nestpro\nestpro.exe") } else { this_program() };
@@ -130,20 +159,31 @@ impl App {
         ));
         ui.add_space(8.0);
 
+        ui.horizontal_wrapped(|ui| {
+            for (label, logo, destination) in CLIENT_LINKS {
+                let button = egui::Button::image_and_text(logo.image(ui, 18.0), label)
+                    .min_size(egui::vec2(0.0, 31.0));
+                if ui.add(button).on_hover_text(format!("Show setup for {label}")).clicked() {
+                    self.setui.jump = Some(destination.into());
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        ui.add_space(8.0);
+
         // AG8: the server, and a check that it answers.
         if let Some(Ok(r)) = crate::shared::take_done(&mut self.setui.agents.checking) {
             self.setui.agents.checked = Some(r);
         } else if self.setui.agents.checking.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
-        agent_card(ui, badge(th().accent, "🔌", false), "This program", None, "Agents start this program with the mcp command. The connection stays on this PC.", |ui| {
-            row(ui, "Program", |ui| {
-                // Long paths are cut short (all of it on hover), so Copy stays in view.
-                let w = (ui.available_width() - 70.0).max(120.0);
-                ui.allocate_ui(egui::vec2(w, 22.0), |ui| ui.add(egui::Label::new(RichText::new(exe.display().to_string()).monospace().size(11.5)).truncate()));
-                copy_button(ui, &exe.display().to_string());
-            });
+        agent_card(ui, Badge::Local("🔌"), "This program", None, "Runs locally on this PC with the mcp command.", |ui| {
             ui.horizontal_wrapped(|ui| {
+                let path = exe.display().to_string();
+                let width = (ui.available_width() - 230.0).clamp(110.0, 420.0);
+                ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&path).monospace().size(11.5)).truncate())
+                    .on_hover_text(&path);
+                copy_button(ui, &path);
                 let busy = self.setui.agents.checking.is_some();
                 if page_button(ui, "Agents", "Test the connection", !busy).on_hover_text("Starts this program as an agent would, asks for its tools and stops it").clicked() {
                     self.setui.agents.start_check();
@@ -168,7 +208,7 @@ impl App {
             self.setui.agents.desktop = Some((file, st));
         }
         let (file, st) = self.setui.agents.desktop.clone().unwrap_or((None, Desktop::NotInstalled));
-        agent_card(ui, badge(CLAUDE, "✳", false), "Claude Desktop", Some("One click"), "Adds nestpro to Claude Desktop's own list of servers on this PC (for this Windows user).", |ui| {
+        agent_card(ui, Badge::Clients(&[CLAUDE]), "Claude Desktop", Some("One click"), "Adds nestpro to Claude Desktop's own list of servers on this PC (for this Windows user).", |ui| {
             let (ok, text) = match &st {
                 Desktop::NotInstalled => (false, "Claude Desktop isn't on this PC for this user. Install it, open it once, then come back here.".to_string()),
                 Desktop::NotAdded(_) => (false, "Not added yet.".to_string()),
@@ -221,28 +261,26 @@ impl App {
         ui.add_space(10.0);
 
         // AG5: the others, to copy and paste.
-        agent_card(ui, badge(CLAUDE, ">_", true), "Claude Code", Some("Terminal"), "Run this once in a terminal (Command Prompt, PowerShell or a shell). Then /mcp in Claude Code lists nestpro, in every project.", |ui| {
+        agent_card(ui, Badge::Clients(&[CLAUDE]), "Claude Code", Some("Terminal"), "Run this once in a terminal (Command Prompt, PowerShell or a shell). Then /mcp in Claude Code lists nestpro, in every project.", |ui| {
             paste_block(ui, &agents::claude_code_command(&exe));
         });
         ui.add_space(10.0);
-        // Black on a light page, white on a dark one.
-        let codex = if crate::theme::is_dark() {
-            Badge { fill: Color32::from_rgb(236, 236, 236), sign: ">_", ink: Color32::from_rgb(16, 16, 16), mono: true }
-        } else {
-            badge(Color32::from_rgb(16, 16, 16), ">_", true)
-        };
-        agent_card(ui, codex, "Codex", Some("OpenAI"), "Put this in Codex's settings file, config.toml in the .codex folder of your user folder.", |ui| {
+        agent_card(ui, Badge::Clients(&[OPENAI]), "Codex", Some("OpenAI"), "Put this in Codex's settings file, config.toml in the .codex folder of your user folder.", |ui| {
             paste_block(ui, &agents::codex_toml(&exe));
         });
         ui.add_space(10.0);
-        agent_card(ui, badge(Color32::from_rgb(13, 148, 136), "{ }", true), "Other agents", None, "Cursor, VS Code, Windsurf and most other agents read a block like this in their MCP settings. Any agent that can start a program can use the command on its own.", |ui| {
+        agent_card(ui, Badge::Clients(&[VSCODE]), "VS Code", None, "Merge this block into your workspace’s .vscode/mcp.json file. Keep existing server entries.", |ui| {
+            paste_block(ui, &agents::vscode_json(&exe));
+        });
+        ui.add_space(10.0);
+        agent_card(ui, Badge::Clients(&[CURSOR, WINDSURF]), "Other agents", None, "Cursor, Windsurf and other clients that use mcpServers can use this block in their MCP settings.", |ui| {
             paste_block(ui, &agents::mcp_servers_json(&exe));
             ui.add_space(6.0);
             ui.label(RichText::new("Or the command on its own:").size(11.5).color(th().text_dim));
             paste_block(ui, &agents::server_line(&exe));
         });
         ui.add_space(10.0);
-        agent_card(ui, badge(Color32::from_rgb(100, 116, 139), "$", true), "Scripts", Some("Command line"), "The same operations also run from a command line, one per call, with answers as JSON.", |ui| {
+        agent_card(ui, Badge::Local("$"), "Scripts", Some("Command line"), "The same operations also run from a command line, one per call, with answers as JSON.", |ui| {
             paste_block(ui, &format!("\"{}\" ops", exe.display()));
             ui.label(RichText::new("Lists every operation; help <operation> explains one.").size(11.5).color(th().text_dim));
         });
