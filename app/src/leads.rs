@@ -58,6 +58,17 @@ impl LeadRec {
     }
 }
 
+/// LE14: use the two reaches as independent quarter-circle radii. Don't
+/// create a lead where the record suppresses one (AL8), even on one end.
+pub fn smooth_radii(r: LeadRec, tol: f64) -> Option<(f64, f64)> {
+    let (a, b) = match r.kind {
+        12 | 13 if r.d_out.max(r.r_out) > 2.0 * tol => (r.d_in + r.r_in, r.d_out + r.r_out),
+        1..=11 if r.forms().1 != 2 || r.r_out > 2.0 * tol => (r.d_in, r.d_out),
+        _ => return None,
+    };
+    (a > 2.0 * tol && b > 2.0 * tol).then_some((a, b))
+}
+
 /// Contour classes, in the order of the 8 records (k = 0…7; the general class
 /// uses records 5, 6, 7 = "contour 1, 2, 3").
 pub const CLASS_NAMES: [&str; 8] = ["Round hole", "Round part", "Rectangular hole", "Rectangular part", "Slot hole", "Other shape 1", "Other shape 2", "Other shape 3"];
@@ -976,8 +987,34 @@ pub fn out_frame(pts: &[P], inner: bool, circle: Option<(P, f64)>, ov: f64) -> (
 /// Build the leads for a contour starting at its lead point (rules AL7–AL9:
 /// types 1–9, corner type 10, odd corner type 11, laser types 12/13). `circle` = a round contour's centre and radius: its leads use
 /// the true tangent there; `limit` = keep a round hole's lead short of its centre.
+#[cfg(test)]
 pub fn build(pts: &[P], inner: bool, rec: &LeadRec, circle: Option<(P, f64)>, limit: bool, tol: f64) -> LeadGeo {
     build_hand(pts, inner, rec, circle, limit, tol, Hand::default())
+}
+
+/// LE14: in from behind the start, out ahead of the end. At zero overlap
+/// share the tangent even on a sampled curve. With overlap the exit takes
+/// the direction at the end of the overcut. Keep the contact points exact.
+pub fn smooth_pair(pts: &[P], inner: bool, circle: Option<(P, f64)>, limit: bool, radii: (f64, f64), overlap: f64) -> LeadGeo {
+    let cap = match circle {
+        Some((_, r)) if inner && limit => r / 2.0,
+        _ => f64::INFINITY,
+    };
+    // 32 chords keep the first and last moves within 1.5° of tangent
+    // on posts that write straight segments instead of fitting arcs.
+    let arc = |radius: f64| {
+        let r = radius.min(cap);
+        (0..=32).rev().map(|i| {
+            let (s, c) = (std::f64::consts::FRAC_PI_2 * i as f64 / 32.0).sin_cos();
+            [-r * s, r * (1.0 - c)]
+        }).collect::<Vec<P>>()
+    };
+    let overlap = overlap.clamp(0.0, crate::nest::perimeter(pts) / 2.0);
+    let (a, t, n) = in_frame(pts, inner, circle);
+    let lead_in = to_world(&arc(radii.0), a, t, n);
+    let (b, t, n) = if overlap == 0.0 { (a, t, n) } else { out_frame(pts, inner, circle, overlap) };
+    let lead_out = to_world(&mirror_out(arc(radii.1)), b, t, n);
+    LeadGeo { lead_in, lead_out, overlap }
 }
 
 /// Lead ends placed by hand (LE1): (distance, angle) of the lead-in's pierce
@@ -1218,9 +1255,10 @@ impl Default for LeadSpot {
 }
 
 /// The lead-in's and lead-out's spots of leads `geo` built on `pts` (LE1, LE2).
-pub fn spots(pts: &[P], inner: bool, circle: Option<(P, f64)>, geo: &LeadGeo, tol: f64) -> [LeadSpot; 2] {
+pub fn spots(pts: &[P], inner: bool, circle: Option<(P, f64)>, geo: &LeadGeo, tol: f64, smooth: bool) -> [LeadSpot; 2] {
     let fin = in_frame(pts, inner, circle);
-    let fout = out_frame(pts, inner, circle, geo.overlap);
+    // LE14: measure against the same tangent that built the exit.
+    let fout = if smooth && geo.overlap == 0.0 { fin } else { out_frame(pts, inner, circle, geo.overlap) };
     [
         LeadSpot { frame: fin, open: opening(pts, inner, circle, true), end: (geo.lead_in.len() >= 2).then(|| polar_of(fin, true, geo.lead_in[0])) },
         LeadSpot { frame: fout, open: opening(pts, inner, circle, geo.overlap <= tol), end: (geo.lead_out.len() >= 2).then(|| polar_of(fout, false, geo.lead_out[geo.lead_out.len() - 1])) },

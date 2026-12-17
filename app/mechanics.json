@@ -6800,6 +6800,18 @@
   "source": "MECHANICS LE12"
  },
  {
+  "name": "Smooth joins by cutting process for holes and outlines, off by default",
+  "group": "leads",
+  "value": false,
+  "source": "MECHANICS LE13"
+ },
+ {
+  "name": "Matched tangent leads use independent quarter circles, segments per quarter",
+  "group": "leads",
+  "value": 32,
+  "source": "MECHANICS LE14"
+ },
+ {
   "name": "area unit with inches",
   "group": "units",
   "value": "ft²",

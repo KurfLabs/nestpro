@@ -4789,6 +4789,41 @@ fn an_agent_moves_one_contours_lead_by_hand_and_puts_it_back() {
 }
 
 #[test]
+fn smooth_joins_are_saved_per_process_and_side_without_replacing_the_base_leads() {
+    let (_d, job, mut s) = made_job("smooth_leads", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5, "machine": "laser"}));
+    call(&mut s, "add-shape", None, json!({"shape": "plate-hole", "w": 200, "h": 150, "qty": 2}));
+    let info = |s: &mut Session| call(s, "part-info", None, json!({"part": 1}))["data"].clone();
+    let original = info(&mut s);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true}));
+    assert_eq!(info(&mut s)["contours"][1]["smooth_join"], true);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": false}));
+    assert_eq!(info(&mut s)["technology"], original["technology"]);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true, "on": "holes"}));
+    call(&mut s, "leads", None, json!({"mode": "auto", "type": "perpendicular"}));
+    assert_eq!(info(&mut s)["contours"][0]["smooth_join"], true);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": false}));
+    let before = info(&mut s);
+    assert_eq!(before["contours"][0]["smooth_join"], false);
+    assert!(err(&mut s, "leads", json!({"mode":"smooth"})).contains("enabled"));
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true, "on": "holes"}));
+    let d = info(&mut s);
+    assert_eq!(d["technology"]["smooth_leads"]["holes"], json!(["laser"]));
+    assert_eq!(d["contours"][0]["smooth_join"], true, "{d}");
+    assert_eq!(d["contours"][1], before["contours"][1]);
+    assert!(jobfile::load(&job).unwrap().parts[0].tech.unwrap().smooth_leads.enabled(crate::machine::MachineKind::Laser, true));
+    call(&mut s, "set-sheet", None, json!({"machine":"plasma"}));
+    assert_eq!(info(&mut s)["contours"][0]["smooth_join"], false);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true, "on": "outline"}));
+    assert_eq!(info(&mut s)["contours"][1]["smooth_join"], true);
+    call(&mut s, "set-sheet", None, json!({"machine":"laser"}));
+    assert_eq!(info(&mut s)["contours"], d["contours"]);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": false}));
+    assert_eq!(info(&mut s)["contours"], before["contours"]);
+    call(&mut s, "set-sheet", None, json!({"machine":"punch"}));
+    assert!(err(&mut s, "leads", json!({"mode":"smooth", "enabled":true})).contains("Punching"));
+}
+
+#[test]
 fn an_agent_puts_leads_on_the_holes_or_the_outline_alone() {
     // LE12: Auto lead-ins and Delete lead-ins on one side of the part.
     let (_d, job, mut s) = made_job("lead_scope", "plate.snjob", json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 5}));

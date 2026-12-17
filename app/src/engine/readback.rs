@@ -464,7 +464,14 @@ fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String
     let mut seen: Vec<(String, &str)> = vec![];
     for c in &plan.contours {
         let name = sheet.get(c.part_no.wrapping_sub(1)).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
-        for (has, what) in [(!c.joints.is_empty() && (c.closing || c.joint_leads.iter().any(|(o, i)| !o.is_empty() || !i.is_empty())), "micro-joints with leads (set the joint type to a plain gap)"), (!c.loops.is_empty(), "corner loops"), (c.punch.is_some(), "punched holes")] {
+        // LE14: never accept a file which silently dropped a requested exit.
+        let missing_exit = c.smooth_join && c.joints.is_empty() && crate::blm::cut_tail(c).1.is_empty();
+        for (has, what) in [
+            (missing_exit, "a smooth exit that cannot be written as one move from the cut end (clear Smooth joins)"),
+            (!c.joints.is_empty() && (c.closing || c.joint_leads.iter().any(|(o, i)| !o.is_empty() || !i.is_empty())), "micro-joints with leads (set the joint type to a plain gap)"),
+            (!c.loops.is_empty(), "corner loops"),
+            (c.punch.is_some(), "punched holes"),
+        ] {
             if has && !seen.iter().any(|s| s.0 == name && s.1 == what) {
                 seen.push((name.to_string(), what));
             }
@@ -1609,6 +1616,36 @@ mod tests {
     fn a_set_that_cuts_the_plan_passes() {
         let (parts, placed, plan, set) = job();
         assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn smooth_joins_reach_the_lc5_file_and_read_back_with_and_without_gaps() {
+        let (mut parts, placed, _, _) = job();
+        let mut t = crate::cnc::auto_tech();
+        t.smooth_leads.set(spec().machine, crate::nest::LeadScope::All, true);
+        for gaps in [0, 2] {
+            t.micro_joints = gaps;
+            t.joint_width = 0.6;
+            parts[0].tech = Some(t);
+            let plan = crate::cnc::plan(&parts, &placed, &spec());
+            // The disc has a bore and an outline. The fixed gaps only
+            // affect the outline, while both cuts have a matched pair.
+            let c = plan.contours.iter().find(|c| c.part_no == 1 && !c.inner).unwrap();
+            assert!(plan.contours.iter().all(|c| c.smooth_join));
+            assert_eq!(c.joints.len(), gaps as usize);
+            if gaps == 0 {
+                let (past, out) = crate::blm::cut_tail(c);
+                assert!(!past.is_empty());
+                assert_eq!(out, c.lead_out_path);
+                let sub = crate::blm::subprogram("DEMO", &plan, 1, [0.0; 2]);
+                assert_eq!(sub.matches("NEXT_L(").count(), 2, "{sub}");
+                assert_eq!(sub.matches("LASTLINE(").count(), 4, "{sub}");
+            } else {
+                assert_eq!(crate::cnc::joint_pieces(c).last().unwrap().last().copied(), c.lead_out);
+            }
+            let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+            assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
+        }
     }
 
     #[test]
