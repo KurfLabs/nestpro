@@ -696,6 +696,7 @@ pub(super) fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mu
         };
         t.starts.iter_mut().for_each(follow);
         t.joint_picks.iter_mut().for_each(follow);
+        t.move_joint_features(&cut_moved);
         for e in t.lead_edits.iter_mut() {
             *e = e.and_then(|x| cut_moved.get(x.contour as usize).copied().flatten().and_then(|n| u8::try_from(n).ok()).map(|n| crate::nest::LeadEdit { contour: n, at: [x.at[0] - shift[0], x.at[1] - shift[1]], ..x }));
         }

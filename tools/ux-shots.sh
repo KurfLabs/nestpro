@@ -156,6 +156,7 @@ shot part ring --part --radial
 shot part contours --part --part-tab=machining --order-menu --order-quality --demo-qualities
 shot part paint --part --paint-panel --demo-qualities
 shot part leads --part --lead-pick=0 --lead-card-menu
+shot part joint-features --joints=features
 shot part joints --joints=joint --joint-type=angled
 shot part spacing --joints=count --joint-rules
 shot part ranges --cut-ranges --demo-qualities

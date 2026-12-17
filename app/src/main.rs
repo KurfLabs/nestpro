@@ -611,7 +611,7 @@ pub struct App {
     pub result_card: Option<ResultCard>,
     pub auto_joints: nest::AutoJoints,
     pub show_joint_sizes: bool,
-    /// Micro-joints window: the tab shown, 0 = Joint, 1 = How many (kept while the app runs).
+    /// Micro-joints window: the tab shown, 0 = Joint, 1 = How many, 2 = Features.
     pub joint_tab: u8,
     /// Cut Technology → By size window.
     pub show_cut_ranges: bool,
@@ -5169,7 +5169,7 @@ fn main() -> eframe::Result {
                     }
                 }
             }
-            // --joints=joint|count (screenshots): the Micro-joints window on that
+            // --joints=joint|count|features (screenshots): the Micro-joints window on that
             // tab for the plate with holes; --joint-type=gap|square|angled|corner
             // picks the part's joint type, --joint-rules sets demo size rules.
             if let Some(tab) = std::env::args().find_map(|a| a.strip_prefix("--joints=").map(|s| s.to_string())) {
@@ -5177,7 +5177,7 @@ fn main() -> eframe::Result {
                 app.sel_part = app.parts.iter().position(|p| p.name == "Square hole").or((!app.parts.is_empty()).then_some(0));
                 app.tech_nest_all = Some(false);
                 app.show_joint_sizes = true;
-                app.joint_tab = u8::from(tab == "count");
+                app.joint_tab = match tab.as_str() { "features" => 2, "count" => 1, _ => 0 };
                 app.auto_joints = crate::ct1::for_spec(&app.spec).joint_sizes;
                 if std::env::args().any(|a| a == "--joint-rules") {
                     app.auto_joints = nest::AutoJoints { small: [50.0, 50.0], parts: [[0, 2], [-1, -1], [-1, -1]], holes: [[0, 0], [-1, -1], [-1, -1]], ..nest::AutoJoints::default() };
@@ -5192,6 +5192,9 @@ fn main() -> eframe::Result {
                     let mut t = app.parts[i].tech.unwrap_or_default();
                     t.joint_type = jt;
                     t.joint_every = 100.0;
+                    if tab == "features" {
+                        t.joint_features[0] = Some((0, nest::JointRule::Count(2)));
+                    }
                     app.parts[i].tech = Some(t);
                 }
             }

@@ -1815,7 +1815,9 @@ pub fn cut_settings(part: &Part) -> String {
     let mut text = match part.tech {
         None => "Automatic settings".to_owned(),
         Some(t) => {
-            let mut detail = if t.joint_every > 0.0 {
+            let mut detail = if t.joint_features.iter().any(Option::is_some) {
+                "Custom settings · Micro-joints by feature".to_owned()
+            } else if t.joint_every > 0.0 {
                 "Custom settings · Automatic joint spacing".to_owned()
             } else {
                 format!("Custom settings · {} micro-joint{}", t.micro_joints, if t.micro_joints == 1 { "" } else { "s" })

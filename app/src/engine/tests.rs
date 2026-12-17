@@ -1442,6 +1442,48 @@ fn the_middle_lead_position_uses_the_part_or_sheet_origin() {
     assert_eq!(info["data"]["technology"]["position"], 5);
 }
 
+#[test]
+fn feature_joints_follow_one_of_two_equal_holes_into_the_program() {
+    let (d, path, mut s) = made_job("feature_joints", "plate.snjob", json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d), "qty": 1}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    let program = |s: &mut Session| call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let info = |s: &mut Session| call(s, "part-info", None, json!({"part": 1}))["data"]["contours"].clone();
+    let before = program(&mut s);
+    let original = info(&mut s);
+    call(&mut s, "joints", None, json!({"mode": "auto", "parts": 1, "contours": "3", "count": 3}));
+    let rows = info(&mut s);
+    assert_eq!(rows[2]["joint_rule"]["count"], 3);
+    assert_eq!(rows[2]["planned_joints"], 3, "{rows}");
+    for i in [0, 1, 3] {
+        assert_eq!(rows[i]["planned_joints"], 0);
+        assert_eq!(rows[i]["lead_start"], original[i]["lead_start"]);
+    }
+    assert_eq!(program(&mut s).matches("MICRO-JOINT").count(), 3);
+    let saved = jobfile::load(&path).unwrap();
+    assert_eq!(saved.parts[0].tech.unwrap().joint_rule(2), Some(nest::JointRule::Count(3)));
+    assert!(err(&mut s, "joints", json!({"mode": "auto", "contours": "2,5", "count": 1})).contains("closed cut"));
+    assert!(err(&mut s, "joints", json!({"mode": "auto", "contours": "2", "count": 1, "every": 10})).contains("either"));
+    assert_eq!(info(&mut s), rows);
+    call(&mut s, "joints", None, json!({"mode": "reset", "contours": "3"}));
+    assert_eq!(program(&mut s), before);
+    call(&mut s, "joints", None, json!({"mode": "auto", "contours": "2-3", "every": 20}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
+    call(&mut s, "joints", None, json!({"mode": "delete", "contours": "2,4"}));
+    call(&mut s, "contour-tech", None, json!({"part": 1, "contours": 1, "state": "leave-out"}));
+    let rows = info(&mut s);
+    assert_eq!(rows[1]["planned_joints"], 0);
+    assert_eq!(rows[2]["joint_rule"]["every"], 20.0);
+    assert_eq!(rows[2]["planned_joints"], 2);
+    assert_eq!(rows[3]["joint_rule"], "off");
+    assert_eq!(program(&mut s).matches("MICRO-JOINT").count(), 2);
+    call(&mut s, "joints", None, json!({"mode": "reset", "contours": "4"}));
+    assert!(info(&mut s)[3]["planned_joints"].as_u64().unwrap() > 0);
+    call(&mut s, "joints", None, json!({"mode": "delete"}));
+    assert!(!program(&mut s).contains("MICRO-JOINT"));
+    assert_eq!(info(&mut s)[2]["joint_rule"], "part");
+}
+
 /// The automatic leads, micro-joints and true-shape nesting the window uses are
 /// what the agent operations give too (one cut plan, `cnc::plan`).
 #[test]

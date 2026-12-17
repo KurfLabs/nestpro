@@ -258,6 +258,7 @@ pub fn set_state(part: &mut Part, picks: &[usize], state: ContourState, same: bo
         };
         t.starts.iter_mut().for_each(follow);
         t.joint_picks.iter_mut().for_each(follow);
+        t.move_joint_features(&cut_moved);
         // So does a lead moved by hand (LE1). One shared by the holes of its
         // shape (LE8) whose own contour is no longer cut stays on the others:
         // on the first of them still cut without a lead or start of its own.

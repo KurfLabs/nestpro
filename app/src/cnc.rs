@@ -1752,25 +1752,28 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let mut overlap = geo.overlap;
             let mut lead_out_path = geo.lead_out.clone();
             let mut lead_out = lead_out_path.last().copied();
-            // Micro-joints. Automatic (one per `joint_every` mm, F150): every contour
-            // the joint type reaches, holes too (AM3); a fixed
-            // number: the outside only (our manual setting).
+            // AM3: part-wide spacing includes eligible holes. A fixed
+            // part-wide count applies to the outline only.
             let jcode = tech.joint_type.code();
             let gap = tech.joint_width;
             let with_leads = tech.joint_type.has_leads();
             let (reached, corner_mode) = crate::joints::reaches(jcode, circle.is_some());
             let b4 = bbox_of(&pts);
-            let (n_joints, clamped) = if tech.joint_every > 0.0 {
-                if reached {
-                    let (lo, hi) = mt.joint_sizes.limits(b4[2] - b4[0], b4[3] - b4[1], inner);
-                    crate::joints::count(per, tech.joint_every, lo, hi, tol)
-                } else {
-                    (0, false)
-                }
-            } else if inner {
-                (0, false)
+            // AM7: feature counts may also target a hole. Spacing follows
+            // the same machine limits as part-wide automatic placement.
+            use crate::nest::JointRule;
+            let (every, fixed) = match tech.joint_rule(ci) {
+                Some(JointRule::Off) => (0.0, 0),
+                Some(JointRule::Count(n)) => (0.0, if reached { n } else { 0 }),
+                Some(JointRule::Every(d)) => (d, 0),
+                None if tech.joint_every > 0.0 => (tech.joint_every, 0),
+                None => (0.0, if inner { 0 } else { tech.micro_joints }),
+            };
+            let (n_joints, clamped) = if every > 0.0 && reached {
+                let (lo, hi) = mt.joint_sizes.limits(b4[2] - b4[0], b4[3] - b4[1], inner);
+                crate::joints::count(per, every, lo, hi, tol)
             } else {
-                (tech.micro_joints, false)
+                (fixed, false)
             };
             let breaks = element_breaks(&pts);
             let mut spans: Vec<((f64, f64), bool)> = vec![];
@@ -1781,7 +1784,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     }
                 } else {
                     let dist_q = mt.joint_dist[qn.clamp(1, 12) - 1];
-                    let w = crate::joints::Walk { every: tech.joint_every.max(per / n_joints as f64), corner_min: dist_q[1], between_min: dist_q[2], tol };
+                    let w = crate::joints::Walk { every: every.max(per / n_joints as f64), corner_min: dist_q[1], between_min: dist_q[2], tol };
                     let elems: Vec<(f64, f64)> = if circle.is_some() { vec![(0.0, per)] } else { element_spans(&breaks, per) };
                     let lens: Vec<f64> = elems.iter().map(|e| e.1 - e.0).collect();
                     for mut c in crate::joints::walk(&lens, n_joints, clamped, &w) {

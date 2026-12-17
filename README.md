@@ -181,6 +181,7 @@ nestpro part-cut-order jobs/frames.snjob --part=1 --mode=add --contours=3,1,2   
 nestpro nest jobs/frames.snjob                      # takes sheets from stock (remnants first)
 nestpro cut-order jobs/frames.snjob --sheet=1 --mode=parts --items=4,2,1   # these parts first, each cut whole in its own order
 nestpro leads jobs/frames.snjob --mode=machine
+nestpro joints jobs/frames.snjob --parts=1 --contours=2,4 --mode=auto --count=2  # two tabs per feature, or use --every=100 for spacing
 nestpro machine-tech jobs/frames.snjob               # which material/thickness table of the machine file applies
 nestpro compensation jobs/frames.snjob --system=on   # kerf: offset path instead of G41/G42 (on/off/machine)
 nestpro remnant jobs/frames.snjob --mode=auto --sheet=1
