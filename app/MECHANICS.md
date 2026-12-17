@@ -4321,6 +4321,10 @@ describe the LT8 post and observed exchange behaviour.
 | TU934 | **Catalogue forms.** Use one picker for new parts, edits, copies and stock receipts. Keep pending size edits separate from the drawing until accepted. | own design (estimated) |
 | TU935 | **Weld scope.** The weld specifies a drawing requirement. A stock receipt counts lengths by section and grade and does not establish the physical seam position. | own design (estimated) |
 | TU936 | **LT8 handedness.** Block editable BPF import and new LT8 studies from drawings or bars in the desktop, CLI and MCP. A pair of reflections can pass a round trip while swapping left and right. Keep native drawing review and comparison of saved CAM available. | observed in Nestpro |
+| TU937 | **STEP solid and conic edges.** Use the context that lists the single solid directly, including a plain shape representation. Accept a clamped rational cubic only when both middle poles reduce to one conic and the edge fits its vertices and faces. | observed in Nestpro |
+| TU938 | **Box bore radii.** Keep a separate inside bend when the bore has additional corner metal. Through cuts must clear the flats on both skins. | observed in Nestpro |
+| TU939 | **Angle end faces.** On long sharp angles with continuous walls, check connected faces at each end against a leg setback with an optional 45° chamfer or a quarter round through one leg. Require the full projected stock outline and check every opening separately. | observed in Nestpro |
+| TU940 | **Rounded angle leg.** Keep the square toe on the rounded leg and the opposite toe radius when turning or reversing the part. Measure the end radius from the free edge on the flat. Keep both toe radii in the stock match. | observed in Nestpro |
 
 ## ByStar Fiber laser jobs (.bvc): the format and how one opens
 

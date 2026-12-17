@@ -76,10 +76,14 @@ pub(super) fn calculate(s: &Section, centre: [f64; 2]) -> Vec<Plane> {
     }
     if s.shape.is_open() {
         let ends = [s.tip(false), s.tip(true)];
-        let r = s.toe_radius();
-        let centres = ends.map(|(face, p, cap)| sub(sub(p, mul(face, s.wall - r)), mul(cap, r)));
+        let radii = [s.toe_at(false), s.toe_at(true)];
+        let centres = [0, 1].map(|i| {
+            let (face, p, cap) = ends[i];
+            sub(sub(p, mul(face, s.wall - radii[i])), mul(cap, radii[i]))
+        });
         let bridge = ends[0].2 == ends[1].2;
         for (i, (face, p, cap)) in ends.into_iter().enumerate() {
+            let r = radii[i];
             extremes.push(p);
             bend(&mut extremes, origin, centres[i], cap, mul(face, -1.), r);
             if !bridge {
@@ -89,14 +93,15 @@ pub(super) fn calculate(s: &Section, centre: [f64; 2]) -> Vec<Plane> {
         if bridge {
             lines.extend(seat(origin, ends[0].2, ends[0].1, ends[1].1));
         } else {
-            // Equal radii give a common normal perpendicular to the line
-            // between toe centres. Use the one facing out of the opening.
+            // The common tangent has the same support distance at both toes.
             let d = sub(centres[1], centres[0]);
             let mut n = norm([0., d[2], -d[1]]);
             if dot(n, add(ends[0].2, ends[1].2)) < 0. {
                 n = mul(n, -1.);
             }
-            let [p, q] = centres.map(|c| add(c, mul(n, r)));
+            let tilt = (radii[0] - radii[1]) / dot(d, d).sqrt();
+            n = add(mul(n, (1. - tilt * tilt).max(0.).sqrt()), mul(norm(d), tilt));
+            let [p, q] = [0, 1].map(|i| add(centres[i], mul(n, radii[i])));
             lines.extend(seat(origin, n, p, q));
         }
     }

@@ -197,6 +197,9 @@ pub struct Section {
     pub root: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toe: Option<f64>,
+    /// TU940. A sheared angle leg has a square edge even when the other toe is rolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub square_toe: Option<Face>,
 }
 
 /// TU2: the outside corner radius of square and rectangular tube when none
@@ -228,13 +231,13 @@ impl Section {
         if !size_ok(wall) {
             return Err(format!("The wall must be more than 0 mm thick (gave {}).", fmt(wall)));
         }
-        let s = Section { shape, width, height, wall, corner, root, toe };
+        let s = Section { shape, width, height, wall, corner, root, toe, square_toe: None };
         if shape.is_open() {
             s.check_open()?;
             return Ok(s);
         }
-        if root.is_some() || toe.is_some() {
-            return Err("Root and toe radii apply to angle and channel only. Leave root and toe out for tube.".into());
+        if (root.is_some() && shape.fixed_radius()) || toe.is_some() {
+            return Err("Root radius needs box, angle or channel stock. Toe radius needs angle or channel.".into());
         }
         let small = width.min(height);
         if wall * 2.0 >= small {
@@ -261,6 +264,12 @@ impl Section {
             }
         }
         let r = s.corner_radius();
+        // TU938. A box can have extra metal at the inside corners.
+        if let Some(inner) = root
+            && (!inner.is_finite() || inner < 0. || inner + wall < r - 1e-8 || (inner + wall) * 2. >= small)
+        {
+            return Err("Choose an inside radius that clears the outside bend and leaves a flat in the bore.".into());
+        }
         if r * 2.0 >= small {
             let why = if corner.is_none() { " (2 × the wall, TU2: the default when none is given)" } else { "" };
             return Err(format!(
@@ -286,6 +295,27 @@ impl Section {
     /// The inside corner radius (0 when the wall is thicker than the corner).
     pub fn inner_corner(&self) -> f64 {
         self.root.unwrap_or_else(|| (self.corner_radius() - self.wall).max(0.0))
+    }
+
+    pub fn with_square_toe(mut self, toe: Option<Face>) -> Result<Self, String> {
+        if let Some(face) = toe
+            && (!matches!(self.shape, Shape::Angle | Shape::AngleMirrored) || !self.shape.faces().contains(&face))
+        {
+            return Err("Choose an angle leg for the square toe.".into());
+        }
+        self.square_toe = toe;
+        Ok(self)
+    }
+
+    pub fn checked(&self) -> Result<Self, String> {
+        Self::with_radii(self.shape, self.width, Some(self.height), self.wall, self.corner, self.root, self.toe)?
+            .with_square_toe(self.square_toe)
+    }
+
+    pub(in crate::engine) fn toe_at(&self, last: bool) -> f64 {
+        let faces = self.shape.faces();
+        let index = if last { faces.len() - 1 } else { 0 };
+        if self.square_toe == Some(faces[index]) { 0. } else { self.toe_radius() }
     }
 
     pub fn toe_radius(&self) -> f64 {
@@ -314,6 +344,7 @@ impl Section {
         for (r, kind) in [(self.corner, "R"), (self.root, "root R"), (self.toe, "toe R")] {
             if let Some(r) = r { label.push_str(&format!(" {kind}{r}")); }
         }
+        if let Some(face) = self.square_toe { label.push_str(&format!(" · {} square toe", face.name())); }
         label
     }
 
@@ -332,14 +363,14 @@ impl Section {
         if !self.shape.is_open() {
             // TU6. A through cut also needs clearance on the inside of a box.
             if through && matches!(self.shape, Shape::Square | Shape::Rectangular) {
-                bend = bend.max(self.wall);
+                bend = bend.max(self.wall + self.inner_corner());
             }
             return (bend - half, half - bend);
         }
         if through {
             bend = bend.max(self.wall + self.inner_corner());
         }
-        let toe = if through { self.toe_radius() } else { 0.0 };
+        let toe = if through && self.square_toe != Some(face) { self.toe_radius() } else { 0.0 };
         let faces = self.shape.faces();
         let lo = if faces.last() == Some(&face) { toe } else { bend };
         let hi = if faces.first() == Some(&face) { toe } else { bend };
@@ -810,6 +841,9 @@ pub struct EndCut {
     /// TU63. The first and last free legs in outside strip order.
     #[serde(skip_serializing_if="cope::empty")]
     pub copes: [Option<Cope>;2],
+    /// TU940. Quarter round on the angle's square toe, through the leg.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub tip_radius: Option<f64>,
     /// TU74. Full-depth shoulders on box tube, in editing order.
     #[serde(skip_serializing_if="steps::empty")]
     pub steps: [Option<EndStep>;MAX_STEPS],
@@ -843,6 +877,8 @@ impl<'de> Deserialize<'de> for EndCut {
                 #[serde(default)]
                 copes: [Option<Cope>;2],
                 #[serde(default)]
+                tip_radius: Option<f64>,
+                #[serde(default)]
                 steps: [Option<EndStep>;MAX_STEPS],
                 #[serde(default)]
                 profile:Option<std::sync::Arc<EndProfile>>,
@@ -851,7 +887,7 @@ impl<'de> Deserialize<'de> for EndCut {
         match Saved::deserialize(d)? {
             Saved::Name(n) if n == "square" => Ok(EndCut::default()),
             Saved::Name(n) => Err(serde::de::Error::custom(format!("'{n}' isn't an end cut this version knows (square, or top, side and bevel in degrees)"))),
-            Saved::Cut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, steps, profile } => Ok(EndCut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, steps, profile }),
+            Saved::Cut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, tip_radius, steps, profile } => Ok(EndCut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, tip_radius, steps, profile }),
         }
     }
 }
@@ -874,6 +910,7 @@ impl EndCut {
     pub fn label(&self) -> String {
         if let Some(p)=&self.profile{return format!("End profile · {} points",p.points.len())}
         if self.stepped() {return self.step_label();}
+        if let Some(r) = self.tip_radius { return format!("Rounded leg end R{} mm", fmt(r)); }
         if self.coped() {
             return self.copes.iter().flatten().map(|c| {
                 let mut s=format!("{} set back {} mm, land {} mm", c.leg.name(),fmt(c.setback),fmt(c.land));

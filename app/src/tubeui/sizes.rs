@@ -142,6 +142,7 @@ impl NewTube {
         self.wall = s.wall;
         self.corner = s.corner.map(|v| v.to_string()).unwrap_or_default();
         self.root = s.root.map(|v| v.to_string()).unwrap_or_default();
+        self.square_toe = s.square_toe;
         self.toe = s.toe.map(|v| v.to_string()).unwrap_or_default();
         self.material = Some(id);
     }

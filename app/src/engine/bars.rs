@@ -128,7 +128,7 @@ impl Settings {
 
 // TU26. A resolved grade follows its current name across a rename. Unknown
 // grades still need the saved name to distinguish matching file numbers. Compare the effective radius even when implicit.
-type Profile<'a> = (usize, &'a str, &'static str, [u64; 6]);
+type Profile<'a> = (usize, &'a str, &'static str, [u64; 7]);
 
 fn profile(p: &TubePart) -> Profile<'_> {
     stock_key(p.material, &p.material_name, &p.section)
@@ -137,7 +137,7 @@ fn profile(p: &TubePart) -> Profile<'_> {
 fn stock_key<'a>(material: usize, name: &'a str, s: &Section) -> Profile<'a> {
     let fallback = if super::material::exists(material) { "" } else { name };
     // TU35: the opening, root and toes distinguish otherwise equal stock.
-    let sizes = [s.width, s.height, s.wall, s.corner_radius(), s.inner_corner(), s.toe_radius()];
+    let sizes = [s.width, s.height, s.wall, s.corner_radius(), s.inner_corner(), s.toe_at(false), s.toe_at(true)];
     (material, fallback, s.shape.key(), sizes.map(|v| v.abs().to_bits()))
 }
 
@@ -201,7 +201,7 @@ pub fn allowance(part: &TubePart, right: bool) -> f64 {
 /// program writer checks features separately in their requested order.
 pub(super) fn check_part(part: &TubePart) -> Result<TubePart, String> {
     let s = &part.section;
-    let section = Section::with_radii(s.shape, s.width, Some(s.height), s.wall, s.corner, s.root, s.toe)?;
+    let section = s.checked()?;
     if section != *s {
         return Err("Check the height of this section. A round or square tube needs equal outside dimensions.".into());
     }

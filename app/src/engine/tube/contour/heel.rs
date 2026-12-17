@@ -28,7 +28,7 @@ impl<'a> Skin<'a> {
         let s = self.section;
         let faces = s.shape.faces();
         let i = faces.len() - 1;
-        [-s.half_span(faces[0]) + s.toe_radius(), self.centre(i) + s.half_span(faces[i]) - s.toe_radius()]
+        [-s.half_span(faces[0]) + s.toe_at(false), self.centre(i) + s.half_span(faces[i]) - s.toe_at(true)]
     }
     fn tangents(self, i: usize) -> [f64; 2] {
         let start = self.centre(i) + self.section.half_span(self.section.shape.faces()[i]) - self.depth - self.radius;
@@ -122,8 +122,8 @@ fn limits(s: &Section, i: usize) -> (f64, f64) {
     let last = faces.len() - 1;
     let a = s.half_span(faces[i]);
     let b = s.half_span(faces[i + 1]);
-    let before = if i == 0 { 2. * a - s.toe_radius() } else { a };
-    let after = if i + 1 == last { 2. * b - s.toe_radius() } else { b };
+    let before = if i == 0 { 2. * a - s.toe_at(false) } else { a };
+    let after = if i + 1 == last { 2. * b - s.toe_at(true) } else { b };
     let p = (1.5 * s.wall).max(s.wall + s.inner_corner()).max(s.corner_radius()).min(before).min(after);
     (a - p, b - p)
 }
@@ -259,7 +259,7 @@ pub(in crate::engine) fn station(s: &Section, p: V3) -> f64 {
 // through the wall still uses the inset limits above.
 pub(in crate::engine) fn end_station(s: &Section, p: V3) -> f64 {
     let [lo, hi] = Skin::new(s, false).limits();
-    closest(s, p, [lo - s.toe_radius(), hi + s.toe_radius()])
+    closest(s, p, [lo - s.toe_at(false), hi + s.toe_at(true)])
 }
 
 pub(in crate::engine) fn end_position(s: &Section, u: f64) -> V3 {

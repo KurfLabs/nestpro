@@ -339,7 +339,7 @@ pub static OPS: &[Op] = &[
         a("diameter", Ty::Num, "Outside round diameter in mm"), a("side", Ty::Num, "Outside square side in mm"),
         a("width", Ty::Num, "Outside size across Y in mm"), a("height", Ty::Num, "Outside size along Z in mm"),
         r("wall", Ty::Num, "Wall thickness in mm"), a("corner", Ty::Num, "Outside bend radius in mm"),
-        a("root", Ty::Num, "Inside root radius on angle or channel in mm"), a("toe", Ty::Num, "Free edge radius on angle or channel in mm"),
+        a("root", Ty::Num, "Inside radius on box, angle or channel in mm"), a("toe", Ty::Num, "Free edge radius on angle or channel in mm"),
         r("material", Ty::Str, "Default material name or number"), SIZE_GRADES, SIZE_BAR,
         c("weld", &["round", "top", "side", "bottom", "other-side"], "Weld on a closed section. Omit to leave the station unspecified"),
         a("weld_around", Ty::Num, "Weld angle on round tube in degrees from top toward side"),
@@ -358,7 +358,7 @@ pub static OPS: &[Op] = &[
         a("diameter", Ty::Num, "round: the outside diameter, mm"), a("side", Ty::Num, "square: the outside side, mm"),
         a("width", Ty::Num, "Outside width along Y in mm for rectangular tube, flat oval (width greater than height), angle or channel. Also accepted for round and square tube"), a("height", Ty::Num, "Outside height along Z in mm for rectangular tube, flat oval (width greater than height), angle or channel"),
         a("wall", Ty::Num, "The wall thickness, mm. Required unless using a saved size."), a("corner", Ty::Num, "Outside bend radius in mm. Omit for round or flat oval. Defaults to twice the wall for square and rectangular tube, zero for angle and channel"),
-        a("root", Ty::Num, "Angle and channel inside root radius in mm. Defaults to the outside bend less the wall, at least zero"),
+        a("root", Ty::Num, "Box, angle or channel inside radius in mm. Defaults to the outside bend less the wall, at least zero"),
         a("toe", Ty::Num, "Angle and channel radius on the inside of each free edge in mm, from zero (default) to the wall thickness"),
         r("length", Ty::Num, "The part's length end to end, mm"), a("material", Ty::Str, "Material name or number (see catalog); default the job's"), a("qty", Ty::Int, "How many (default 1)"),
     ] },
@@ -373,7 +373,7 @@ pub static OPS: &[Op] = &[
         a("diameter", Ty::Num, "round: the outside diameter, mm"), a("side", Ty::Num, "square: the outside side, mm"),
         a("width", Ty::Num, "Outside width along Y in mm for rectangular tube, flat oval (width greater than height), angle or channel. Also accepted for round and square tube"), a("height", Ty::Num, "Outside height along Z in mm for rectangular tube, flat oval (width greater than height), angle or channel"),
         a("wall", Ty::Num, "The wall thickness, mm"), a("corner", Ty::Num, "Outside bend radius in mm. Omit for round or flat oval. Defaults to twice the wall for square and rectangular tube, zero for angle and channel"),
-        a("root", Ty::Num, "Angle and channel inside root radius in mm. Defaults to the outside bend less the wall, at least zero"),
+        a("root", Ty::Num, "Box, angle or channel inside radius in mm. Defaults to the outside bend less the wall, at least zero"),
         a("toe", Ty::Num, "Angle and channel radius on the inside of each free edge in mm, from zero (default) to the wall thickness"),
         a("length", Ty::Num, "The part's length end to end, mm"), a("material", Ty::Str, "Material name or number (see catalog); omit to keep the recorded grade"), a("qty", Ty::Int, "Pieces to make. Zero keeps only the design"),
     ] },
@@ -505,6 +505,7 @@ pub static OPS: &[Op] = &[
         a("setback", Ty::Num, "Shorten the selected leg by this many mm. Zero clears its cope."),
         a("land", Ty::Num, "Distance in mm from the outside of the leg to the return cut. Defaults to the end of the root."),
         a("chamfer", Ty::Num, "Size in mm of the 45 degree transition on the full-length side. Defaults to zero."),
+        a("tip_radius", Ty::Num, "End radius in mm on the square toe of an imported angle. Zero clears the rounding."),
     ] },
     Op { name: "tube-end-step", group: "Tube", kind: Kind::Write, help: "Add, edit or remove a permanent projecting tongue or recessed notch on the flat of a box tube or around a round tube. End to end length includes the tongues. Use one type and up to four steps per end. Use tube-end square=true to clear an end.", args: &[
         TUBE, Arg { name: "end", ty: Ty::Str, required: true, help: "Left, right or both ends", choices: &["left", "right", "both"] },
@@ -5793,7 +5794,8 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let profile = a.str("profile");
             let (setback,land,chamfer) = (a.num("setback")?, a.num("land")?, a.num("chamfer")?);
             let dims = setback.is_some() || land.is_some() || chamfer.is_some();
-            let angles = top.is_some() || side.is_some() || bevel.is_some() || radial.is_some();
+            let tip = a.num("tip_radius")?;
+            let angles = top.is_some() || side.is_some() || bevel.is_some() || radial.is_some() || tip.is_some();
             if a.bool("clear_readings")?.unwrap_or(false) {
                 refuse_if!(angles || square || dims || selected.is_some() || profile.is_some() || auto || start_at.is_some()
                     || start_setback.is_some() || corner_run.is_some(),
@@ -5829,6 +5831,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 e.side = side.unwrap_or(e.side);
                 e.bevel = bevel.unwrap_or(e.bevel);
                 e.radial = radial.unwrap_or(e.radial);
+                if let Some(r) = tip { e.tip_radius = (r != 0.).then_some(r); }
                 match selected.as_deref() {
                     Some("both") => {
                         let legs = p.section.free_legs().filter(|_| p.section.shape.faces().len()==3)
@@ -6260,7 +6263,7 @@ fn tube_section(a: &Args, base: Option<&tube::Section>) -> Result<tube::Section,
         a.num("corner")?.or_else(|| radii.and_then(|s| s.corner)),
         a.num("root")?.or_else(|| radii.and_then(|s| s.root)),
         a.num("toe")?.or_else(|| radii.and_then(|s| s.toe)),
-    )
+    )?.with_square_toe(base.and_then(|s| s.square_toe))
 }
 
 fn tube_change(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
@@ -6918,6 +6921,7 @@ fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
         }).collect::<Vec<_>>());
     }
     if s.shape.is_open() {
+        section["square_toe"] = json!(s.square_toe);
         section["orientations"] = json!(s.shape.presentations());
         section["heel_pitch_mm"] = json!(s.heel_pitch());
         section["root"] = json!(s.inner_corner());
@@ -6925,6 +6929,7 @@ fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
         section["root_given"] = json!(s.root.is_some());
         section["toe_given"] = json!(s.toe.is_some());
     }
+    if let Some(r) = s.root { section["root"] = json!(r); }
     let inside = points.then(|| s.inside());
     let path_json = |path: &[tube::CutPoint], through: bool, end: bool| {
         let r = |x: V3| x.map(r3);
@@ -6951,7 +6956,7 @@ fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
         .map(|&right| {
             let e = &p.ends[usize::from(right)];
             let mut end = json!({ "end": if right { "right" } else { "left" }, "top": e.top, "side": e.side,
-                "bevel": e.bevel, "radial": e.radial, "label": e.label_on(s), "closed": !s.shape.is_open(), "copes": e.copes.iter().flatten().collect::<Vec<_>>(),
+                "bevel": e.bevel, "radial": e.radial, "label": e.label_on(s), "closed": !s.shape.is_open(), "tip_radius": e.tip_radius, "copes": e.copes.iter().flatten().collect::<Vec<_>>(),
                 "profile": e.profile, "start_at_mm": e.start_at_mm, "start_setback_mm":e.start_setback_mm, "corner_run_mm":e.corner_run_mm,
                 "steps": e.steps.iter().flatten().map(|v| {
                     if s.shape==tube::Shape::Round {
@@ -7710,6 +7715,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("tubeui.rs/Fixed head", "tube-feature"),
     ("tubeui.rs/Along", "tube-feature"),
     ("tubeui.rs/Across", "tube-feature"),
+    ("tubeui.rs/Leg end radius", "tube-end"),
     ("tubeui.rs/Setback", "tube-end"),
     ("tubeui.rs/End start positions", "view: expand start_at_mm in tube-info"),
     ("tubeui.rs/Set left start", "tube-end"),

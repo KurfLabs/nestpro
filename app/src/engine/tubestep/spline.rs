@@ -173,3 +173,48 @@ impl Check {
         Ok(self.span(&a, depth + 1, budget)? + self.span(&b, depth + 1, budget)?)
     }
 }
+
+// TU937. Undo a single degree elevation in homogeneous coordinates.
+// Both middle poles must give the same weighted quadratic pole. The
+// resulting ellipse still has to lie on both of the incident surfaces.
+pub(super) fn conic(m: &Model, id: super::p21::Id, sense: bool) -> Result<super::geometry::Curve> {
+    let base = m.doc.get(id, "B_SPLINE_CURVE", 5)?;
+    let knots = m.doc.get(id, "B_SPLINE_CURVE_WITH_KNOTS", 3)?;
+    let weights = m.doc.get(id, "RATIONAL_B_SPLINE_CURVE", 1)?[0].list()?;
+    let [a, b, c, d] = base[1].list()? else { return Err(INVALID.into()) };
+    let [start, end] = knots[1].list()? else { return Err(INVALID.into()) };
+    let [lo, hi] = knots[0].list()? else { return Err(INVALID.into()) };
+    let [one, left, right, last] = weights else { return Err(INVALID.into()) };
+    if base[0].number()? != 3.
+        || base[3].flag()?
+        || lo.number()? != 4.
+        || hi.number()? != 4.
+        || start.number()? >= end.number()?
+        || one.number()? != 1.
+        || last.number()? != 1.
+        || (left.number()? - right.number()?).abs() > 1e-12
+    {
+        return Err(INVALID.into());
+    }
+    let w = (3. * left.number()? - 1.) / 2.;
+    if !(0.000001..0.999999999).contains(&w) {
+        return Err(INVALID.into());
+    }
+    let p = |v: &Value| m.point(v.id()?);
+    let (a, b, c, d) = (p(a)?, p(b)?, p(c)?, p(d)?);
+    let pole = (b * (1. + 2. * w) - a) * 0.5;
+    if !pole.near((c * (1. + 2. * w) - d) * 0.5) {
+        return Err(INVALID.into());
+    }
+    let mid = (a + d) * 0.5;
+    let centre = (mid - pole * w) * (1. / (1. - w * w));
+    let half = w.acos();
+    let from = if sense { -half } else { half };
+    Ok(super::geometry::Curve::Arc {
+        c: centre,
+        u: (mid - centre) * (1. / w),
+        v: (d - a) * (0.5 / half.sin()),
+        from,
+        sweep: -2. * from,
+    })
+}

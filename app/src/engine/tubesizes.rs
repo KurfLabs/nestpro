@@ -71,7 +71,7 @@ impl Entry for Size {
     }
     fn check(&self) -> Result<(), String> {
         let s = &self.section;
-        if *s != Section::with_radii(s.shape, s.width, Some(s.height), s.wall, s.corner, s.root, s.toe)? {
+        if *s != s.checked()? {
             return Err("Check the outside dimensions for the selected section.".into());
         }
         if let Some(w) = self.weld {

@@ -54,13 +54,23 @@ impl Span {
     fn overlap(self, axes: Axes, wall: Surface, e: Use) -> Option<f64> {
         let yz = |t| axes.local(e.at(t)).yz();
         match (self, e.curve) {
-            (Self::Flat { normal, lo, hi }, Curve::Line { .. })
+            (Self::Flat { normal, lo, hi }, Curve::Line { .. } | Curve::Arc { .. })
                 if wall.radius.is_none() && normal.same(axes.dir(wall.axis)) =>
             {
                 let l = (hi - lo).length();
                 let along = (hi - lo) * (1. / l);
                 let on = |q: V| q.dot(along) >= -EPS && q.dot(along) <= l + EPS && q.perp(along).length() <= EPS;
                 (on(yz(0.) - lo) && on(yz(1.) - lo)).then(|| (yz(1.) - yz(0.)).length())
+            }
+            // A cope land runs along the root at a single station.
+            (Self::Bend { centre, r, convex, sector }, Curve::Line { .. })
+                if wall.convex == convex
+                    && (wall.radius? - r).abs() <= EPS
+                    && axes.local(wall.origin).yz().near(centre)
+                    && yz(0.).near(yz(1.))
+                    && sector.contains(yz(0.) - centre) =>
+            {
+                Some(0.)
             }
             (Self::Bend { centre, r, convex, sector }, Curve::Arc { c, sweep, .. })
                 if wall.convex == convex && (wall.radius? - r).abs() <= EPS && axes.local(c).yz().near(centre) =>
@@ -98,7 +108,7 @@ fn spans(s: &Section) -> Vec<(Span, Skin)> {
             let n = V::of(face.normal());
             let a = V::of(face.across());
             let mid = n * (half(n) - d);
-            let free = if inside { s.toe_radius() } else { 0. };
+            let free = if inside { s.toe_at(i + 1 == faces.len()) } else { 0. };
             let first = open && i == 0;
             let last = open && i + 1 == faces.len();
             let lo = mid - a * (half(a) - if last { free } else { inset });
@@ -118,7 +128,7 @@ fn spans(s: &Section) -> Vec<(Span, Skin)> {
             if !inside && (first || last) {
                 let tip = if first { hi } else { lo };
                 let free_normal = if first { a } else { -a };
-                let r = s.toe_radius();
+                let r = s.toe_at(last);
                 let foot = tip - n * (t - r);
                 if t > r {
                     out.push((Span::Flat { normal: free_normal, lo: foot, hi: tip }, Skin::Bend))
@@ -140,29 +150,47 @@ fn spans(s: &Section) -> Vec<(Span, Skin)> {
     out
 }
 pub(super) fn check(shell: &Shell, ends: [usize; 2], axes: Axes, s: &Section) -> Result<Vec<Option<Skin>>> {
+    check_groups(shell, [&[ends[0]], &[ends[1]]], axes, s)
+}
+
+// TU939. Internal joins between end faces do not belong to the rim.
+// The two exposed contours must each cover the complete stock section.
+pub(super) fn check_groups(shell: &Shell, ends: [&[usize]; 2], axes: Axes, s: &Section) -> Result<Vec<Option<Skin>>> {
     let expected = spans(s);
     let mut walls = vec![None; shell.faces.len()];
     let invalid = "The end contours do not fit all the flats, radii and wall thicknesses of this stock.";
-    for i in ends {
-        let end = &shell.faces[i];
-        if end.wires.len() != if s.shape.is_open() { 1 } else { 2 } {
-            return Err(invalid.into());
-        }
+    for group in ends {
         let mut lengths = vec![0.; expected.len()];
-        for e in end.edges() {
-            let wall = shell.faces[e.other].surface;
-            let Some((k, skin, length)) = expected
-                .iter()
-                .enumerate()
-                .find_map(|(k, (span, skin))| span.overlap(axes, wall, *e).map(|l| (k, *skin, l)))
-            else {
-                return Err(invalid.into());
-            };
-            let turn = end.surface.axis.cross(wall.normal(e.at(0.5))?).unit()?;
-            if !turn.same(e.tangent(0.5)?) || walls[e.other].replace(skin).is_some_and(|a| a != skin) {
+        for &i in group {
+            let end = &shell.faces[i];
+            if end.wires.len() != if s.shape.is_open() { 1 } else { 2 } {
                 return Err(invalid.into());
             }
-            lengths[k] += length;
+            for e in end.edges().filter(|e| !group.contains(&e.other)) {
+                let wall = shell.faces[e.other].surface;
+                let Some((k, skin, length)) = expected
+                    .iter()
+                    .enumerate()
+                    .find_map(|(k, (span, skin))| span.overlap(axes, wall, *e).map(|l| (k, *skin, l)))
+                else {
+                    return Err(invalid.into());
+                };
+                // TU939. The round runs tangent to the narrow toe flat.
+                // At that last generator the cross product vanishes. The
+                // square face of the same end fixes the limiting direction.
+                let n = end.surface.normal(e.at(0.5))?;
+                let other = wall.normal(e.at(0.5))?;
+                let turn = if end.surface.radius.is_some() && n.same(other) {
+                    shell.faces[group[0]].surface.axis.cross(other)
+                } else {
+                    n.cross(other)
+                }
+                .unit()?;
+                if !turn.same(e.tangent(0.5)?) || walls[e.other].replace(skin).is_some_and(|a| a != skin) {
+                    return Err(invalid.into());
+                }
+                lengths[k] += length;
+            }
         }
         if lengths.iter().zip(&expected).any(|(l, (e, _))| (*l - e.length()).abs() > EPS) {
             return Err(invalid.into());

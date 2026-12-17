@@ -39,7 +39,7 @@ impl Section {
             }
             let d = dot(sub(p, end), along) / rate;
             let depth = dot(sub(end, p), normal) + d * dot(tool, normal);
-            if d >= -EPS && depth >= -EPS && depth <= self.wall - self.toe_radius() + EPS {
+            if d >= -EPS && depth >= -EPS && depth <= self.wall - self.toe_at(last) + EPS {
                 exit = exit.min(d.max(0.));
             }
         }
@@ -87,9 +87,10 @@ impl Section {
                 edges.push(Edge::Root { centre, r, a: normal, b });
             }
         }
-        let r = self.toe_radius();
-        if open && r > 0. {
+        if open {
             for last in [false, true] {
+                let r = self.toe_at(last);
+                if r == 0. { continue; }
                 let (face, p, tip) = self.tip(last);
                 let centre = sub(sub(p, mul(face, self.wall - r)), mul(tip, r));
                 edges.push(Edge::Toe { centre, r, face, tip });

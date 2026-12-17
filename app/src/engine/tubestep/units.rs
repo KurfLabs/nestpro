@@ -50,11 +50,16 @@ impl Document<'_> {
         if shell != Some(body) {
             return Err("A STEP tube needs one closed shell.".into());
         }
-        let shape = self.simple(
-            rep.ok_or("STEP requires a solid B-rep with its own units.")?,
-            "ADVANCED_BREP_SHAPE_REPRESENTATION",
-            3,
-        )?;
+        // TU937. Some AP242 writers put the solid directly in a plain
+        // shape representation. Ignore placement-only contexts.
+        let mut shape = rep.map(|id| self.simple(id, "ADVANCED_BREP_SHAPE_REPRESENTATION", 3)).transpose()?;
+        for (_, r) in self.all().filter(|(_, r)| r.kind == "SHAPE_REPRESENTATION") {
+            let fields = r.fields(3)?;
+            if fields[1].refs()?.contains(&sid) && shape.replace(fields).is_some() {
+                return Err(multiple.into());
+            }
+        }
+        let shape = shape.ok_or("STEP requires a solid B-rep with its own units.")?;
         let items = shape[1].refs()?;
         if items.iter().filter(|&&i| i == sid).count() != 1 {
             return Err(multiple.into());

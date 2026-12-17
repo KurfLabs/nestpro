@@ -59,7 +59,7 @@ impl Section {
         }
         for last in [false, true] {
             let (face, tip, cap) = self.tip(last);
-            m.corner(-1., sub(tip, mul(face, t)), sub(face, cap), self.toe_radius());
+            m.corner(-1., sub(tip, mul(face, t)), sub(face, cap), self.toe_at(last));
         }
         m
     }

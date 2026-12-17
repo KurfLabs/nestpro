@@ -21325,6 +21325,28 @@ fn an_agent_checks_cam_compensation_separately_from_controller_kerf() {
 }
 
 #[test]
+fn imported_angle_keeps_the_rounded_leg_when_the_job_reopens() {
+    let (dir, job, mut s) = made_job("step_leg", "DEMO-LEG.snjob", json!({}));
+    let file = dir.join("DEMO-LEG.STEP");
+    std::fs::write(&file, super::tubestep::tests::trimmed_angle(true)).unwrap();
+    let review = call(&mut s, "tube-step", None, json!({"file":file}));
+    let drawing = &review["data"]["drawing"];
+    assert_eq!(drawing["section"]["square_toe"], "side");
+    assert_eq!(drawing["ends"][1]["tip_radius"], 10.);
+    call(&mut s, "tube-import-step", None, json!({"file":file,"material":"steel","name":"DEMO"}));
+    std::fs::remove_file(file).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    let part = &info["data"]["tube_parts"][0];
+    assert_eq!(part["ends"][1]["tip_radius"], 10.);
+    assert_eq!(part["features"][0]["along"], 60.);
+    assert!(err(&mut s, "tube-end", json!({"part":1,"end":"right","tip_radius":60})).contains("radius"));
+    let edit = call(&mut s, "tube-end", None, json!({"part":1,"end":"right","tip_radius":12}));
+    assert_eq!(edit["data"]["ends"][1]["tip_radius"], 12.);
+    call(&mut s, "tube-nest", None, json!({"length":1500}));
+}
+
+#[test]
 fn an_agent_can_import_a_flat_oval_with_split_arcs_and_edit_the_flats() {
     let (dir, job, mut s) = made_job("step_oval", "DEMO-OVAL.snjob", json!({}));
     let file = dir.join("DEMO-OVAL.stp");

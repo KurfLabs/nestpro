@@ -258,7 +258,15 @@ impl Model<'_, '_> {
         let ids = [f[1].id()?, f[2].id()?];
         let (a, b) = (self.vertex(ids[0])?, self.vertex(ids[1])?);
         let sense = f[4].flag()?;
-        let mut r = self.doc.one(f[3].id()?)?;
+        let geometry = f[3].id()?;
+        if self.doc.component(geometry, "RATIONAL_B_SPLINE_CURVE")?.is_some() {
+            let arc = super::spline::conic(self, geometry, sense)?;
+            if !arc.at(0.).near(a) || !arc.at(1.).near(b) {
+                return Err(format!("STEP conic #{geometry} disagrees with its vertices."));
+            }
+            return Ok((ids, arc));
+        }
+        let mut r = self.doc.one(geometry)?;
         if matches!(r.kind, "SURFACE_CURVE" | "SEAM_CURVE") {
             r = self.doc.one(r.fields(4)?[1].id()?)?;
         }

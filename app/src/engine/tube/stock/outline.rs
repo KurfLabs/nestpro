@@ -118,7 +118,7 @@ impl Section {
         if self.shape.is_open() {
             let tip = |last| {
                 let (a, p, b) = self.tip(last);
-                let r = self.toe_radius();
+                let r = self.toe_at(last);
                 let c = sub(sub(p, mul(a, self.wall - r)), mul(b, r));
                 let inward = mul(a, -1.);
                 let toe = if last { Edge::bend(c, b, inward, r) } else { Edge::bend(c, inward, b, r) };

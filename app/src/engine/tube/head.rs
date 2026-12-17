@@ -224,7 +224,7 @@ impl<'a> Checker<'a> {
         if s.width > 1e7 || s.height > 1e7 {
             return Err("Check the outside dimensions in millimetres.".into());
         }
-        let checked = Section::with_radii(s.shape, s.width, Some(s.height), s.wall, s.corner, s.root, s.toe)?;
+        let checked = s.checked()?;
         if checked != *s {
             return Err("The section dimensions conflict. Check this stock before the head review.".into());
         }

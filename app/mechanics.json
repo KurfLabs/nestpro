@@ -18389,6 +18389,30 @@
   "group": "Tube cutting",
   "value": "Block editable BPF import and new LT8 studies from drawings or bars in the desktop, CLI and MCP. A pair of reflections can pass a round trip while swapping left and right. Keep native drawing review and comparison of saved CAM available.",
   "source": "TU936"
+ },
+ {
+  "name": "STEP solid and conic edges",
+  "group": "Tube cutting",
+  "value": "Use the context that lists the single solid directly, including a plain shape representation. Accept a clamped rational cubic only when both middle poles reduce to one conic and the edge fits its vertices and faces.",
+  "source": "TU937"
+ },
+ {
+  "name": "Box bore radii",
+  "group": "Tube cutting",
+  "value": "Keep a separate inside bend when the bore has additional corner metal. Through cuts must clear the flats on both skins.",
+  "source": "TU938"
+ },
+ {
+  "name": "Angle end faces",
+  "group": "Tube cutting",
+  "value": "On long sharp angles with continuous walls, check connected faces at each end against a leg setback with an optional 45° chamfer or a quarter round through one leg. Require the full projected stock outline and check every opening separately.",
+  "source": "TU939"
+ },
+ {
+  "name": "Rounded angle leg",
+  "group": "Tube cutting",
+  "value": "Keep the square toe on the rounded leg and the opposite toe radius when turning or reversing the part. Measure the end radius from the free edge on the flat. Keep both toe radii in the stock match.",
+  "source": "TU940"
  }
 ]
 }
