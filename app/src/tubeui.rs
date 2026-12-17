@@ -1414,12 +1414,6 @@ impl App {
                 }
             });
         }
-        // Keep the fields above Add feature stable across the opening frame.
-        // Inserting them after scrolling pushes the form below a short window.
-        if picked.is_none() {
-            self.spacing_fields(ui, i, &p);
-            self.weld_fields(ui, i, &p);
-        }
         // Keep what the programmer picked in view, even on a short display.
         if let Some(k) = picked {
             let title = format!("Feature {} · {}", k + 1, p.features[k].kind.label());
@@ -1454,6 +1448,12 @@ impl App {
         });
         if add {
             ui.scroll_to_rect_animation(form.header_response.rect, Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+        }
+        // On a short display the form opened from the ribbon must precede
+        // the spacing and seam reports, including on the first layout pass.
+        if picked.is_none() {
+            self.spacing_fields(ui, i, &p);
+            self.weld_fields(ui, i, &p);
         }
         for x in problems.iter().filter(|x| Some(x.feature) != picked) {
             design::message(ui, Tone::Warning, &x.text);
@@ -2099,10 +2099,7 @@ impl App {
                 }
                 feature_field(ui, "Face", |ui| pick_list(ui, "tube_feat_face", Some(pick_width), f.face.name(), &mut f.face, faces.iter().copied(), |face| face.name()));
             }
-            feature_field(ui, "Along", |ui| ui.add(place(&mut f.along)));
-            if shape != Shape::Round || f.projected {
-                feature_field(ui, "Across", |ui| ui.add(place(&mut f.across)));
-            }
+            // Keep the new opening’s size next to its kind and face.
             if f.kind=="label"{
                 feature_field(ui, "Mark text",|ui|ui.add(egui::TextEdit::singleline(&mut f.label_text).char_limit(64).desired_width(pick_width).hint_text("A-01")));
                 feature_field(ui, "Text height",|ui|ui.add(size(&mut f.label_height)));
@@ -2110,6 +2107,10 @@ impl App {
             }else{
                 let wrapped = shape == Shape::Round && !f.projected;
                 kind_fields(ui, f.picked(), false, wrapped, |_| ());
+            }
+            feature_field(ui, "Along", |ui| ui.add(place(&mut f.along)));
+            if shape != Shape::Round || f.projected {
+                feature_field(ui, "Across", |ui| ui.add(place(&mut f.across)));
             }
         });
         section_reference_view(ui, section, Some(&f.feature(shape)));
