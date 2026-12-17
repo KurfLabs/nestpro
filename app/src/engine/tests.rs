@@ -1443,6 +1443,25 @@ fn the_middle_lead_position_uses_the_part_or_sheet_origin() {
 }
 
 #[test]
+fn feature_joints_and_smooth_leads_work_in_either_order() {
+    let (_d, _, mut s) = made_job("feature_joint_leads", "plate.snjob", json!({"machine": "laser", "thickness": 5}));
+    for part in 1..=2 {
+        call(&mut s, "add-shape", None, json!({"name": format!("DEMO-{part}"), "shape": "plate-hole", "w": 200, "h": 150, "qty": 1}));
+    }
+    let tabs = |s: &mut Session, part: usize| call(s, "joints", None, json!({"mode": "auto", "parts": part, "contours": "1", "count": 3}));
+    tabs(&mut s, 1);
+    call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true, "on": "holes"}));
+    tabs(&mut s, 2);
+    for part in 1..=2 {
+        let info = call(&mut s, "part-info", None, json!({"part": part}));
+        assert_eq!(info["data"]["technology"]["joint_width"], 0.5);
+        assert_eq!(info["data"]["contours"][0]["smooth_join"], true);
+        assert_eq!(info["data"]["contours"][0]["planned_joints"], 3);
+        assert_eq!(info["data"]["contours"][1]["planned_joints"], 0);
+    }
+}
+
+#[test]
 fn feature_joints_follow_one_of_two_equal_holes_into_the_program() {
     let (d, path, mut s) = made_job("feature_joints", "plate.snjob", json!({"w": 1000, "h": 500, "thickness": 3}));
     call(&mut s, "import-drawing", None, json!({"path": contour_plate(&d), "qty": 1}));

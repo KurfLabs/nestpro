@@ -2379,8 +2379,12 @@ pub fn feature_joints(part: &Part, picks: &[usize], rule: Option<nest::JointRule
         if rule.is_none() && t.is_none() {
             continue;
         }
-        // Preserve the automatic machine leads of a part without settings.
-        let x = t.get_or_insert_with(|| PartTech { joint_width: PartTech::default().joint_width, ..cnc::auto_tech() });
+        // AM7, LE13: automatic leads carry a placeholder zero gap, even
+        // when Smooth joins was enabled before the first feature edit.
+        let x = t.get_or_insert_with(cnc::auto_tech);
+        if rule.is_some() && *x == (PartTech { smooth_leads: x.smooth_leads, ..cnc::auto_tech() }) {
+            x.joint_width = PartTech::default().joint_width;
+        }
         if let Some(row) = x.joint_features.iter_mut().find(|r| r.is_some_and(|r| r.0 == ci)) {
             *row = None;
         }
