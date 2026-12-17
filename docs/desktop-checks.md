@@ -79,11 +79,30 @@ uses the [design reference values](../tools/ui/verify.py).
 The current paths take three, four and three actions respectively. A shortcut,
 typing a search term and confirming the result each count as one action.
 
-For a visual or task change, **Desktop review** needs a GitHub approval on
-the current head commit from a repository owner, member or collaborator other
-than the author. Check the artifacts before approving. Re-run the failed
-**Desktop review** job after approval. A new commit needs fresh approval.
-An approval cannot override a broken task, missing scene or unstable image.
+For a visual or task change, check the artifacts before approving. Normally
+**Desktop review** needs a GitHub approval on the current head commit from a
+repository owner, member or collaborator other than the author. After approval,
+re-run the failed **Desktop review** job.
+
+### Solo-maintainer sign-off
+
+If the PR author is the repository's only human collaborator and has admin
+access, they can sign off on a branch in the same repository. An outstanding
+request for changes blocks this option. The job checks current access on
+GitHub. A second human collaborator makes independent review necessary again.
+
+1. Review the reports for the current PR head. The **Desktop review** job
+   summary shows the exact command when the solo option is available.
+2. Post `/desktop-signoff <full-head-sha>` as the entire text of a new comment
+   in the PR conversation. Use the 40-character commit ID from the PR branch.
+   A quoted example, a bot comment or the command on another PR cannot count.
+3. If **Desktop review** has already failed, re-run just that job. Its summary
+   records the commit and the accepted comment ID. To withdraw the sign-off,
+   post `/desktop-revoke <full-head-sha>` and re-run the job. Comments alone
+   do not trigger a new check.
+
+Both paths require fresh approval after a new commit. Neither can override a
+broken task, missing scene, stale report or unstable image.
 Repository administrators can make **Desktop review** a required status
 check in the branch rules. This workflow does not change those rules.
 

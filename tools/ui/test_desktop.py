@@ -426,6 +426,87 @@ class Host(unittest.TestCase):
 
 
 class Approval(unittest.TestCase):
+    def setUp(self):
+        self.author = dict(type="User", id=9)
+        self.admin = dict(self.author, permissions=dict(admin=True))
+        self.head = "a1" * 20
+        self.pr = dict(number=8, user=self.author, base=dict(repo=dict(id=7), sha="target"),
+                       head=dict(repo=dict(id=7), sha=self.head))
+        self.command = f"/desktop-signoff {self.head}"
+        self.comment = dict(id=123, user=self.author, body=self.command)
+
+    def test_solo_requires_the_only_human_collaborator_to_be_the_author_and_admin(self):
+        bot = dict(id=2, type="Bot")
+        with patch("review.github_items") as fetch:
+            fetch.return_value = [bot, self.admin]
+            self.assertTrue(review.solo_maintainer(self.pr, []))
+            fetch.assert_called_once_with("collaborators")
+            for people in ([], [bot], [self.author], [dict(self.admin, id=10)],
+                           [dict(self.admin, permissions=dict(admin=False))],
+                           [self.admin, dict(type="User", id=10)], [self.admin, {}]):
+                fetch.return_value = people
+                self.assertFalse(review.solo_maintainer(self.pr, []), people)
+            fetch.reset_mock()
+            for invalid in (dict(user=bot), dict(user=dict(id=9)),
+                            dict(head=dict(repo=None, sha=self.head)),
+                            dict(head=dict(repo=dict(id=8), sha=self.head)),
+                            dict(head=dict(repo=dict(id=7), sha=self.head[:7]))):
+                self.assertFalse(review.solo_maintainer({**self.pr, **invalid}, []))
+            objection = dict(user=dict(type="User", id=42), state="CHANGES_REQUESTED")
+            self.assertFalse(review.solo_maintainer(self.pr, [objection]))
+            fetch.assert_not_called()
+            fetch.return_value = [self.admin]
+            self.assertTrue(review.solo_maintainer(
+                self.pr, [objection, dict(objection, state="DISMISSED")]))
+
+    def test_solo_requires_a_standalone_command_by_the_author_for_this_revision(self):
+        with patch("review.github_items") as fetch:
+            for bad in (dict(user=None), dict(user=dict(id=9, type="Bot")),
+                        dict(user=dict(id=10, type="User")), dict(performed_via_github_app={"id": 2}),
+                        dict(body=None), dict(body=self.command[:-1]), dict(body="> " + self.command),
+                        dict(body=self.command + "\nother text"), dict(body="/desktop-signoff " + "b" * 40)):
+                fetch.return_value = [dict(self.comment, **bad)]
+                self.assertIsNone(review.signoff_comment(self.pr), bad)
+            revoke = dict(self.comment, id=124, body=f"/desktop-revoke {self.head}")
+            fetch.return_value = [self.comment, revoke]
+            self.assertIsNone(review.signoff_comment(self.pr))
+            fetch.return_value = [self.comment, revoke, dict(self.comment, id=125),
+                                  dict(revoke, user=dict(id=42, type="User"))]
+            self.assertEqual(review.signoff_comment(self.pr), 125)
+            fetch.assert_called_with("issues/8/comments")
+
+    def test_collaborator_lookup_checks_all_pages_and_fails_closed(self):
+        first = [self.admin] + [dict(id=i, type="Bot") for i in range(100, 199)]
+        last = [dict(id=42, type="User")]
+        replies = [BytesIO(json.dumps(page).encode()) for page in (first, last, {"error": 403})]
+        with patch.dict(os.environ, GITHUB_API_URL="https://example.com", GITHUB_TOKEN="demo",
+                        GITHUB_REPOSITORY="example/repo"), patch("review.urlopen", side_effect=replies) as api:
+            self.assertFalse(review.solo_maintainer(self.pr, []))
+            self.assertTrue(api.call_args.args[0].full_url.endswith("/collaborators?per_page=100&page=2"))
+            with self.assertRaises(ValueError):
+                review.solo_maintainer(self.pr, [])
+
+    def test_solo_signoff_is_checked_only_after_validation_and_logged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            event, note = Path(temp) / "event", Path(temp) / "note"
+            event.write_text(json.dumps({"pull_request": self.pr}))
+            responses = {"pulls/8/reviews": [], "collaborators": [self.admin], "issues/8/comments": []}
+            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_SHA="merge",
+                            GITHUB_STEP_SUMMARY=str(note)), redirect_stdout(StringIO()), \
+                 patch("review.sys.argv", ["review.py", temp]), \
+                 patch("review.github_items", side_effect=responses.__getitem__) as fetch, \
+                 patch("review.validate", return_value=["xl/stock-list"]) as validate:
+                self.assertEqual(review.main(), 1)
+                self.assertIn(self.command, note.read_text())
+                responses["issues/8/comments"].append(self.comment)
+                self.assertEqual(review.main(), 0)
+                self.assertIn("PR comment 123", note.read_text())
+                fetch.reset_mock()
+                validate.side_effect = ValueError("stale desktop plan")
+                with self.assertRaisesRegex(ValueError, "stale desktop plan"):
+                    review.main()
+                fetch.assert_not_called()
+
     def test_only_changed_pull_requests_ask_for_an_approval_and_explain_how_to_rerun(self):
         pr = {"number": 8, "user": {"id": 9}, "base": {"sha": "target"}, "head": {"sha": "branch"}}
         good = dict(state="APPROVED", user=dict(type="User", id=42),
