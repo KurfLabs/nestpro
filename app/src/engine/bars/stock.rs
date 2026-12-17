@@ -65,7 +65,7 @@ impl Lot {
             return Err(format!("Check the material for {r}."));
         }
         let s = &self.section;
-        let section = Section::with_radii(s.shape, s.width, Some(s.height), s.wall, s.corner, s.root, s.toe)?;
+        let section = s.checked()?;
         if section != *s {
             return Err(format!("Check the section dimensions on {r}."));
         }

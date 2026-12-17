@@ -576,10 +576,11 @@ and recognised drawing.
 
 | Model detail | What is recovered |
 |---|---|
-| Round, square or rectangular tube | Outside size, bore or wall, outside bend and matching inside corner |
+| Round, square or rectangular tube | Outside size, bore or wall, outside bend and inside corner, including extra metal at the bore corners |
 | Flat oval tube | Two parallel flats, two complete curved returns on each skin, split or whole arcs and openings through the flats |
 | Angle, U or C | Both outside dimensions, common wall, outside bend, root and free toes |
 | Complete plane ends | Square or compound mitre angles and the length between the two long points |
+| Long angles with a sharp heel | A leg setback with a straight or 45° return, or a quarter round on a square-edged leg. The opposite toe may be rolled. |
 | Through cuts | Holes, oblong slots, rectangular windows and supported straight-sided contours that match on both skins |
 | A bore through two walls | One opening on each affected face, with separate cuts |
 | A round wall | A fixed direction and chord offset for a checked projection, including supported polynomial intersection curves |
@@ -592,7 +593,15 @@ unsupported curves, blind cuts, stepped holes, cuts into the toes or ends,
 variable walls and formed shapes need separate programming. The review
 does not recover drawing annotations, a weld seam, an assembly quantity
 or machine settings. The current limits are 32 MiB per part, 4096 faces
-and 512 through openings. See TU247–254 for the recognition limits.
+and 512 through openings. See TU247–254 and TU937–940 for the recognition limits.
+
+For a shaped angle end, check the leg, setback, land and chamfer or the
+radius on the square toe. Each stock wall must span more than half the
+part. Check the finished leg sizes against the bar you intend to load.
+In **End cuts**, edit **Leg end radius** on an imported square toe.
+Use `tube-end` with `tip_radius` in millimetres for the same edit. Zero
+clears the rounding. For box stock, **Root radius** (`root`) is the
+inside radius. Leave it blank to derive it from the outside bend and wall.
 
 For a script, review the file first and use the same orientation when
 adding it. Replace `SOURCE_DIGEST` with the review's `source_sha256` to

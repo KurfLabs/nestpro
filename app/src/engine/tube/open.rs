@@ -79,8 +79,8 @@ impl Section {
             let centre = sub(self.heel(pair[0], pair[1]), mul(add(a, b), r));
             best = best.max(arc(centre, a, b, r));
         }
-        let t = self.toe_radius();
         for last in [false, true] {
+            let t = self.toe_at(last);
             let (a, tip, b) = self.tip(last);
             let centre = sub(sub(tip, mul(a, self.wall - t)), mul(b, t));
             best = best.max(dot(tip, dir)).max(arc(centre, b, mul(a, -1.0), t));
@@ -99,9 +99,9 @@ impl Section {
         } else {
             self.corner_radius()
         };
-        let toe = self.toe_radius();
-        let steps = if toe > 0.0 { 8 } else { 0 };
         for last in [false, true] {
+            let toe = self.toe_at(last);
+            let steps = if toe > 0.0 { 8 } else { 0 };
             if last {
                 for pair in self.shape.faces().windows(2) {
                     let (a, b) = (pair[0].normal(), pair[1].normal());

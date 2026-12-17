@@ -49,6 +49,7 @@ impl Roll {
         }
         let mut section = stock.clone();
         section.shape = self.to;
+        section.square_toe = stock.square_toe.map(|f| self.face(f)).transpose()?;
         if self.swaps_sizes() {
             std::mem::swap(&mut section.width, &mut section.height);
         }

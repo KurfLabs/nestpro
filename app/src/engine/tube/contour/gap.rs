@@ -128,6 +128,10 @@ pub(in crate::engine::tube) fn end_gap(p: &TubePart, f: &Feature, right: bool, w
     let e = &p.ends[usize::from(right)];
     let [lo, hi] = f.kind.limits();
     let nearest = if right { p.length - (f.along + hi[0]) } else { f.along + lo[0] };
+    if let Some(r) = e.tip_radius {
+        // Conservative clearance for an opening wrapped around the heel.
+        return (nearest - r).max(0.);
+    }
     if !e.coped() && e.top == 0. && e.side == 0. {
         return nearest;
     }

@@ -214,19 +214,32 @@ fn prefer_a_wide_channel_and_flag_only_the_incompatible_rolls() {
 // TU827–828. The large diameter is absent from all vertices on an
 // unsplit return. The outside and the bore can have different seams.
 pub(crate) fn flat_oval_sample(split: bool, offset: f64) -> String {
+    hollow_sample(split, offset, None)
+}
+
+// Four quarter bends or two half turns, with an independent bore.
+fn hollow_sample(split: bool, offset: f64, box_radii: Option<[f64; 2]>) -> String {
     let mut m = Model::default();
     let end = V::X * 300.;
     let mut caps = [Vec::new(), Vec::new()];
-    for (r, outside) in [(25., true), (22., false)] {
+    for (height, outside) in [(25., true), (22., false)] {
         let c = V(0., if outside { 0. } else { offset }, 0.);
-        let side = V::Y * 15.;
-        let up = V::Z * r;
-        let mut spans = vec![(c + side + up, None), (c - side + up, Some(c - side))];
-        if split && outside {
+        let r = box_radii.map_or(height, |pair| pair[usize::from(!outside)]);
+        let side = V::Y * (15. + height - r);
+        let up = V::Z * height;
+        let corner = V::Z * (height - r);
+        let mut spans = vec![(c + side + up, None), (c - side + up, Some(c - side + corner))];
+        if box_radii.is_some() {
+            let left = c - side - V::Y * r;
+            spans.extend([(left + corner, None), (left - corner, Some(c - side - corner))]);
+        } else if split && outside {
             spans.push((c - side - V::Y * r, Some(c - side)));
         }
-        spans.extend([(c - side - up, None), (c + side - up, Some(c + side))]);
-        if split && !outside {
+        spans.extend([(c - side - up, None), (c + side - up, Some(c + side - corner))]);
+        if box_radii.is_some() {
+            let right = c + side + V::Y * r;
+            spans.extend([(right - corner, None), (right + corner, Some(c + side + corner))]);
+        } else if split && !outside {
             spans.push((c + side + V::Y * r, Some(c + side)));
         }
         let seams: Vec<_> = spans.iter().map(|&(p, _)| m.link(p, p + end).0).collect();
@@ -252,7 +265,7 @@ pub(crate) fn flat_oval_sample(split: bool, offset: f64) -> String {
                 let axis = m.place(o, V::X);
                 m.item(format!("CYLINDRICAL_SURFACE('',#{axis},{r})"))
             } else {
-                let axis = m.place(p, if p.2 > 0. { V::Z } else { -V::Z });
+                let axis = m.place(p, (q - p).cross(V::X));
                 m.item(format!("PLANE('',#{axis})"))
             };
             m.face(&[wire], surface, outside);
@@ -442,4 +455,118 @@ fn spline_span_must_follow_both_cylinders_between_the_vertices() {
     assert!(probe(4.98, 0.02, 40., true).is_err());
     assert!(probe(5., 0.02, 40.1, true).is_err());
     assert!(probe(5., -0.01, 40., true).is_err());
+}
+
+// A sharp L with a hole through its wide leg. The short leg either
+// finishes on a quarter circle or stops at a chamfered shoulder.
+pub(crate) fn trimmed_angle(round: bool) -> String {
+    let mut m = Model::default();
+    let [hole, exit] = m.bore();
+    let p = |x: f64, y: f64, z: f64| V(x, y - 40., z - 25.);
+    let [a, b, c, d, e, f] = [(0., 0.), (80., 0.), (80., 4.), (4., 4.), (4., 50.), (0., 50.)].map(|(y, z)| p(0., y, z));
+    let far = |q| q + V::X * 300.;
+    m.plane(&[f, e, d, c, b, a], -V::X, None);
+    m.plane(&[b, c, far(c), far(b)], V::Y, None);
+    if round {
+        let [top, inside, back, out] = [p(290., 0., 50.), p(290., 4., 50.), p(300., 4., 40.), p(300., 0., 40.)];
+        let mut arc = |u, v, y, n| {
+            let axis = m.place(p(290., y, 40.), n);
+            let geom = m.item(format!("CIRCLE('',#{axis},10.)"));
+            let (i, j) = (m.vertex(u).0, m.vertex(v).0);
+            let edge = m.item(format!("EDGE_CURVE('',#{i},#{j},#{geom},.T.)"));
+            m.edges.insert((i, j), edge);
+            (edge, true)
+        };
+        let one = arc(back, inside, 4., -V::Y);
+        let two = arc(top, out, 0., V::Y);
+        let rim = [one, m.link(inside, top), two, m.link(out, back)];
+        let wire = m.bound(&rim);
+        let cyl = m.place(p(290., 0., 40.), V::Y);
+        let surf = m.item(format!("CYLINDRICAL_SURFACE('',#{cyl},10.)"));
+        m.face(&[wire], surf, true);
+        m.plane(&[a, b, far(b), far(a)], -V::Z, Some((hole, true)));
+        m.plane(&[c, d, far(d), far(c)], V::Z, Some((exit, false)));
+        m.plane(&[d, e, inside, back, far(d)], V::Y, None);
+        m.plane(&[e, f, top, inside], V::Z, None);
+        m.plane(&[f, a, far(a), out, top], -V::Y, None);
+        m.plane(&[far(a), far(b), far(c), far(d), back, out], V::X, None);
+    } else {
+        let short = |q| q + V::X * 270.;
+        let [g, h, i] = [p(270., 10., 0.), p(295., 10., 0.), p(300., 15., 0.)];
+        let up = |q| q + V::Z * 4.;
+        m.plane(&[a, b, far(b), i, h, g, short(a)], -V::Z, Some((hole, true)));
+        m.plane(&[c, d, short(d), up(g), up(h), up(i), far(c)], V::Z, Some((exit, false)));
+        m.plane(&[d, e, short(e), short(d)], V::Y, None);
+        m.plane(&[e, f, short(f), short(e)], V::Z, None);
+        m.plane(&[f, a, short(a), short(f)], -V::Y, None);
+        m.plane(&[short(a), g, up(g), short(d), short(e), short(f)], V::X, None);
+        m.plane(&[g, h, up(h), up(g)], -V::Y, None);
+        m.plane(&[h, i, up(i), up(h)], V::X - V::Y, None);
+        m.plane(&[i, far(b), far(c), up(i)], V::X, None);
+    }
+    m.finish().replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "SHAPE_REPRESENTATION")
+}
+
+#[test]
+fn the_entire_leg_end_and_the_through_hole_survive_both_presentations() {
+    for round in [false, true] {
+        let text = trimmed_angle(round);
+        let src = Source::parse("DEMO.step", text.as_bytes()).unwrap();
+        for shape in [Shape::Angle, Shape::AngleMirrored] {
+            let p = src.review(Some(shape)).unwrap().drawing;
+            assert_eq!(p.length, 300.);
+            assert_eq!(p.features.len(), 1);
+            let end = p.ends.iter().find(|e| e.coped()).unwrap();
+            if round {
+                assert_eq!(end.tip_radius, Some(10.));
+                let right = p.ends[1].coped();
+                let path = tube::end_path(&p, right);
+                let xs: Vec<_> = path.iter().map(|q| if right { p.length - q.p[0] } else { q.p[0] }).collect();
+                assert!(xs.iter().any(|&v| (v - 10.).abs() < 1e-7));
+                assert!(xs.iter().filter(|&&v| v > 0.1 && v < 9.9).count() > 5);
+            } else {
+                let cope = end.copes.iter().flatten().next().unwrap();
+                assert_eq!((cope.setback, cope.land, cope.chamfer), (30., 10., 5.));
+            }
+        }
+    }
+    assert!(check(&trimmed_angle(true).replacen("10.)", "11.)", 1)).is_err());
+}
+
+#[test]
+fn single_span_rational_edge_must_reduce_to_one_conic() {
+    let input = pipe().replace(
+        "/* sample */",
+        "
+        #9001=CARTESIAN_POINT('',(1.,0.,0.));
+        #9002=CARTESIAN_POINT('',(1.,0.585786437626905,0.));
+        #9003=CARTESIAN_POINT('',(0.585786437626905,1.,0.));
+        #9004=CARTESIAN_POINT('',(0.,1.,0.));
+        #9005=(BOUNDED_CURVE() B_SPLINE_CURVE(3,(#9001,#9002,#9003,#9004),.UNSPECIFIED.,.F.,.T.)
+          B_SPLINE_CURVE_WITH_KNOTS((4,4),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM()
+          RATIONAL_B_SPLINE_CURVE((1.,0.804737854124365,0.804737854124365,1.)) REPRESENTATION_ITEM(''));",
+    );
+    let read = |text: &str| {
+        let doc = p21::Document::parse(text.as_bytes())?;
+        spline::conic(&geometry::Model { doc: &doc, scale: 1. }, 9005, false)
+    };
+    let arc = read(&input).unwrap();
+    assert!(arc.at(0.).near(V::Y) && arc.at(1.).near(V::X));
+    assert!(arc.at(0.5).near((V::X + V::Y).unit().unwrap()));
+    assert!(read(&input.replacen("0.585786437626905", "0.55", 1)).is_err());
+    assert!(read(&input.replace("(4,4)", "(3,4)")).is_err());
+}
+
+#[test]
+fn direct_solid_keeps_independent_bore_corners_and_checks_the_context() {
+    let input = hollow_sample(false, 0., Some([2., 2.]));
+    let plain = input.replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "SHAPE_REPRESENTATION");
+    let stock = check(&plain).unwrap().drawing.section;
+    assert_eq!(stock.shape, Shape::Rectangular);
+    assert_eq!((stock.width, stock.height, stock.wall), (80., 50., 3.));
+    assert_eq!((stock.corner, stock.root), (Some(2.), Some(2.)));
+    assert_eq!(stock.flat_limits(tube::Face::Top, true), (-35., 35.));
+    let rep = plain.lines().find(|s| s.contains("SHAPE_REPRESENTATION(")).unwrap().split_once('=').unwrap().1;
+    assert!(check(&input.replace("/* sample */", &format!("#9001={rep}"))).is_err());
+    assert!(check(&hollow_sample(false, 0.5, Some([2., 2.]))).is_err());
 }

@@ -51,7 +51,9 @@ impl Form {
     fn cuts(&mut self, ui: &mut egui::Ui, h: f32) {
         let part = &self.review.drawing;
         for (name, e) in ["Left", "Right"].into_iter().zip(&part.ends) {
-            if e.is_square() {
+            if e.coped() {
+                ui.label(format!("{name}  ·  {}", e.label()));
+            } else if e.is_square() {
                 ui.label(format!("{name}  ·  Square"));
             } else {
                 ui.label(format!("{name} mitre  ·  Top {}°  ·  Side {}°", fmt(e.top), fmt(e.side)));

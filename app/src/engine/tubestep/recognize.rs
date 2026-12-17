@@ -13,10 +13,13 @@ use crate::engine::{
 };
 use std::collections::BTreeMap;
 
+#[path = "angle.rs"]
+mod angle;
+
 pub(super) struct Fit {
     pub part: TubePart,
     pub axes: Axes,
-    pub caps: [usize; 2],
+    pub caps: Vec<usize>,
     pub walls: Vec<Option<Skin>>,
 }
 
@@ -158,7 +161,17 @@ fn section(s: &Shell, sides: &[usize], axes: Axes, w: f64, h: f64, shape: Shape)
         }
     }
     let open = shape.is_open();
-    Section::with_radii(shape, w, Some(h), t, Some(outer), open.then_some(inner), open.then_some(toe)).ok()
+    Section::with_radii(
+        shape,
+        w,
+        Some(h),
+        t,
+        Some(outer),
+        (open || (matches!(shape, Shape::Square | Shape::Rectangular) && (inner - (outer - t).max(0.)).abs() > EPS))
+            .then_some(inner),
+        open.then_some(toe),
+    )
+    .ok()
 }
 
 fn fit(s: &Shell, mut caps: [usize; 2], mut axes: Axes, section: Section) -> Result<Fit> {
@@ -195,7 +208,7 @@ fn fit(s: &Shell, mut caps: [usize; 2], mut axes: Axes, section: Section) -> Res
             return Err("The STEP mitres do not match the drawing at both ends.".into());
         }
     }
-    Ok(Fit { part, axes, caps, walls })
+    Ok(Fit { part, axes, caps: caps.to_vec(), walls })
 }
 
 pub(super) fn stock(s: &Shell, choice: Option<Shape>) -> Result<Fit> {
@@ -261,5 +274,5 @@ pub(super) fn stock(s: &Shell, choice: Option<Shape>) -> Result<Fit> {
             return Err("The STEP solid has more than one possible stock axis. Review it as a drawing.".into());
         }
     }
-    found.ok_or_else(||error.unwrap_or_else(||"No matching pair of complete ends. Choose a straight, constant-wall tube, angle or channel with plane ends and check the section choice.".into()))
+    found.or_else(|| angle::stock(s, choice)).ok_or_else(||error.unwrap_or_else(||"No matching pair of complete ends. Choose a straight, constant-wall tube, angle or channel with plane ends and check the section choice.".into()))
 }

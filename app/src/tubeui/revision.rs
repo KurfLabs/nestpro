@@ -22,6 +22,9 @@ impl Draft {
         if (self.roll && swap(self.form.shape)) != swap(to) {
             std::mem::swap(&mut self.form.width, &mut self.form.height);
         }
+        if self.form.shape != to && let Ok(roll) = tube::Roll::new(self.form.shape, to) {
+            self.form.square_toe = self.form.square_toe.and_then(|face| roll.faces().find(|&(a, _)| a == face).map(|(_, b)| b));
+        }
         self.form.shape = to;
         self.roll = from != to;
         self.error = None;
@@ -35,6 +38,7 @@ impl Draft {
             if ui.checkbox(&mut self.reverse,"Reverse ends")
                 .on_hover_text("Turn the complete part end for end before other edits. The two ends trade places. The bar layout may change.")
                 .changed(){
+                self.form.square_toe = self.form.square_toe.map(|face| self.form.shape.reverse_face(face));
                 if angle{std::mem::swap(&mut self.form.width,&mut self.form.height);}
                 self.error=None;
             }
@@ -105,6 +109,7 @@ impl App {
             corner: radius(s.corner),
             root: radius(s.root),
             toe: radius(s.toe),
+            square_toe: s.square_toe,
             length: p.length,
             qty: p.qty,
             material: None,

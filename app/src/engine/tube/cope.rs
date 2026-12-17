@@ -39,7 +39,7 @@ impl Section {
 
 impl EndCut {
     pub fn coped(&self) -> bool {
-        !empty(&self.copes)
+        self.tip_radius.is_some() || !empty(&self.copes)
     }
 
     /// Change either flange without losing a separate cut on the other.
@@ -82,6 +82,13 @@ impl EndCut {
         if self.top != 0. || self.side != 0. || self.bevel != 0. {
             return Err("Use a square base for a cope. Clear the mitre and bevel on this end first.".into());
         }
+        if let Some(r) = self.tip_radius {
+            let leg = s.square_toe.ok_or("Round a square-edged angle leg only.")?;
+            let clear = 2. * s.half_span(leg) - s.min_land().max(1.5 * s.wall);
+            if !empty(&self.copes) || !r.is_finite() || r <= 0. || r >= clear {
+                return Err("Use a positive end radius clear of the root, without another cope.".into());
+            }
+        }
         let angle = s.shape.faces().len() == 2;
         if angle && self.copes.iter().all(Option::is_some) {
             return Err("Leave one leg of the angle at full length. Remove the other cope first.".into());
@@ -112,7 +119,7 @@ impl EndCut {
                 ));
             }
             let opposite = if angle {
-                s.toe_radius()
+                s.toe_at(i == 0)
             } else {
                 self.copes[1 - i].map_or_else(|| s.min_land(), |o| o.land + o.chamfer)
             };
@@ -140,9 +147,26 @@ impl Cope {
     }
 }
 
+// TU940. Distance back from the free edge on the rounded leg.
+fn from_tip(s: &Section, q: V3) -> f64 {
+    let (_, tip, direction) = s.tip(s.square_toe == s.shape.faces().last().copied());
+    dot(sub(tip, q), direction)
+}
+
+// Equal angle divisions keep the chord error small at the tangent.
+fn tip_stations(r: f64) -> impl Iterator<Item = f64> {
+    let n = (std::f64::consts::FRAC_PI_4 / (1. - (super::TOL / r).min(1.)).acos()).ceil().clamp(12., 1024.) as usize;
+    (0..=n).map(move |i| r * (1. - (std::f64::consts::FRAC_PI_2 * i as f64 / n as f64).cos()))
+}
+
 pub(super) fn x(part: &TubePart, right: bool, q: V3, side: V3) -> f64 {
     let e = &part.ends[usize::from(right)];
-    let depth = e.copes.iter().flatten().map(|c| c.removed(&part.section, q, side)).fold(0.0, f64::max);
+    let depth = if let Some(r) = e.tip_radius {
+        let d = from_tip(&part.section, q).clamp(0., r);
+        r - (d * (2. * r - d)).sqrt()
+    } else {
+        e.copes.iter().flatten().map(|c| c.removed(&part.section, q, side)).fold(0.0, f64::max)
+    };
     if right { part.length - depth } else { depth }
 }
 
@@ -160,6 +184,13 @@ fn lerp(a: V3, b: V3, t: f64) -> V3 {
 /// interval to decide which X to use at an abrupt shoulder.
 fn intervals(s: &Section, ends: &[EndCut], a: V3, b: V3) -> Vec<[f64; 2]> {
     let mut breaks = vec![0.0, 1.0];
+    for r in ends.iter().filter_map(|e| e.tip_radius) {
+        let (start, end) = (from_tip(s, a), from_tip(s, b));
+        if (end - start).abs() > 1e-9 {
+            breaks
+                .extend(tip_stations(r).map(|d| (d - start) / (end - start)).filter(|&t| t > 1e-10 && t < 1. - 1e-10));
+        }
+    }
     for c in ends.iter().flat_map(|e| e.copes.iter().flatten()) {
         let (begin, finish) = (c.inward(s, a), c.inward(s, b));
         if (finish - begin).abs() < 1e-9 {
@@ -270,7 +301,7 @@ pub(super) fn shortest(part: &TubePart) -> f64 {
     }
     for last in [false, true] {
         let (a, tip, b) = s.tip(last);
-        let radius = s.toe_radius();
+        let radius = s.toe_at(last);
         arc(b, mul(a, -1.), sub(sub(tip, mul(a, s.wall - radius)), mul(b, radius)), radius);
     }
     best

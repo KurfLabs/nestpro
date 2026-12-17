@@ -41,6 +41,18 @@ fn anchors(part: &TubePart, outer: &[Station], inner: &[Station]) -> Option<Vec<
         }
     }
     for e in &part.ends {
+        if let Some(r) = e.tip_radius {
+            for d in super::tip_stations(r).skip(1) {
+                let index = |strip: &[Station]| {
+                    strip.windows(2).enumerate().find_map(|(i, line)| {
+                        let [a, b] = [0, 1].map(|k| super::from_tip(s, yz(line[k])));
+                        let t = (d - a) / (b - a);
+                        (0.0..=1.0).contains(&t).then_some(i as f64 + t)
+                    })
+                };
+                anchors.push([index(outer)?, index(inner)?]);
+            }
+        }
         for (slot, c) in e.copes.iter().enumerate() {
             let Some(c) = c else { continue };
             let adjacent = faces[if slot == 0 { 1 } else { faces.len() - 2 }].normal();

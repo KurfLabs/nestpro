@@ -28,6 +28,7 @@ pub struct NewTube {
     pub corner: String,
     pub root: String,
     pub toe: String,
+    pub square_toe: Option<Face>,
     pub length: f64,
     /// None: the job's material.
     pub material: Option<usize>,
@@ -37,7 +38,7 @@ pub struct NewTube {
 impl Default for NewTube {
     fn default() -> NewTube {
         NewTube { name: String::new(), shape: Shape::Square, width: 50.0, height: 30.0, wall: 3.0,
-            corner: String::new(), root: String::new(), toe: String::new(), length: 600.0, material: None, qty: 1 }
+            corner: String::new(), root: String::new(), toe: String::new(), square_toe: None, length: 600.0, material: None, qty: 1 }
     }
 }
 
@@ -69,6 +70,7 @@ impl NewTube {
                 f.corner.clear();
                 f.root.clear();
                 f.toe.clear();
+                f.square_toe = None;
             }
             match f.shape {
                 Shape::Round => stock_field(ui, "Diameter", |ui| ui.add(mm(&mut f.width))),
@@ -86,10 +88,13 @@ impl NewTube {
                 let hint = if f.shape.is_open() { "0 (outside)".into() } else { format!("{} (2 × wall)", tube::fmt(tube::CORNER_PER_WALL * f.wall)) };
                 stock_field(ui, "Corner radius", |ui| ui.add(egui::TextEdit::singleline(&mut f.corner).hint_text(hint).desired_width(pick_width.min(120.0))));
             }
-            if f.shape.is_open() {
-                let root = (crate::engine::ops::finite(f.corner.trim()).unwrap_or(0.0) - f.wall).max(0.0);
+            if !f.shape.fixed_radius() {
+                let outside = if f.shape.is_open() { 0. } else { tube::CORNER_PER_WALL * f.wall };
+                let root = (crate::engine::ops::finite(f.corner.trim()).unwrap_or(outside) - f.wall).max(0.0);
                 stock_field(ui, "Root radius", |ui| ui.add(egui::TextEdit::singleline(&mut f.root)
                     .hint_text(format!("{} (inside)", tube::fmt(root))).desired_width(pick_width.min(120.0))));
+            }
+            if f.shape.is_open() {
                 stock_field(ui, "Toe radius", |ui| ui.add(egui::TextEdit::singleline(&mut f.toe)
                     .hint_text("0 (free edge)").desired_width(pick_width.min(120.0))));
             }
@@ -115,11 +120,11 @@ impl NewTube {
             t => crate::engine::ops::finite(t).map(Some).ok_or_else(|| format!("Enter {name} in mm or leave the field blank.")),
         };
         let corner = if self.shape.fixed_radius() { None } else { radius(&self.corner, "the outside corner radius")? };
-        if !self.shape.is_open() {
+        if self.shape.fixed_radius() {
             return Section::new(self.shape, self.width, Some(self.height), self.wall, corner);
         }
         Section::with_radii(self.shape, self.width, Some(self.height), self.wall, corner,
-            radius(&self.root, "the inside root radius")?, radius(&self.toe, "the toe radius")?)
+            radius(&self.root, "the inside root radius")?, radius(&self.toe, "the toe radius")?)?.with_square_toe(self.square_toe)
     }
 }
 
@@ -1637,6 +1642,17 @@ impl App {
         }
         if let Some(legs) = p.section.free_legs() {
             ui.separator();
+            if let Some(leg) = p.section.square_toe {
+                for (end, name) in ends.iter_mut().zip(["Left", "Right"]) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{name} · {} leg end radius", leg.name()));
+                        let mut r = end.tip_radius.unwrap_or(0.);
+                        busy |= cope_size(ui, "Leg end radius", &mut r, 0., p.length);
+                        end.tip_radius = (r != 0.).then_some(r);
+                        ui.label("mm");
+                    });
+                }
+            }
             ui.label("Leg copes  ·  mm").on_hover_text("Set back a free leg on a square end. Zero removes that cope.");
             egui::Grid::new(("tube_copes",i)).num_columns(4).spacing([6.0,4.0]).show(ui,|ui| {
                 for (title,tip) in [

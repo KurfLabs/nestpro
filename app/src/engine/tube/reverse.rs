@@ -7,6 +7,7 @@ impl Section {
         let mut s = self.clone();
         if matches!(s.shape, Shape::Angle | Shape::AngleMirrored) {
             std::mem::swap(&mut s.width, &mut s.height);
+            s.square_toe = s.square_toe.map(|face| s.shape.reverse_face(face));
         }
         s
     }
