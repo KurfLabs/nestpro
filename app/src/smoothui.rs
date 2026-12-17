@@ -51,9 +51,10 @@ impl App {
         }
     }
 
-    /// The Part screen's Edit geometry group: Smooth, and (when the
+    /// The Part screen's Edit geometry group: Smooth, Resize, and (when the
     /// original's missing commands are shown) the drafting menus still to
     /// come.
+    // ui-check part-resize click_a_hole_type_twenty_thou_and_resize_it
     pub fn edit_geometry_group(&mut self, ui: &mut egui::Ui) {
         use crate::drawing::{dropdown, soon_menu};
         use crate::ui_parts::{ribbon_button, ribbon_group, Icon};
@@ -64,6 +65,13 @@ impl App {
                 if custom { "Smooth the drawing: radii and round holes drawn as many short straight lines become true arcs, so they cut smooth instead of in facets. Straight edges and sharp corners stay as they are." } else { "Smooth is for imported drawings: a built-in shape's arcs are exact already." });
             if r.clicked() {
                 self.dv.smooth = if self.dv.smooth.is_some() { None } else { Some(self.cfg.smooth.command) };
+            }
+            let r = ribbon_button(ui, Icon::Resize, "Resize", self.dv.resize.is_some(), true, "Make a hole or any contour bigger or smaller: a new diameter, or an offset on every side. Click the hole on the part, then give the size.");
+            if r.clicked() {
+                self.dv.resize = if self.dv.resize.is_some() { None } else { Some(Default::default()) };
+                if self.dv.resize.is_some() {
+                    self.pick_elements();
+                }
             }
             if unbuilt {
                 let r = dropdown(ui, Icon::Joint, "Modify", true, "See the planned modify commands. These tools are not available yet.");

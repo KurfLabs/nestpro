@@ -177,6 +177,7 @@ shot part clear --part --part-tab=machining --part-cleared
 shot part zoom --part --part-zoom=2.5 --part-at=110,60 --part-tab=view
 shot part check-machining --part --part-tab=machining --part-check --order-menu
 shot part smooth --smooth-window --part
+shot part resize --resize=0.508 --part
 shot part text --part --edit-text
 shot part check --part --part-check
 shot part inspect --part --part-tab=machining --order-menu

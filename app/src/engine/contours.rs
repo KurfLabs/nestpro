@@ -152,7 +152,7 @@ fn custom_contours(part: &Part) -> Result<Vec<Contour>, String> {
 
 /// The picked contours (numbers from 0) and, with `same`, every contour of
 /// the same shape as one of them (CS5; never the outline), in number order.
-fn with_same(list: &[Contour], picks: &[usize], same: bool) -> Result<Vec<usize>, String> {
+pub(super) fn with_same(list: &[Contour], picks: &[usize], same: bool) -> Result<Vec<usize>, String> {
     let n = list.len();
     if let Some(k) = picks.iter().find(|&&k| k >= n) {
         return Err(no_contour(n, k + 1));
@@ -200,7 +200,7 @@ const TOUCH: f64 = dxf::JOIN_TOL;
 /// Why open line `k` can't be cut through (CS9): it must lie on the part,
 /// inside its outline, and may reach the outline at one end only, so that
 /// cutting it can't split the part.
-fn open_cut_refusal(list: &[Contour], k: usize) -> Option<String> {
+pub(super) fn open_cut_refusal(list: &[Contour], k: usize) -> Option<String> {
     let outline = &list[dxf::outline_index(list)?].pts;
     let line = &list[k].pts;
     let n = outline.len();

@@ -8435,6 +8435,60 @@
   "source": "SM23"
  },
  {
+  "name": "Resize: ways to give the size",
+  "group": "resize",
+  "value": "new diameter, change in size (2 × the offset) or offset on each side; more than 0 is bigger",
+  "source": "FO1"
+ },
+ {
+  "name": "Resize a round contour",
+  "group": "resize",
+  "value": "same centre, start and direction; more points when it would show flats",
+  "source": "FO2"
+ },
+ {
+  "name": "Resize any other contour",
+  "group": "resize",
+  "value": "the same distance on every side; corners stay sharp, radii change by the offset",
+  "source": "FO3"
+ },
+ {
+  "name": "Resize all the same holes",
+  "group": "resize",
+  "value": "same shape and same state, never the outline",
+  "source": "FO4"
+ },
+ {
+  "name": "Resize: what stays",
+  "group": "resize",
+  "value": "state, quality and cut order set by hand; an automatic order is worked out again; leads and joints set by hand move with the edge",
+  "source": "FO5"
+ },
+ {
+  "name": "Resize refused",
+  "group": "resize",
+  "value": "nothing left, runs into itself, within 0.01 mm of another cut, or in or out of another contour",
+  "source": "FO6"
+ },
+ {
+  "name": "Resize on nested copies",
+  "group": "resize",
+  "value": "they keep their place; nest out of date for an outline, or a smaller hole with a part in it",
+  "source": "FO7"
+ },
+ {
+  "name": "Resize a part opened from a program",
+  "group": "resize",
+  "value": "its move ends, joint and lead follow while the pierce lands in the scrap",
+  "source": "FO8"
+ },
+ {
+  "name": "Resize window",
+  "group": "resize",
+  "value": "new size drawn before it is made; one undo step; the change goes back to 0",
+  "source": "FO9"
+ },
+ {
   "name": "element end on a straight run",
   "group": "break elements",
   "value": "a turn under 0.0001\u00b0",

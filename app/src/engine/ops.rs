@@ -286,6 +286,13 @@ pub static OPS: &[Op] = &[
         a("max_radius", Ty::Num, "Lines that would need a larger radius stay lines, mm (default 50000)"),
         a("min_lines", Ty::Int, "An arc replaces at least this many lines, and never fewer than 2 (default 0)"),
     ] },
+    Op { name: "resize", group: "Parts", kind: Kind::Write, help: "Make holes, or any closed contour of a part, bigger or smaller (the Part screen's Resize), e.g. a hole 0.020 in over: change=0.508. Give one of diameter (a round contour's new diameter), change (added to the size across: a hole's diameter, a slot's length and width) or offset (moved out on every side, half of change); less than 0 is smaller. Sizes are from the drawing as it is now, so repeating a change adds to it; kerf compensation is separate (compensation). A slot keeps round ends, sharp corners stay sharp, a radius grows or shrinks by the offset. Leads, joints and a cut order set by hand stay; an automatic order is worked out again. Refused when nothing would be left or it would run into another cut. The part's drawing in the job changes, not the drawing file. Nested copies keep their place.", args: &[
+        PART, r("contours", Ty::Str, "Contour numbers from part-info, e.g. \"5\", \"1,3\" or \"2-4\" (the outline too: its part grows or shrinks)"),
+        a("diameter", Ty::Num, "New diameter in mm (round contours)"),
+        a("change", Ty::Num, "Added to the size across in mm, e.g. 0.508 for 0.020 in bigger, -0.508 for smaller"),
+        a("offset", Ty::Num, "Moved out on every side in mm (less than 0: in)"),
+        a("same", Ty::Bool, "Also every contour equal to one of them (default false)"),
+    ] },
     Op { name: "break-elements", group: "Parts", kind: Kind::Write, help: "Modify a part's own drawing (the Part screen's Fix lines group) by picking its lines, arcs and circles at points (\"x,y\" in part mm; part-info gives the contours): break splits the element at `at` (an open line becomes two lines; a closed contour stays closed, with an element end there); cut takes away the piece of each element picked in `cut` that runs past (or between) where it crosses or touches the base element picked at `base` — one pick is the Part screen's Trim overhang, several are Trim several, and it is how a line hanging over another is snipped; join takes away the piece round each of the two picks `first` and `second` up to where the two elements cross, leaving a corner; bridge cuts a bridge `width` mm wide square off the element at `first` to the element at `second` (across a hole it leaves a strip of material and two holes; from a hole to the outline it opens the hole to the outside). Loose ends the edit leaves that meet are joined again, and a chain that closes becomes a closed contour (a hole is cut). An edit that would open the outline or split the part in two is refused. A built-in shape becomes a drawing of its own. Leads and joints on contours the edit didn't touch stay; nested copies keep their place.", args: &[
         PART, Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["break", "cut", "join", "bridge"] },
         a("at", Ty::Points, "break: the break point \"x,y\""), a("base", Ty::Points, "cut: a point on the base element \"x,y\""),
@@ -3826,6 +3833,21 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             job.stale |= done.nested;
             let changed = !done.done.contours.is_empty();
             Ok(Outcome { changed, ..Outcome::msg(done.message).with_data(json!({"contours": done.done.contours.iter().map(|k| k + 1).collect::<Vec<_>>(), "arcs": done.done.count.arcs, "lines": done.done.count.lines})) })
+        }
+        "resize" => {
+            use super::resize::Size;
+            let i = one_part(job, &a)?;
+            let picks = contours::parse_numbers(&a.need_str("contours")?, contours::list(&job.parts[i]).len())?;
+            let size = match (a.num("diameter")?, a.num("change")?, a.num("offset")?) {
+                (Some(d), None, None) => Size::Diameter(d),
+                (None, Some(c), None) => Size::Change(c),
+                (None, None, Some(o)) => Size::Offset(o),
+                _ => return Err("Give one of diameter=, change= (added to the size across) or offset= (on every side), in mm.".into()),
+            };
+            let done = super::resize::resize(&mut job.parts, &mut job.sheets, &mut job.manual_cuts, i, &picks, size, a.bool("same")?.unwrap_or(false), crate::units::LenUnit::Mm)?;
+            job.stale |= done.nested;
+            let changed = !done.contours.is_empty();
+            Ok(Outcome { changed, ..Outcome::msg(done.message).with_data(json!({"contours": done.contours.iter().map(|k| k + 1).collect::<Vec<_>>()})) })
         }
         "break-elements" => {
             use super::breakelems as be;
@@ -7553,6 +7575,8 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Draw/Shapes", "todo: [DRW-1] drafting (greyed out in the app too)"),
     ("Draw/Delete\ngeometry", "todo: [DRW-1] drafting (greyed out in the app too)"),
     ("Edit geometry/Smooth", "smooth"),
+    ("Edit geometry/Resize", "resize"),
+    ("resizeui.rs/Resize", "resize"),
     ("smoothui.rs/Smooth the part", "smooth"),
     ("settings_ui.rs/Smooth every drawing when it is imported", "import-drawing"),
     ("Edit geometry/Modify", "todo: [DRW-1] drafting (greyed out in the app too)"),

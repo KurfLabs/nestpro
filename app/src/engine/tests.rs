@@ -14745,6 +14745,51 @@ fn an_agent_smooths_a_hole_drawn_as_short_lines_into_arcs() {
     assert_eq!(lc5_arcs(jp3)[0], 0);
 }
 
+/// FO1–FO7 as an agent drives them: a hole 0.020 in over, every hole like it,
+/// and the refusals.
+#[test]
+fn an_agent_resizes_holes() {
+    let d = dir("resize");
+    let dxf = d.join("DEMO-001.dxf");
+    let circle = |x: f64, y: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n40\n{r}\n");
+    let plate = "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n120\n20\n0\n10\n120\n20\n60\n10\n0\n20\n60\n";
+    std::fs::write(&dxf, format!("0\nSECTION\n2\nENTITIES\n{plate}{}{}{}0\nENDSEC\n0\nEOF\n", circle(20.0, 30.0, 6.35), circle(60.0, 30.0, 6.35), circle(100.0, 30.0, 10.0))).unwrap();
+    let job = d.join("resize.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1500, "h": 1000, "material": "steel", "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": dxf.to_str().unwrap()}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    let sizes = || -> Vec<f64> {
+        let j = jobfile::load(Path::new(jp)).unwrap();
+        j.parts[0].geometry().holes.iter().map(|h| crate::engine::resize::diameter(h).unwrap()).collect()
+    };
+    let near = |d: &[f64], want: [f64; 3]| {
+        let mut d = d.to_vec();
+        d.sort_by(f64::total_cmp);
+        d.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+    };
+    let was = sizes();
+    assert!(near(&was, [12.7, 12.7, 20.0]), "{was:?}");
+    let small = was.iter().position(|d| *d < 13.0).unwrap() + 1;
+    let r = call(&mut s, "resize", None, json!({"part": 1, "contours": small.to_string(), "change": 0.508, "same": true}));
+    assert!(r["message"].as_str().unwrap().contains("2 holes Ø12.7 mm → Ø13.208 mm"), "{r}");
+    assert_eq!(r["data"]["contours"].as_array().unwrap().len(), 2);
+    assert!(near(&sizes(), [13.208, 13.208, 20.0]), "{:?}", sizes());
+    let j = jobfile::load(Path::new(jp)).unwrap();
+    assert!(!j.stale && j.sheets[0].len() == 1, "a bigger hole leaves the nest as it is");
+    // The size it has already changes nothing.
+    let r = call(&mut s, "resize", None, json!({"part": 1, "contours": small.to_string(), "diameter": 13.208}));
+    assert!(r["message"].as_str().unwrap().contains("nothing changed"), "{r}");
+    assert!(err(&mut s, "resize", json!({"part": 1, "contours": "1"})).contains("Give one of"));
+    assert!(err(&mut s, "resize", json!({"part": 1, "contours": "1", "change": 1, "offset": 1})).contains("Give one of"));
+    assert!(err(&mut s, "resize", json!({"part": 1, "contours": "9", "change": 1})).contains("contour"));
+    assert!(err(&mut s, "resize", json!({"part": 1, "contours": "1", "diameter": 90})).contains("run into"));
+    // Undo puts the holes back.
+    call(&mut s, "undo", None, json!({}));
+    assert!(near(&sizes(), [12.7, 12.7, 20.0]), "{:?}", sizes());
+}
+
 #[test]
 fn smooth_says_a_part_of_true_arcs_needs_no_smoothing() {
     // SM22 through the operations: a slot plate whose slot ends are true

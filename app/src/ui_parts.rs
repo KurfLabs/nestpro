@@ -181,6 +181,8 @@ pub enum Icon {
     /// A radius drawn as a few straight lines, and the true arc they become
     /// (smooth a drawing).
     Smooth,
+    /// A hole and its bigger size round it, with arrows out (resize).
+    Resize,
     /// Arrows in four directions (move parts).
     MoveArrows,
     /// A plate edge cut at an angle, with the angle marked (bevels).
@@ -1106,6 +1108,13 @@ fn icon_paths(p: &egui::Painter, c: Pos2, icon: Icon, ink: Color32, accent: Colo
             }
             poly(facets, Stroke::new(1.3, ink));
             poly(arc(12.0, 24), a);
+        }
+        Icon::Resize => {
+            p.circle_stroke(v(0.0, 0.0), 4.5, Stroke::new(1.3, ink));
+            p.circle_stroke(v(0.0, 0.0), 10.0, a);
+            for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                p.line_segment([v(5.5 * x, 5.5 * y), v(8.5 * x, 8.5 * y)], a);
+            }
         }
         Icon::SheetNav => {
             let back = Rect::from_center_size(v(2.0, -2.0), Vec2::new(14.0, 11.0));
