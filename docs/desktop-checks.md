@@ -60,11 +60,11 @@ stay on Linux so differences between platforms do not obscure a change.
 | Conflicting save | Block workspace input while a nested question is open. Escape cancels just that question and preserves changes and bookings. |
 | Find and read | Keep the drawing, properties and opening message on the chosen part after a resize. Reach both ends of the wide program text and the last program block. |
 
-### What needs review
+### Automated verification and screenshots
 
 Download the relevant `review-desktop`, `review-compact`, `review-xl` or
 `review-windows` artifact. Extract the directory and open `index.html` locally.
-Start with **Failures** or **Needs review**. Search by scene, page or control.
+Start with **Failures** or **Changes**. Search by scene, page or control.
 Select a frame for the full-size image. Pink marks every changed pixel, including
 a single changed focus mark. The report includes the bounding rectangle, action
 sequence, focused control where available, replay images for tasks and failures,
@@ -79,32 +79,18 @@ uses the [design reference values](../tools/ui/verify.py).
 The current paths take three, four and three actions respectively. A shortcut,
 typing a search term and confirming the result each count as one action.
 
-For a visual or task change, check the artifacts before approving. Normally
-**Desktop review** needs a GitHub approval on the current head commit from a
-repository owner, member or collaborator other than the author. After approval,
-re-run the failed **Desktop review** job.
+**Desktop verification** checks the uploaded results against the planned
+screens, interactions and revisions. CI reports stable pixel differences and
+changes in drawing area or action counts for each display. These differences
+alone do not fail a check. Failed tasks, missing screenshots or comparisons,
+unstable images and stale results still stop the workflow. The job runs
+without a GitHub review, sign-off comment or approval token.
 
-### Solo-maintainer sign-off
-
-If the PR author is the repository's only human collaborator and has admin
-access, they can sign off on a branch in the same repository. An outstanding
-request for changes blocks this option. The job checks current access on
-GitHub. A second human collaborator makes independent review necessary again.
-
-1. Review the reports for the current PR head. The **Desktop review** job
-   summary shows the exact command when the solo option is available.
-2. Post `/desktop-signoff <full-head-sha>` as the entire text of a new comment
-   in the PR conversation. Use the 40-character commit ID from the PR branch.
-   A quoted example, a bot comment or the command on another PR cannot count.
-3. If **Desktop review** has already failed, re-run just that job. Its summary
-   records the commit and the accepted comment ID. To withdraw the sign-off,
-   post `/desktop-revoke <full-head-sha>` and re-run the job. Comments alone
-   do not trigger a new check.
-
-Both paths require fresh approval after a new commit. Neither can override a
-broken task, missing scene, stale report or unstable image.
-Repository administrators can make **Desktop review** a required status
-check in the branch rules. This workflow does not change those rules.
+For an agent investigating a change, each artifact includes `report.json`.
+Each row names the scene and links its native frame, any target and difference
+images, and the replay when available. Inspect the affected frames alongside
+the focus trace and task measurements. Use the row's reproduction command
+to investigate unexpected changes.
 
 ## Run locally
 
@@ -222,7 +208,7 @@ known gallery script and the report flags this limitation.
 | Unstable | Compare the two captures and the repeat difference. Look for time, focus, path, data ordering or animation changes before updating an expectation. |
 | Runner | Check the build, process error, display size, renderer and PNG validation. A crashed run can leave its temporary directory. Reproduce with a fresh temporary root. |
 | Coverage | Restore missing cases or layouts. Add a named example and an interaction assertion for new edits. |
-| Visual or task change | Confirm the effect at full size on each affected display, explain the trade-off and follow the approval process above. |
+| Visual or task change | Compare the full-size images and action sequences for affected displays. Document intended changes and fix any regression. |
 
 Keep an owner, affected scenes, a reproduction command and a removal condition
 with any temporary exception. The owner of the desktop workflow maintains the

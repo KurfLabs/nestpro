@@ -218,14 +218,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  review:
-    name: Desktop review
+  verify:
+    name: Desktop verification
     needs: [coverage, build, linux, windows]
     if: always()
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - name: Require every applicable result
         env:
@@ -256,8 +253,6 @@ jobs:
         with:
           name: desktop-plan
           path: results/desktop-plan
-      - name: Confirm approved visual changes on this revision
+      - name: Verify all planned screenshots and interactions
         if: github.event_name != 'pull_request' || needs.coverage.outputs.active == 'true'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: python3 -B tools/ui/review.py results

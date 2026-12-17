@@ -16,5 +16,5 @@
 - [ ] `FEATURES.md`, `app/MECHANICS.md` and `app/mechanics.json` updated for the rules this adds
 
 <!-- For desktop changes, name the affected screens and explain the intended
-     visual or workflow changes. Check the review artifacts before approval.
-     See docs/desktop-checks.md. -->
+     changes. Include the automated results and which screenshots or action
+     replays you inspected. See docs/desktop-checks.md. -->
