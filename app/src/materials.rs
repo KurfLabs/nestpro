@@ -315,8 +315,16 @@ impl From<&crate::jobfile::JobFile> for Open {
 fn uses_in(lib: &crate::library::Library, scan: &crate::library::RecordScan, id: Id, open: &[Open]) -> Result<Uses, String> {
     let (jobs, parts) = scan.using_material(id);
     let stock = crate::stock::Stock::load(&lib.dir).map_err(|e| format!("The sheet stock can't be read ({e}), so it can't be told whether a stock sheet uses the material: it wasn't deleted."))?;
+    let bars = crate::engine::barstock::Book::load(&lib.dir).map_err(|e| format!("Cannot check the bar stock ({e}). The material was kept."))?;
+    let bar_refs = bars.stock.lots.iter().filter(|item| item.grade() == id).map(|item| format!("bar {}",item.reference));
+    // TU930. A saved size can require this material before the first bar arrives.
+    let sizes = crate::engine::tubesizes::Book::load(&lib.dir)
+        .map_err(|e| format!("Cannot check the tube sizes ({e}). The material was kept."))?;
+    let size_refs = sizes.entries.iter().filter(|size| {
+        size.materials.iter().any(|g| g.resolve().ok() == Some(id))
+    }).map(|s| format!("tube size {}", s.name));
     Ok(Uses {
-        stock: stock.items.iter().filter(|i| i.material == id).map(|i| i.reference.clone()).collect(),
+        stock: stock.items.iter().filter(|i| i.material == id).map(|i| i.reference.clone()).chain(bar_refs).chain(size_refs).collect(),
         open: open.iter().filter(|j| j.material_now() == id && !j.record.is_some_and(|r| jobs.iter().any(|x| x.0 == r))).map(|j| j.name.clone()).collect(),
         jobs: jobs.into_iter().map(|x| x.1).collect(),
         parts: parts.into_iter().map(|x| x.1).collect(),

@@ -1,6 +1,6 @@
 [package]
 name = "nestpro"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Sheet-nesting CAM for laser, plasma, oxyfuel and waterjet cutting"
 license = "PolyForm-Small-Business-1.0.0"
@@ -15,6 +15,11 @@ egui = { version = "0.37.0", default-features = false, features = ["monochrome_e
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.18.0"
 miniz_oxide = "0.8.9"
+# TL282–283. Byte-exact level 9 deflate for the offline LT8 storage check.
+zlib-bitexact-rs = "=0.131.1"
+# Searchable operator bar plans using the typefaces already bundled with the app.
+pdf-writer = "0.16.0"
+ttf-parser = "0.25.1"
 crc32fast = "1.5.4"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

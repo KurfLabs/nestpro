@@ -36,6 +36,12 @@ pub const CAM_BLOCK: &str = "0.1.0.0";
 /// streams and its XML text may come to.
 pub const MAX_DECODED: usize = 256 << 20;
 
+pub(super) mod repack;
+
+pub(super) fn digest(data: &[u8]) -> String {
+    <sha2::Sha256 as sha2::Digest>::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 const MARK: [u8; 2] = [0xE7, 0x3E];
 const FILE_HEADER: usize = 0x36;
 const ENTRY_BYTES: usize = 20;
@@ -129,8 +135,7 @@ pub fn entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             .ok_or_else(|| damaged("its block list runs past the end"))?;
         let next = u32_at(bytes, next_at).ok_or_else(|| damaged("its block list runs past the end"))?;
         if next == 0 {
-            // The header counted more entries than the list holds: read what is there.
-            break;
+            return Err(damaged("its block list ends before the declared count"));
         }
         chunk = next as usize;
     }
@@ -159,6 +164,62 @@ fn read_entry(bytes: &[u8], at: usize, block_header: usize) -> Result<Entry, Str
         return Err(damaged(&format!("block {id} runs past the end of the file")));
     }
     Ok(Entry { id, live, kind, level, stored, original, check: head[0], payload_at })
+}
+
+/// TL198. A compact 3.1.6 reference has one directory and contiguous
+/// records. This extra check is deliberately separate from normal reading
+/// of other releases, multi-directory files and edited parts.
+pub(super) fn compact(bytes: &[u8]) -> Result<Vec<Entry>, String> {
+    let list = entries(bytes)?;
+    let sizes = [FILE_HEADER, 16, ENTRY_BYTES, 52, 4];
+    if bytes[34..37] != [3, 1, 6]
+        || list.len() > 16
+        || list.is_empty()
+        || u16_at(bytes, 40) != Some(0)
+        || bytes[43] != 0
+        || sizes.iter().enumerate().any(|(i, n)| u16_at(bytes, 44 + 2 * i) != Some(*n as u16))
+        || u32_at(bytes, FILE_HEADER + 16 * ENTRY_BYTES) != Some(0)
+    {
+        return Err("Use a compact 3.1.6 reference with one directory and no erased blocks.".into());
+    }
+    let mut next = FILE_HEADER + 16 * ENTRY_BYTES + 4;
+    let mut total = 0;
+    for (i, e) in list.iter().enumerate() {
+        if bytes.get(FILE_HEADER + i * ENTRY_BYTES + 12) != Some(&3) || e.payload_at != next + 52 {
+            return Err(format!("Block {} has different flags or is out of place.", e.id));
+        }
+        let end = e.payload_at + e.stored as usize;
+        let data = &bytes[e.payload_at..end];
+        if bytes.get(end..).is_none_or(|rest| !rest.starts_with(&[255, 255, 0, 0])) {
+            return Err(format!("Block {} has a missing or changed trailer.", e.id));
+        }
+        if data.iter().fold(0u8, |x, b| x ^ b) != e.check {
+            return Err(format!("Block {} fails its check byte.", e.id));
+        }
+        // All payloads are decoded and checked separately. The compact
+        // references use one gzip member per compressed block.
+        let size_ok = match e.kind {
+            0 => e.original == e.stored,
+            1 => e.original > 0,
+            3 => {
+                let raw = gzip_payload(data, true).map_err(|why|format!("Block {}. {why}",e.id))?;
+                raw.len() == e.original as usize
+            },
+            _ => false,
+        };
+        if !size_ok {
+            return Err(format!("Check the saved size or encoding of block {}.", e.id));
+        }
+        total ^= e.check;
+        next = end + 4;
+    }
+    if next != bytes.len() {
+        return Err("There are unlisted bytes after the final part block.".into());
+    }
+    if bytes[42] != total {
+        return Err(damaged("the file check byte disagrees with its blocks"));
+    }
+    Ok(list)
 }
 
 /// Every live block, decoded, in file order. Packed-XML blocks (kind 1) come
@@ -239,7 +300,7 @@ pub fn xml_text(data: &[u8]) -> String {
 /// Inflates one zlib (or raw deflate) stream from the start of `input`.
 /// Returns the data and how many input bytes the stream took, so streams
 /// written back to back can be walked.
-fn inflate(input: &[u8], zlib: bool, limit: usize) -> Result<(Vec<u8>, usize), String> {
+pub(super) fn inflate(input: &[u8], zlib: bool, limit: usize) -> Result<(Vec<u8>, usize), String> {
     let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
         | if zlib {
             inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER | inflate_flags::TINFL_FLAG_COMPUTE_ADLER32
@@ -281,7 +342,14 @@ fn inflate(input: &[u8], zlib: bool, limit: usize) -> Result<(Vec<u8>, usize), S
 }
 
 /// A gzip payload (one member or several back to back).
-fn gunzip(mut d: &[u8]) -> Result<Vec<u8>, String> {
+fn gunzip(d: &[u8]) -> Result<Vec<u8>, String> {
+    gzip_payload(d, false)
+}
+
+fn gzip_payload(mut d: &[u8], single: bool) -> Result<Vec<u8>, String> {
+    if d.is_empty() {
+        return Err("empty gzip data".into());
+    }
     let short = || "its gzip data ends early".to_string();
     let mut out = Vec::new();
     while !d.is_empty() {
@@ -292,6 +360,9 @@ fn gunzip(mut d: &[u8]) -> Result<Vec<u8>, String> {
             return Err("its gzip data is not deflate".into());
         }
         let flags = d[3];
+        if flags & 0xe0 != 0 {
+            return Err("its gzip header has reserved flags".into());
+        }
         let mut p = 10usize;
         if flags & 0x04 != 0 {
             let extra = u16_at(d, p).ok_or_else(short)? as usize;
@@ -304,6 +375,10 @@ fn gunzip(mut d: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
         if flags & 0x02 != 0 {
+            let stored = u16_at(d, p).ok_or_else(short)?;
+            if stored != crc32fast::hash(&d[..p]) as u16 {
+                return Err("its gzip header fails its checksum".into());
+            }
             p += 2;
         }
         let body = d.get(p..).ok_or_else(short)?;
@@ -316,6 +391,9 @@ fn gunzip(mut d: &[u8]) -> Result<Vec<u8>, String> {
         }
         out.extend_from_slice(&plain);
         d = &after[8..];
+        if single && !d.is_empty() {
+            return Err("expected one gzip member with no extra bytes".into());
+        }
         while let [0, rest @ ..] = d {
             d = rest;
         }
@@ -386,6 +464,10 @@ fn expect(got: u32, want: u32, what: &str) -> Result<(), String> {
 /// A packed-XML payload back to XML text (bytes as stored: the file's own
 /// encoding, see [`xml_text`]).
 pub fn unpack_xml(payload: &[u8]) -> Result<Vec<u8>, String> {
+    parse_packed(payload, None)
+}
+
+fn parse_packed(payload: &[u8], mut rebuild: Option<&mut repack::Packed>) -> Result<Vec<u8>, String> {
     let streams = zlib_streams(payload)?;
     let head = &streams[0];
     let mut h = Ints::new(head);
@@ -407,9 +489,12 @@ pub fn unpack_xml(payload: &[u8]) -> Result<Vec<u8>, String> {
     let structure_size = h.uint()? as usize;
     expect(h.uint()?, 0, "a fixed header field")?;
     let mut sizes = vec![h.uint()? as usize];
-    for _ in 1..containers {
-        let _kind = (h.uint()?, h.uint()?);
-        sizes.push(h.uint()? as usize);
+    for index in 1..containers {
+        let (kind, count, size) = (h.uint()?, h.uint()?, h.uint()?);
+        if let Some(r) = rebuild.as_deref_mut() {
+            r.layout(kind, count, size, index + 1 == containers)?;
+        }
+        sizes.push(size as usize);
     }
     let sum = sizes.iter().fold(structure_size as u64, |s, &n| s + n as u64);
     if sum != total {
@@ -439,7 +524,7 @@ pub fn unpack_xml(payload: &[u8]) -> Result<Vec<u8>, String> {
     if !h.done() || next_stream != streams.len() {
         return Err("packed XML streams do not add up to its part sizes".into());
     }
-    write_xml(&labels, parts[0], &parts[1..])
+    emit_xml(&labels, parts[0], &parts[1..], rebuild)
 }
 
 /// The payload's zlib streams, back to back, inflated.
@@ -447,6 +532,11 @@ fn zlib_streams(mut raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let mut out = Vec::new();
     let mut total = 0usize;
     while !raw.is_empty() {
+        // TU268. Bound the number of streams even when each expands
+        // to an empty value. Each supported name needs at most one.
+        if out.len() >= 4098 {
+            return Err("Too many packed XML streams. Choose a supported single-part file.".into());
+        }
         let (data, used) =
             inflate(raw, true, MAX_DECODED - total).map_err(|m| format!("packed XML: {m}"))?;
         if used == 0 {
@@ -552,7 +642,12 @@ fn next_string<'a>(containers: &[&'a [u8]], cursors: &mut [usize], k: usize) -> 
 /// attribute value); v = 0: end of the open element or attribute; v = 4: the
 /// next string of container 0, verbatim markup; v >= 5: open name v - 5, an
 /// element or, for an attribute name, an attribute whose value runs to its end.
-fn write_xml(labels: &[Label], structure: &[u8], containers: &[&[u8]]) -> Result<Vec<u8>, String> {
+fn emit_xml(
+    labels: &[Label],
+    structure: &[u8],
+    containers: &[&[u8]],
+    mut rebuild: Option<&mut repack::Packed>,
+) -> Result<Vec<u8>, String> {
     let valid: Vec<bool> = labels.iter().map(|l| xml_name(l.name)).collect();
     let mut attr_owner: Vec<u64> = vec![0; labels.len()];
     let mut cursors = vec![0usize; containers.len()];
@@ -567,6 +662,9 @@ fn write_xml(labels: &[Label], structure: &[u8], containers: &[&[u8]]) -> Result
         let (text, v) = t.flagged()?;
         if text || v == 4 {
             let (s, escape) = if text { (take(v as usize)?, true) } else { (take(0)?, false) };
+            if let Some(r) = rebuild.as_deref_mut() {
+                r.text(s, !escape)?;
+            }
             if in_attr {
                 if !escape {
                     return Err("packed XML has markup inside an attribute".into());
@@ -593,6 +691,9 @@ fn write_xml(labels: &[Label], structure: &[u8], containers: &[&[u8]]) -> Result
                 push_text(&mut out, s, false);
             }
         } else if v == 0 {
+            if let Some(r) = rebuild.as_deref_mut() {
+                r.end()?;
+            }
             if in_attr {
                 out.push(b'"');
                 in_attr = false;
@@ -625,6 +726,9 @@ fn write_xml(labels: &[Label], structure: &[u8], containers: &[&[u8]]) -> Result
                     "packed XML uses `{}`, which is not a valid XML name",
                     String::from_utf8_lossy(label.name)
                 ));
+            }
+            if let Some(r) = rebuild.as_deref_mut() {
+                r.open(label.name, label.attribute)?;
             }
             if label.attribute {
                 let top = stack.last_mut().ok_or("packed XML has an attribute outside any element")?;
@@ -685,9 +789,18 @@ pub(crate) fn test_file(blocks: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_compact(blocks: &[(String, String)]) -> Vec<u8> {
+    tests::encoded_file(blocks)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn write_xml(labels: &[Label], structure: &[u8], containers: &[&[u8]]) -> Result<Vec<u8>, String> {
+        emit_xml(labels, structure, containers, None)
+    }
 
     pub(super) fn raw_file(blocks: &[(&str, &[u8])]) -> Vec<u8> {
         let tbs: Vec<TestBlock> = blocks
@@ -781,18 +894,51 @@ mod tests {
         g
     }
 
+    #[test]
+    fn a_compact_block_requires_one_intact_member_of_the_right_size(){
+        let as_file=|data:Vec<u8>,size:u32|{
+            let mut bytes=container(&[tb((1,7,0,0),3,9,data)],16);
+            let e=entries(&bytes).unwrap().remove(0);
+            bytes[42]=e.check;
+            bytes[e.payload_at-40..e.payload_at-36].copy_from_slice(&size.to_le_bytes());
+            bytes
+        };
+        let g=gzip_member(b"DEMO",Some("test"));
+        assert!(compact(&as_file(g.clone(),4)).is_ok());
+        assert!(compact(&as_file(g.clone(),3)).is_err());
+        for mut suffix in [vec![0],gzip_member(b"",None),g.clone()]{
+            let mut multi=g.clone();
+            multi.append(&mut suffix);
+            let content=gunzip(&multi).unwrap();
+            assert!(compact(&as_file(multi,content.len() as u32)).is_err());
+        }
+        let mut bad=g.clone();
+        let i=bad.len()-8;
+        bad[i]^=1;
+        assert!(compact(&as_file(bad,4)).is_err());
+        let mut header=gzip_member(b"DEMO",None);
+        header[3]=2;
+        let check=(crc32fast::hash(&header[..10]) as u16).to_le_bytes();
+        header.splice(10..10,check);
+        assert_eq!(gunzip(&header).unwrap(),b"DEMO");
+        header[10]^=1;
+        assert!(gunzip(&header).is_err());
+        header[3]=128;
+        assert!(gunzip(&header).is_err());
+    }
+
     // ---------------------------------------------------- packed-XML writer
 
-    enum X {
-        E(&'static str, Vec<(&'static str, String)>, Vec<X>),
+    enum X<'a> {
+        E(&'a str, Vec<(&'a str, String)>, Vec<X<'a>>),
         T(String),
         R(&'static str),
     }
 
-    fn e(name: &'static str, kids: Vec<X>) -> X {
+    fn e(name: &'static str, kids: Vec<X<'static>>) -> X<'static> {
         X::E(name, vec![], kids)
     }
-    fn t(name: &'static str, text: &str) -> X {
+    fn t(name: &'static str, text: &str) -> X<'static> {
         X::E(name, vec![], vec![X::T(text.to_string())])
     }
 
@@ -924,7 +1070,40 @@ mod tests {
         (payload, 1 + big.len())
     }
 
-    fn small_doc() -> Vec<X> {
+    // TU69. Exercise each storage kind on a synthetic comparison.
+    pub(super) fn encoded_file(blocks: &[(String, String)]) -> Vec<u8> {
+        use crate::engine::tubecam::{Node, parse_xml};
+        fn xml(n: &Node) -> X<'_> {
+            let attrs = n.attrs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let mut kids: Vec<_> = n.kids.iter().map(xml).collect();
+            if !n.text.trim().is_empty() {
+                kids.push(X::T(n.text.trim().to_string()));
+            }
+            X::E(&n.tag, attrs, kids)
+        }
+        let mut tbs = Vec::new();
+        let mut sizes = Vec::new();
+        for (id, s) in blocks {
+            let n: Vec<u32> = id.split('.').map(|k| k.parse().unwrap()).collect();
+            let data: Vec<_> = s.chars().map(|ch| ch as u8).collect();
+            let (kind, level, stored) = match id.as_str() {
+                "0.1.0.0" | "0.3.0.0" => (1, 9, pack(&[xml(&parse_xml(s).unwrap())]).0),
+                "0.2.0.0" | "1.2.0.0" | "1.2.1.2" => (0, 0, data),
+                _ => (3, 9, gzip_member(&data, None)),
+            };
+            tbs.push(tb((n[0], n[1] as u16, n[2] as u16, n[3] as u16), kind, level, stored));
+            sizes.push(s.chars().count() as u32);
+        }
+        let mut bytes = container(&tbs, 16);
+        for (i, size) in sizes.iter().enumerate() {
+            let at = u32_at(&bytes, FILE_HEADER + i * ENTRY_BYTES + 16).unwrap() as usize;
+            bytes[at + 12..at + 16].copy_from_slice(&size.to_le_bytes());
+            bytes[42] ^= bytes[at];
+        }
+        bytes
+    }
+
+    fn small_doc() -> Vec<X<'static>> {
         vec![X::E(
             "Progetto",
             vec![("prj", "CAM".into())],
@@ -956,7 +1135,7 @@ mod tests {
 
     /// A nesting-like document whose token stream and `x` texts are both
     /// over 2000 bytes, so they travel in streams of their own.
-    fn big_doc() -> Vec<X> {
+    fn big_doc() -> Vec<X<'static>> {
         let points = (0..400)
             .map(|i| X::E("punto", vec![("x", format!("{}.125", i * 3)), ("y", format!("{i}"))], vec![]))
             .collect();

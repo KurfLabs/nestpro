@@ -338,6 +338,10 @@ pub enum TubeView {
     Front,
     /// From behind, below and right: Bottom, Other side and the right end.
     Back,
+    /// True end view, looking towards the start of the bar.
+    End,
+    /// TU883. The selected surface, feature number counted from zero.
+    Feature(usize),
     /// Each face laid out flat, one above the other.
     Unrolled,
 }
@@ -347,14 +351,19 @@ impl TubeView {
         match s.map(|s| s.trim().to_lowercase()).as_deref() {
             None | Some("front") | Some("3d") => Ok(TubeView::Front),
             Some("back") => Ok(TubeView::Back),
+            Some("end") => Ok(TubeView::End),
             Some("unrolled") | Some("flat") => Ok(TubeView::Unrolled),
-            Some(o) => Err(format!("view: '{o}' isn't one of front, back, unrolled")),
+            Some(o) => Err(format!("view: '{o}' isn't one of front, back, end, unrolled")),
         }
     }
-    pub fn says(self) -> &'static str {
+    pub fn says(self, open: bool) -> &'static str {
         match self {
+            TubeView::End => "from the right end, Y right and Z up",
+            TubeView::Front if open => "from above the left end",
+            TubeView::Back if open => "from below the right end",
             TubeView::Front => "from the front: Top, Side and the left end",
             TubeView::Back => "from the back: Bottom, Other side and the right end",
+            TubeView::Feature(_) => "looking at the selected wall",
             TubeView::Unrolled => "its faces laid out flat",
         }
     }
@@ -369,6 +378,7 @@ const TUBE_BAND: Rgba = [226, 232, 240, 255];
 
 /// The cutting run's colours (TU15, TU16): a cut made, the trail of the
 /// one being made, the beam. The head is painted by tube::head_picture.
+const TUBE_MARK:Rgba=[0,125,98,255];
 const TUBE_DONE: Rgba = [96, 106, 124, 255];
 const TUBE_GLOW: Rgba = [249, 115, 22, 255];
 const TUBE_BEAM: Rgba = [255, 150, 40, 255];
@@ -382,7 +392,12 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
         return unrolled_scene(part, width_px, run.as_ref());
     }
     let state = run.as_ref().and_then(|(r, t)| r.at(&part.section, *t));
-    let mut cam = if view == TubeView::Back { Camera { yaw: 208.0, pitch: -30.0, ..Camera::default() } } else { Camera::default() };
+    let mut cam = match view {
+        TubeView::Feature(k) => part.features[k].on.wall_view(),
+        TubeView::Back => Camera { yaw: 208.0, pitch: -30.0, ..Camera::default() },
+        TubeView::End => Camera { yaw: -90.0, pitch: 0.0, ..Camera::default() },
+        _ => Camera::default(),
+    };
     if let Some(a) = state {
         // TU16: the tube turned so the head is straight above its point;
         // TU21: fed by the chuck so that point stands at the head.
@@ -401,13 +416,13 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
     };
     let m = ((hi[0] - lo[0]).max(hi[1] - lo[1]) * 0.04).max(4.0);
     let mut sc = Scene::new([lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m], width_px);
-    let open = |k: usize| run.as_ref().is_none_or(|(r, t)| r.feature_done(k, *t));
+    let open = |k: usize| !part.features[k].kind.marking() && !part.features[k].kind.scrap_split() && part.features[k].tabs.is_none() && run.as_ref().is_none_or(|(r, t)| r.feature_done(k, *t));
     let solid = |sc: &mut Scene, pic: &tube::Picture| {
         for t in &pic.tris {
             let c = match t.skin {
                 // A feature's cut-out opens when the run has cut it.
-                Skin::Hole if !open(t.feature) => continue,
-                Skin::Hole => TUBE_HOLE,
+                Skin::Hole | Skin::InsideHole if !open(t.feature) => continue,
+                Skin::Hole | Skin::InsideHole => TUBE_HOLE,
                 k => {
                     let base = match k {
                         Skin::Inner => TUBE_INNER,
@@ -442,22 +457,28 @@ pub fn tube_scene(part: &super::tube::TubePart, view: TubeView, width_px: u32, r
     let cur = state.and_then(|a| run.as_ref().map(|(r, _)| r.cuts[a.cut].cut));
     for r in &pic.paths {
         let (col, px) = match &run {
+            _ if view == TubeView::Feature(r.feature) => ([0, 91, 192, 255], 3.0),
+            _ if part.features[r.feature].kind.marking()=> (TUBE_MARK,2.1),
             Some(_) if open(r.feature) => (TUBE_DONE, 1.6),
             Some(_) if cur == Some(Cut::Feature(r.feature)) => ([220, 38, 38, 110], 1.6),
             _ => (CUT, 2.0),
         };
         sc.line(r.pts.clone(), false, col, px);
     }
+    for tab in &pic.tabs {
+        sc.line(tab.pts.clone(), false, [235, 154, 18, 255], 4.5);
+    }
     if let (Some(a), Some((r, _))) = (state, &run) {
         let frac = match a.doing {
-            Doing::Cutting => a.along,
+            Doing::Cutting | Doing::Tab | Doing::Piercing => a.along,
             Doing::Done => 1.0,
             _ => 0.0,
         };
         if frac > 0.0 {
-            let trail = tube::path_until(&r.cuts[a.cut].path, frac);
-            for line in tube::seen_runs(&cam, &trail, false) {
-                sc.line(line, false, TUBE_GLOW, 3.0);
+            for trail in r.cuts[a.cut].trails(frac) {
+                for line in tube::seen_runs(&cam, &trail, false) {
+                    sc.line(line, false, TUBE_GLOW, 3.0);
+                }
             }
         }
     }
@@ -500,7 +521,7 @@ fn solid_faces(sc: &mut Scene, faces: &[super::tube::HeadFace]) {
 fn unrolled_scene(part: &super::tube::TubePart, width_px: u32, run: Option<&(super::tube::Run, f64)>) -> Scene {
     let bands = super::tube::unrolled(part);
     // TU15: during the run, a feature not cut yet is its outline alone.
-    let open = |k: usize| run.is_none_or(|(r, t)| r.feature_done(k, *t));
+    let open = |k: usize| !part.features[k].kind.marking() && !part.features[k].kind.scrap_split() && part.features[k].tabs.is_none() && run.is_none_or(|(r, t)| r.feature_done(k, *t));
     let head = run.and_then(|(r, t)| r.at(&part.section, *t)).map(|a| super::tube::flat_at(part, a.head, a.normal));
     let round = part.section.shape == super::tube::Shape::Round;
     let m = (part.length * 0.02).max(4.0);
@@ -515,7 +536,7 @@ fn unrolled_scene(part: &super::tube::TubePart, width_px: u32, run: Option<&(sup
         let h = b.hi - b.lo;
         let y0 = top - gap - h;
         // This band's y on the drawing for a y across it.
-        let at = |q: [f64; 2], shift: f64| [q[0], y0 + (q[1] + shift - b.lo)];
+        let at = |q: [f64; 2], shift: f64| [q[0], y0 + b.height_at(&part.section,q[1]+shift)];
         // The part between its two ends (slanted on a mitre, TU19).
         let rect: Vec<P> = b.outline().into_iter().map(|q| at(q, 0.0)).collect();
         sc.fill(vec![rect.clone()], TUBE_BAND);
@@ -524,7 +545,7 @@ fn unrolled_scene(part: &super::tube::TubePart, width_px: u32, run: Option<&(sup
             // The quarter angles round the tube, dashed, named at the left.
             let r = part.section.width / 2.0;
             for deg in [90.0f64, 180.0, 270.0] {
-                let y = y0 + deg.to_radians() * r - b.lo;
+                let y = y0 + b.height_at(&part.section,deg.to_radians()*r);
                 sc.dashed(vec![[0.0, y], [b.length, y]], NO_CUT, 0.8);
                 marks.push((deg.to_string(), y));
             }
@@ -532,16 +553,33 @@ fn unrolled_scene(part: &super::tube::TubePart, width_px: u32, run: Option<&(sup
         // One turn on or back, where a feature crosses the seam.
         let shifts: &[f64] = if round { &[-h, 0.0, h] } else { &[0.0] };
         let mut numbers = vec![];
+        for (k, quad) in &b.patches {
+            if !open(*k) { continue }
+            for &sh in shifts {
+                let ring=quad.map(|q| at(q,sh));
+                if ring.iter().any(|p|p[1]>=y0-1e-9 && p[1]<=y0+h+1e-9) {
+                    sc.fill(vec![ring.to_vec()], TUBE_HOLE);
+                }
+            }
+        }
         for (k, pts) in &b.features {
+            let tabs = super::tube::flat_tabs(&part.section, &part.features[*k]);
             for &sh in shifts {
                 let ring: Vec<P> = pts.iter().map(|&q| at(q, sh)).collect();
                 if ring.iter().all(|q| q[1] < y0 - 1e-9) || ring.iter().all(|q| q[1] > y0 + h + 1e-9) {
                     continue;
                 }
-                if open(*k) {
+                let kind=&part.features[*k].kind;
+                if open(*k) && !kind.contour() {
                     sc.fill(vec![ring.clone()], TUBE_HOLE);
                 }
-                sc.line(ring.clone(), true, CUT, 1.5);
+                let marking=kind.marking();
+                sc.line(ring.clone(), !marking && !kind.contour() && !kind.scrap_split(), if marking{TUBE_MARK}else{CUT}, 1.5);
+                for tab in &tabs {
+                    sc.line(tab.iter().map(|&q| at(q, sh)).collect(), false, [235, 154, 18, 255], 4.0);
+                }
+                // Numbers on short strokes hide the letters they form.
+                if marking || kind.scrap_split() || numbers.iter().any(|(idx,_)|*idx==k+1) { continue; }
                 let c = ring.iter().fold([0.0, 0.0], |s, q| [s[0] + q[0], s[1] + q[1]]);
                 let n = ring.len().max(1) as f64;
                 let c = [c[0] / n, c[1] / n];

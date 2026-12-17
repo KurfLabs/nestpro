@@ -1,5 +1,5 @@
 //! Tube parts (ADR 0009; FEATURES TUB-2, TUB-3, TUB-4, TUB-6): a part made
-//! on a section (round, square or rectangular tube), its length, its two end
+//! on a tube, angle or channel section, its length, its two end
 //! cuts and the features cut on its faces. From them: each feature's cut path
 //! on the tube's outer skin, the checks on where a feature can go, the solid
 //! as triangles for the 3D view and the agents' picture, and each face laid
@@ -12,6 +12,56 @@
 
 use crate::formats::dwg::geom::cross;
 use serde::{Deserialize, Serialize};
+
+mod cope;
+pub mod order;
+pub mod pattern;
+pub(crate) mod contour;
+pub(crate) mod entry;
+pub use entry::{StraightLead,arc::{ArcLead,Lead}};
+mod finish;
+pub(in crate::engine) mod slot;
+pub use finish::{ClosingSpans, FinishBasis, FinishPlan, ProjectionReading};
+pub(in crate::engine) mod surface;
+mod marks;
+mod mark_heights;
+pub use mark_heights::MarkHeights;
+mod mark_joins;
+pub use mark_joins::MarkJoins;
+pub(super) use mark_joins::mark_paths;
+pub(crate) mod profile;
+pub(in crate::engine) mod pivot;
+pub use profile::EndProfile;
+pub use marks::{Label,parse_mark, MAX_MARK_POINTS};
+pub(in crate::engine) mod radial;
+mod revision;
+mod roll;
+mod reverse;
+pub use roll::Roll;
+pub use revision::{Revision, copy_name, revise_part};
+pub(super) use revision::revise_stock;
+mod repairs;
+mod wall;
+mod web;
+pub use web::WebCheck;
+mod weld;
+pub use weld::{Weld, WeldCheck, WeldLine};
+pub mod stock;
+pub mod head;
+pub mod precision;
+pub mod readings;
+pub use wall::{EndWalls, Wall};
+pub(in crate::engine) use wall::Inside;
+pub use repairs::{EndAdjustment, EndRepair};
+pub(super) mod start;
+pub(super) mod projection;
+mod steps;
+mod corner;
+pub use steps::{EndStep, StepKind, MAX_STEPS};
+mod open;
+pub use cope::Cope;
+mod tabs;
+pub use tabs::{MAX_TABS, Tabs, TabSpan, feature_path, flat_tabs};
 
 /// A point or a direction in the part's frame.
 pub type V3 = [f64; 3];
@@ -43,20 +93,35 @@ fn dist(a: V3, b: V3) -> f64 {
 
 /// The shape of a section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Shape {
     Round,
     Square,
     Rectangular,
+    FlatOval,
+    Angle,
+    AngleMirrored,
+    Channel,
+    CChannel,
+    CChannelMirrored,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 3] = [Shape::Round, Shape::Square, Shape::Rectangular];
+    pub const ALL: [Shape; 9] = [
+        Self::Round, Self::Square, Self::Rectangular, Self::FlatOval, Self::Angle, Self::AngleMirrored,
+        Self::Channel, Self::CChannel, Self::CChannelMirrored,
+    ];
     pub fn key(self) -> &'static str {
         match self {
             Shape::Round => "round",
             Shape::Square => "square",
             Shape::Rectangular => "rectangular",
+            Shape::FlatOval => "flat-oval",
+            Shape::Angle => "angle",
+            Shape::AngleMirrored => "angle-mirrored",
+            Shape::Channel => "channel",
+            Shape::CChannel => "c-channel",
+            Shape::CChannelMirrored => "c-channel-mirrored",
         }
     }
     pub fn name(self) -> &'static str {
@@ -64,14 +129,52 @@ impl Shape {
             Shape::Round => "Round tube",
             Shape::Square => "Square tube",
             Shape::Rectangular => "Rectangular tube",
+            Shape::FlatOval => "Flat oval tube",
+            Shape::Angle => "Angle (L)",
+            Shape::AngleMirrored => "Mirrored angle",
+            Shape::Channel => "Channel (U)",
+            Shape::CChannel => "Channel (C)",
+            Shape::CChannelMirrored => "Mirrored C",
         }
     }
+    pub fn is_open(self) -> bool {
+        !matches!(self, Self::Round | Self::Square | Self::Rectangular | Self::FlatOval)
+    }
+    pub fn fixed_radius(self) -> bool {
+        matches!(self, Self::Round | Self::FlatOval)
+    }
+    /// TL475. Ordinary face dimensions need a flat. The returns of a
+    /// flat oval are continuous arcs which an entered contour can cross.
+    pub fn faces(self) -> &'static [Face] {
+        if self == Self::FlatOval { &[Face::Top, Face::Bottom] } else { self.boundary_faces() }
+    }
+    /// TL181, TU821. Cardinal stations on closed profiles. On open
+    /// stock the first and last faces begin and end at a free edge.
+    pub(in crate::engine) fn boundary_faces(self) -> &'static [Face] {
+        use Face::*;
+        match self {
+            Self::Angle => &[Side, Bottom],
+            Self::AngleMirrored => &[Bottom, OtherSide],
+            Self::Channel => &[Side, Bottom, OtherSide],
+            Self::CChannel => &[Top, Side, Bottom],
+            Self::CChannelMirrored => &[Bottom, OtherSide, Top],
+            _ => &Face::ALL,
+        }
+    }
+    pub fn face_choices(self) -> String {
+        self.faces().iter().map(|f| f.key()).collect::<Vec<_>>().join(", ")
+    }
     pub fn parse(s: &str) -> Result<Shape, String> {
-        match s.trim().to_lowercase().as_str() {
-            "round" | "circular" | "pipe" => Ok(Shape::Round),
-            "square" => Ok(Shape::Square),
-            "rectangular" | "rectangle" | "rect" => Ok(Shape::Rectangular),
-            o => Err(format!("section: '{o}' isn't one of round, square, rectangular")),
+        match s.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
+            "circular" | "pipe" => Ok(Shape::Round),
+            "rectangle" | "rect" => Ok(Shape::Rectangular),
+            "flatoval" | "obround" => Ok(Shape::FlatOval),
+            "l" | "l-angle" => Ok(Shape::Angle),
+            "u" | "u-channel" => Ok(Shape::Channel),
+            "c" => Ok(Shape::CChannel),
+            key => Self::ALL.into_iter().find(|s| s.key() == key).ok_or_else(|| {
+                format!("Unknown section '{key}'. Choose {}.", Self::ALL.map(Self::key).join(", "))
+            }),
         }
     }
 }
@@ -86,10 +189,14 @@ pub struct Section {
     pub height: f64,
     /// The wall thickness.
     pub wall: f64,
-    /// The outside corner radius of square and rectangular tube as given;
-    /// None takes 2 × the wall (TU2).
+    /// Outside bend radius. An omitted value follows TU2 or TU35.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<f64>,
+    /// Open sections can have a rolled inside fillet and rounded free toes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toe: Option<f64>,
 }
 
 /// TU2: the outside corner radius of square and rectangular tube when none
@@ -107,9 +214,13 @@ impl Section {
     /// corner radius (None: TU2). TU3: sizes that can't be a tube are
     /// refused, saying what to change.
     pub fn new(shape: Shape, width: f64, height: Option<f64>, wall: f64, corner: Option<f64>) -> Result<Section, String> {
+        Self::with_radii(shape, width, height, wall, corner, None, None)
+    }
+
+    pub fn with_radii(shape: Shape, width: f64, height: Option<f64>, wall: f64, corner: Option<f64>, root: Option<f64>, toe: Option<f64>) -> Result<Section, String> {
         let height = match shape {
-            Shape::Rectangular => height.ok_or("A rectangular tube needs its height as well as its width (height=…).")?,
-            _ => width,
+            Shape::Round | Shape::Square => width,
+            _ => height.ok_or_else(|| format!("{} needs its height as well as its width (height=…).", shape.name()))?,
         };
         if !size_ok(width) || !size_ok(height) {
             return Err(format!("The section's outside sizes must be more than 0 mm (gave {} × {}).", fmt(width), fmt(height)));
@@ -117,22 +228,38 @@ impl Section {
         if !size_ok(wall) {
             return Err(format!("The wall must be more than 0 mm thick (gave {}).", fmt(wall)));
         }
+        let s = Section { shape, width, height, wall, corner, root, toe };
+        if shape.is_open() {
+            s.check_open()?;
+            return Ok(s);
+        }
+        if root.is_some() || toe.is_some() {
+            return Err("Root and toe radii apply to angle and channel only. Leave root and toe out for tube.".into());
+        }
         let small = width.min(height);
         if wall * 2.0 >= small {
             return Err(format!("A {} mm wall fills a {} mm tube: the wall must be less than half the smallest outside size ({} mm). Give a thinner wall or a bigger section.", fmt(wall), fmt(small), fmt(small / 2.0)));
+        }
+        if shape == Shape::FlatOval {
+            if width <= height {
+                return Err("A flat oval needs width greater than height. Use round tube for equal sizes.".into());
+            }
+            if corner.is_some() {
+                return Err("A flat oval has semicircular sides. Leave corner out, the radius is half the height.".into());
+            }
+            return Ok(s);
         }
         if shape == Shape::Round {
             if corner.is_some() {
                 return Err("A round tube has no corner radius: leave corner out.".into());
             }
-            return Ok(Section { shape, width, height, wall, corner: None });
+            return Ok(s);
         }
         if let Some(r) = corner {
             if !r.is_finite() || r < 0.0 {
                 return Err(format!("The corner radius must be 0 mm or more (gave {}).", fmt(r)));
             }
         }
-        let s = Section { shape, width, height, wall, corner };
         let r = s.corner_radius();
         if r * 2.0 >= small {
             let why = if corner.is_none() { " (2 × the wall, TU2: the default when none is given)" } else { "" };
@@ -150,34 +277,83 @@ impl Section {
     pub fn corner_radius(&self) -> f64 {
         match self.shape {
             Shape::Round => self.width / 2.0,
+            Shape::FlatOval => self.height / 2.0,
+            shape if shape.is_open() => self.corner.unwrap_or(0.0),
             _ => self.corner.unwrap_or(CORNER_PER_WALL * self.wall),
         }
     }
 
     /// The inside corner radius (0 when the wall is thicker than the corner).
     pub fn inner_corner(&self) -> f64 {
-        (self.corner_radius() - self.wall).max(0.0)
+        self.root.unwrap_or_else(|| (self.corner_radius() - self.wall).max(0.0))
+    }
+
+    pub fn toe_radius(&self) -> f64 {
+        self.toe.unwrap_or(0.0)
     }
 
     /// "Ø48.3 × 3", "50 × 50 × 3", "80 × 40 × 3 R5" (the radius when given).
     pub fn label(&self) -> String {
-        match self.shape {
-            Shape::Round => format!("Ø{} × {}", fmt(self.width), fmt(self.wall)),
-            _ => {
-                let r = self.corner.map_or(String::new(), |r| format!(" R{}", fmt(r)));
-                format!("{} × {} × {}{r}", fmt(self.width), fmt(self.height), fmt(self.wall))
-            }
+        let prefix = match self.shape {
+            Shape::FlatOval => "Flat oval ",
+            Shape::Angle => "L ",
+            Shape::AngleMirrored => "L mirrored ",
+            Shape::Channel => "U ",
+            Shape::CChannel => "C ",
+            Shape::CChannelMirrored => "C mirrored ",
+            _ => "",
+        };
+        format!("{prefix}{}",self.dimensions())
+    }
+
+    /// With the shape name already shown, keep the dimensions distinct
+    /// even for gauges and radii less than a hundredth apart.
+    pub fn dimensions(&self) -> String {
+        if self.shape == Shape::Round { return format!("Ø{} × {}", self.width, self.wall); }
+        let mut label = format!("{} × {} × {}", self.width, self.height, self.wall);
+        for (r, kind) in [(self.corner, "R"), (self.root, "root R"), (self.toe, "toe R")] {
+            if let Some(r) = r { label.push_str(&format!(" {kind}{r}")); }
+        }
+        label
+    }
+
+    fn half_span(&self, face: Face) -> f64 {
+        0.5 * match face {
+            Face::Top | Face::Bottom => self.width,
+            Face::Side | Face::OtherSide => self.height,
         }
     }
 
-    /// Half the width of a face's flat: from its centre line to where the
-    /// corner radius starts (TU6).
-    pub fn flat_half(&self, face: Face) -> f64 {
-        let side = match face {
-            Face::Top | Face::Bottom => self.width,
-            Face::Side | Face::OtherSide => self.height,
-        };
-        side / 2.0 - self.corner_radius()
+    /// Across limits in the full face's coordinates. A through feature
+    /// needs flat material on the inside as well (TU6, TU36).
+    pub fn flat_limits(&self, face: Face, through: bool) -> (f64, f64) {
+        let half = self.half_span(face);
+        let mut bend = self.corner_radius();
+        if !self.shape.is_open() {
+            return (bend - half, half - bend);
+        }
+        if through {
+            bend = bend.max(self.wall + self.inner_corner());
+        }
+        let toe = if through { self.toe_radius() } else { 0.0 };
+        let faces = self.shape.faces();
+        let lo = if faces.last() == Some(&face) { toe } else { bend };
+        let hi = if faces.first() == Some(&face) { toe } else { bend };
+        (lo - half, half - hi)
+    }
+
+    /// TU822. A semicircle occupies half the circumference of a circle
+    /// of the minor diameter. A face feature still uses flat_limits.
+    fn curved_band(&self, face: Face) -> bool {
+        self.shape == Shape::FlatOval && matches!(face, Face::Side | Face::OtherSide)
+    }
+    fn band_limits(&self, face: Face) -> (f64, f64) {
+        if self.curved_band(face) {
+            let h = std::f64::consts::FRAC_PI_2 * self.corner_radius();
+            (-h, h)
+        } else {
+            self.flat_limits(face, false)
+        }
     }
 
     /// How far out from the axis a face is.
@@ -193,6 +369,11 @@ impl Section {
         let r = self.corner_radius();
         match self.shape {
             Shape::Round => std::f64::consts::PI * self.width,
+            shape if shape.is_open() => {
+                let faces = shape.faces();
+                let flats = faces.iter().map(|&f| 2.0 * self.half_span(f)).sum::<f64>();
+                flats - (faces.len() - 1) as f64 * (2.0 - std::f64::consts::FRAC_PI_2) * r
+            }
             _ => 2.0 * (self.width - 2.0 * r) + 2.0 * (self.height - 2.0 * r) + std::f64::consts::TAU * r,
         }
     }
@@ -235,6 +416,14 @@ impl Face {
     pub fn name(self) -> &'static str {
         self.info().0
     }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Side => "side",
+            Self::Bottom => "bottom",
+            Self::OtherSide => "other-side",
+        }
+    }
     pub fn parse(s: &str) -> Result<Face, String> {
         match s.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
             "top" => Ok(Face::Top),
@@ -274,6 +463,21 @@ pub enum On {
     Face(Face),
     /// Degrees round the tube from the top (TU1).
     Around(f64),
+    /// TU80. Look down a fixed tool at this rotation. Across is a chord offset.
+    Projected(f64),
+}
+
+impl On {
+    /// TU881. Look along the normal of a flat, the reference radius
+    /// of a wrap or the common direction of a projected cut.
+    pub fn wall_view(self) -> Camera {
+        let a = match self {
+            On::Face(face) => face.angle(),
+            On::Around(a) | On::Projected(a) => a.rem_euclid(360.),
+        };
+        let (yaw, pitch) = if a <= 180. { (0., 90. - a) } else { (180., a - 270.) };
+        Camera { yaw, pitch: pitch.clamp(-89.9, 89.9), roll: 0., slide: 0. }
+    }
 }
 
 impl On {
@@ -281,6 +485,7 @@ impl On {
         match self {
             On::Face(f) => f.name().to_string(),
             On::Around(a) => format!("{}° round", fmt(*a)),
+            On::Projected(a) => format!("{}° round, fixed head",fmt(*a)),
         }
     }
 }
@@ -294,6 +499,19 @@ impl On {
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Hole { diameter: f64 },
+    /// A continuous surface stroke relative to its anchor, in drawing mm.
+    Mark {
+        points: Vec<[f64;2]>,
+        #[serde(default, skip_serializing_if = "MarkJoins::is_empty")]
+        joins: MarkJoins,
+        #[serde(default, skip_serializing_if = "MarkHeights::is_empty")]
+        heights: MarkHeights,
+    },
+    /// TU105. One simple, closed outline, measured in the same
+    /// drawing coordinates as a mark. It can cross a box corner or an open-section heel.
+    Contour { points: Vec<[f64;2]> },
+    /// TU112. A straight cut in the waste of the next opening.
+    ScrapSplit { length: f64 },
     /// `length` end to end, `width` across; `angle` on the face, 0 = along
     /// the bar, counter-clockwise seen from outside (TU4).
     Slot { length: f64, width: f64, #[serde(default)] angle: f64 },
@@ -305,6 +523,9 @@ impl Kind {
     pub fn key(&self) -> &'static str {
         match self {
             Kind::Hole { .. } => "hole",
+            Kind::Mark { .. } => "mark",
+            Kind::Contour { .. } => "contour",
+            Kind::ScrapSplit { .. } => "scrap-split",
             Kind::Slot { .. } => "slot",
             Kind::Rectangle { .. } => "rectangle",
         }
@@ -313,6 +534,10 @@ impl Kind {
     pub fn label(&self) -> String {
         match self {
             Kind::Hole { diameter } => format!("Ø{} hole", fmt(*diameter)),
+            Kind::Mark{points,joins,..} if !joins.is_empty()=>format!("Mark · {} points · {} spans",points.len(),joins.spans()),
+            Kind::Mark{points,..}=>format!("Mark · {} points",points.len()),
+            Kind::Contour{points}=>format!("Contour · {} points",points.len()),
+            Kind::ScrapSplit{length}=>format!("{} mm scrap split",fmt(*length)),
             Kind::Slot { length, width, angle } => {
                 let a = if *angle == 0.0 { String::new() } else { format!(" at {}°", fmt(*angle)) };
                 format!("{} × {} slot{a}", fmt(*length), fmt(*width))
@@ -327,6 +552,12 @@ impl Kind {
     /// TU10: sizes that can't be cut are refused, saying what to change.
     pub fn check(&self) -> Result<(), String> {
         match self {
+            Kind::Mark{points,joins,..}=>{
+                marks::check(points)?;
+                return joins.check(points.len());
+            }
+            Kind::Contour{points}=>return contour::check(points),
+            Kind::ScrapSplit{length}=>return contour::split_length(*length),
             Kind::Hole { diameter } => {
                 if !size_ok(*diameter) {
                     return Err(format!("A hole's diameter must be more than 0 mm (gave {}).", fmt(*diameter)));
@@ -364,6 +595,8 @@ impl Kind {
     /// chord may stray from an arc.
     pub fn outline(&self, tol: f64) -> Vec<[f64; 2]> {
         let mut pts = match self {
+            Kind::Mark{points,..} | Kind::Contour{points}=>return points.clone(),
+            Kind::ScrapSplit{length}=>return vec![[-0.5*length,0.],[0.5*length,0.]],
             Kind::Hole { diameter } => arc([0.0, 0.0], diameter / 2.0, 0.0, 360.0, tol),
             Kind::Slot { length, width, angle } => {
                 let (r, a) = (width / 2.0, (length - width) / 2.0);
@@ -404,6 +637,8 @@ impl Kind {
     pub fn reach(&self) -> (f64, f64) {
         match self {
             Kind::Hole { diameter } => (diameter / 2.0, diameter / 2.0),
+            Kind::ScrapSplit{length}=>(0.5*length,0.),
+            Kind::Mark{points,..} | Kind::Contour{points}=>points.iter().fold((0_f64,0_f64),|(x,y),v|(x.max(v[0].abs()),y.max(v[1].abs()))),
             Kind::Slot { length, width, angle } => {
                 let (s, c) = angle.to_radians().sin_cos();
                 let a = (length - width) / 2.0;
@@ -420,6 +655,9 @@ fn arc(c: [f64; 2], r: f64, a0: f64, a1: f64, tol: f64) -> Vec<[f64; 2]> {
     let sweep = (a1 - a0).to_radians();
     let step = if r > tol { 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos() } else { sweep };
     let n = ((sweep.abs() / step.max(1e-6)).ceil() as usize).clamp(4, 720);
+    // TU771. Opposite points on a complete circle must pair exactly so
+    // a half-turn keeps the same chords at a tab or an explicit entry.
+    let n = if (a1 - a0).abs() == 360. { n.next_multiple_of(2) } else { n };
     (0..=n)
         .map(|i| {
             let a = a0.to_radians() + sweep * i as f64 / n as f64;
@@ -434,29 +672,124 @@ pub const TOL: f64 = 0.02;
 /// A feature cut on a tube part.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
+    /// TU139. Bearing from the centre in the opening’s own drawing plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_angle: Option<f64>,
+    /// TU157, TU783. Entry in the opening plane. Omit for automatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<Lead>,
+    /// TU177, TU194. Closing spans on a flat opening or a projected hole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<ClosingSpans>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Tabs>,
     pub kind: Kind,
     pub on: On,
     /// TU4: from the part's left end to the feature's centre, along the bar.
     pub along: f64,
     /// TU4: from the face's centre line to the feature's centre, across the
-    /// face (0 on a round tube: its angle places it).
+    /// face, or the fixed head centre line. Zero on wrapped features.
     #[serde(default)]
     pub across: f64,
+}
+
+/// TU751. The drawing origin of a feature in the right-end view.
+/// This point locates the feature. Its entry and pierce are separate.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SectionReference {
+    pub outside_mm: V3,
+    pub tool: V3,
+    pub bearing_deg: Option<f64>,
+}
+
+impl Feature {
+    pub fn section_reference(&self, s: &Section) -> Option<SectionReference> {
+        if !self.across.is_finite() || !self.along.is_finite() {
+            return None;
+        }
+        match self.on {
+            On::Face(face) => {
+                if s.shape == Shape::Round || !s.shape.faces().contains(&face) {
+                    return None;
+                }
+                let (lo, hi) = s.flat_limits(face, false);
+                if !(lo..=hi).contains(&self.across) {
+                    return None;
+                }
+            }
+            On::Projected(a) | On::Around(a) => {
+                if s.shape != Shape::Round
+                    || !a.is_finite()
+                    || matches!(self.on, On::Projected(_)) && self.across.abs() >= 0.5 * s.width
+                {
+                    return None;
+                }
+            }
+        }
+        let (outside_mm, normal) = place(s, self, [0., 0.]);
+        let tool = match self.on {
+            On::Projected(a) => normal_at(a),
+            _ => normal,
+        };
+        let bearing_deg =
+            (s.shape == Shape::Round).then(|| (-normal[1]).atan2(normal[2]).to_degrees().rem_euclid(360.));
+        Some(SectionReference { outside_mm, tool, bearing_deg })
+    }
 }
 
 impl Feature {
     /// "Ø12 hole on Top at 150 along" (and across when not on the centre line).
     pub fn label(&self) -> String {
         let across = if self.across == 0.0 { String::new() } else { format!(", {} across", fmt(self.across)) };
-        format!("{} on {} at {} along{across}", self.kind.label(), self.on.label(), fmt(self.along))
+        let mut label = format!("{} on {} at {} along{across}", self.kind.label(), self.on.label(), fmt(self.along));
+        if let Kind::Mark { heights, .. } = &self.kind && !heights.is_empty() {
+            label.push_str(&format!(" · {}", heights.label()));
+        }
+        if let Some(a)=self.entry_angle {label.push_str(&format!(" · entry {}°",fmt(a)));}
+        if let Some(a) = self.arc_lead() {
+            label.push_str(&format!(" · entry arc R{} · {}°",fmt(a.radius_mm),fmt(a.sweep_deg)));
+        }
+        if let Some(l) = self.straight_lead() {
+            label.push_str(&format!(" · lead {} mm at {}°", fmt(l.length_mm), fmt(l.angle)));
+        }
+        if let Some(v) = &self.finish {
+            if v.rectangle_reading.is_some() { label.push_str(" · measured returns"); }
+            if v.arc_spacing.is_some() { label.push_str(" · measured arc spacing"); }
+            label.push_str(&format!(" · finish {} / {} mm", fmt(v.begin_mm), fmt(v.last_mm)));
+            if v.projection_reading.is_some() { label.push_str(" · measured wall guide"); }
+            if v.cap_run_mm > 0. {
+                let source = if v.cap_reading.is_some() { "measured caps" } else { "cap run" };
+                label.push_str(&format!(" · {source} {:.6} mm", v.cap_run_mm));
+            }
+        }
+        if let Some(t) = &self.tabs {
+            let mode = match (t.individual(),t.optional) {
+                (true, true) => "individual optional ",
+                (true, false) => "individual ",
+                (false, true) => "optional ",
+                (false, false) => "",
+            };
+            let suffix = if t.count == 1 { "" } else { "s" };
+            label.push_str(&format!(" · {} {mode}tab{suffix} × {} mm", t.count, fmt(t.width)));
+        }
+        label
     }
 }
 
 /// How a part's end is cut (TUB-7): square, a mitre seen from the Top
 /// and/or from the Side (TU19), and a bevel for a weld (TU20). All 0 is a
 /// square end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct EndCut {
+    /// TU133. Outside distance in mm from Top toward Side, for a closed end.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub start_at_mm:Option<f64>,
+    /// TU138. Disambiguate a returned profile by its setback at that station.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub start_setback_mm:Option<f64>,
+    /// TU202. Extra straight span next to each rounded box corner.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub corner_run_mm:Option<f64>,
     /// TU19: the end turned seen from the Top, degrees; + makes the Side
     /// the short side at this end.
     pub top: f64,
@@ -466,6 +799,19 @@ pub struct EndCut {
     /// TU20: the cut leaning back from the end's plane, degrees, so the
     /// outside is shorter than the inside (a weld's V).
     pub bevel: f64,
+    /// TU71. Keep the tool transverse to the bar and fit the limiting
+    /// edge of the wall instead of inclining the head with the plane.
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    pub radial: bool,
+    /// TU63. The first and last free legs in outside strip order.
+    #[serde(skip_serializing_if="cope::empty")]
+    pub copes: [Option<Cope>;2],
+    /// TU74. Full-depth shoulders on box tube, in editing order.
+    #[serde(skip_serializing_if="steps::empty")]
+    pub steps: [Option<EndStep>;MAX_STEPS],
+    /// TU98. Developed profile of the wall, with no machine settings.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub profile:Option<std::sync::Arc<EndProfile>>,
 }
 
 /// A job saved before mitres has "square" for each end.
@@ -477,17 +823,31 @@ impl<'de> Deserialize<'de> for EndCut {
             Name(String),
             Cut {
                 #[serde(default)]
+                start_at_mm: Option<f64>,
+                #[serde(default)]
+                start_setback_mm: Option<f64>,
+                #[serde(default)]
+                corner_run_mm: Option<f64>,
+                #[serde(default)]
                 top: f64,
                 #[serde(default)]
                 side: f64,
                 #[serde(default)]
                 bevel: f64,
+                #[serde(default)]
+                radial: bool,
+                #[serde(default)]
+                copes: [Option<Cope>;2],
+                #[serde(default)]
+                steps: [Option<EndStep>;MAX_STEPS],
+                #[serde(default)]
+                profile:Option<std::sync::Arc<EndProfile>>,
             },
         }
         match Saved::deserialize(d)? {
             Saved::Name(n) if n == "square" => Ok(EndCut::default()),
             Saved::Name(n) => Err(serde::de::Error::custom(format!("'{n}' isn't an end cut this version knows (square, or top, side and bevel in degrees)"))),
-            Saved::Cut { top, side, bevel } => Ok(EndCut { top, side, bevel }),
+            Saved::Cut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, steps, profile } => Ok(EndCut { start_at_mm, start_setback_mm, corner_run_mm, top, side, bevel, radial, copes, steps, profile }),
         }
     }
 }
@@ -498,19 +858,32 @@ pub const MITRE_MAX: f64 = 60.0;
 pub const BEVEL_MAX: f64 = 45.0;
 
 impl EndCut {
+    /// A chosen start requires a separate cut even if it is square.
+    pub fn can_share_start(&self) -> bool { self.start_at_mm.is_none() && self.corner_run_mm.is_none() && self.is_square() }
+
     pub fn is_square(&self) -> bool {
-        self.top == 0.0 && self.side == 0.0 && self.bevel == 0.0
+        self.profile.is_none() && !self.coped() && !self.stepped() && self.top == 0.0 && self.side == 0.0 && self.bevel == 0.0
     }
 
     /// "Square", "Mitre 30° seen from the Side", "Mitre 15° from the Top,
     /// 30° from the Side · bevel 30°".
     pub fn label(&self) -> String {
+        if let Some(p)=&self.profile{return format!("End profile · {} points",p.points.len())}
+        if self.stepped() {return self.step_label();}
+        if self.coped() {
+            return self.copes.iter().flatten().map(|c| {
+                let mut s=format!("{} set back {} mm, land {} mm", c.leg.name(),fmt(c.setback),fmt(c.land));
+                if c.chamfer>0.0 {s+=&format!(", chamfer {} mm",fmt(c.chamfer));}
+                s
+            }).collect::<Vec<_>>().join(" · ");
+        }
         let mitre = match (self.top != 0.0, self.side != 0.0) {
             (false, false) => "Square".to_string(),
             (true, false) => format!("Mitre {}° seen from the Top", fmt(self.top)),
             (false, true) => format!("Mitre {}° seen from the Side", fmt(self.side)),
             (true, true) => format!("Mitre {}° from the Top, {}° from the Side", fmt(self.top), fmt(self.side)),
         };
+        if self.radial { return format!("{mitre} · radial cut"); }
         if self.bevel == 0.0 { mitre } else { format!("{mitre} · bevel {}°", fmt(self.bevel)) }
     }
 
@@ -557,6 +930,24 @@ pub struct TubePart {
     pub ends: [EndCut; 2],
     #[serde(default)]
     pub features: Vec<Feature>,
+    /// TU394. Preserve the source drawing label. Geometry stays in mm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cad_inch: bool,
+    /// TU476. Extra precision at a rounded stock plane does not change the stock size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_readings: Option<precision::FlatReadings>,
+    /// TU496. Measured positions tied to the left and right end definitions.
+    #[serde(default,skip_serializing_if="readings::empty")]
+    pub end_readings: readings::Ends,
+    /// TU330. Required nominal web between openings in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_web: Option<f64>,
+    /// TU337. Requested orientation on closed stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld: Option<Weld>,
+    /// TU168. Original import decisions, retained through editing and saving.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_repairs: Vec<EndRepair>,
 }
 
 impl TubePart {
@@ -570,7 +961,7 @@ impl TubePart {
         if name.is_empty() {
             return Err("Give the tube part a name.".into());
         }
-        Ok(TubePart { name: name.into(), material, material_name: material_name.into(), section, length, qty, ends: [EndCut::default(); 2], features: vec![] })
+        Ok(TubePart { name: name.into(), material, material_name: material_name.into(), section, length, qty, ends: Default::default(), features: vec![], cad_inch: false, flat_readings: None, end_readings:Default::default(), min_web: None, weld: None, import_repairs: vec![] })
     }
 
     /// Put a feature on the part (TU10): refused when its sizes can't be cut
@@ -596,7 +987,7 @@ impl TubePart {
     /// angles can't be cut (TU19, TU20) or the two ends would meet inside
     /// the part (TU19: the length is to each end's long point).
     pub fn set_end(&mut self, right: bool, cut: EndCut) -> Result<(), String> {
-        let mut ends = self.ends;
+        let mut ends = self.ends.clone();
         ends[usize::from(right)] = cut;
         self.set_ends(ends)
     }
@@ -604,16 +995,39 @@ impl TubePart {
     /// Both ends at once (left, right), checked as a pair; neither changes
     /// when one is refused.
     pub fn set_ends(&mut self, ends: [EndCut; 2]) -> Result<(), String> {
-        for e in ends {
+        for e in &ends {
             e.check()?;
+            e.check_copes(&self.section)?;
+            e.check_radial(&self.section)?;
+            e.check_steps(&self.section)?;
+            e.check_corner_run(&self.section)?;
+            e.check_profile(&self.section)?;
+            if e.start_setback_mm.is_some_and(|d|!d.is_finite() || d<0. || d>self.length || e.profile.is_none() || e.start_at_mm.is_none()) {
+                return Err("Give a start setback only on a measured end with start_at set, between 0 and the part length.".into());
+            }
+        }
+        if ends.iter().any(|e|e.profile.is_some()) && ends.iter().any(|e|!e.radial && (e.top!=0.||e.side!=0.||e.bevel!=0.)) {
+            return Err("Use a transverse cut at both ends with a measured profile. Clear any bevel or use a radial mitre.".into());
         }
         let mut p = self.clone();
-        p.ends = ends;
+        p.ends = ends.clone();
+        for right in [false,true] {
+            if ends[usize::from(right)].start_at_mm.is_some() {
+                start::apply(&p,right,&mut end_outline(&p,right))?;
+            }
+        }
+        cope::strip::check(&p)?;
         if shortest(&p) <= 1e-6 {
             return Err(format!(
                 "At {} mm long the two ends would meet inside the part: make the part longer or the mitres less steep.",
                 fmt(self.length)
             ));
+        }
+        // TU502. Only discard readings on a successful end edit.
+        for (i, end) in ends.iter().enumerate() {
+            if self.ends[i] != *end {
+                self.end_readings[i] = None;
+            }
         }
         self.ends = ends;
         Ok(())
@@ -627,13 +1041,42 @@ impl TubePart {
         }
         match (self.section.shape, f.on) {
             (Shape::Round, On::Face(face)) => f.on = On::Around(face.angle()),
-            (Shape::Round, On::Around(a)) if !a.is_finite() => return Err("around must be a number of degrees.".into()),
+            (Shape::Round, On::Around(a) | On::Projected(a)) if !a.is_finite() => return Err("around must be a number of degrees.".into()),
             (Shape::Round, On::Around(a)) => f.on = On::Around(a.rem_euclid(360.0)),
-            (_, On::Around(_)) => return Err(format!("A {} has faces: give face=top, side, bottom or other-side instead of an angle round it.", self.section.shape.name().to_lowercase())),
+            (Shape::Round, On::Projected(a)) => {
+                f.on=On::Projected(a.rem_euclid(360.));
+                projection::check(&self.section,&f)?;
+            }
+            (shape, On::Around(_) | On::Projected(_)) => return Err(format!("{} has faces. Give face={} or choose another of its faces ({}).", shape.name(), shape.faces()[0].key(), shape.face_choices())),
+            (Shape::FlatOval, On::Face(Face::Side | Face::OtherSide)) => return Err(
+                "A flat oval has top and bottom flats. Use one as the anchor for a contour over a curved side.".into()
+            ),
+            (shape, On::Face(face)) if !shape.faces().contains(&face) => return Err(format!(
+                "{} is open on {}. Choose a face with metal ({}) or change the section orientation.", shape.name(), face.name(), shape.face_choices()
+            )),
             _ => {}
         }
-        if self.section.shape == Shape::Round && f.across != 0.0 {
+        mark_heights::path(&self.section, &f)?;
+        if matches!(f.on,On::Around(_)) && f.across != 0.0 {
             return Err("On a round tube the angle round it places a feature: give around=… (0 top, 90 side, 180 bottom, 270 other side) and leave across out.".into());
+        }
+        if let Some(a)=f.entry_angle {
+            if !a.is_finite() || a.abs()>360. {
+                return Err("Choose an entry angle between −360° and 360° from positive Along toward Across.".into());
+            }
+            f.entry_angle=Some(a.rem_euclid(360.));
+            entry::approach(&f,1.)?;
+        }
+        if f.lead.is_some() {
+            let (contact,pierce) = f.entry_points(1.)?;
+            if let Some(m) = f.straight_lead().and_then(|l|l.midpoint) {m.check(&self.section,&f,pierce,contact)?;}
+        }
+        if let Some(v) = &f.finish {
+            v.check(&f, &self.section)?;
+        }
+        contour::placement(&self.section,&f)?;
+        if let Some(tabs) = &f.tabs {
+            tabs.check(&self.section, &f)?;
         }
         Ok(f)
     }
@@ -641,7 +1084,7 @@ impl TubePart {
     /// The total cut length of the part's features, mm (the ends not yet).
     pub fn cut_length(&self) -> f64 {
         // + 0.0: a sum of nothing is -0.0.
-        (0..self.features.len()).map(|k| path_length(&cut_path(self, k))).sum::<f64>() + 0.0
+        self.features.iter().filter(|f|!f.kind.marking()).map(|f| feature_path(&self.section, f).cut_length()).sum::<f64>() + 0.0
     }
 }
 
@@ -729,7 +1172,7 @@ pub struct CutPoint {
 
 /// A point of a feature's own flat coordinates (u along, v across, from its
 /// centre) on the outer skin, with the outward normal there.
-fn place(s: &Section, f: &Feature, uv: [f64; 2]) -> (V3, V3) {
+pub(super) fn place(s: &Section, f: &Feature, uv: [f64; 2]) -> (V3, V3) {
     let x = f.along + uv[0];
     match f.on {
         On::Face(face) => {
@@ -738,6 +1181,7 @@ fn place(s: &Section, f: &Feature, uv: [f64; 2]) -> (V3, V3) {
             let p = add(add([x, 0.0, 0.0], mul(n, half)), mul(face.across(), f.across + uv[1]));
             (p, n)
         }
+        On::Projected(a)=>projection::place(s,f,a,uv),
         On::Around(a) => {
             // TU4: across runs the other way to the angle (seen from outside).
             let r = s.width / 2.0;
@@ -750,8 +1194,9 @@ fn place(s: &Section, f: &Feature, uv: [f64; 2]) -> (V3, V3) {
 
 /// The outline's points, with straight runs split on a round tube so the
 /// path follows the curve between its points.
-fn outline_for(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
-    let pts = f.kind.outline(TOL);
+pub(super) fn outline_for(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
+    if matches!(f.on, On::Projected(_)) {return projection::outline(s,f)}
+    let pts = f.placed_outline(TOL);
     if !matches!(f.on, On::Around(_)) {
         return pts;
     }
@@ -761,7 +1206,8 @@ fn outline_for(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
     let mut out = vec![];
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+        // A long axial mark is a single straight line on the tube.
+        let l = if f.kind.marking() { (b[1]-a[1]).abs() } else { (b[0] - a[0]).hypot(b[1] - a[1]) };
         let n = ((l / step).ceil() as usize).max(1);
         for i in 0..n {
             let t = i as f64 / n as f64;
@@ -780,13 +1226,7 @@ fn outline_for(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
 /// cut square to the face.
 pub fn cut_path(part: &TubePart, k: usize) -> Vec<CutPoint> {
     let Some(f) = part.features.get(k) else { return vec![] };
-    outline_for(&part.section, f)
-        .into_iter()
-        .map(|uv| {
-            let (p, n) = place(&part.section, f, uv);
-            CutPoint { p, normal: n, tool: n }
-        })
-        .collect()
+    feature_path(&part.section, f).points
 }
 
 /// The length of a path, mm.
@@ -833,13 +1273,17 @@ pub fn path_until(path: &[CutPoint], frac: f64) -> Vec<CutPoint> {
 
 /// TU19: an end's plane as x = c + ky·y + kz·z: its slopes across (Y)
 /// and up (Z).
-fn end_slopes(e: EndCut, right: bool) -> (f64, f64) {
+fn end_slopes(e: &EndCut, right: bool) -> (f64, f64) {
     let (ky, kz) = (e.top.to_radians().tan(), -e.side.to_radians().tan());
     if right { (ky, kz) } else { (-ky, -kz) }
 }
 
-/// How far ky·y + kz·z reaches round the section's outer skin, either way.
-fn slope_reach(s: &Section, ky: f64, kz: f64) -> f64 {
+/// Greatest ky·y + kz·z on the stock. On open sections the opposite
+/// direction can have a different reach (TL183).
+pub(super) fn slope_reach(s: &Section, ky: f64, kz: f64) -> f64 {
+    if s.shape.is_open() {
+        return s.reach(ky, kz);
+    }
     let r = s.corner_radius();
     (s.width / 2.0 - r) * ky.abs() + (s.height / 2.0 - r) * kz.abs() + r * ky.hypot(kz)
 }
@@ -847,16 +1291,26 @@ fn slope_reach(s: &Section, ky: f64, kz: f64) -> f64 {
 /// TU19: where an end's plane crosses the bar at (y, z), as x: the left
 /// end's long point is at 0, the right end's at the part's length.
 pub fn end_x(part: &TubePart, right: bool, y: f64, z: f64) -> f64 {
-    let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
-    let reach = slope_reach(&part.section, ky, kz);
-    let c = if right { part.length - reach } else { reach };
+    if let Some(p)=&part.ends[usize::from(right)].profile{return profile::x(part,right,p,[y,z])}
+    if part.ends[usize::from(right)].stepped() {
+        return steps::at(part,right,[0.,y,z]);
+    }
+    if part.ends[usize::from(right)].radial {
+        return radial::x(part,right,[y,z]);
+    }
+    if part.ends[usize::from(right)].coped() {
+        let q=[0.,y,z];
+        return cope::x(part,right,q,q);
+    }
+    let (ky, kz) = end_slopes(&part.ends[usize::from(right)], right);
+    let c = if right { part.length - slope_reach(&part.section, ky, kz) } else { slope_reach(&part.section, -ky, -kz) };
     c + ky * y + kz * z
 }
 
 /// An end's plane's outward normal (−X at the left end, +X at the right
 /// on a square end).
 pub fn end_normal(part: &TubePart, right: bool) -> V3 {
-    let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
+    let (ky, kz) = end_slopes(&part.ends[usize::from(right)], right);
     let n = norm([1.0, -ky, -kz]);
     if right { n } else { mul(n, -1.0) }
 }
@@ -864,18 +1318,28 @@ pub fn end_normal(part: &TubePart, right: bool) -> V3 {
 /// The part at its shortest along the bar, from one end's plane to the
 /// other's round the outer skin.
 pub fn shortest(part: &TubePart) -> f64 {
+    if part.ends.iter().any(|e|e.profile.is_some()){return profile::shortest(part)}
+    if part.ends.iter().any(EndCut::stepped) {
+        return steps::shortest(part);
+    }
+    if part.ends.iter().any(|end|end.radial) {
+        return radial::shortest(part);
+    }
+    if part.ends.iter().any(EndCut::coped) && part.section.shape.is_open() {
+        return cope::shortest(part);
+    }
     let s = &part.section;
-    let (l, r) = (end_slopes(part.ends[0], false), end_slopes(part.ends[1], true));
-    let (cl, cr) = (slope_reach(s, l.0, l.1), part.length - slope_reach(s, r.0, r.1));
-    cr - cl - slope_reach(s, r.0 - l.0, r.1 - l.1)
+    let (l, r) = (end_slopes(&part.ends[0], false), end_slopes(&part.ends[1], true));
+    let (cl, cr) = (slope_reach(s, -l.0, -l.1), part.length - slope_reach(s, r.0, r.1));
+    cr - cl - slope_reach(s, l.0 - r.0, l.1 - r.1)
 }
 
 /// TU19, TU20: the tool's direction at a point of an end's cut with the
 /// skin's outward normal `n`: in the end's plane, square to the cut's edge
 /// (a mitre's cut face is the plane), then leant back over the part by the
 /// bevel.
-fn end_tool(part: &TubePart, right: bool, n: V3) -> V3 {
-    if part.ends[usize::from(right)].is_square() {
+pub(super) fn end_tool(part: &TubePart, right: bool, n: V3) -> V3 {
+    if part.ends[usize::from(right)].is_square() || part.ends[usize::from(right)].coped() || part.ends[usize::from(right)].radial {
         return n;
     }
     let e = end_normal(part, right);
@@ -884,21 +1348,37 @@ fn end_tool(part: &TubePart, right: bool, n: V3) -> V3 {
     norm(sub(mul(t0, b.cos()), mul(e, b.sin())))
 }
 
-/// TU14, TU19, TU20: an end's cut round the outer skin, at the left end or
+/// TU37: an open section runs between free toes. TU14, TU19, TU20:
+/// a tube's cut round the outer skin, at the left end or
 /// the right: from the middle of Top (0° on a round tube) round the way
-/// TU1's angle runs (Top, Side, Bottom, Other side) and back, closed, on
+/// TU1's angle runs at separation, in reverse at the drawing start, on
 /// the end's plane, the tool as `end_tool` (square to the skin on a square
 /// end).
 pub fn end_path(part: &TubePart, right: bool) -> Vec<CutPoint> {
+    let mut path=end_outline(part,right);
+    // Invalid saved selections must not become an alternative path.
+    // set_ends reports the exact refusal on edit and before a program.
+    if start::apply(part,right,&mut path).is_err(){return Vec::new();}
+    path
+}
+
+fn end_outline(part: &TubePart, right: bool) -> Vec<CutPoint> {
+    if let Some(p)=&part.ends[usize::from(right)].profile{return profile::cut(part,right,p)}
     let s = &part.section;
+    if s.shape.is_open() {
+        return open::end_path(part, right);
+    }
     let (hw, hh) = (s.width / 2.0, s.height / 2.0);
     let r = if s.shape == Shape::Round { hw } else { s.corner_radius() };
     // Each corner's centre, in the order the angle runs: at 0° the normal
     // is +Z, at 90° −Y (TU1).
     let (cy, cz) = (hw - r, hh - r);
+    let e = &part.ends[usize::from(right)];
+    if pivot::applies(s,e) { return pivot::path(part,right); }
     let corners = [[-cy, cz], [-cy, -cz], [cy, -cz], [cy, cz]];
     // Steps no further than TOL from the arc.
-    let n = if r > TOL { ((std::f64::consts::FRAC_PI_2 / (2.0 * (1.0 - TOL / r).acos())).ceil() as usize).max(1) } else { 1 };
+    let path_r=if e.radial { r/e.top.abs().max(e.side.abs()).min(MITRE_MAX).to_radians().cos() } else {r};
+    let n = if path_r > TOL { ((std::f64::consts::FRAC_PI_2 / (2.0 * (1.0 - TOL / path_r).acos())).ceil() as usize).max(1) } else { 1 };
     let point = |yz: [f64; 2], a: f64| {
         let nm = [0.0, -a.sin(), a.cos()];
         CutPoint { p: [end_x(part, right, yz[0], yz[1]), yz[0], yz[1]], normal: nm, tool: end_tool(part, right, nm) }
@@ -912,6 +1392,12 @@ pub fn end_path(part: &TubePart, right: bool) -> Vec<CutPoint> {
     }
     out.push(point([0.0, hh], 0.0));
     out.dedup_by(|b, a| dist(a.p, b.p) < 1e-9 && dist(a.normal, b.normal) < 1e-9);
+    // TL184. In part coordinates X starts at separation. The two ends
+    // turn in opposite directions, with increasing A at high X.
+    if e.radial && r==0.0 { out = radial::sharp_path(part,right,&out); }
+    if e.stepped() {out=steps::cut(part,right,&out);}
+    out=e.divide_corners(s,out);
+    if !right { out.reverse(); }
     out
 }
 
@@ -951,9 +1437,11 @@ impl Cut {
 #[derive(Clone, Debug)]
 pub struct RunCut {
     pub cut: Cut,
+    pub marking:bool,
     pub path: Vec<CutPoint>,
+    pub tabs: Vec<TabSpan>,
     pub length: f64,
-    /// When the head is over its first point and pierces.
+    /// Arrival at the first point. Surface marks start moving immediately.
     pub pierce: f64,
     /// When the cut starts moving round the path, and when it is done.
     pub start: f64,
@@ -969,10 +1457,26 @@ pub struct Run {
     pub total: f64,
 }
 
+impl Run {
+    pub fn pierces(&self) -> usize {
+        self.cuts.iter().filter(|c|!c.marking).map(|c| 1 + c.tabs.len()).sum()
+    }
+
+    /// TU37. One piece with both end cuts, before any shared cut on a bar.
+    pub fn cut_length(&self) -> f64 {
+        self.cuts.iter().filter(|c|!c.marking).map(|c|c.length).sum()
+    }
+    pub fn mark_length(&self)->f64{
+        self.cuts.iter().filter(|c|c.marking).map(|c|c.length).sum::<f64>()+0.
+    }
+}
+
 /// What the head is doing at a moment of the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Doing {
     Piercing,
+    /// TU52. Cross the retained tab with the laser off.
+    Tab,
     Cutting,
     /// Moving to the next cut, lifted, while the tube turns.
     Moving,
@@ -1027,8 +1531,8 @@ impl Run {
         } else if t < c.start {
             (Doing::Piercing, 0.0, c.path[0])
         } else {
-            let f = (t - c.start) / (c.end - c.start).max(1e-9);
-            (Doing::Cutting, f, point_along(&c.path, f)?)
+            let (doing, f) = c.position_at(t);
+            (doing, f, point_along(&c.path, f)?)
         };
         Some(RunAt { cut: i, doing, along, head: at.p, axis: at.tool, normal: at.normal, roll: roll_for(at.tool) })
     }
@@ -1081,22 +1585,27 @@ pub fn run(part: &TubePart) -> Run {
     let mut t = 0.0;
     let mut prev: Option<CutPoint> = None;
     for cut in order {
-        let path = match cut {
-            Cut::Start => end_path(part, false),
-            Cut::Separation => end_path(part, true),
-            Cut::Feature(k) => cut_path(part, k),
+        let (path, tabs) = match cut {
+            Cut::Start => (end_path(part, false), vec![]),
+            Cut::Separation => (end_path(part, true), vec![]),
+            Cut::Feature(k) => {
+                let path = feature_path(s, &part.features[k]);
+                (path.points, path.tabs)
+            }
         };
         let (Some(&first), Some(&last)) = (path.first(), path.last()) else { continue };
         if let Some(a) = prev {
             t += move_length(s, (a.p, a.tool), (first.p, first.tool)) / RUN_MOVE;
         }
+        let marking=matches!(cut,Cut::Feature(k) if part.features[k].kind.marking());
         let pierce = t;
-        t += RUN_PIERCE;
+        if !marking {t+=RUN_PIERCE;}
         let start = t;
-        let length = path_length(&path);
-        t += length / RUN_CUT;
+        let travel = path_length(&path);
+        let length = travel - tabs.iter().map(|t| t.to_mm - t.from_mm).sum::<f64>();
+        t += travel / RUN_CUT + tabs.len() as f64 * RUN_PIERCE;
         prev = Some(last);
-        out.cuts.push(RunCut { cut, path, length, pierce, start, end: t });
+        out.cuts.push(RunCut { cut, marking, path, tabs, length, pierce, start, end: t });
     }
     out.total = t;
     out
@@ -1111,9 +1620,34 @@ pub fn flat_at(part: &TubePart, p: V3, n: V3) -> (usize, [f64; 2]) {
         let a = (-n[1]).atan2(n[2]).rem_euclid(std::f64::consts::TAU);
         return (0, [p[0], a * s.width / 2.0]);
     }
-    let (i, face) = Face::ALL.iter().enumerate().max_by(|a, b| dot(n, a.1.normal()).total_cmp(&dot(n, b.1.normal()))).unwrap_or((0, &Face::Top));
-    let half = s.flat_half(*face);
-    (i, [p[0], dot(p, face.across()).clamp(-half, half)])
+    if s.shape == Shape::FlatOval {
+        // TU822. On a return the developed distance is angular, even at
+        // the point furthest from the axis. At a tangent prefer the flat.
+        let face = if p[1].abs() > (s.width - s.height) * 0.5 + 1e-8 || n[1].abs() > 1e-8 {
+            if p[1] < 0. { Face::Side } else { Face::OtherSide }
+        } else if n[2] < 0. {
+            Face::Bottom
+        } else {
+            Face::Top
+        };
+        let u = if s.curved_band(face) {
+            profile::centre(s, face) - profile::station(s, [p[1], p[2]])
+        } else {
+            dot(p, face.across())
+        };
+        let index = Face::ALL.iter().position(|&v| v == face).unwrap();
+        let (lo, hi) = s.band_limits(face);
+        return (index, [p[0], u.clamp(lo, hi)]);
+    }
+    let (i, face) = s
+        .shape
+        .faces()
+        .iter()
+        .enumerate()
+        .max_by(|a, b| dot(n, a.1.normal()).total_cmp(&dot(n, b.1.normal())))
+        .unwrap_or((0, &Face::Top));
+    let (lo, hi) = s.flat_limits(*face, false);
+    (i, [p[0], dot(p, face.across()).max(lo).min(hi)])
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,9 +1675,10 @@ pub fn end_web(s: &Section) -> f64 {
 /// y across the face from its centre line (on a round tube: round the tube,
 /// from the top, the way the angle runs).
 fn flat_outline(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
-    let pts = f.kind.outline(TOL);
+    let pts = f.placed_outline(TOL);
     match f.on {
         On::Face(_) => pts.iter().map(|q| [f.along + q[0], f.across + q[1]]).collect(),
+        On::Projected(a)=>projection::develop(s,f,a,false),
         On::Around(a) => {
             let r = s.width / 2.0;
             let s0 = a.to_radians() * r;
@@ -1155,19 +1690,65 @@ fn flat_outline(s: &Section, f: &Feature) -> Vec<[f64; 2]> {
 /// Every problem with where the part's features are, feature by feature
 /// in the order they were added.
 pub fn problems(part: &TubePart) -> Vec<Problem> {
+    let mut out = placement_problems(part);
+    if part.min_web.is_some() {
+        web::problems(part, &part.web_check(), &mut out);
+    }
+    out
+}
+
+/// TU336. Part 3D and tube-info show the measured web even with no
+/// required minimum. Reuse that measurement for the feature warnings.
+pub fn inspect_openings(part: &TubePart) -> (Vec<Problem>, Result<WebCheck, String>) {
+    let mut out = placement_problems(part);
+    let check = part.web_check();
+    web::problems(part, &check, &mut out);
+    (out, check)
+}
+
+fn placement_problems(part: &TubePart) -> Vec<Problem> {
     let s = &part.section;
     let mut out = vec![];
     let flats: Vec<Vec<[f64; 2]>> = part.features.iter().map(|f| flat_outline(s, f)).collect();
+    // All supported projections preserve X, including the inside bore.
+    // A pair separated along the bar cannot touch on another face or lap.
+    let spans: Vec<_> = flats.iter().map(|path| marks::bounds(path)).collect();
+    let bore:Vec<_>=part.features.iter().map(|f|match f.on {
+        On::Projected(a) if !f.kind.marking()=>Some(projection::develop(s,f,a,true)),
+        _=>None,
+    }).collect();
     let web = end_web(s);
     for (k, f) in part.features.iter().enumerate() {
         let name = format!("Feature {} ({})", k + 1, f.kind.label());
+        if let Some(tabs) = &f.tabs && let Err(text) = tabs.check(s,f) {
+            out.push(Problem { feature: k, rule: "TU51", text: format!("{name}. {text}") });
+        }
         let pts = &flats[k];
-        let (ru, rv) = f.kind.reach();
+        let [[x0,y0],[x1,y1]]=f.kind.limits();
         // TU6: on the flat of its face.
         match f.on {
+            On::Face(_) if contour::wraps(s,f)=>{
+                if s.shape.is_open() && let Err(text)=contour::placement(s,f){
+                    out.push(Problem{feature:k,rule:"TU357",text:format!("{name}. {text}")});
+                    continue
+                }
+            },
+            On::Face(face) if s.shape.is_open() => {
+                let (lo, hi) = s.flat_limits(face, !f.kind.marking());
+                if !s.shape.faces().contains(&face) {
+                    out.push(Problem { feature: k, rule: "TU36", text: format!(
+                        "{name} is on an open side. Choose a face with metal ({}).", s.shape.face_choices()
+                    ) });
+                } else if f.across + y0 < lo - 1e-6 || f.across + y1 > hi + 1e-6 {
+                    out.push(Problem { feature: k, rule: "TU36", text: format!(
+                        "{name} runs off the flat of {}. Keep the whole cut between {} and {} mm across, clear of roots and toes.",
+                        face.name(), fmt(lo), fmt(hi)
+                    ) });
+                }
+            }
             On::Face(face) => {
-                let half = s.flat_half(face);
-                let reach = f.across.abs() + rv;
+                let (_, half) = s.flat_limits(face, true);
+                let reach = (f.across+y0).abs().max((f.across+y1).abs());
                 if reach > half + 1e-6 {
                     out.push(Problem {
                         feature: k,
@@ -1181,8 +1762,13 @@ pub fn problems(part: &TubePart) -> Vec<Problem> {
                     });
                 }
             }
+            On::Projected(_) => {
+                if let Err(text)=projection::check(s,f){
+                    out.push(Problem{feature:k,rule:"TU80",text:format!("{name}. {text}")});
+                }
+            }
             On::Around(_) => {
-                if 2.0 * rv >= s.perimeter() - 1e-6 {
+                if y1-y0 >= s.perimeter() - 1e-6 {
                     out.push(Problem { feature: k, rule: "TU6", text: format!("{name} goes all the way round the tube: make it smaller across.") });
                 }
             }
@@ -1192,9 +1778,28 @@ pub fn problems(part: &TubePart) -> Vec<Problem> {
         let path = cut_path(part, k);
         // The clearance, and as it is said.
         let gap = |right: bool| {
-            let e = part.ends[usize::from(right)];
+            let e = &part.ends[usize::from(right)];
+            if s.shape.is_open() && contour::wraps(s,f){
+                let g=contour::end_gap(part,f,right,web);
+                return (g,(g*10.+1e-6).floor()/10.);
+            }
+            if e.profile.is_some() || contour::wraps(s,f){
+                let face=if let On::Face(face)=f.on{Some(face)}else{None};
+                let mut g=profile::web_gap(part,right,face,pts,web);
+                if let Some(inner)=&bore[k]{g=g.min(profile::web_gap(part,right,None,inner,web))}
+                return (g,(g*10.+1e-6).floor()/10.);
+            }
+            if e.stepped() && s.shape==Shape::Round {
+                let mut g=steps::round_gap(part,right,pts);
+                if let Some(inner)=&bore[k]{ g=g.min(steps::round_gap(part,right,inner)); }
+                return (g,(g*10.+1e-6).floor()/10.);
+            }
+            if (e.coped() || e.stepped()) && let On::Face(face)=f.on {
+                let g=cope::gap(part,right,face,&path,pts);
+                return (g,(g * 10.0 + 1e-6).floor() / 10.0);
+            }
             if e.top == 0.0 && e.side == 0.0 {
-                let g = if right { part.length - (f.along + ru) } else { f.along - ru };
+                let g = if right { part.length - (f.along + x1) } else { f.along + x0 };
                 return (g, g);
             }
             let d = |c: &CutPoint| if right { end_x(part, true, c.p[1], c.p[2]) - c.p[0] } else { c.p[0] - end_x(part, false, c.p[1], c.p[2]) };
@@ -1210,9 +1815,38 @@ pub fn problems(part: &TubePart) -> Vec<Problem> {
                 out.push(Problem { feature: k, rule: "TU7", text: format!("{name} {at}: keep at least {} mm (the wall) from an end; move it along.", fmt(web)) });
             }
         }
+        if f.kind.scrap_split() && let Err(text)=contour::check_split(part,k){
+            out.push(Problem{feature:k,rule:"TU112",text:format!("{name}. {text}")});
+        }
         // TU8: not over an earlier feature on the same face.
         for j in 0..k {
             let g = &part.features[j];
+            if f.kind.scrap_split() || g.kind.scrap_split() {continue}
+            if spans[k][1][0] < spans[j][0][0] - 1e-8 || spans[j][1][0] < spans[k][0][0] - 1e-8 {
+                continue;
+            }
+            if contour::wraps(s,f) || contour::wraps(s,g) {
+                if contour::clash(s,f,pts,g,&flats[j]) {
+                    out.push(Problem{feature:k,rule:"TU108",text:format!("{name} and feature {} meet on the developed surface. Separate their paths.",j+1)});
+                }
+                continue
+            }
+            if f.kind.marking() || g.kind.marking(){
+                if f.kind.marking() && g.kind.marking(){continue}
+                if s.shape!=Shape::Round && f.on!=g.on{continue}
+                let (mark,hole)=if f.kind.marking(){(pts,&flats[j])}else{(&flats[j],pts)};
+                if marks::touches(s,mark,hole){
+                    out.push(Problem{feature:k,rule:"TU85",text:format!("{name} conflicts with feature {}. Move the mark clear of the opening.",j+1)});
+                }
+                continue;
+            }
+            if bore[k].is_some() || bore[j].is_some(){
+                let inside=|i:usize|bore[i].as_deref().unwrap_or(&flats[i]);
+                if projection::clash(s.perimeter(),[pts,&flats[j]],[inside(k),inside(j)]){
+                    out.push(Problem {feature:k,rule:"TU8",text:format!("{name} overlaps feature {} on or through the wall. Move one of them.",j+1)});
+                }
+                continue;
+            }
             let other = match (f.on, g.on) {
                 (On::Face(a), On::Face(b)) if a == b => flats[j].clone(),
                 (On::Around(_), On::Around(_)) => {
@@ -1229,6 +1863,7 @@ pub fn problems(part: &TubePart) -> Vec<Problem> {
             }
         }
     }
+    weld::problems(part, &mut out);
     out
 }
 
@@ -1287,6 +1922,8 @@ pub enum Skin {
     End,
     /// A feature's cut-out, drawn over the outer skin.
     Hole,
+    /// The back of a through cut, seen through an open section.
+    InsideHole,
 }
 
 /// A triangle of the solid with its outward normal (on the inner skin: the
@@ -1302,6 +1939,9 @@ pub struct Tri {
 
 /// One point round a section's outline: (y, z) and its outward normal.
 fn ring(s: &Section, inner: bool) -> Vec<([f64; 2], [f64; 2])> {
+    if s.shape.is_open() {
+        return s.strip(inner);
+    }
     let t = if inner { s.wall } else { 0.0 };
     let (hw, hh) = (s.width / 2.0 - t, s.height / 2.0 - t);
     if s.shape == Shape::Round {
@@ -1314,28 +1954,71 @@ fn ring(s: &Section, inner: bool) -> Vec<([f64; 2], [f64; 2])> {
             .collect();
     }
     let r = if inner { s.inner_corner() } else { s.corner_radius() };
-    let k = 8;
+    let k = if s.shape == Shape::FlatOval { 18 } else { 8 };
     let mut out = vec![];
-    for (c, a0) in [([hw - r, hh - r], 0.0f64), ([-(hw - r), hh - r], 90.0), ([-(hw - r), -(hh - r)], 180.0), ([hw - r, -(hh - r)], 270.0)] {
+    for (c, a0) in [
+        ([hw - r, hh - r], 0.0f64),
+        ([-(hw - r), hh - r], 90.0),
+        ([-(hw - r), -(hh - r)], 180.0),
+        ([hw - r, -(hh - r)], 270.0),
+    ] {
         for i in 0..=k {
             let a = (a0 + 90.0 * i as f64 / k as f64).to_radians();
             out.push(([c[0] + r * a.cos(), c[1] + r * a.sin()], [a.cos(), a.sin()]));
         }
     }
+    if s.shape == Shape::FlatOval {
+        // TU823. Adjacent quarters meet without an intervening flat.
+        out.dedup_by(|b, a| a.0 == b.0);
+        out.pop();
+    }
     out
+}
+
+impl Section {
+    /// TU36, TU55. Corresponding outside and inside stations seen from
+    /// the right. A closed tube repeats its first point. Open stock stops
+    /// exactly at the two free edges.
+    pub fn section_view(&self) -> Vec<[[f64; 2]; 2]> {
+        let mut pairs: Vec<_> = ring(self, false).into_iter().zip(ring(self, true))
+            .map(|(a, b)| [a.0, b.0]).collect();
+        if !self.shape.is_open() && let Some(first) = pairs.first().copied() {
+            pairs.push(first);
+        }
+        pairs
+    }
 }
 
 /// The solid: outer skin, inner skin and the two end faces, then each
 /// feature's cut-out (Hole) lying on the outer skin.
 pub fn mesh(part: &TubePart) -> Vec<Tri> {
+    stock_mesh(part,false)
+}
+
+/// TU65. The stock still in the chuck has the complement of the
+/// separation cut at its front. A leg removed from the part remains
+/// attached to that stock.
+fn regular_stock(part:&TubePart, remainder:bool) -> Vec<Tri> {
     let s = &part.section;
-    let (outer, inner) = (ring(s, false), ring(s, true));
+    let (mut outer, mut inner) = (ring(s, false), ring(s, true));
+    if part.ends.iter().any(|e|e.radial) {radial::split(s,&mut outer,&mut inner);}
+    let stepped = (s.shape.is_open() && part.ends.iter().any(EndCut::coped))
+        .then(|| cope::split_strip(part, &mut outer, &mut inner))
+        .or_else(|| (!s.shape.is_open() && part.ends.iter().any(EndCut::stepped)).then(|| steps::split(part,&mut outer,&mut inner)));
     // Where each end crosses the outline at point `i` (TU19); on the inner
     // skin, the wall's depth in, on the face the head cuts: through the
     // outer edge, along the edge and the tool (TU20).
     let x_at = |i: usize, right: bool, inside: bool| {
+        let end=&part.ends[usize::from(right)];
+        if let Some(cuts) = &stepped && (end.coped() || end.stepped()) {
+            let at = cuts[i][usize::from(right)];
+            return if remainder && !right { -at } else { at };
+        }
         let (q, nq) = outer[i];
         let x = end_x(part, right, q[0], q[1]);
+        if part.ends[usize::from(right)].radial {
+            return if remainder && !right {-x} else {x};
+        }
         if !inside {
             return x;
         }
@@ -1343,11 +2026,15 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
         if part.ends[usize::from(right)].bevel == 0.0 {
             return end_x(part, right, inner[i].0[0], inner[i].0[1]);
         }
-        let (ky, kz) = end_slopes(part.ends[usize::from(right)], right);
+        let (ky, kz) = end_slopes(&part.ends[usize::from(right)], right);
         let along = [ky * -nq[1] + kz * nq[0], -nq[1], nq[0]];
         let m = cross(along, end_tool(part, right, [0.0, nq[0], nq[1]]));
         if m[0].abs() < 1e-12 {
             return x;
+        }
+        if s.shape.is_open() {
+            let inside = inner[i].0;
+            return x + (m[1] * (q[0] - inside[0]) + m[2] * (q[1] - inside[1])) / m[0];
         }
         x + s.wall * (m[1] * nq[0] + m[2] * nq[1]) / m[0]
     };
@@ -1355,7 +2042,7 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
     let mut out = vec![];
     let n = outer.len();
     let ends = [end_normal(part, false), end_normal(part, true)];
-    for i in 0..n {
+    for i in 0..n - usize::from(s.shape.is_open()) {
         let j = (i + 1) % n;
         for (rg, skin, flip, inside) in [(&outer, Skin::Outer, 1.0, false), (&inner, Skin::Inner, -1.0, true)] {
             let (a, b) = (rg[i], rg[j]);
@@ -1373,18 +2060,54 @@ pub fn mesh(part: &TubePart) -> Vec<Tri> {
             let e = ends[usize::from(right)];
             for p in [[o0, o1, i1], [o0, i1, i0]] {
                 let c = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-                let nm = if dot(c, c) < 1e-18 { e } else if dot(c, e) < 0.0 { norm(mul(c, -1.0)) } else { norm(c) };
+                // At the lengthwise shoulder X cannot disambiguate
+                // the normal. Follow the outside strip's winding.
+                let end=&part.ends[usize::from(right)];
+                let reverse = if end.coped() || end.stepped() { !right } else { dot(c,e)<0.0 };
+                let nm = if dot(c, c) < 1e-18 { e } else if reverse { norm(mul(c, -1.0)) } else { norm(c) };
                 out.push(Tri { p, n: nm, skin: Skin::End, feature: 0 });
             }
         }
     }
+    // TU35: join each free edge to its own inside edge along the bar.
+    // Never span the opening with a wall or an end cap.
+    if s.shape.is_open() {
+        for (i, last) in [(0, false), (n - 1, true)] {
+            let edge = |right| (at(x_at(i, right, false), outer[i].0), at(x_at(i, right, true), inner[i].0));
+            let (a, b) = edge(false);
+            let (c, d) = edge(true);
+            for p in [[a, b, c], [b, c, d]] {
+                out.push(Tri { p, n: s.tip_normal(last), skin: Skin::Outer, feature: 0 });
+            }
+        }
+    }
+    out
+}
+
+fn stock_mesh(part:&TubePart, remainder:bool) -> Vec<Tri> {
+    let s = &part.section;
+    let mut out = if part.ends.iter().any(|e| e.profile.is_some()) {
+        profile::mesh(part, remainder)
+    } else {
+        regular_stock(part, remainder)
+    };
     for (k, f) in part.features.iter().enumerate() {
+        if f.kind.marking() || f.kind.scrap_split(){continue}
+        if f.kind.contour(){
+            contour::mesh(s,f,k,&mut out);
+            continue
+        }
         let pts = outline_for(s, f);
         let (c, _) = place(s, f, [0.0, 0.0]);
         for w in pts.windows(2) {
             let (a, na) = place(s, f, w[0]);
             let (b, nb) = place(s, f, w[1]);
-            out.push(Tri { p: [c, a, b], n: norm(add(na, nb)), skin: Skin::Hole, feature: k });
+            let n = norm(add(na, nb));
+            out.push(Tri { p: [c, a, b], n, skin: Skin::Hole, feature: k });
+            if s.shape.is_open() {
+                let p = [c, a, b].map(|q| sub(q, mul(n, s.wall)));
+                out.push(Tri { p, n: mul(n, -1.0), skin: Skin::InsideHole, feature: k });
+            }
         }
     }
     out
@@ -1417,6 +2140,19 @@ impl Default for Camera {
 }
 
 impl Camera {
+    /// A view into the exposed legs of open stock.
+    pub fn for_section(shape: Shape) -> Camera {
+        let (pitch, roll) = match shape {
+            Shape::Angle => (34., 90.),
+            Shape::AngleMirrored => (34., 0.),
+            Shape::Channel => (52., 0.),
+            Shape::CChannel => (52., 90.),
+            Shape::CChannelMirrored => (52., -90.),
+            _ => return Camera::default(),
+        };
+        Camera { pitch, roll, ..Default::default() }
+    }
+
     /// Right, up and towards the eye, in the part's own frame.
     fn basis(&self) -> (V3, V3, V3) {
         let (y, p) = (self.yaw.to_radians(), self.pitch.clamp(-89.9, 89.9).to_radians());
@@ -1480,6 +2216,7 @@ pub struct PathRun {
 pub struct Picture {
     pub tris: Vec<Flat>,
     pub paths: Vec<PathRun>,
+    pub tabs: Vec<PathRun>,
     pub labels: Vec<([f64; 2], String)>,
     /// The drawing's extent (every point of the solid).
     pub min: [f64; 2],
@@ -1510,11 +2247,13 @@ pub fn seen_runs(cam: &Camera, path: &[CutPoint], unit: bool) -> Vec<Vec<[f64; 2
     runs
 }
 
-/// The part seen from `cam`. Only what faces the eye is kept: the outside
-/// of a tube is convex, so its surfaces that face the eye never hide one
-/// another, and the inside shows only through the open ends.
+/// The part seen from `cam`. Draw the through cuts on the inside before
+/// the end, toes and outside walls that can obscure them.
 pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
-    let tris = mesh(part);
+    picture_faces(part,cam,mesh(part))
+}
+
+fn picture_faces(part:&TubePart,cam:&Camera,tris:Vec<Tri>)->Picture {
     let mut pic = Picture { min: [f64::MAX; 2], max: [f64::MIN; 2], ..Default::default() };
     for t in &tris {
         for p in t.p {
@@ -1523,7 +2262,7 @@ pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
             pic.max = [pic.max[0].max(q[0]), pic.max[1].max(q[1])];
         }
     }
-    for skin in [Skin::Inner, Skin::End, Skin::Outer, Skin::Hole] {
+    for skin in [Skin::Inner, Skin::InsideHole, Skin::End, Skin::Outer, Skin::Hole] {
         let mut layer: Vec<(f64, Flat)> = tris
             .iter()
             .filter(|t| t.skin == skin && cam.sees(t.n))
@@ -1537,12 +2276,17 @@ pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
         pic.tris.extend(layer.into_iter().map(|x| x.1));
     }
     for k in 0..part.features.len() {
-        pic.paths.extend(seen_runs(cam, &cut_path(part, k), true).into_iter().map(|pts| PathRun { feature: k, pts }));
+        let path = feature_path(&part.section, &part.features[k]);
+        pic.paths.extend(seen_runs(cam, &path.points, true).into_iter().map(|pts| PathRun { feature: k, pts }));
+        for t in path.tabs {
+            let span = &path.points[t.first_point - 1..t.last_point];
+            pic.tabs.extend(seen_runs(cam, span, true).into_iter().map(|pts| PathRun { feature: k, pts }));
+        }
     }
     // The face names, on each face that faces the eye (on a round tube, at
     // its four angles), where its features leave the most room.
     let s = &part.section;
-    for face in Face::ALL {
+    for &face in s.shape.faces() {
         let (a, n) = (face.angle(), face.normal());
         if !cam.sees(n) || dot(n, cam.basis().2) < 0.2 {
             continue;
@@ -1550,7 +2294,7 @@ pub fn picture(part: &TubePart, cam: &Camera) -> Picture {
         let half = s.face_out(face);
         let near = |f: &Feature| match f.on {
             On::Face(g) => g == face,
-            On::Around(b) => (b - a + 540.0).rem_euclid(360.0) - 180.0 < 60.0 && (b - a + 540.0).rem_euclid(360.0) - 180.0 > -60.0,
+            On::Around(b) | On::Projected(b) => (b - a + 540.0).rem_euclid(360.0) - 180.0 < 60.0 && (b - a + 540.0).rem_euclid(360.0) - 180.0 > -60.0,
         };
         let spans: Vec<(f64, f64)> = part.features.iter().filter(|f| near(f)).map(|f| (f.along - f.kind.reach().0, f.along + f.kind.reach().0)).collect();
         let room = |x: f64| spans.iter().map(|&(lo, hi)| if x < lo { lo - x } else if x > hi { x - hi } else { 0.0 }).fold(f64::MAX, f64::min);
@@ -1894,10 +2638,10 @@ pub fn machine_picture(part: &TubePart, run: &Run, cam: &Camera, night: bool) ->
     });
     // The bar: the tube's section from the part's right end (its plane, as
     // the separation cut leaves it) into the chuck.
-    let r = part.ends[1];
-    let (ky, kz) = end_slopes(r, true);
+    let r = part.ends[1].clone();
+    let (ky, kz) = end_slopes(&r, true);
     let reach = slope_reach(&part.section, ky, kz);
-    let shift = part.length - 2.0 * reach;
+    let shift = if r.radial {part.length} else {part.length - reach - slope_reach(&part.section, -ky, -kz)};
     let bar = TubePart {
         name: String::new(),
         material: part.material,
@@ -1905,10 +2649,16 @@ pub fn machine_picture(part: &TubePart, run: &Run, cam: &Camera, night: bool) ->
         section: part.section.clone(),
         length: k.end + 4.0 * g - shift,
         qty: 1,
-        ends: [EndCut { top: -r.top, side: -r.side, bevel: 0.0 }, EndCut::default()],
+        ends: [if r.radial {r} else {EndCut { top: -r.top, side: -r.side, bevel: 0.0, ..r }}, EndCut::default()],
         features: vec![],
+        cad_inch: part.cad_inch,
+        flat_readings: part.flat_readings,
+        end_readings: Default::default(),
+        min_web: None,
+        weld: None,
+        import_repairs: vec![],
     };
-    let mut bar = picture(&bar, &Camera { slide: cam.slide - shift, ..*cam });
+    let mut bar = picture_faces(&bar, &Camera { slide: cam.slide - shift, ..*cam },stock_mesh(&bar,true));
     bar.labels.clear();
     // The bar is behind the part when the eye is on the part's side of the
     // separation cut's plane.
@@ -1957,12 +2707,47 @@ pub struct Band {
     pub hi: f64,
     /// Each feature on it: its number (from 0) and its outline.
     pub features: Vec<(usize, Vec<[f64; 2]>)>,
+    /// TU109. Visible area of entered windows, separate from their
+    /// cut lines. A line crossing a bend stays open at the flat edge.
+    pub patches: Vec<(usize, [[f64;2];4])>,
     /// The left end and the right end across it, [along, across] from `lo`
     /// to `hi` (slanted on a mitred end, TU19); between them is the part.
     pub ends: [Vec<[f64; 2]>; 2],
 }
 
 impl Band {
+    /// TU97. Seen from outside, advancing around a tube runs down
+    /// the drawing. Advancing across a flat runs up it.
+    pub fn height_at(&self, section:&Section, station:f64)->f64 {
+        if section.shape==Shape::Round{self.hi-station}else{station-self.lo}
+    }
+
+    /// TU65. A shoulder adds two end points at the same cross-section
+    /// position. Form strips only where there is material on both ends.
+    pub fn strips(&self) -> Vec<[[f64;2];4]> {
+        if self.ends.iter().any(|path| path.windows(2).any(|w| w[0][1] > w[1][1])) {
+            return profile::strips(&self.ends);
+        }
+        let mut out=Vec::new();
+        let mut left=self.ends[0].windows(2).peekable();
+        let mut right=self.ends[1].windows(2).peekable();
+        let at=|edge:&[[f64;2]],v:f64|{
+            let [x,u]=edge[0];
+            [x+(edge[1][0]-x)*(v-u)/(edge[1][1]-u),v]
+        };
+        while let (Some(&l),Some(&r))=(left.peek(),right.peek()) {
+            let lo=l[0][1].max(r[0][1]);
+            let hi=l[1][1].min(r[1][1]);
+            if hi>lo {
+                out.push([at(l,lo),at(r,lo),at(r,hi),at(l,hi)]);
+            }
+            let order=l[1][1].total_cmp(&r[1][1]);
+            if !order.is_gt() {left.next();}
+            if !order.is_lt() {right.next();}
+        }
+        out
+    }
+
     /// The band's outline: the left end from `lo` to `hi`, the right end
     /// back.
     pub fn outline(&self) -> Vec<[f64; 2]> {
@@ -1975,6 +2760,20 @@ impl Band {
 /// y the distance round from the top the way the angle runs.
 pub fn unrolled(part: &TubePart) -> Vec<Band> {
     let s = &part.section;
+    let contents = |face: Option<Face>| {
+        let mut features = Vec::new();
+        let mut fills = Vec::new();
+        for (k, f) in part.features.iter().enumerate() {
+            if f.kind.contour() {
+                let (paths, patches) = contour::band(s, f, face);
+                features.extend(paths.into_iter().map(|path| (k, path)));
+                fills.extend(patches.into_iter().map(|patch| (k, patch)));
+            } else if face.is_none_or(|v| f.on == On::Face(v)) {
+                features.push((k, flat_outline(s, f)));
+            }
+        }
+        (features, fills)
+    };
     let ends = |at: &dyn Fn(f64) -> [f64; 2], lo: f64, hi: f64, steps: usize| -> [Vec<[f64; 2]>; 2] {
         [false, true].map(|right| {
             (0..=steps)
@@ -1987,22 +2786,65 @@ pub fn unrolled(part: &TubePart) -> Vec<Band> {
         })
     };
     if s.shape == Shape::Round {
-        let feats = part.features.iter().enumerate().map(|(k, f)| (k, flat_outline(s, f))).collect();
+        let (feats, patches) = contents(None);
         let r = s.width / 2.0;
         // Round from the top the way the angle runs (TU1): at 90° the Side, −Y.
         let at = |v: f64| [-r * (v / r).sin(), r * (v / r).cos()];
         let square = part.ends.iter().all(|e| e.top == 0.0 && e.side == 0.0);
-        return vec![Band { name: "Round".into(), length: part.length, lo: 0.0, hi: s.perimeter(), features: feats, ends: ends(&at, 0.0, s.perimeter(), if square { 1 } else { 96 }) }];
+        let mut edges = ends(&at, 0., s.perimeter(), if square { 1 } else { 96 });
+        for (i, pts) in edges.iter_mut().enumerate() {
+            if part.ends[i].stepped() {
+                *pts = steps::round_band(part, i == 1);
+            }
+            if part.ends[i].profile.is_some() {
+                *pts = profile::band(part, i == 1, None);
+            }
+        }
+        return vec![Band {
+            name: "Round".into(),
+            length: part.length,
+            lo: 0.0,
+            hi: s.perimeter(),
+            features: feats,
+            patches,
+            ends: edges,
+        }];
     }
-    Face::ALL
+    s.shape
+        .boundary_faces()
         .iter()
         .map(|&face| {
-            let half = s.flat_half(face);
-            let feats = part.features.iter().enumerate().filter(|(_, f)| f.on == On::Face(face)).map(|(k, f)| (k, flat_outline(s, f))).collect();
+            let (lo, hi) = s.band_limits(face);
+            let (feats, patches) = contents(Some(face));
             let out = s.face_out(face);
             let (n, a) = (face.normal(), face.across());
-            let at = |v: f64| [n[1] * out + a[1] * v, n[2] * out + a[2] * v];
-            Band { name: face.name().into(), length: part.length, lo: -half, hi: half, features: feats, ends: ends(&at, -half, half, 1) }
+            let curved = s.curved_band(face);
+            let at = |v: f64| {
+                if curved {
+                    let station = profile::centre(s, face) - v;
+                    let [_, y, z] = profile::at(s, station, station).outside;
+                    [y, z]
+                } else {
+                    [n[1] * out + a[1] * v, n[2] * out + a[2] * v]
+                }
+            };
+            let mut profiles = ends(&at, lo, hi, if curved { 96 } else { 1 });
+            for (i, profile) in profiles.iter_mut().enumerate() {
+                if part.ends[i].coped() {
+                    *profile = cope::band(part, i == 1, face, lo, hi);
+                }
+                if part.ends[i].radial && !curved {
+                    *profile = radial::band(part, i == 1, &at, lo, hi);
+                }
+                if part.ends[i].stepped() && !curved {
+                    *profile = steps::band(part, i == 1, face, lo, hi);
+                }
+                if part.ends[i].profile.is_some() {
+                    *profile = profile::band(part, i == 1, Some(face));
+                }
+            }
+            let name = if curved { format!("{} arc", face.name()) } else { face.name().to_owned() };
+            Band { name, length: part.length, lo, hi, features: feats, patches, ends: profiles }
         })
         .collect()
 }
@@ -2015,19 +2857,70 @@ mod tests {
         TubePart::new("DEMO-TUBE-1", 0, "", Section::new(Shape::Square, 50.0, None, 3.0, None).unwrap(), 600.0, 2).unwrap()
     }
     fn hole(on: On, along: f64, across: f64, d: f64) -> Feature {
-        Feature { kind: Kind::Hole { diameter: d }, on, along, across }
+        Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Hole { diameter: d }, on, along, across }
     }
 
     /// TU2, TU3: the default corner is 2 × the wall; sizes that can't be a
     /// tube are refused with what to change.
     #[test]
+    fn the_flat_oval_return_is_a_continuous_arc_in_the_drawing_and_development() {
+        let s = Section::new(Shape::FlatOval, 80., Some(50.), 3., None).unwrap();
+        let mut p = TubePart::new("Demo", 1, "Demo", s.clone(), 310., 1).unwrap();
+        let r = 25.;
+        for inside in [false, true] {
+            let points = ring(&s, inside);
+            assert_eq!(points.len(), 74);
+            for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                assert!((a.0[0] - b.0[0]).hypot(a.0[1] - b.0[1]) > 1e-8);
+            }
+        }
+        p.add_feature(Feature {
+            on: On::Face(Face::Top),
+            along: 140.,
+            across: 0.,
+            kind: Kind::Contour { points: vec![[-7., -22.], [7., -22.], [7., 22.], [-7., 22.], [-7., -22.]] },
+            finish: None,
+            lead: None,
+            entry_angle: None,
+            tabs: None,
+        })
+        .unwrap();
+        let bands = unrolled(&p);
+        assert_eq!(bands.len(), 4);
+        let mut length = 0.;
+        for (i, b) in bands.into_iter().enumerate() {
+            length += b.hi - b.lo;
+            assert_eq!(b.features.is_empty(), i == 2);
+            for (_, points) in b.features {
+                assert!(points.iter().all(|q| q[1] >= b.lo - 1e-8 && q[1] <= b.hi + 1e-8));
+            }
+            for turn in -20..=20 {
+                let v = b.hi * turn as f64 / 21.;
+                let (y, z, d, e) = if i % 2 == 0 {
+                    let sign = if i == 0 { 1. } else { -1. };
+                    (v * sign, r * sign, 0., sign)
+                } else {
+                    let sign = if i == 1 { -1. } else { 1. };
+                    let (a, c) = (v / r).sin_cos();
+                    (sign * (15. + r * c), -sign * r * a, sign * c, -sign * a)
+                };
+                let (k, q) = flat_at(&p, [110., y, z], [0., d, e]);
+                assert_eq!(k, i);
+                assert!((q[1] - v).abs() < 1e-8, "{i} {q:?} {v}");
+            }
+        }
+        assert!((length - s.perimeter()).abs() < 1e-8);
+    }
+
+    #[test]
     fn sections_take_a_default_corner_and_refuse_what_cant_be_a_tube() {
         let s = Section::new(Shape::Square, 50.0, None, 3.0, None).unwrap();
         assert_eq!(s.corner_radius(), 6.0);
-        assert_eq!(s.flat_half(Face::Top), 19.0);
+        assert_eq!(s.flat_limits(Face::Top, true), (-19.0, 19.0));
         assert_eq!(s.label(), "50 × 50 × 3");
         let r = Section::new(Shape::Rectangular, 80.0, Some(40.0), 3.0, Some(5.0)).unwrap();
-        assert_eq!((r.flat_half(Face::Top), r.flat_half(Face::Side)), (35.0, 15.0));
+        assert_eq!(r.flat_limits(Face::Top, true), (-35.0, 35.0));
+        assert_eq!(r.flat_limits(Face::Side, true), (-15.0, 15.0));
         assert_eq!(Section::new(Shape::Round, 48.3, None, 3.0, None).unwrap().label(), "Ø48.3 × 3");
         assert!(Section::new(Shape::Square, 20.0, None, 10.0, None).unwrap_err().contains("thinner wall"));
         assert!(Section::new(Shape::Square, 20.0, None, 5.0, None).unwrap_err().contains("corner=…"));
@@ -2061,7 +2954,7 @@ mod tests {
     #[test]
     fn a_feature_on_a_round_tube_wraps_round_it() {
         let mut p = TubePart::new("DEMO-TUBE-2", 0, "", Section::new(Shape::Round, 48.3, None, 3.0, None).unwrap(), 400.0, 1).unwrap();
-        p.add_feature(Feature { kind: Kind::Rectangle { width: 30.0, height: 40.0, corner: 4.0 }, on: On::Around(90.0), along: 200.0, across: 0.0 }).unwrap();
+        p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Rectangle { width: 30.0, height: 40.0, corner: 4.0 }, on: On::Around(90.0), along: 200.0, across: 0.0 }).unwrap();
         let path = cut_path(&p, 0);
         let r = 48.3 / 2.0;
         for c in &path {
@@ -2091,7 +2984,7 @@ mod tests {
         // 2 mm from the left end (the wall is 3).
         p.add_feature(hole(On::Face(Face::Side), 7.0, 0.0, 10.0)).unwrap();
         // Over the first.
-        p.add_feature(Feature { kind: Kind::Slot { length: 30.0, width: 8.0, angle: 0.0 }, on: On::Face(Face::Top), along: 115.0, across: 0.0 }).unwrap();
+        p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Slot { length: 30.0, width: 8.0, angle: 0.0 }, on: On::Face(Face::Top), along: 115.0, across: 0.0 }).unwrap();
         // Same place, other face: fine.
         p.add_feature(hole(On::Face(Face::Bottom), 100.0, 0.0, 12.0)).unwrap();
         let pr = problems(&p);
@@ -2120,9 +3013,9 @@ mod tests {
     #[test]
     fn features_that_cant_be_cut_are_refused() {
         let mut p = square();
-        let e = p.add_feature(Feature { kind: Kind::Slot { length: 8.0, width: 10.0, angle: 0.0 }, on: On::Face(Face::Top), along: 100.0, across: 0.0 }).unwrap_err();
+        let e = p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Slot { length: 8.0, width: 10.0, angle: 0.0 }, on: On::Face(Face::Top), along: 100.0, across: 0.0 }).unwrap_err();
         assert!(e.contains("angle=90"), "{e}");
-        assert!(p.add_feature(Feature { kind: Kind::Rectangle { width: 10.0, height: 8.0, corner: 5.0 }, on: On::Face(Face::Top), along: 100.0, across: 0.0 }).is_err());
+        assert!(p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Rectangle { width: 10.0, height: 8.0, corner: 5.0 }, on: On::Face(Face::Top), along: 100.0, across: 0.0 }).is_err());
         assert!(p.add_feature(hole(On::Around(45.0), 100.0, 0.0, 8.0)).unwrap_err().contains("face=top"));
         assert!(p.add_feature(hole(On::Face(Face::Top), 100.0, 0.0, 0.0)).is_err());
         assert!(p.features.is_empty());
@@ -2159,8 +3052,7 @@ mod tests {
         assert_eq!((b[1].lo, b[1].hi), (-19.0, 19.0));
     }
 
-    /// TU14: an end cut goes round the whole outside at its end, from the
-    /// middle of Top towards the Side, and closes.
+    /// TU14, TL184. Each end closes. The two cuts turn opposite ways.
     #[test]
     fn an_end_cut_goes_round_the_outside_from_the_top() {
         let p = square();
@@ -2169,8 +3061,8 @@ mod tests {
             assert_eq!(e.first().map(|c| c.p), Some([x, 0.0, 25.0]));
             assert_eq!(e.first().map(|c| c.p), e.last().map(|c| c.p));
             assert!(e.iter().all(|c| c.p[0] == x && c.tool == c.normal));
-            // Towards the Side (−Y) first.
-            assert!(e[1].p[1] < 0.0 && e[1].p[2] == 25.0, "{:?}", e[1]);
+            assert_eq!(e[1].p[1] < 0.0, right);
+            assert_eq!(e[1].p[2],25.0);
             let flats_and_corners = 4.0 * 38.0 + std::f64::consts::TAU * 6.0;
             assert!((path_length(&e) - flats_and_corners).abs() < 0.05, "{}", path_length(&e));
         }
@@ -2249,7 +3141,7 @@ mod tests {
         // Side (ending below the middle) to Other side: the tube turns half
         // round between them, the tool the same way round as the point.
         for (face, along, across) in [(Face::Side, 450.0, -10.0), (Face::OtherSide, 300.0, 0.0), (Face::Top, 100.0, 0.0)] {
-            p.add_feature(Feature { kind: Kind::Hole { diameter: 12.0 }, on: On::Face(face), along, across }).unwrap();
+            p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Hole { diameter: 12.0 }, on: On::Face(face), along, across }).unwrap();
         }
         p.set_end(true, EndCut { side: 30.0, ..Default::default() }).unwrap();
         let r = run(&p);

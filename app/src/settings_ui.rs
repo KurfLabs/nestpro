@@ -288,6 +288,7 @@ pub struct SettingsUi {
     /// Connection / machine being edited.
     pub sel_conn: usize,
     pub sel_machine: usize,
+    tube_presets: Option<Box<crate::tubeoutput::presets::Manager>>,
     /// Password typed for the selected connection (never saved as text).
     pub pw_input: String,
     pub note: String,
@@ -786,6 +787,7 @@ impl App {
 
     pub fn open_settings(&mut self, s: Section) {
         self.setui.raise = self.setui.open;
+        self.setui.tube_presets = None;
         self.setui.open = true;
         self.setui.filter.clear();
         self.setui.removal = None;
@@ -1405,6 +1407,9 @@ impl App {
             row(ui, "Database in use", |ui| {
                 ui.label(self.cfg.conn().map_or("none".to_string(), |c| c.name.clone()));
             });
+            egui::CollapsingHeader::new("Compression notices").show(ui, |ui| {
+                ui.label(RichText::new(include_str!("../assets/zlib-bitexact-LICENSE.txt")).size(11.5));
+            });
         });
         ui.add_space(10.0);
         card(ui, "Compared with the original", "", |ui| {
@@ -1607,7 +1612,19 @@ impl App {
     }
 
     fn settings_machines(&mut self, ui: &mut egui::Ui) {
+        if let Some(mut panel) = self.setui.tube_presets.take() {
+            if ui.button("Back to machines").clicked() {
+                return;
+            }
+            ui.label(design::heading(ui, "LT8 presets", 19.));
+            panel.show(ui, &self.library_at(), None);
+            self.setui.tube_presets = Some(panel);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
+            if ui.button("LT8 presets…").clicked() {
+                self.setui.tube_presets = Some(crate::tubeoutput::presets::Manager::new(&self.library_dir(), None));
+            }
             if ui.button("+ New machine").clicked() {
                 // PO3: on the first post that is on.
                 self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: crate::engine::posts::first_on(&self.cfg), ..Default::default() });

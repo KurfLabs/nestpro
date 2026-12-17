@@ -48,6 +48,7 @@ pub fn layouts() -> BTreeMap<String, u32> {
         ("library".to_string(), crate::library::VERSION),
         ("materials".to_string(), crate::engine::material::VERSION),
         ("stock".to_string(), crate::stock::LAYOUT),
+        ("bar_stock".to_string(), crate::engine::barstock::LAYOUT),
     ])
 }
 
@@ -591,6 +592,7 @@ fn kind_words(kind: &str) -> (String, bool) {
         "library" => ("library parts".into(), true),
         "materials" => ("materials".into(), true),
         "stock" => ("the sheet stock".into(), false),
+        "bar_stock" => ("the bar stock".into(), false),
         k => (format!("{k} files"), true),
     }
 }
@@ -673,7 +675,7 @@ fn may_roll_back(dir: &Path, s: &ShopFile, who: &Who, this: &str, changes: &[One
 
 /// UP24: the kinds of shop record a roll back makes saveable on the release
 /// gone back to again (UP25), as its warning names them.
-pub const RECORDS: &str = "Jobs, library parts, the Library's list, the sheet stock, the material list and the shop file";
+pub const RECORDS: &str = "Jobs, library parts, the Library's list, sheet and bar stock, the material list and the shop file";
 
 /// UP24: what rolling the shop in `dir` back would do, as the window warns
 /// before it: refused (with the reason, as Roll back itself would refuse

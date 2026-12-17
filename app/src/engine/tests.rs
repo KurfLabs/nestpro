@@ -326,7 +326,10 @@ fn every_op_has_a_schema_and_mcp_lists_them() {
     assert_eq!(tools.len(), ops::OPS.len());
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
-        assert!(t["name"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        let name = t["name"].as_str().unwrap();
+        assert!(name.starts_with(|c: char| c.is_ascii_lowercase()));
+        assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
+        assert_eq!(ops::find(name).unwrap().tool_name(), name);
     }
     let bad = crate::mcp::handle(&mut s, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nest", "arguments": {}}})).unwrap();
     assert_eq!(bad["result"]["isError"], true, "no job open yet");
@@ -14122,7 +14125,7 @@ fn the_roll_back_warning_names_what_may_be_lost_and_the_pcs() {
     assert_eq!(
         ask.lines,
         [
-            "Jobs, library parts, the Library's list, the sheet stock, the material list and the shop file saved since 0.5.0 was rolled out may lose what only 0.5.0 knew about them when saved again.",
+            "Jobs, library parts, the Library's list, sheet and bar stock, the material list and the shop file saved since 0.5.0 was rolled out may lose what only 0.5.0 knew about them when saved again.",
             "PC-A (this PC) is on 0.5.0: it opens the shop read-only until it goes back to 0.4.0 (when its program closes).",
             "PC-B is on 0.5.0: it opens the shop read-only until it goes back to 0.4.0 (when its program closes).",
             "PC-D is on 0.3.2: it installs 0.4.0 from the shop folder when its program closes.",
@@ -15634,6 +15637,695 @@ fn the_harder_practice_work_orders_open_wrong_each_in_its_own_way() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn native_lt8_review_uses_only_the_chosen_machine_and_never_copies_a_part() {
+    use super::{bpf, tubebench::demo};
+    let (dir, _, mut s) = made_job("native_lt8_review", "DEMO.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"channel", "width":80, "height":48, "wall":3, "length":300, "qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    let profile = dir.join("demo.ini");
+    let ini = demo::MACHINE_INI;
+    std::fs::write(&profile,ini).unwrap();
+    let r = call(&mut s, "tube_lt8", None, json!({"part":1,"settings":profile,"grade":"FE"}));
+    let data = &r["data"];
+    assert_eq!(data["format"], "nestpro-lt8-study-v1");
+    assert_eq!(data["programs"][0]["cuts"].as_array().unwrap().len(),3);
+    assert_eq!(data["programs"][0]["cuts"][0]["open"],true);
+    let trace = &data["programs"][0]["trace"][0];
+    assert_eq!(trace["operation"], "Open start");
+    let trim = &data["trim_trace"][0];
+    assert_eq!(trim["operation"], "Straight trim");
+    assert_eq!(trim["faces"].as_array().unwrap().len(), 10);
+    assert_eq!(trim["faces"][0]["role"], "Outside lead");
+    assert_eq!(trim["faces"][3]["row_selection"]["basis"], "automatic");
+    assert_eq!(trim["faces"][3]["row_selection"]["corner"], true);
+    assert!(trim["faces"][0].get("path").is_none());
+    assert_eq!(trace["faces"][0]["role"], "Outside lead");
+    assert!(trace["faces"][0].get("path").is_none());
+    let detailed = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":profile,"grade":"FE","paths":true}));
+    let program = &detailed["data"]["programs"][0];
+    assert_eq!(program["main_program"], data["programs"][0]["main_program"]);
+    assert_eq!(program["trace"][0]["faces"][0]["path"][0]["position_mm"], trace["from_mm"]);
+    assert_eq!(program["trace"][2]["operation"], "Open separation");
+    assert_eq!(detailed["data"]["straight_trim"], data["straight_trim"]);
+    let stock_trace = &detailed["data"]["trim_trace"][0];
+    assert_eq!(stock_trace["faces"][0]["path"][0]["position_mm"], trim["from_mm"]);
+    assert_eq!(stock_trace["faces"][2]["tracking"], true);
+    assert!(stock_trace["faces"][2]["path"].as_array().unwrap().iter().any(|q| q["stock"].is_object()));
+    let last = stock_trace["program_lines"][1].as_u64().unwrap() as usize;
+    assert_eq!(data["straight_trim"].as_str().unwrap().lines().nth(last - 1), Some("pGeoTerm"));
+    assert!(data["programs"][0]["cuts"][0]["height_sample"].is_array());
+    assert!(data["programs"][0]["main_program"].as_str().unwrap().contains("(MAT_SECTION,10)"));
+    assert!(data["weld_pre_clean"].is_null());
+    assert!(err(&mut s, "tube-lt8", json!({"part":1,"settings":profile,"grade":"UNKNOWN"})).contains("material code"));
+    assert!(err(&mut s, "tube-lt8", json!({"bar":1,"settings":profile,"grade":"FE"})).contains("Nest bars"));
+    let bpf_path=dir.join("DEMO-REF.bpf");
+    let bytes=bpf::test_file(&[
+        ("0.1.0.0",b"Unrelated geometry"),
+        ("1.2.1.1",b"Other settings"),
+        ("2.2.1.1",ini.as_bytes()),
+        ("2.2.0.0",b"<index><Family>LT8</Family><Ver>V02.01.00</Ver><Opt_14>Other part</Opt_14></index>"),
+        ("2.7.0.0",b"Unrelated program"),
+    ]);
+    std::fs::write(&bpf_path,&bytes).unwrap();
+    assert!(err(&mut s, "tube-lt8", json!({"part":1,"settings":bpf_path,"grade":"FE"})).contains("several"));
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let out=dir.join("LT8-study.json");
+    call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":bpf_path,"machine":2,"grade":"FE","out":out}));
+    let saved:Value=serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["machine"],2);
+    assert_eq!(saved["programs"][0]["main_program"], data["programs"][0]["main_program"]);
+    assert_eq!(saved["programs"][1]["copies"],2);
+    assert_eq!(saved["placements"][2]["shared"],true);
+    assert!(!saved.to_string().contains("Unrelated"));
+    assert_eq!(std::fs::read(bpf_path).unwrap(),bytes);
+    assert!(err(&mut s, "tube-lt8", json!({"part":1,"settings":profile,"grade":"FE","out":dir.join("cut.spf")})).contains(".json"));
+}
+
+#[test]
+fn an_agent_copies_a_complete_angle_drawing_edits_it_and_keeps_the_source_unchanged() {
+    let (dir, job, mut s) = made_job("angle_copy", "DEMO-COPY.snjob", json!({}));
+    let file = dir.join("DEMO-ANGLE.bpf");
+    let source = super::tubebench::fixture::angle(|_, _| {});
+    std::fs::write(&file, &source).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let copy = &r["data"]["verification"]["editable_copy"];
+    assert_eq!(copy["available"], true);
+    assert_eq!(copy["comparison"]["contours"], 3);
+    assert_eq!(r["data"]["drawing"]["length_mm"], 300.0);
+    let args = json!({"file":file, "material":"steel", "qty":2, "name":"Bracket"});
+    let r = call(&mut s, "tube-import-bpf", None, args.clone());
+    assert_eq!(r["data"]["qty"], 2);
+    assert_eq!(r["data"]["section"]["shape"], "angle");
+    let f = &r["data"]["features"][0];
+    assert_eq!(f["along"], 90.0);
+    assert_eq!(f["across"], 3.0);
+    assert_eq!(f["on"]["face"], "side");
+    assert!(err(&mut s, "tube-import-bpf", args).contains("already has a tube part"));
+    assert!(err(&mut s, "tube-import-bpf", json!({"file":file})).contains("material"));
+    let other = dir.join("DEMO-BAD.bpf");
+    std::fs::write(&other, super::tubebench::fixture::angle(|_, nest| {
+        *nest = nest.replace("DrawLen>300", "DrawLen>200");
+    })).unwrap();
+    let why = err(&mut s, "tube-import-bpf", json!({"file":other,"material":"steel"}));
+    assert!(why.contains("DrawLen") && why.contains("tube-bpf"), "{why}");
+    call(&mut s, "tube-feature-change", None, json!({"part":"Bracket","feature":1,"along":125}));
+    call(&mut s, "tube-nest", None, json!({"length":1800}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({}));
+    let parts = r["data"]["tube_parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["features"][0]["along"], 125.0);
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1, "settings":file, "grade":"FE"}));
+    assert_eq!(r["data"]["programs"][0]["copies"], 2);
+    assert_eq!(std::fs::read(file).unwrap(), source);
+}
+
+#[test]
+fn tube_tabs_survive_editing_reopen_and_nesting_and_cross_with_the_laser_off() {
+    let (dir, file, mut s) = made_job("tube_tabs", "DEMO.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":80,"height":45,"wall":3,"length":400,"qty":2}));
+    let args = json!({"part":1,"kind":"rectangle","face":"bottom","along":90,"width":22,"height":14,"tabs":2,"tab_width":2});
+    let r = call(&mut s, "tube-feature", None, args);
+    assert_eq!(r["data"]["features"][0]["cut_length"],68.0);
+    assert_eq!(r["data"]["run"]["pierces"],5);
+    let edited = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"tab_at":45,"optional_tabs":true}));
+    let f = &edited["data"]["features"][0];
+    assert_eq!(f["tabs"],json!({"count":2,"width":2.0,"position":45.0,"optional":true}));
+    assert_eq!(f["tab_spans"].as_array().unwrap().len(),2);
+    for bad in [json!({"part":1,"feature":1,"tabs":-1}),json!({"part":1,"feature":1,"tabs":33}),
+        json!({"part":1,"feature":1,"tab_width":42}),json!({"part":1,"feature":1,"tab_at":0})] {
+        assert!(err(&mut s, "tube-feature-change", bad).to_ascii_lowercase().contains("tab"));
+    }
+    call(&mut s, "tube-nest", None, json!({"length":2400,"common":true}));
+    let mut s=Session::new(Ctx::builtin());
+    let r=call(&mut s, "tube-info", file.to_str(), json!({"part":1,"points":true}));
+    let design=&r["data"]["tube_parts"][0];
+    assert_eq!(design["features"][0]["tabs"],f["tabs"]);
+    let off = design["run"]["cuts"][1]["from"].as_f64().unwrap()+16.2 / super::tube::RUN_CUT;
+    let snap = call(&mut s, "render", None, json!({"tube":1,"view":"unrolled","run":off,"out":dir.join("tab.png")}));
+    assert!(snap["message"].as_str().unwrap().contains("laser off"));
+    let review=call(&mut s, "tube-program", None, json!({"bar":1}));
+    let cuts=review["data"]["programs"][0]["cuts"].as_array().unwrap();
+    for k in [1,3] {
+        assert_eq!(cuts[k]["length"],68.0);
+        let t=&cuts[k]["tabs"][0];
+        assert_eq!(t["optional"],true);
+        assert_eq!(cuts[k]["points"][t["first_point"].as_u64().unwrap() as usize-1]["cut_to_next"],false);
+        assert_eq!(cuts[k]["points"][t["last_point"].as_u64().unwrap() as usize-1]["cut_to_next"],true);
+    }
+    let ini=dir.join("DEMO.ini");
+    std::fs::write(&ini,super::tubebench::demo::MACHINE_INI).unwrap();
+    let r=call(&mut s, "tube-lt8", None, json!({"part":1,"grade":"FE","settings":ini}));
+    assert_eq!(r["data"]["programs"][0]["cuts"][1]["optional_joints"],2);
+    let removed=call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"tabs":0}));
+    assert_eq!(removed["data"]["features"][0]["cut_length"],72.0);
+    assert!(removed["data"]["features"][0]["tabs"].is_null());
+}
+
+#[test]
+fn an_agent_places_individual_tabs_on_both_channel_legs_and_reads_back_each_joint() {
+    let (dir, job, mut s) = made_job("channel_tabs", "DEMO.snjob", json!({}));
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":90,"height":62,"length":300,"wall":3}));
+    let v = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"rectangle","face":"side","along":90,"width":22,"height":14,"tab_positions":"10, 35, 85","tab_width":1.5}),
+    );
+    let f = &v["data"]["features"][0];
+    assert_eq!(f["tabs"]["count"], 3);
+    assert_eq!(f["cut_length"], 67.5);
+    for (k, at) in [7.2, 25.2, 61.2].iter().enumerate() {
+        let span = &f["tab_spans"][k];
+        assert!((span["from_mm"].as_f64().unwrap() - (at - 0.75)).abs() < 1e-8);
+        assert!((span["to_mm"].as_f64().unwrap() - (at + 0.75)).abs() < 1e-8);
+    }
+    let saved = std::fs::read(&job).unwrap();
+    for mut bad in [
+        json!({"tab_positions":"5,4"}),
+        json!({"tab_positions":"50,50"}),
+        json!({"tab_positions":"50,51"}),
+        json!({"tab_positions":"99.9"}),
+        json!({"tab_positions":"nan"}),
+        json!({"tab_positions":"0.1"}),
+        json!({"tab_positions":"7,10,"}),
+        json!({"tab_positions":"8,20","tab_at":40}),
+        json!({"tab_positions":"30,70","tabs":3}),
+        json!({"tabs":2}),
+        json!({"tabs":0,"tab_positions":"50"}),
+    ] {
+        bad["part"] = json!(1);
+        bad["feature"] = json!(1);
+        assert!(err(&mut s, "tube-feature-change", bad).to_lowercase().contains("tab"));
+        assert_eq!(std::fs::read(&job).unwrap(), saved);
+    }
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"optional_tabs":true,"tab_width":2}));
+    let v = call(&mut s, "tube-pattern", None, json!({"part":1,"feature":1,"opposite":true}));
+    assert_eq!(v["data"]["features"][0]["tabs"]["positions"], json!([10., 35., 85.]));
+    assert_eq!(v["data"]["features"][1]["tabs"]["positions"], json!([15., 65., 90.]));
+    let mut s = Session::new(Ctx::builtin());
+    let p = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    assert_eq!(p["data"]["tube_parts"][0]["features"][1]["tabs"], v["data"]["features"][1]["tabs"]);
+    let mut args = json!({"part":1,"settings":ini,"grade":"FE","package_check":"require","cam_check":"require"});
+    assert!(err(&mut s, "tube-lt8", args.clone()).contains("restart"));
+    args["package_check"] = json!("report");
+    let output = call(&mut s, "tube-lt8", None, args);
+    let report = &output["data"]["programs"][0]["package_check"];
+    assert_eq!(report["status"], "review", "{report}");
+    assert_eq!(report["stage"], "complete");
+    assert_eq!(report["error"], Value::Null);
+    assert!(report["notices"][0].as_str().unwrap().contains("restart"));
+    assert_eq!(report["rebuilt_layout"], true);
+    assert_eq!(report["matching_payloads"], report["records"].as_array().unwrap().len());
+    assert_eq!(report["matching_outputs"], report["outputs"]);
+    for k in [1, 2] {
+        assert_eq!(output["data"]["programs"][0]["cuts"][k]["optional_joints"], 3);
+    }
+    let reset = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":2,"tab_at":40,"tabs":2}));
+    assert_eq!(reset["data"]["features"][1]["tabs"], json!({"count":2,"width":2.,"optional":true,"position":40.}));
+}
+
+#[test]
+fn angle_and_channel_stock_features_and_reviews_like_an_agent() {
+    let (dir, path, mut s) = made_job("tube_open_sections", "DEMO-OPEN.snjob", json!({}));
+    for (i, (section, faces)) in [
+        ("angle", vec!["side", "bottom"]),
+        ("angle-mirrored", vec!["bottom", "other-side"]),
+        ("channel", vec!["side", "bottom", "other-side"]),
+        ("c-channel", vec!["top", "side", "bottom"]),
+        ("c-channel-mirrored", vec!["bottom", "other-side", "top"]),
+    ].into_iter().enumerate() {
+        let part = i + 1;
+        let a = call(&mut s, "tube-add", None, json!({"section":section, "width":90, "height":55, "wall":4, "length":270, "root":5, "toe":2, "qty":2}));
+        let sec = &a["data"]["section"];
+        assert_eq!(sec["shape"], section);
+        assert_eq!(sec["corner"], 0.0);
+        assert_eq!(sec["root"], 5.0);
+        assert_eq!(sec["toe"], 2.0);
+        assert_eq!(sec["faces"].as_array().unwrap().iter().map(|f| f["face"].as_str().unwrap()).collect::<Vec<_>>(), faces);
+        let missing = ["side", "top", "other-side"].into_iter().find(|f| !faces.contains(f)).unwrap();
+        assert!(err(&mut s, "tube-feature", json!({"part":part, "kind":"hole", "diameter":8, "face":missing, "along":100})).contains("open"));
+        call(&mut s, "tube-feature", None, json!({"part":part, "kind":"slot", "length":36, "width":10, "face":"bottom", "along":120}));
+        assert!(err(&mut s, "tube-feature-change", json!({"part":part, "feature":1, "face":missing})).contains("open"));
+        let info = call(&mut s, "tube-info", None, json!({"part":part, "points":true}));
+        let design = &info["data"]["tube_parts"][0];
+        assert!(design["run"]["cut_length"].as_f64().unwrap() > design["cut_length"].as_f64().unwrap());
+        assert_eq!(design["features"][0]["on"]["face"], "bottom");
+        let end = &design["ends"][0];
+        assert_eq!(end["closed"], false);
+        let points = end["path"].as_array().unwrap();
+        assert_ne!(points[0]["p"], points.last().unwrap()["p"]);
+        let snap = s.call("render", None, &json!({"tube":part, "view":"end","size":320, "out":dir.join(format!("end-{part}.png"))})).unwrap();
+        assert_eq!(&snap.image.unwrap()[1..4], b"PNG");
+    }
+    assert!(err(&mut s, "tube-add", json!({"section":"angle","width":80,"wall":4,"length":300})).contains("height"));
+    assert!(err(&mut s, "tube-add", json!({"section":"round","diameter":80,"root":3,"wall":4,"length":300})).contains("Root"));
+    call(&mut s, "tube-feature-change", None, json!({"part":1, "feature":1, "across":34}));
+    assert!(err(&mut s, "tube-program", json!({"part":1})).contains("root"));
+    call(&mut s, "tube-feature-change", None, json!({"part":1, "feature":1, "across":0}));
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":90,"height":55,"wall":4,"length":270,"root":6,"toe":2}));
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":90,"height":55,"wall":4,"length":270,"root":5,"toe":1}));
+    let b = call(&mut s, "tube-nest", None, json!({"common":true}));
+    assert_eq!(b["data"]["bars"].as_array().unwrap().len(), 7);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-program", path.to_str(), json!({"bar":"all"}));
+    let programs = r["data"]["programs"].as_array().unwrap();
+    assert_eq!(programs.len(), 7);
+    for program in &programs[..5] {
+        let cuts = program["cuts"].as_array().unwrap();
+        assert_eq!(cuts.len(), 5);
+        for cut in cuts {
+            let closed = cut["kind"] == "feature";
+            assert_eq!(cut["closed"], closed);
+            let points = cut["points"].as_array().unwrap();
+            assert_eq!(points.first().unwrap()["position"] == points.last().unwrap()["position"], closed);
+        }
+    }
+}
+
+#[test]
+fn an_agent_turns_only_the_eligible_piece_and_checks_the_two_programs() {
+    let (dir, file, mut s) = made_job("reversed_bar", "DEMO.snjob", json!({}));
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    for (shape, count) in [("channel", 2), ("angle", 1)] {
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":shape,"section":shape,"width":75,"height":50,"wall":3,"length":300,"qty":count}),
+        );
+    }
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"left","cope":"side","setback":26,"land":10,"chamfer":4}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","along":94,"across":5,"face":"side","diameter":8}),
+    );
+    let before = jobfile::load(&file).unwrap().tube_parts;
+    let plain = call(&mut s, "tube-nest", None, json!({"length":640,"trim":10,"tail":30,"gap":5,"common":true}));
+    assert_eq!(plain["data"]["bars"].as_array().unwrap().len(), 3);
+    assert_eq!(plain["data"]["reversed"], 0);
+    let turned = call(&mut s, "tube-nest", None, json!({"reverse":true}));
+    let saved = &turned["data"];
+    assert_eq!(saved["bars"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["reversed"], 1);
+    assert_eq!(saved["reverse_exclusions"][0]["part"], 2);
+    assert_eq!(saved["bars"][0]["pieces"][1]["reversed"], true);
+    assert_eq!(saved["bars"][0]["pieces"][1]["shared"], true);
+    assert_ne!(saved["plan_sha256"], plain["data"]["plan_sha256"]);
+    let mut s = Session::new(Ctx::builtin());
+    let data = call(&mut s, "tube-bars", file.to_str(), json!({}));
+    assert_eq!(&data["data"], saved);
+    assert_eq!(jobfile::load(&file).unwrap().tube_parts, before);
+    let prog = call(&mut s, "tube-program", None, json!({"bar":1}));
+    let p = &prog["data"]["programs"][0]["pieces"][1];
+    assert_eq!(p["reversed"], true);
+    assert_eq!(p["ends"][1]["copes"][1]["leg"], "other-side");
+    let report = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"bar":1,"settings":ini,"grade":"FE","package_check":"require","cam_check":"require"}),
+    );
+    let check = &report["data"];
+    assert_eq!(check["bar_check"]["status"], "match");
+    assert_eq!(check["bar_check"]["rows"][1]["reversed"], true);
+    assert_eq!(check["programs"][0]["reversed"], false);
+    assert_eq!(check["programs"][1]["reversed"], true);
+    assert_eq!(check["placements"][1]["reversed"], true);
+    let pdf = dir.join("DEMO.pdf");
+    let sheets = call(&mut s, "tube-print", None, json!({"out":pdf}));
+    assert_eq!(sheets["data"]["bars"][0]["reversed"], 1);
+    let plain2 = call(&mut s, "tube-nest", None, json!({"reverse":false}));
+    assert_eq!(plain2["data"], plain["data"]);
+}
+
+#[test]
+fn an_agent_can_reverse_before_rolling_or_resizing_the_stock() {
+    use super::tube::{Face, On, Shape};
+    let (_dir, file, mut s) = made_job("reverse_order", "DEMO.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":90,"height":50,"wall":4,"length":420}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":10,"along":100,"face":"bottom","across":6,"entry_angle":20,"lead_length":2,"lead_angle":25}),
+    );
+    let old = std::fs::read(&file).unwrap();
+    assert!(!err(&mut s, "tube-change", json!({"part":1,"section":"round","reverse":true})).is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    let copy = call(&mut s, "tube-change", None, json!({"part":1,"copy":true,"reverse":true}));
+    assert_eq!(copy["data"]["turned_faces"]["bottom"], "side");
+    let parts = jobfile::load(&file).unwrap().tube_parts;
+    assert_eq!(parts.len(), 2);
+    let a = &parts[1];
+    assert_eq!((a.section.width, a.section.height), (50., 90.));
+    let f = &a.features[0];
+    assert_eq!((f.on, f.along, f.across), (On::Face(Face::Side), 320., -6.));
+    assert_eq!(f.entry_angle, Some(200.));
+    assert_eq!(f.straight_lead().unwrap().angle, 205.);
+    let change = call(
+        &mut s,
+        "tube-change",
+        None,
+        json!({"part":1,"section":"angle-mirrored","roll":true,"reverse":true,"from_right":true,"length":530}),
+    );
+    assert_eq!(change["data"]["turned_faces"]["bottom"], "bottom");
+    assert_eq!(change["data"]["turned_faces"]["side"], "other-side");
+    let mut other = Session::new(Ctx::builtin());
+    call(&mut other, "tube-info", file.to_str(), json!({"part":1}));
+    let a = &jobfile::load(&file).unwrap().tube_parts[0];
+    assert_eq!(a.section.shape, Shape::AngleMirrored);
+    assert_eq!((a.section.width, a.section.height), (90., 50.));
+    assert_eq!(a.features[0].along, 430.);
+    assert_eq!(a.features[0].on, On::Face(Face::Bottom));
+}
+
+#[test]
+fn an_agent_can_nest_complementary_channel_ends_with_or_without_one_shared_pass() {
+    let (dir, file, mut s) = made_job("matched_channel", "DEMO-001.snjob", json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}),
+    );
+    for (end, angle) in [("left", -45), ("right", 45)] {
+        call(&mut s, "tube-end", None, json!({"part":1,"end":end,"top":angle}));
+    }
+    let simple = call(&mut s, "tube-nest", None, json!({"length":850,"tail":60,"trim":10,"gap":5,"common":true}));
+    assert_eq!(simple["data"]["bars"].as_array().unwrap().len(), 2);
+    let r = call(&mut s, "tube-nest", None, json!({"mitres":"gap"}));
+    assert_eq!(r["data"]["bars"].as_array().unwrap().len(), 1);
+    let bar = &r["data"]["bars"][0];
+    assert!((bar["gain"].as_f64().unwrap() - 160.).abs() < 1e-8);
+    assert_eq!(bar["used"], 900.);
+    assert!((bar["occupied"].as_f64().unwrap() - 740.).abs() < 1e-8);
+    assert!((bar["leftover"].as_f64().unwrap() - 30.).abs() < 1e-8);
+    assert_eq!(bar["pieces"][1]["shared"], false);
+    assert!(err(&mut s, "tube-nest", json!({"gap":0})).contains("positive"));
+    assert!(err(&mut s, "tube-nest", json!({"mitres":"auto"})).contains("off"));
+    let prog = call(&mut s, "tube-program", None, json!({"bar":1}));
+    assert_eq!(prog["data"]["programs"][0]["cuts"].as_array().unwrap().len(), 6);
+    let shared = call(&mut s, "tube-nest", None, json!({"mitres":"share","common":false}));
+    let b = &shared["data"]["bars"][0];
+    assert_eq!(b["pieces"][1]["shared"], true);
+    assert!((b["leftover"].as_f64().unwrap() - 40.).abs() < 1e-8);
+    let mut s = Session::new(Ctx::builtin());
+    let reopened = call(&mut s, "tube-bars", file.to_str(), json!({}));
+    assert_eq!(reopened["data"], shared["data"]);
+    let prog = call(&mut s, "tube-program", None, json!({"bar":1}));
+    assert_eq!(prog["data"]["programs"][0]["cuts"].as_array().unwrap().len(), 4);
+    assert_eq!(prog["data"]["programs"][0]["pieces"][1]["gain"], b["pieces"][1]["gain"]);
+    let out = dir.join("DEMO-mitres.pdf");
+    let page = call(&mut s, "tube-print", None, json!({"out":out}));
+    assert_eq!(page["data"]["bars"][0]["shared"], 2);
+    assert_eq!(page["data"]["bars"][0]["gain"], b["gain"]);
+    let off = call(&mut s, "tube-nest", None, json!({"mitres":"off"}));
+    assert_eq!(off["data"]["bars"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_agent_nests_unequal_mitres_and_reads_both_savings() {
+    for section in ["channel", "c-channel", "angle"] {
+        let (dir, file, mut s) = made_job(&format!("planes_{section}"), "DEMO.snjob", json!({}));
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":"DEMO-RAIL","section":section,"width":80,"height":50,"wall":3,"length":300,"qty":3}),
+        );
+        for (end, top) in [("left", -15), ("right", 30)] {
+            call(&mut s, "tube-end", None, json!({"part":1,"end":end,"top":top}));
+        }
+        let plain = call(&mut s, "tube-nest", None, json!({"length":948,"tail":60,"trim":10,"gap":5,"mitres":"gap"}));
+        assert_eq!(plain["data"]["bars"].as_array().unwrap().len(), 2);
+        let packed = call(&mut s, "tube-nest", None, json!({"mitres":"fit"}));
+        assert_eq!(packed["data"]["bars"].as_array().unwrap().len(), 1);
+        let gain = 80. * 15f64.to_radians().tan();
+        let bar = &packed["data"]["bars"][0];
+        assert!((bar["gain"].as_f64().unwrap() - 2. * gain).abs() < 1e-8);
+        assert!((bar["leftover"].as_f64().unwrap() - (2. * gain - 32.)).abs() < 1e-8);
+        assert_eq!(bar["pieces"][1]["shared"], false);
+        assert!(err(&mut s, "tube-nest", json!({"gap":0,"mitres":"fit"})).contains("positive"));
+        let mut s = Session::new(Ctx::builtin());
+        let again = call(&mut s, "tube-bars", file.to_str(), json!({}));
+        assert_eq!(again["data"], packed["data"]);
+        let prog = call(&mut s, "tube-program", None, json!({"bar":1}));
+        assert_eq!(prog["data"]["programs"][0]["cuts"].as_array().unwrap().len(), 6);
+        let ini = dir.join("DEMO.ini");
+        std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+        let source = std::fs::read(&file).unwrap();
+        let r = call(&mut s, "tube-lt8", None, json!({"settings":ini,"grade":"FE","bar":1,"package_check":"require"}));
+        let c = &r["data"]["bar_check"];
+        assert_eq!(c["status"], "match");
+        assert_eq!(c["gap_mm"], 10.);
+        assert_eq!(c["shared_starts"], 0);
+        assert_eq!(c["end_pairs"].as_array().unwrap().len(), 1);
+        let pair = &c["end_pairs"][0];
+        assert_eq!(pair["occurrences"], 2);
+        assert_eq!(pair["first_placement"], 1);
+        assert_eq!(pair["programs"], json!([1, 1]));
+        // Compare the six-place value restored from the bar record.
+        assert_eq!(pair["placed_gain_mm"], c["rows"][1]["gain_mm"]);
+        assert_eq!(pair["placed_gain_mm"], (gain * 1e6).round() / 1e6);
+        let est = &pair["estimate"];
+        assert_eq!(est["step_deg"], 0);
+        assert!(est.get("best").is_none());
+        assert!((1..360).contains(&est["common_degrees"].as_u64().unwrap()));
+        assert!(est["current"]["gain_mm"].as_f64().unwrap().is_finite());
+        assert_eq!(std::fs::read(&file).unwrap(), source);
+    }
+}
+
+#[test]
+fn program_status_counts_distinct_bars_and_keeps_the_sheet_export_separate() {
+    let (d, file, mut s) = made_job("status_counts", "DEMO.snjob", json!({"w":500,"h":300,"thickness":3}));
+    call(&mut s, "add-shape", None, json!({"shape":"rectangle","w":200,"h":200,"qty":6}));
+    call(&mut s, "nest", None, json!({"stock":"off"}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}),
+    );
+    let out = d.join("out");
+    let written = call(&mut s, "export", None, json!({"dir":out}));
+    let sheet = PathBuf::from(written["files"][0].as_str().unwrap());
+    let original = std::fs::read(&sheet).unwrap();
+    let design = d.join("design.json");
+    call(&mut s, "tube-program", None, json!({"part":1,"out":design}));
+    let sheet_only = call(&mut s, "program-status", None, json!({"reviews":[design],"dir":out,"require":"sheets"}));
+    let a = &sheet_only["data"];
+    assert_eq!(a["sheets"]["matches"], true, "{a}");
+    assert_eq!(a["sheets"]["runs"], 3);
+    assert_eq!(a["sheets"]["placed"], 6);
+    assert_eq!(a["paths"]["designs"], json!([1]));
+    assert_eq!(a["paths"]["pieces"], 0);
+    assert_eq!(a["lt8"]["pieces"], 0);
+    assert!(err(&mut s, "program-status", json!({"reviews":design,"dir":out,"require":"mixed"})).contains("Nest bars"));
+    call(&mut s, "tube-nest", None, json!({"length":650,"trim":10,"tail":40,"common":true}));
+    let single = d.join("single.json");
+    let all = d.join("all.json");
+    call(&mut s, "tube-program", None, json!({"bar":1,"out":single}));
+    call(&mut s, "tube-program", None, json!({"bar":"all","out":all}));
+    let before = std::fs::read(&file).unwrap();
+    let one =
+        call(&mut s, "program-status", None, json!({"reviews":format!("{};{}",single.display(),single.display())}));
+    assert_eq!(one["data"]["paths"]["pieces"], 2, "{one}");
+    assert_eq!(one["data"]["paths"]["missing_bars"], json!([2]));
+    assert_eq!(one["data"]["files"][1]["credited_bars"], 0);
+    assert!(!err(&mut s, "program-status", json!({"reviews":[design,single],"require":"paths"})).is_empty());
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(
+        &mut s,
+        "program-status",
+        file.to_str(),
+        json!({"dir":out,"reviews":[single,design,all,all],"require":"paths"}),
+    );
+    let data = &r["data"];
+    assert_eq!(data["paths"]["pieces"], 3);
+    assert_eq!(data["parts"][0]["path_pieces"], 3);
+    assert_eq!(data["parts"][0]["lt8_pieces"], 0);
+    assert_eq!(data["files"][2]["credited_bars"], 1);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(std::fs::read(&sheet).unwrap(), original);
+    let qty = call(&mut s, "tube-change", None, json!({"part":1,"qty":4}));
+    assert!(!qty.is_null());
+    let updated = call(&mut s, "program-status", None, json!({"reviews":[design,all]}));
+    assert_eq!(updated["data"]["paths"]["designs"], json!([]));
+    assert_eq!(updated["data"]["paths"]["pieces"], 0);
+    call(&mut s, "undo", None, json!({}));
+    let extra = sheet.with_extension("omx");
+    std::fs::write(&extra, &original).unwrap();
+    let r = call(&mut s, "program-status", None, json!({"dir":out}));
+    assert_eq!(r["data"]["sheets"]["matches"], false, "{r}");
+    assert!(extra.exists());
+    std::fs::remove_file(&extra).unwrap();
+    let mut changed = original;
+    changed[1] ^= 1;
+    std::fs::write(&sheet, &changed).unwrap();
+    assert!(err(&mut s, "program-status", json!({"dir":out,"require":"sheets"})).contains("sheet export"));
+    assert_eq!(std::fs::read(&sheet).unwrap(), changed);
+    call(&mut s, "tube-nest", None, json!({"length":1400}));
+    let r = call(&mut s, "program-status", None, json!({"reviews":[all,design]}));
+    assert_eq!(r["data"]["files"][0]["status"], "stale");
+    assert_eq!(r["data"]["files"][1]["status"], "current");
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    let r = call(&mut s, "program-status", None, json!({"reviews":[single,design]}));
+    assert!(r["data"]["files"].as_array().unwrap().iter().all(|f| f["status"] == "stale"));
+    assert_eq!(r["data"]["paths"]["pieces"], 0);
+}
+
+#[test]
+fn program_status_checks_the_entire_study_and_target_before_crediting_a_channel() {
+    use super::tubebench::demo;
+    let (d, file, mut s) = made_job("status_target", "DEMO.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    call(&mut s, "add-shape", None, json!({"shape":"rectangle","w":100,"h":150,"qty":2}));
+    call(&mut s, "nest", None, json!({"stock":"off"}));
+    let sheets = d.join("sheets");
+    call(&mut s, "export", None, json!({"dir":sheets}));
+    let profile = d.join("demo.ini");
+    let a = d.join("DEMO.json");
+    let b = d.join("DEMO-BAR.json");
+    let unversioned = d.join("unversioned.json");
+    std::fs::write(&profile, demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"settings":profile,"grade":"FE","bar":1,"out":unversioned,"package_check":"require"}),
+    );
+    let weak = json!({"settings":profile,"grade":"FE","reviews":[unversioned],"require":"packages"});
+    assert!(err(&mut s, "program-status", weak).contains("unversioned"));
+    std::fs::write(&profile, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-lt8", None, json!({"settings":profile,"grade":"FE","part":1,"out":a}));
+    call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"settings":profile,"grade":"FE","bar":1,"package_check":"require","playback":"1","out":b}),
+    );
+    let x = call(&mut s, "program-status", None, json!({"reviews":[a,b]}));
+    assert_eq!(x["data"]["files"][1]["status"], "unverified", "{x}");
+    assert_eq!(x["data"]["lt8"]["pieces"], 0);
+    let mut s = Session::new(Ctx::builtin());
+    let x = call(&mut s, "program-status", file.to_str(), json!({"reviews":[a,b,b],"settings":profile,"grade":"fe"}));
+    let data = &x["data"];
+    assert_eq!(data["lt8"]["pieces"], 3, "{data}");
+    assert_eq!(data["parts"][0]["lt8_design"], true);
+    assert_eq!(data["paths"]["pieces"], 0);
+    assert_eq!(data["files"][1]["record"]["diagnostics"]["package"], true);
+    assert_eq!(data["files"][2]["credited_bars"], 0);
+    assert_eq!(data["package_bars"], json!([1]), "{data}");
+    call(&mut s, "program-status", None, json!({"reviews":b,"settings":profile,"grade":"FE","require":"packages"}));
+    call(
+        &mut s,
+        "program-status",
+        None,
+        json!({"dir":sheets,"reviews":b,"settings":profile,"grade":"FE","require":"mixed"}),
+    );
+    assert!(
+        err(
+            &mut s,
+            "program-status",
+            json!({"dir":sheets,"reviews":a,"settings":profile,"grade":"FE","require":"mixed"})
+        )
+        .contains("Single designs")
+    );
+    let opt =
+        call(&mut s, "program-status", None, json!({"reviews":b,"settings":profile,"grade":"FE","lead_limit":4.0}));
+    assert_eq!(opt["data"]["files"][0]["status"], "stale");
+    assert_eq!(opt["data"]["lt8"]["pieces"], 0);
+    assert!(err(&mut s, "program-status", json!({"grade":"FE"})).contains("settings"));
+    std::fs::write(&profile, format!("{}\r\n", demo::MACHINE_INI)).unwrap();
+    assert!(
+        err(&mut s, "program-status", json!({"reviews":[b],"settings":profile,"grade":"FE","require":"lt8"}))
+            .contains("Different LT8")
+    );
+    let mut data = std::fs::read(&b).unwrap();
+    let i = data.windows(8).position(|w| w == b"playback").unwrap();
+    data[i] = b'P';
+    std::fs::write(&b, &data).unwrap();
+    let r = call(&mut s, "program-status", None, json!({"reviews":[b,file,d.join("absent.json")]}));
+    for file in r["data"]["files"].as_array().unwrap() {
+        assert_eq!(file["status"], "unreadable")
+    }
+    assert!(r["data"]["files"][0]["message"].as_str().unwrap().contains("changed"));
+    assert_eq!(std::fs::read(&b).unwrap(), data);
+}
+
+#[test]
+fn program_status_checks_packed_sheet_programs_and_dated_files() {
+    for key in ["water", "lc5", "bvc"] {
+        let (d, mut s) = if key == "bvc" {
+            let (d, mut s) = bystar_test("status_bvc");
+            let temp = d.join("hand");
+            call(&mut s, "export", None, json!({"dir":temp}));
+            let stale = call(&mut s, "program-status", None, json!({"dir":temp}));
+            let info = &stale["data"]["sheets"];
+            assert_eq!(info["matches"], false);
+            assert!(info["issues"].as_array().unwrap().iter().any(|i| i == "Sheet nest needs an update."));
+            assert!(info["files"].as_array().unwrap().iter().all(|f| f["issue"].is_null()));
+            call(&mut s, "nest", None, json!({"stock":"off"}));
+            (d, s)
+        } else {
+            let (d, _, mut s) = made_job_on(
+                &format!("status_{key}"),
+                "DEMO.snjob",
+                |_| blm_ctx(key == "lc5"),
+                json!({"w":500,"h":300,"thickness":3}),
+            );
+            if key == "water" {
+                s.ctx.post.omax = true
+            }
+            call(&mut s, "add-shape", None, json!({"shape":"rectangle","w":120,"h":100,"qty":1}));
+            call(&mut s, "nest", None, json!({"stock":"off"}));
+            (d, s)
+        };
+        let base = d.join("out");
+        let w = call(&mut s, "export", None, json!({"dir":base}));
+        let r = call(&mut s, "program-status", None, json!({"dir":base}));
+        assert_eq!(r["data"]["sheets"]["matches"], true, "{key} {r}");
+        let f = w["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| PathBuf::from(v.as_str().unwrap()))
+            .find(|p| {
+                p.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case(match key {
+                        "water" => "omx",
+                        "lc5" => "zip",
+                        _ => "bvc",
+                    })
+                })
+            })
+            .unwrap();
+        let mut bytes = std::fs::read(&f).unwrap();
+        if key == "water" {
+            let date = std::str::from_utf8(&bytes).unwrap().lines().nth(3).unwrap();
+            bytes = std::str::from_utf8(&bytes).unwrap().replacen(date, "44222.5", 1).into_bytes();
+            std::fs::write(&f, &bytes).unwrap();
+            call(&mut s, "program-status", None, json!({"dir":base,"require":"sheets"}));
+        }
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        std::fs::write(&f, &bytes).unwrap();
+        let r = call(&mut s, "program-status", None, json!({"dir":base}));
+        assert_eq!(r["data"]["sheets"]["matches"], false, "{key} {r}");
+        assert_eq!(std::fs::read(&f).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn bar_layout_and_reviews_survive_reopen_and_reject_outdated_orders() {
     let (dir, file, mut s) = made_job("bar_review", "DEMO-001.snjob", json!({}));
     call(&mut s, "tube-add", None, json!({"name":"Rail","section":"square","side":50,"wall":3,"length":600,"qty":3}));
@@ -15826,8 +16518,8 @@ fn older_jobs_open_unchanged_and_tube_parts_are_kept() {
     let j = jobfile::load(&job).unwrap();
     let p = &j.tube_parts[0];
     assert_eq!((p.section.shape, p.section.width, p.section.height, p.section.wall, p.section.corner), (tube::Shape::Rectangular, 80.0, 40.0, 3.0, Some(5.0)));
-    assert_eq!(p.features[0], tube::Feature { kind: tube::Kind::Slot { length: 30.0, width: 8.0, angle: 30.0 }, on: tube::On::Face(tube::Face::OtherSide), along: 250.0, across: -3.0 });
-    assert_eq!(p.ends, [tube::EndCut::default(); 2]);
+    assert_eq!(p.features[0], tube::Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: tube::Kind::Slot { length: 30.0, width: 8.0, angle: 30.0 }, on: tube::On::Face(tube::Face::OtherSide), along: 250.0, across: -3.0 });
+    assert_eq!(p.ends, [tube::EndCut::default(), tube::EndCut::default()]);
     // The sheet parts are as they were.
     assert_eq!(serde_json::to_value(&j).unwrap()["parts"], old["parts"]);
 
@@ -15882,7 +16574,7 @@ fn an_agent_mitres_and_bevels_a_tube_parts_ends() {
         assert!(e.contains(says), "{e}");
     }
     let j = jobfile::load(&job).unwrap();
-    assert_eq!(j.tube_parts[0].ends, [tube::EndCut::default(), tube::EndCut { top: 0.0, side: 45.0, bevel: 30.0 }]);
+    assert_eq!(j.tube_parts[0].ends, [tube::EndCut::default(), tube::EndCut { top: 0.0, side: 45.0, bevel: 30.0, ..Default::default() }]);
     // Ends that would meet inside a short part are refused.
     call(&mut s, "tube-add", None, json!({"name": "DEMO-TUBE-2", "section": "square", "side": 50, "wall": 3, "length": 60}));
     assert!(err(&mut s, "tube-end", json!({"part": 2, "end": "both", "side": 45})).contains("would meet"));
@@ -17827,6 +18519,44 @@ fn a_part_with_a_tiny_notch_and_a_small_fillet_is_written_and_read_back_in_order
 /// ByStar Fiber laser: this app's own switches for the machine maker's CAM form (#128).
 mod bysoft;
 
+#[test]
+fn tube_bpx_checks_repeated_bars_without_opening_referenced_parts() {
+    let d = dir("tube-bpx");
+    let file = d.join("DEMO.BPX");
+    let xml = super::tubebpx::tests::DEMO;
+    std::fs::write(&file, xml).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let review = call(&mut s, "tube-bpx", None, json!({"file":file}));
+    let info = &review["data"];
+    assert_eq!(info["bars"], 2);
+    assert_eq!(info["pieces"], 4);
+    assert_eq!(info["patterns"][0]["pieces"][1]["offset"], 1035.0);
+    assert_eq!(info["patterns"][0]["pieces"][1]["rotation"], 180.0);
+    assert_eq!(info["sections"][0]["parts"][0]["name"], "DEMO-RAIL.bpf");
+    let out = d.join("layout.json");
+    call(&mut s, "tube-bpx", None, json!({"file":file,"out":out}));
+    assert_eq!(&serde_json::from_slice::<Value>(&std::fs::read(&out).unwrap()).unwrap(), info);
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(err(&mut s, "tube-bpx", json!({"file":file,"out":out})).contains("new review filename"));
+    assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), xml);
+    std::fs::write(&file, xml.replace("<Offset>1035", "<Offset>1037")).unwrap();
+    assert!(err(&mut s, "tube-bpx", json!({"file":file})).contains("Placement 2 offset"));
+    std::fs::write(&file, xml).unwrap();
+    assert!(err(&mut s, "tube-bpx", json!({"file":file,"counters":true})).contains("active counters"));
+    let counted = super::tubebpx::tests::counted();
+    std::fs::write(&file, &counted).unwrap();
+    let r = call(&mut s, "tube-bpx", None, json!({"file":file,"counters":true}));
+    assert_eq!(r["data"]["accounting"]["counters_checked"], 2);
+    assert_eq!(r["data"]["accounting"]["axial_overlaps"], 1);
+    assert_eq!(r["data"]["patterns"][0]["pieces"][0]["remaining_placements"], 2);
+    std::fs::write(&file, counted.replace("<Left>2", "<Left>4")).unwrap();
+    let bad = d.join("DEMO-invalid.json");
+    assert!(err(&mut s, "tube-bpx", json!({"file":file,"out":bad})).contains("placement 1"));
+    assert!(!bad.exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// TUB-13, TUB-14: an agent scores our LT8 programs against the maker's
 /// from a folder of BLM part files (sub-folders too): a part whose program is
 /// ours line for line counts as a match, one with a line changed lists the
@@ -17850,12 +18580,20 @@ fn tube_bench_scores_our_lt8_programs_against_the_makers() {
     let review = call(&mut s, "tube-bpf", None, json!({"file":d.join("DEMO-001.bpf")}));
     assert_eq!(review["data"]["main_program"], ours);
     assert!(review["data"]["warning"].as_str().unwrap().contains("review only"));
+    assert!(review["data"]["straight_trim"].as_str().unwrap().contains("pGeoInit(1,0,0)"));
+    assert!(review["data"]["support_table"].as_str().unwrap().contains("rFwTab[359]="));
+    assert!(review["data"]["scrap_table"].as_str().unwrap().contains("1;145;20000;145;"));
+    assert!(review["data"]["weld_pre_clean"].as_str().unwrap().contains("EndFor"));
     let r = call(&mut s, "tube-bench", None, json!({"folder": d.to_str().unwrap()}));
     let m = r["message"].as_str().unwrap();
     assert!(m.starts_with("1 of 2 part(s) match the maker's LT8 program line for line"), "{m}");
     let parts = r["data"]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["part"], "DEMO-001");
     assert_eq!(parts[0]["exact"], true);
+    assert_eq!(parts[0]["verified"], false);
+    assert_eq!(r["data"]["verification"]["verified_parts"],0);
+    assert_eq!(r["data"]["verification"]["by_output"]["support"]["missing"],2);
+    assert!(err(&mut s,"tube-bench",json!({"folder":d.to_str().unwrap(),"strict":true})).contains("straight_trim missing"));
     assert_eq!(parts[0]["places"], 0);
     assert_eq!(parts[0]["percent"], 100.0);
     assert_eq!(parts[1]["part"], "DEMO-002");
@@ -17891,6 +18629,103 @@ fn tube_bench_scores_our_lt8_programs_against_the_makers() {
     assert!(e.contains("no part file DEMO-009.bpf"), "{e}");
     let e = err(&mut s, "tube-bench", json!({"folder": d.to_str().unwrap(), "diffs": 500}));
     assert!(e.contains("0 to 200"), "{e}");
+
+    let mut blocks = vec![("0.1.0.0".to_string(),xml.into_bytes()), ("2.2.1.1".into(),ini.as_bytes().to_vec())];
+    for (k, field) in ["main_program","straight_trim","support_table","scrap_table","weld_pre_clean"].into_iter().enumerate() {
+        blocks.push((format!("2.{}.0.0",7+k),latin1(review["data"][field].as_str().unwrap())));
+    }
+    blocks.push(("0.2.0.0".into(), tubebench::demo::PART_INDEX.as_bytes().to_vec()));
+    blocks.push(("2.2.0.0".into(), tubebench::demo::MACHINE_INDEX.as_bytes().to_vec()));
+    let file = d.join("DEMO-004.bpf");
+    std::fs::write(&file,bpf::test_file(&blocks.iter().map(|(id,bytes)|(id.as_str(),bytes.as_slice())).collect::<Vec<_>>())).unwrap();
+    let args = json!({"folder":d.to_str().unwrap(),"part":"DEMO-004","machine":2,"strict":true,"redraw":true});
+    let report=call(&mut s,"tube-bench",None,args.clone());
+    assert_eq!(report["data"]["verification"]["nesting"]["missing"], 1);
+    let mut nested = args.clone();
+    nested["nesting"] = json!(true);
+    assert!(err(&mut s,"tube-bench",nested).contains("Missing nesting record"));
+    let mut required = args;
+    required["require"] = json!("square+closed-cut,straight-lead");
+    let covered = call(&mut s, "tube-bench", None, required.clone());
+    let counts = &covered["data"]["verification"]["coverage"];
+    assert_eq!(counts["cases"]["square"]["verified_and_redrawn"], 1);
+    assert_eq!(counts["cases"]["channel"]["verified"], 0);
+    assert_eq!(counts["distinct_cam_inputs"], 1);
+    required["require"] = json!("channel+both-open-ends,c-channel");
+    let missing = err(&mut s, "tube-bench", required.clone());
+    assert!(missing.contains("channel+both-open-ends, c-channel"),"{missing}");
+    required["require"] = json!("imaginary");
+    assert!(err(&mut s, "tube-bench", required).contains("Unknown or empty LT8 case"));
+    assert_eq!(report["data"]["verification"]["verified_parts"],1);
+    assert_eq!(report["data"]["verification"]["matching_outputs"],5);
+    assert_eq!(report["data"]["verification"]["matching_program_sets"],1);
+    assert_eq!(report["data"]["verification"]["matching_native_stocks"],1);
+    assert_eq!(report["data"]["parts"][0]["native_stock_matches"],true);
+    assert_eq!(report["data"]["verification"]["by_index"]["machine_index"]["match"],1);
+    assert_eq!(report["data"]["verification"]["index_fields_checked"],64);
+    assert_eq!(report["data"]["verification"]["index_fields_unchecked"],0);
+    assert_eq!(report["data"]["verification"]["by_index"]["part_index"]["match"],1);
+    assert_eq!(report["data"]["parts"][0]["verified"],true);
+    assert!(err(&mut s,"tube-bpf",json!({"file":file,"machine":1})).contains("target 1"));
+    let out = d.join("lt8-review.json");
+    call(&mut s,"tube-bpf",None,json!({"file":file,"machine":2,"out":out}));
+    let saved:Value=serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["main_program"],ours);
+    assert_eq!(saved["verification"]["machine"],2);
+    assert_eq!(saved["verification"]["outputs"][4]["status"],"match");
+    assert_eq!(saved["verification"]["indexes"][0]["checked"],44);
+    assert_eq!(saved["verification"]["indexes"][1]["checked"],20);
+    let mut wrong = blocks.clone();
+    wrong.iter_mut().find(|(k,_)|k=="0.2.0.0").unwrap().1 =
+        tubebench::demo::PART_INDEX.replace("<PierceNum>1", "<PierceNum>2").into_bytes();
+    let stale = d.join("DEMO-STALE.bpf");
+    std::fs::write(&stale,bpf::test_file(&wrong.iter().map(|(id,bytes)|(id.as_str(),bytes.as_slice())).collect::<Vec<_>>())).unwrap();
+    let failure=err(&mut s,"tube-bench",json!({"folder":d.to_str().unwrap(),"part":"DEMO-STALE","machine":2,"strict":true}));
+    assert!(failure.contains("PierceNum"),"{failure}");
+    std::fs::remove_file(stale).unwrap();
+    let shifted = d.join("DEMO-005.bpf");
+    std::fs::write(&shifted, bpf::test_file(&[
+        ("0.1.0.0", tubebench::demo::two_holes().as_bytes()),
+        ("1.2.1.1", ini.as_bytes()),
+        ("0.4.0.0", tubebench::demo::SHIFTED.as_bytes()),
+    ])).unwrap();
+    let shifted = call(&mut s, "tube-bpf", None, json!({"file":shifted}));
+    let offsets = &shifted["data"]["verification"]["offsets"];
+    assert_eq!(offsets["applied"], true);
+    assert_eq!(offsets["shifted_cuts"], 1);
+    assert_eq!(offsets["x_mm"], 3.5);
+    let tabbed = d.join("DEMO-006.bpf");
+    std::fs::write(&tabbed,bpf::test_file(&[
+        ("0.1.0.0",tubebench::demo::jointed(true,true).as_bytes()),
+        ("1.2.1.1",ini.as_bytes()),
+    ])).unwrap();
+    let tab = call(&mut s, "tube-bpf", None, json!({"file":tabbed, "paths":true}));
+    let trace = &tab["data"]["trace"][0];
+    assert_eq!(tab["data"]["trim_trace"][0]["operation"], "Straight trim");
+    assert!(tab["data"]["trim_trace"][0]["faces"][0]["path"].is_array());
+    assert_eq!(trace["faces"][0]["row_selection"]["basis"], "automatic");
+    assert_eq!(trace["operation"], "Closed cut");
+    assert!(trace["faces"].as_array().unwrap().iter().any(|f| f["role"]=="Optional tab" && f["path"].is_array()));
+    assert_eq!(tab["data"]["section"]["shape"],"square");
+    assert_eq!(tab["data"]["verification"]["optional_joints"],1);
+    assert!(tab["data"]["main_program"].as_str().unwrap().contains("pJntInit(2,1)"));
+    let inches = d.join("DEMO-007.bpf");
+    std::fs::write(&inches, bpf::test_file(&[
+        ("0.1.0.0", tubebench::units::inch_cam().as_bytes()),
+        ("1.2.1.1", ini.as_bytes()),
+        ("1.7.0.0", &latin1(&ours)),
+    ])).unwrap();
+    let inch = call(&mut s, "tube-bpf", None, json!({"file":inches}));
+    let check = &inch["data"]["verification"];
+    assert_eq!(check["cam_unit"], "in");
+    assert_eq!(check["drawing_unit"], "mm");
+    assert_eq!(check["cam_format"], "3.0");
+    assert_eq!(inch["data"]["main_program"], ours);
+    let batch = call(&mut s, "tube-bench", None, json!({"folder":d.to_str().unwrap(), "part":"DEMO-007"}));
+    assert_eq!(batch["data"]["verification"]["cam_units"]["in"], 1);
+    assert_eq!(batch["data"]["verification"]["drawing_units"]["mm"], 1);
+    assert_eq!(saved["support_table"],review["data"]["support_table"]);
+    assert!(err(&mut s,"tube-bpf",json!({"file":file,"out":out})).contains("new review filename"));
 }
 
 // ---- AG17: the part check, a part against the customer's own drawing ----
@@ -18218,4 +19053,5868 @@ fn the_part_check_proves_nothing_it_cant_read() {
     assert!(e.contains("DXF") && e.contains("STEP"), "{e}");
     let e = err(&mut s, "check-part", json!({"part": 1, "drawing": d.join("one-drawing.dxf").to_str().unwrap(), "roles": "aci:7=engrave"}));
     assert!(e.contains("cut, etch or ignore"), "{e}");
+}
+
+#[test]
+fn an_agent_can_recover_a_cope_edit_both_ends_and_check_the_bar_after_reopen() {
+    let (dir, job, mut s) = made_job("open_cope", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO-ANGLE.bpf");
+    let bytes = super::tubebench::fixture::coped_angle(|_,_|{});
+    std::fs::write(&file,&bytes).unwrap();
+    let r = call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","name":"Bracket","qty":2}));
+    assert_eq!(r["data"]["ends"][1]["copes"][0], json!({"leg":"side","setback":30.0,"land":6.0,"chamfer":4.0}));
+    let r = call(&mut s, "tube-end", None, json!({"part":1,"end":"both","cope":"side","setback":25,"land":8,"chamfer":4}));
+    assert_eq!(r["data"]["shortest"],250.0);
+    for args in [
+        json!({"cope":"bottom","setback":15}),
+        json!({"cope":"top","setback":15}),
+        json!({"cope":"both","setback":15}),
+        json!({"cope":"side","land":1}),
+        json!({"setback":10}),
+        json!({"top":5}),
+        json!({"cope":"side","setback":0,"square":true}),
+    ] {
+        let mut a = args;
+        a["part"]=json!(1);
+        a["end"]=json!("left");
+        assert!(!err(&mut s,"tube-end",a).is_empty());
+    }
+    let r = call(&mut s,"tube-nest",None,json!({"common":true,"length":1500}));
+    assert_eq!(r["data"]["bars"][0]["pieces"][1]["shared"],false);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s,"tube-info",job.to_str(),json!({"points":true}));
+    let p=&r["data"]["tube_parts"][0];
+    for i in 0..2 {
+        assert_eq!(p["ends"][i]["copes"][0]["setback"],25.0);
+        assert_eq!(p["ends"][i]["closed"],false);
+    }
+    let r = call(&mut s,"tube-lt8",None,json!({"bar":1,"grade":"FE","settings":file,"paths":true}));
+    assert_eq!(r["data"]["programs"][0]["copies"],2);
+    let before = r["data"].clone();
+    let r = call(&mut s,"tube-end",None,json!({"part":1,"end":"left","cope":"side","setback":0}));
+    assert_eq!(r["data"]["ends"][0]["label"],"Square");
+    // TU32. A square start faces a coped separation. Same gap and
+    // placements, different cuts. Removing both copes changes the nest.
+    let after = call(&mut s,"tube-lt8",None,json!({"bar":1,"grade":"FE","settings":file}));
+    assert_eq!(before["placements"],after["data"]["placements"]);
+    assert_ne!(before["programs"][0]["main_program"],after["data"]["programs"][0]["main_program"]);
+    call(&mut s,"tube-end",None,json!({"part":1,"end":"right","cope":"side","setback":0}));
+    assert!(err(&mut s,"tube-lt8",json!({"bar":1,"grade":"FE","settings":file})).contains("Nest bars"));
+    let nest = call(&mut s,"tube-nest",None,json!({}));
+    assert_eq!(nest["data"]["bars"][0]["pieces"][1]["shared"],true);
+    call(&mut s,"tube-add",None,json!({"name":"Rail","section":"channel","width":90,"height":40,"wall":3,"length":470}));
+    call(&mut s,"tube-end",None,json!({"part":"Rail","end":"both","cope":"both","setback":26,"chamfer":4}));
+    let r=call(&mut s,"tube-end",None,json!({"part":"Rail","end":"right","cope":"other-side","setback":41}));
+    assert_eq!(r["data"]["ends"][1]["copes"][0]["setback"],26.0);
+    assert_eq!(r["data"]["ends"][1]["copes"][1]["setback"],41.0);
+    assert_eq!(r["data"]["shortest"],403.0);
+    call(&mut s,"tube-lt8",None,json!({"part":"Rail","grade":"FE","settings":file}));
+    assert_eq!(std::fs::read(file).unwrap(),bytes);
+}
+
+#[test]
+fn an_agent_can_pin_a_complete_reference_set_and_detect_a_changed_stock_profile() {
+    use super::tubebench::fixture;
+    let (d, _, mut s) = made_job("tube_compact", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let bytes = fixture::compact(|_| {});
+    std::fs::write(&file, &bytes).unwrap();
+    let r = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({"folder":d.to_str().unwrap(),"package":true,"profile":true,"require":"angle+stock-profile+complete-package"}),
+    );
+    let v = &r["data"]["verification"];
+    assert_eq!(v["package_blocks"], 14);
+    assert_eq!(v["complete_packages"], 1);
+    assert_eq!(v["resting_planes_checked"], 1);
+    assert_eq!(v["support_positions_checked"], 360);
+    let digest = v["coverage"]["set_sha256"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    let a = json!({"folder":d.to_str().unwrap(),"expect":digest});
+    call(&mut s, "tube-bench", None, a.clone());
+    std::fs::write(d.join("COPY.bpf"), &bytes).unwrap();
+    assert!(err(&mut s, "tube-bench", a).contains("reference set changed"));
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"expect":"short"})).contains("64 hexadecimal")
+    );
+    let wrong = fixture::compact(|items| {
+        let profile = &mut items.iter_mut().find(|(id, _)| id == "0.2.100.0").unwrap().1;
+        *profile = profile.replace("<Thick>3", "<Thick>4");
+    });
+    std::fs::write(&file, &wrong).unwrap();
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    assert!(review["data"]["drawing"].is_null());
+    assert_eq!(review["data"]["verification"]["package"]["status"], "review");
+    for flag in ["profile", "package"] {
+        let mut args = json!({"folder":d.to_str().unwrap()});
+        args[flag] = json!(true);
+        let e = err(&mut s, "tube-bench", args);
+        assert!(e.contains("Thick"), "{e}");
+    }
+    let reason = err(&mut s, "tube-import-bpf", json!({"file":file,"material":"steel"}));
+    assert!(reason.contains("stock profile"), "{reason}");
+    assert_eq!(std::fs::read(file).unwrap(), wrong);
+}
+
+#[test]
+fn tube_end_can_project_a_mitre_across_the_wall_without_tilting_the_head() {
+    let (dir, job, mut session) = made_job("radial_mitre", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO.ini");
+    std::fs::write(&file, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut session,
+        "tube-add",
+        None,
+        json!({"name":"Beam","section":"rectangular","width":60,"height":40,"wall":3,"corner":0,"length":300}),
+    );
+    let args = json!({"part":1,"end":"both","top":45,"radial":true});
+    let r = call(&mut session, "tube-end", None, args);
+    assert_eq!(r["data"]["shortest"], 186.);
+    assert_eq!(r["data"]["ends"][1]["radial"], true);
+    assert!(err(&mut session, "tube-end", json!({"part":1,"end":"both","bevel":10})).contains("radial"));
+    assert!(err(&mut session, "tube-end", json!({"part":1,"end":"right","side":2})).contains("radial"));
+    let mut session = Session::new(Ctx::builtin());
+    let r = call(&mut session, "tube-lt8", job.to_str(), json!({"part":1,"settings":file,"grade":"FE"}));
+    let cuts = r["data"]["programs"][0]["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 2);
+    assert!(cuts.iter().all(|p| p["max_tilt"] == 0.0));
+    assert!((cuts[1]["maximum_x"].as_f64().unwrap() - 57.).abs() < 1e-7);
+    let r = call(&mut session, "tube-end", None, json!({"part":1,"end":"both","radial":false}));
+    assert_eq!(r["data"]["shortest"], 180.);
+    assert_eq!(r["data"]["ends"][0]["radial"], false);
+    call(&mut session, "tube-change", None, json!({"part":1,"corner":6}));
+    call(&mut session, "tube-end", None, json!({"part":1,"end":"both","top":30,"radial":true}));
+    let rounded = call(&mut session, "tube-lt8", None, json!({"part":1,"settings":file,"grade":"FE","paths":true}));
+    let trace = rounded["data"]["programs"][0]["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 2);
+    for end in trace {
+        let bends = end["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == 10 && f["path"].as_array().unwrap().len() == 24)
+            .count();
+        assert_eq!(bends, 4);
+    }
+}
+
+#[test]
+fn an_agent_edits_tongues_and_notches_and_reopens_the_steps_for_an_lt8_study() {
+    let (d, job, mut s) = made_job("box_tongues", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":80,"height":50,"wall":3,"length":400,"qty":2}),
+    );
+    for y in [-12, 12] {
+        call(
+            &mut s,
+            "tube-end-step",
+            None,
+            json!({"part":1,"end":"left","kind":"tongue","face":"top","width":14,"depth":10,"across":y}),
+        );
+    }
+    let r = call(
+        &mut s,
+        "tube-end-step",
+        None,
+        json!({"part":1,"end":"right","kind":"notch","face":"side","width":18,"depth":20}),
+    );
+    assert_eq!(r["data"]["shortest"], 370.);
+    for a in [
+        json!({"step":1,"remove":true,"depth":3}),
+        json!({"step":2,"across":-2}),
+        json!({"step":1,"width":120}),
+        json!({"step":3,"depth":4}),
+        json!({"kind":"notch","face":"bottom","width":12,"depth":9}),
+        json!({"step":1,"depth":390}),
+        json!({"step":1,"depth":0}),
+    ] {
+        let mut args = a;
+        args["part"] = json!(1);
+        args["end"] = json!("left");
+        assert!(!err(&mut s, "tube-end-step", args).is_empty());
+    }
+    assert!(err(&mut s, "tube-end-step", json!({"part":1,"end":"both","step":2,"depth":30})).contains("No step"));
+    let r = call(&mut s, "tube-nest", None, json!({"common":true}));
+    assert_eq!(r["data"]["bars"][0]["pieces"][1]["shared"], false);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let list = &r["data"]["tube_parts"][0]["ends"][0]["steps"];
+    assert_eq!(list[0]["across"], -12.);
+    assert_eq!(list[1]["depth"], 10.);
+    let review = call(&mut s, "tube-lt8", None, json!({"bar":1,"grade":"FE","settings":settings,"paths":true}));
+    let cuts = &review["data"]["programs"][0]["cuts"];
+    assert_eq!(cuts[0]["minimum_x"], 390.);
+    assert_eq!(cuts[1]["maximum_x"], 20.);
+    let r = call(&mut s, "tube-end-step", None, json!({"part":1,"end":"left","step":1,"remove":true}));
+    assert_eq!(r["data"]["ends"][0]["steps"][0]["across"], 12.);
+    call(&mut s, "tube-end-step", None, json!({"part":1,"end":"left","step":1,"face":"bottom","width":10}));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","square":true}));
+    let r = call(&mut s, "tube-end-step", None, json!({"part":1,"end":"both","kind":"tongue"}));
+    assert_eq!(r["data"]["ends"][1]["steps"][0]["face"], "top");
+}
+
+#[test]
+fn an_agent_can_choose_the_head_direction_for_round_holes_and_keep_it_on_reopen() {
+    let (d, job, mut s) = made_job("fixed_round", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":40,"wall":5,"length":300}));
+    let mut a = json!({"part":1,"kind":"hole","along":80,"around":90,"projected":true,"across":2,"diameter":16});
+    let r = call(&mut s, "tube-feature", None, a.clone());
+    assert_eq!(r["data"]["features"][0]["on"]["projected"], 90.);
+    a["across"] = json!(7);
+    assert!(err(&mut s, "tube-feature", a).contains("bore"));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"around":-90}));
+    assert_eq!(r["data"]["features"][0]["on"]["projected"], 270.);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let reference = &r["data"]["tube_parts"][0]["features"][0]["section_reference"];
+    assert!((reference["bearing_deg"].as_f64().unwrap() - (270. - 0.1_f64.asin().to_degrees())).abs() < 1e-8);
+    assert!((reference["tool"][1].as_f64().unwrap() - 1.).abs() < 1e-10);
+    assert!((reference["outside_mm"][2].as_f64().unwrap() + 2.).abs() < 1e-8);
+    let path = r["data"]["tube_parts"][0]["features"][0]["path"].as_array().unwrap();
+    assert!(path.iter().all(|q| q["tool"] == json!([0., 1., 0.])));
+    assert!(path.iter().any(|q| q["normal"] != q["tool"]));
+    call(&mut s, "tube-lt8", None, json!({"part":1,"settings":settings,"grade":"FE","paths":true}));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"projected":false,"across":0}));
+    assert_eq!(r["data"]["features"][0]["on"]["around"], 270.);
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":90,"height":40,"wall":3,"length":300}));
+    assert!(
+        err(
+            &mut s,
+            "tube-feature",
+            json!({"part":2,"kind":"hole","along":30,"face":"side","diameter":9,"projected":true})
+        )
+        .contains("face")
+    );
+}
+
+#[test]
+fn a_changed_tool_angle_prevents_a_strict_success_and_a_drawing_copy() {
+    let (d, _, mut s) = made_job("saved_angles", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let wrong = super::tubebench::fixture::compact(|blocks| {
+        let xml = &mut blocks.iter_mut().find(|b| b.0 == "0.1.0.0").unwrap().1;
+        *xml = xml.replace("<ang_vers_norm>0", "<ang_vers_norm>9");
+    });
+    std::fs::write(&file, &wrong).unwrap();
+    let args = json!({"folder":d.to_str().unwrap()});
+    let r = call(&mut s, "tube-bench", None, args.clone());
+    let v = &r["data"]["verification"];
+    assert_eq!(v["verified_parts"], 0);
+    assert_eq!(v["matching_program_sets"], 1);
+    assert_eq!(v["consistent_frames"], 0);
+    assert!(v["coordinate_discrepancies"].as_u64().unwrap() > 0);
+    let mut strict = args;
+    strict["strict"] = json!(true);
+    assert!(err(&mut s, "tube-bench", strict).contains("angles"));
+    assert!(err(&mut s, "tube-import-bpf", json!({"file":file,"material":"steel"})).contains("saved path"));
+    assert_eq!(std::fs::read(file).unwrap(), wrong);
+}
+
+#[test]
+fn an_agent_marks_a_channel_labels_it_and_reopens_both_bar_copies() {
+    let (d, job, mut s) = made_job("channel_mark", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.ini");
+    std::fs::write(&file, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":80,"height":50,"wall":3,"length":360,"qty":2}),
+    );
+    let m = json!({"part":"Rail","face":"side","along":60,"kind":"mark","path":"0,0 12,0 12,5"});
+    let r = call(&mut s, "tube-feature", None, m);
+    assert_eq!(r["data"]["run"]["pierces"], 2);
+    assert_eq!(r["data"]["cut_length"], 0.);
+    assert_eq!(r["data"]["mark_length"], 17.);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"path":"-5,0 5,0"}));
+    assert_eq!(r["data"]["mark_length"], 10.);
+    assert!(err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"tabs":1,"tab_width":2})).contains("Marks"));
+    let mut args = json!({"part":1,"text":"A1","along":170,"face":"bottom","height":6});
+    for (k, v) in [("text", json!("A?")), ("height", json!(1)), ("along", json!(0)), ("across", json!(40))] {
+        let mut wrong = args.clone();
+        wrong[k] = v;
+        assert!(!err(&mut s, "tube-label", wrong).is_empty());
+    }
+    args["angle"] = json!(15);
+    let r = call(&mut s, "tube-label", None, args);
+    let n = r["data"]["strokes"]["last"].as_u64().unwrap() as usize;
+    assert_eq!(r["data"]["strokes"]["first"], 2);
+    assert!(n >= 4);
+    assert_eq!(r["data"]["run"]["pierces"], 2);
+    call(&mut s, "tube-nest", None, json!({"length":1400}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-program", job.to_str(), json!({"bar":1}));
+    let program = &r["data"]["programs"][0];
+    assert!(program["mark_length"].as_f64().unwrap() > 20.);
+    let marks = program["cuts"].as_array().unwrap().iter().filter(|p| p["kind"] == "mark").collect::<Vec<_>>();
+    assert_eq!(marks.len(), 2 * n);
+    assert_eq!(marks[0]["closed"], false);
+    assert_eq!(marks[0]["points"][0]["cut_to_next"], false);
+    assert_eq!(marks[0]["points"][0]["mark_to_next"], true);
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"grade":"FE","settings":file,"paths":true}));
+    let program = &r["data"]["programs"][0];
+    assert_eq!(program["cuts"][1]["marking"], true);
+    assert_eq!(program["main_program"].as_str().unwrap().matches(";Marcatura").count(), n);
+    assert_eq!(program["cuts"][1]["lead"], 0.);
+    let mark = &program["trace"][1]["faces"][0]["path"][0];
+    assert!(mark["position_mm"].is_array() && mark.get("stock").is_none());
+    call(&mut s, "render", None, json!({"tube":1,"view":"unrolled","out":d.join("label.png")}));
+}
+
+#[test]
+fn an_agent_can_dimension_round_notches_by_angle_and_outside_arc_length() {
+    let (d, job, mut s) = made_job("round_notches", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":80,"wall":4,"length":350,"qty":2}));
+    for a in [-5, 117, 241] {
+        call(
+            &mut s,
+            "tube-end-step",
+            None,
+            json!({"part":1,"kind":"notch","end":"both","width":16,"depth":22,"around":a}),
+        );
+    }
+    assert!(err(&mut s, "tube-end-step", json!({"part":1,"end":"left","step":2,"around":2})).contains("overlap"));
+    assert!(err(&mut s, "tube-end-step", json!({"part":1,"end":"both","step":1,"face":"top"})).contains("around"));
+    let r = call(&mut s, "tube-end-step", None, json!({"part":1,"end":"right","step":1,"depth":28}));
+    assert_eq!(r["data"]["shortest"], 300.);
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let p = &r["data"]["tube_parts"][0];
+    assert_eq!(p["ends"][0]["steps"][0]["around"], 355.);
+    assert_eq!(p["ends"][1]["steps"][0]["depth"], 28.);
+    assert_eq!(p["ends"][1]["steps"][0]["width"], 16.);
+    assert!(p["ends"][0]["label"].as_str().unwrap().contains("355°"));
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"grade":"FE","settings":settings,"paths":true}));
+    let cuts = &r["data"]["programs"][0]["cuts"];
+    assert_eq!(cuts[0]["minimum_x"], 328.);
+    assert_eq!(cuts[1]["maximum_x"], 28.);
+    assert_eq!(r["data"]["programs"][0]["copies"], 2);
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","square":true}));
+    call(&mut s, "tube-add", None, json!({"section":"square","width":80,"wall":4,"length":300}));
+    assert!(
+        err(&mut s, "tube-end-step", json!({"part":2,"end":"both","kind":"tongue","around":60,"depth":3,"width":10}))
+            .contains("face")
+    );
+}
+
+#[test]
+fn an_agent_can_require_fresh_studies_and_cannot_pad_the_set_with_duplicates() {
+    use super::tubebench::fixture;
+    let (d, _, mut s) = made_job("study_match", "DEMO.snjob", json!({}));
+    let a = fixture::compact(|_| {});
+    std::fs::write(d.join("DEMO-A.bpf"), &a).unwrap();
+    let folder = d.to_str().unwrap();
+    let r = call(&mut s, "tube-bench", None, json!({"folder":folder,"study":"all","require":"angle+native-study"}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["matching_studies"], 1);
+    assert_eq!(v["study_distances"]["paths"], 3);
+    let wall = &v["wall_check"];
+    assert_eq!(wall["samples"], 14);
+    assert_eq!(wall["measured"], 10);
+    assert_eq!(wall["compared"], 10);
+    assert_eq!(wall["within_band"], 6);
+    assert_eq!(wall["max_difference_mm"], 1.);
+    assert_eq!(wall["next_wall"], 0);
+    for case in ["wall-samples", "wall-match", "opposite-wall"] {
+        let need = format!("angle+{case}");
+        assert!(err(&mut s, "tube-bench", json!({"folder":folder,"require":need})).contains(case));
+    }
+    assert_eq!(v["preparation"]["cuts"], 3);
+    let groups=v["cut_groups"].as_array().unwrap();
+    assert_eq!(groups.len(),3);
+    assert!(groups.iter().all(|g|g["section"]=="angle" && g["compared"]==1));
+    assert_eq!(v["preparation"]["matches"]["contacts"],0);
+    let first=&r["data"]["parts"][0]["verification"]["native_study"]["preparation"]["cuts"][0];
+    assert!(first["contacts"]["original"].as_u64().unwrap()>0);
+    assert!(first["spans"]["contacts"]["gaps"].is_null());
+    call(&mut s,"tube-bench",None,json!({"folder":folder,"cut_check":"angle/start/square-end/release,angle/flat-rectangle/turn"}));
+    for check in ["angle/any/contacts","angle/separation/square-end/span-faces","channel/any/ordered","angle/flat-hole/turn","angle/any/invalid"]{
+        let error=err(&mut s,"tube-bench",json!({"folder":folder,"cut_check":check}));
+        assert!(error.contains("cut_check"),"{error}");
+    }
+    for key in ["contacts","supplied-contacts","process-contacts","span-contacts","faces","span-faces"]{
+        let error=err(&mut s,"tube-bench",json!({"folder":folder,"preparation":key}));
+        assert!(error.contains("Product contacts") && error.contains(key),"{error}");
+    }
+    assert_eq!(v["preparation"]["matches"]["release"], 3);
+    assert_eq!(v["preparation"]["matches"]["blocks"], 0);
+    let totals=&v["preparation"]["span_restarts"];
+    assert_eq!(totals["invalid_cuts"], 0);
+    assert!(totals["original_marks"].as_u64().unwrap()>=6);
+    assert_eq!(totals["original_marks"],v["preparation"]["restarts"]["original_marks"]);
+    for key in ["restarts","supplied-restarts","process-restarts","span-restarts"] {
+        let error=err(&mut s,"tube-bench",json!({"folder":folder,"preparation":key}));
+        assert!(error.contains(key)&&error.contains("Restart")&&error.contains("line"),"{error}");
+    }
+    for key in ["restart-sides","supplied-restart-sides","process-restart-sides","span-restart-sides"] {
+        let n=v["preparation"]["matches"][key].as_u64().unwrap();
+        if n==3 {
+            call(&mut s,"tube-bench",None,json!({"folder":folder,"preparation":key}));
+        } else {
+            let error=err(&mut s,"tube-bench",json!({"folder":folder,"preparation":key}));
+            assert!(error.contains("Restart")&&error.contains(key),"{error}");
+        }
+    }
+    let cuts = &r["data"]["parts"][0]["verification"]["native_study"]["preparation"]["cuts"];
+    assert_eq!(cuts.as_array().unwrap().len(), 3);
+    assert!(cuts[0]["first_different_line"].is_number());
+    call(&mut s, "tube-bench", None, json!({"folder":folder,"preparation":"release,turn"}));
+    let error = err(&mut s, "tube-bench", json!({"folder":folder,"preparation":"blocks"}));
+    assert!(error.contains("DEMO-A") && error.contains("Cut 1") && error.contains("blocks"),"{error}");
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"preparation":"ordered"})).contains("ordered"));
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"preparation":"bad"})).contains("preparation"));
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"require":"angle+prepared-blocks"})).contains("prepared-blocks"));
+    assert_eq!(v["distinct_verified_studies"], 1);
+    std::fs::write(d.join("DEMO-B.bpf"), &a).unwrap();
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":folder,"minimum_studies":2})).contains("distinct verified inputs")
+    );
+    let b = fixture::compact(|blocks| {
+        let nest = &mut blocks.iter_mut().find(|(id, _)| id == "0.3.0.0").unwrap().1;
+        *nest = nest.replace("<DrawLen>300", "<DrawLen>298");
+    });
+    std::fs::write(d.join("DEMO-B.bpf"), b).unwrap();
+    let r = call(&mut s, "tube-bench", None, json!({"folder":folder,"study":"eligible","minimum_studies":1}));
+    assert_eq!(r["data"]["verification"]["native_studies"]["unavailable"], 1);
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"study":"all"})).contains("DEMO-B"));
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":folder,"part":"DEMO-B","study":"eligible"}))
+            .contains("Need at least")
+    );
+    assert!(!err(&mut s, "tube-bench", json!({"folder":folder,"minimum_studies":0})).is_empty());
+}
+
+#[test]
+fn an_agent_can_measure_turning_ends_and_study_a_reopened_bar() {
+    let (d, job, mut s) = made_job("measured_ends", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":80,"height":50,"wall":3,"corner":0,"length":350,"qty":2}),
+    );
+    let path = "0,0 8,0 16,10 12,18 22,18 30,0 end,0";
+    let r = call(&mut s, "tube-end", None, json!({"part":1,"end":"both","profile":path}));
+    assert_eq!(r["data"]["section"]["perimeter"], 260.);
+    assert_eq!(r["data"]["shortest"], 314.);
+    assert_eq!(r["data"]["ends"][0]["profile"][6], json!([260., 0.]));
+    for extra in [json!({"square":true}), json!({"bevel":0}), json!({"radial":true}), json!({"cope":"both"})] {
+        let mut a = json!({"part":1,"end":"left","profile":path});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(err(&mut s, "tube-end", a).contains("profile="));
+    }
+    for profile in ["", "0,0 end,0", "0,0 10,1 20,6 end,1", "0,0 30,180 end,0", "0,0 10,3 9,5 9,0 35,1 end,0"] {
+        assert!(!err(&mut s, "tube-end", json!({"part":1,"end":"both","profile":profile})).is_empty());
+    }
+    assert!(!err(&mut s, "tube-end", json!({"part":1,"end":"right","top":10})).is_empty());
+    assert!(!err(&mut s, "tube-end-step", json!({"part":1,"end":"right","kind":"notch"})).is_empty());
+    call(&mut s, "tube-nest", None, json!({"length":1100,"common":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let p = &r["data"]["tube_parts"][0];
+    for end in p["ends"].as_array().unwrap() {
+        assert_eq!(end["profile"][3], json!([12., 18.]));
+        assert!(end["path"].as_array().unwrap().len() > 50);
+    }
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":settings,"grade":"FE","paths":true}));
+    let program = &r["data"]["programs"][0];
+    assert_eq!(program["copies"], 2);
+    assert_eq!(program["shared_start"], false);
+    assert_eq!(program["stock_trim_start"], false);
+    assert_eq!(program["cuts"][0]["minimum_x"], 332.);
+    assert_eq!(program["cuts"][1]["maximum_x"], 18.);
+    for view in ["unrolled", "end"] {
+        call(&mut s, "render", None, json!({"tube":1,"view":view,"out":d.join(format!("{view}.png"))}));
+    }
+    let r = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","square":true}));
+    assert!(r["data"]["ends"][0]["profile"].is_null());
+    assert_eq!(r["data"]["shortest"], 332.);
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":80,"height":50,"wall":3,"length":350}));
+    assert!(err(&mut s, "tube-end", json!({"part":2,"end":"right","profile":path})).contains("cope"));
+}
+
+#[test]
+fn an_agent_sets_the_window_finish_across_two_channel_heels() {
+    let (dir, file, mut s) = made_job("channel_closure", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, super::tubelt8::target::DEMO_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"channel","length":360,"width":100,"height":60,"wall":4,"corner":0,"root":0,"toe":0}),
+    );
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"contour","face":"side","along":140,"path":"-12,0 12,0 12,-160 -12,-160 -12,0","finish_begin":30.25,"finish_last":2.}),
+    );
+    let info = call(&mut s, "tube-info", None, json!({"points":true}));
+    let feature = &info["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(feature["crosses_heel"], true);
+    assert_eq!(feature["finish_preview"]["automatic"], false);
+    assert_eq!(feature["finish_preview"]["stations_uv"], json!([[-12., -30.25], [-12., -2.]]));
+    assert_eq!(feature["entry_preview"]["contact_uv"], json!([-12., 0.]));
+    assert!(feature["entry_preview"]["pierce_uv"][0].as_f64().unwrap() > -12.);
+    for bad in [
+        json!({"finish_begin":368.}),
+        json!({"finish_last":30.25}),
+        json!({"finish_stops":"12,11"}),
+        json!({"arc_joins":"45,225"}),
+        json!({"join_along":true}),
+        json!({"path":"0,0 4,0 4,4 0,4 0,0"}),
+    ] {
+        let mut args = json!({"part":1,"feature":1});
+        args.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(!err(&mut s, "tube-feature-change", args).is_empty());
+    }
+    let job = jobfile::load(&file).unwrap();
+    assert_eq!(job.tube_parts[0].features[0].finish.as_ref().unwrap().begin_mm, 30.25);
+    let r = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":settings,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"}),
+    );
+    let cuts = &r["data"]["programs"][0];
+    assert_eq!(cuts["cuts"][1]["finish_plan"]["begin_mm"], 30.25);
+    let fs = cuts["trace"][1]["faces"].as_array().unwrap();
+    assert_eq!(fs.last().unwrap()["path"].as_array().unwrap().len(), 3);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_begin":170.,"finish_last":160.}));
+    let r = call(&mut s, "tube-info", None, json!({"points":true}));
+    assert_eq!(
+        r["data"]["tube_parts"][0]["features"][0]["finish_preview"]["stations_uv"],
+        json!([[-2., -160.], [-12., -160.]])
+    );
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    let r = call(&mut s, "tube-info", None, json!({"points":true}));
+    let preview = &r["data"]["tube_parts"][0]["features"][0]["finish_preview"];
+    assert_eq!(preview["automatic"], true);
+    assert_eq!(preview["stations_mm"], json!([5., 1.]));
+}
+
+#[test]
+fn an_agent_cuts_one_window_over_a_corner_and_splits_only_its_waste() {
+    let (d, job, mut s) = made_job("corner_window", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":80,"height":50,"corner":0,"wall":3,"length":250}),
+    );
+    let mut args = json!({"part":1,"kind":"contour","face":"top","along":105,"across":-34,"path":"-18,-18 18,-18 18,12 -18,12 -18,-18"});
+    call(&mut s, "tube-feature", None, args.clone());
+    args["path"] = json!("0,0 10,0 14,4");
+    assert!(err(&mut s, "tube-feature", args.clone()).contains("repeat"));
+    args["path"] = json!("0,0 10,10 0,8 10,0 0,0");
+    assert!(err(&mut s, "tube-feature", args).contains("cross"));
+    assert!(!err(&mut s, "tube-split", json!({"part":1,"feature":1,"face":"bottom"})).is_empty());
+    let r = call(&mut s, "tube-split", None, json!({"part":1,"feature":1,"face":"side","across":19,"gap":0.5}));
+    assert_eq!(r["data"]["features"][0]["cut_length"], 35.);
+    assert!(r["data"]["problems"].as_array().unwrap().is_empty());
+    assert!(!err(&mut s, "tube-split", json!({"part":1,"feature":2})).is_empty());
+    assert!(!err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"path":"0,0 1,0"})).is_empty());
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"length":34.}));
+    call(
+        &mut s,
+        "tube-feature-change",
+        None,
+        json!({"part":1,"feature":2,"path":"-18,-18 18,-18 18,12 -18,11 -18,-18"}),
+    );
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-program", job.to_str(), json!({"part":1}));
+    let cuts = r["data"]["programs"][0]["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 4);
+    assert_eq!(cuts[1]["kind"], "scrap-split");
+    assert_eq!(cuts[1]["closed"], false);
+    assert_eq!(cuts[2]["closed"], true);
+    let r = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":ini,"grade":"FE","paths":true}));
+    let g = &r["data"]["programs"][0];
+    let first=usize::from(!g["stock_trim_start"].as_bool().unwrap());
+    assert_eq!(g["cuts"][first]["open"], true);
+    assert_eq!(g["cuts"][first+1]["open"], false);
+    assert_eq!(g["trace"][first]["faces"][0]["code"], 13);
+    assert_eq!(g["trace"][first]["faces"].as_array().unwrap().len(), 3);
+    for v in ["unrolled", "front"] {
+        call(&mut s, "render", None, json!({"tube":1,"view":v,"out":d.join(format!("{v}.png"))}));
+    }
+    call(&mut s, "tube-order", None, json!({"part":1,"feature":1,"to":2}));
+    assert!(err(&mut s, "tube-program", json!({"part":1})).contains("split"));
+    call(&mut s, "tube-feature-remove", None, json!({"part":1,"feature":2}));
+    call(&mut s, "tube-program", None, json!({"part":1}));
+}
+
+#[test]
+fn an_agent_can_set_lt8_opening_and_marking_choices_for_a_whole_bar() {
+    let (dir, _, mut s) = made_job("study_choices", "DEMO.snjob", json!({}));
+    let ini = dir.join("review.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":50,"wall":3,"length":300,"qty":2}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","along":120,"diameter":12}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"mark","face":"side","along":60,"path":"0,0 12,0"}));
+    call(&mut s, "tube-nest", None, json!({"length":1200,"common":true}));
+    let request = json!({"bar":1,"settings":ini,"grade":"FE","paths":true});
+    let original = call(&mut s, "tube-lt8", None, request.clone())["data"].clone();
+    let tr = &original["programs"][0]["trace"];
+    assert_eq!(tr[1]["faces"][1]["assigned_row"], 21);
+    assert_eq!(tr[2]["faces"][0]["assigned_row"], 28);
+    assert_eq!(original["technology"]["lead_limit_mm"], 4.);
+    assert_eq!(original["technology"]["requested"]["controller_kerf"], true);
+    assert_eq!(tr[0]["kerf_side"], 0);
+    assert_eq!(tr[1]["kerf_side"], 1);
+    assert_eq!(tr[2]["kerf_side"], 0);
+    for values in [
+        json!({"short":12}),
+        json!({"medium":25}),
+        json!({"short":24,"medium":24}),
+        json!({"lead_limit":0}),
+        json!({"mark_gas":"unknown"}),
+    ] {
+        let mut a = request.clone();
+        a.as_object_mut().unwrap().extend(values.as_object().unwrap().clone());
+        assert!(!err(&mut s, "tube-lt8", a).is_empty());
+    }
+    let r = call(
+        &mut s,
+        "tube_lt8",
+        None,
+        json!({"bar":1,"settings":ini,"grade":"FE","paths":true,"short":40,"medium":80,"lead_limit":1.25,"mark_gas":"nitrogen","controller_kerf":false}),
+    );
+    let data = &r["data"];
+    assert_eq!(data["technology"]["marking_row"], 29);
+    assert_eq!(data["technology"]["short_mm"], 40.);
+    assert_eq!(data["technology"]["medium_mm"], 80.);
+    assert_eq!(data["technology"]["lead_limit_mm"], 1.25);
+    assert_eq!(data["technology"]["requested"]["mark_gas"], "nitrogen");
+    assert_eq!(data["technology"]["requested"]["controller_kerf"], false);
+    assert_eq!(data["straight_trim"], original["straight_trim"]);
+    assert_eq!(data["support_table"], original["support_table"]);
+    assert_eq!(data["programs"].as_array().unwrap().len(), 2);
+    for (p, n) in [(0, 1), (1, 0)] {
+        let item = &data["programs"][p];
+        let hole = &item["trace"][n];
+        assert_eq!(item["cuts"][n]["speed_level"], 1);
+        assert_eq!(item["cuts"][n]["lead"], 1.25);
+        assert_eq!(hole["kerf_side"], 0);
+        assert_eq!(hole["faces"][1]["assigned_row"], 19);
+        assert_eq!(hole["faces"][0]["path"][0]["laser_switch"], 1);
+        assert_eq!(hole["faces"][0]["path"][1]["laser_switch"], 1);
+        assert_eq!(item["trace"][n + 1]["faces"][0]["assigned_row"], 29);
+        assert_eq!(item["cuts"][n + 1]["lead"], 0.);
+    }
+    let again = call(&mut s, "tube-lt8", None, request);
+    assert_eq!(again["data"], original);
+}
+
+#[test]
+fn an_agent_sets_closed_end_starts_and_keeps_them_on_the_bar_after_reopen() {
+    let (d, job, mut s) = made_job("closed_starts", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":80,"height":50,"wall":3,"corner":0,"length":350,"qty":2}),
+    );
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"left","start_at":65}));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","start_at":130}));
+    for extra in [
+        json!({"start_at":-1}),
+        json!({"start_at":260.1}),
+        json!({"start_setback":5}),
+        json!({"start_at":20,"auto_start":true}),
+    ] {
+        let mut a = json!({"part":1,"end":"both"});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(!err(&mut s, "tube-end", a).is_empty());
+    }
+    call(&mut s, "tube-nest", None, json!({"length":1000,"common":true,"gap":3}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let ends = &r["data"]["tube_parts"][0]["ends"];
+    assert_eq!(ends[0]["start_at_mm"], 65.);
+    assert_eq!(ends[1]["start_at_mm"], 130.);
+    assert_eq!(ends[0]["path"][0]["p"], json!([0., -40., 0.]));
+    assert_eq!(ends[1]["path"][0]["p"], json!([350., 0., -25.]));
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":settings,"grade":"FE","paths":true}));
+    let p = &r["data"]["programs"][0];
+    assert_eq!(p["copies"], 2);
+    assert_eq!(p["shared_start"], false);
+    assert_eq!(p["stock_trim_start"], false);
+    assert_eq!(p["trace"][0]["from_mm"], json!([350., -40., 0.]));
+    assert_eq!(p["trace"][1]["from_mm"], json!([0., 0., -25.]));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","auto_start":true}));
+    let r = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":settings,"grade":"FE","paths":true}));
+    assert_eq!(r["data"]["programs"][0]["stock_trim_start"], true);
+    let path = "0,0 8,0 16,10 12,18 22,18 30,0 end,0";
+    let mut arg = json!({"part":1,"end":"right","profile":path,"start_at":14});
+    assert!(err(&mut s, "tube-end", arg.clone()).contains("start_setback"));
+    arg["start_setback"] = json!(11);
+    assert!(!err(&mut s, "tube-end", arg.clone()).is_empty());
+    arg["start_setback"] = json!(14);
+    let r = call(&mut s, "tube-end", None, arg);
+    assert_eq!(r["data"]["ends"][1]["start_setback_mm"], 14.);
+    let r = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":settings,"grade":"FE","paths":true}));
+    assert_eq!(r["data"]["programs"][0]["trace"][0]["from_mm"], json!([14., -14., 25.]));
+    let r = call(&mut s, "tube-end", None, json!({"part":1,"end":"right","start_at":35}));
+    assert!(r["data"]["ends"][1]["start_setback_mm"].is_null());
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":50,"wall":3,"length":350}));
+    assert!(err(&mut s, "tube-end", json!({"part":2,"end":"right","start_at":25})).contains("free edge"));
+}
+
+#[test]
+fn an_agent_places_a_tangent_arc_checks_both_walls_and_reopens_the_lead() {
+    let (d, job, mut s) = made_job("arc_leads", "DEMO.snjob", json!({}));
+    let profile = d.join("DEMO.ini");
+    std::fs::write(&profile, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"c-channel","width":80,"height":60,"wall":3,"length":350}));
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"face":"top","kind":"hole","diameter":14,"along":90,"lead_radius":2}),
+    );
+    assert_eq!(r["data"]["features"][0]["lead"], json!({"radius_mm":2.,"sweep_deg":90.}));
+    let saved = std::fs::read(&job).unwrap();
+    for mut bad in [
+        json!({"lead_sweep":0}),
+        json!({"lead_sweep":181}),
+        json!({"lead_radius":7}),
+        json!({"lead_radius":0.009}),
+        json!({"lead_radius":2,"lead_angle":10}),
+        json!({"lead_sweep":90,"auto_lead":true}),
+        json!({"diameter":3.5}),
+    ] {
+        bad["part"] = json!(1);
+        bad["feature"] = json!(1);
+        assert!(err(&mut s, "tube-feature-change", bad).to_lowercase().contains("lead"));
+        assert_eq!(std::fs::read(&job).unwrap(), saved);
+    }
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let entry = &r["data"]["tube_parts"][0]["features"][0]["entry_preview"];
+    assert_eq!(entry["pierce_uv"], json!([5., -2.]));
+    assert_eq!(entry["contact_uv"], json!([7., 0.]));
+    assert_eq!(entry["arc_length_mm"], std::f64::consts::PI);
+    assert_eq!(entry["fixed_axis"], false);
+    let n = entry["arc_uv"].as_array().unwrap().len();
+    assert!(n > 10);
+    assert_eq!(entry["path"].as_array().unwrap().len(), n);
+    let mut a = json!({"part":1,"grade":"FE","settings":profile,"paths":true,"lead_limit":3,"package_check":"report","cam_check":"require"});
+    assert!(err(&mut s, "tube-lt8", a.clone()).contains("arc length"));
+    a["lead_limit"] = json!(3.2);
+    let r = call(&mut s, "tube-lt8", None, a);
+    let p = &r["data"]["programs"][0];
+    assert_eq!(p["trace"][1]["faces"][0]["role"], "Arc lead");
+    assert_eq!(p["package_check"]["status"], "review");
+    assert_eq!(p["package_check"]["rebuilt_layout"], true);
+    let v = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"lead_sweep":120}));
+    assert_eq!(v["data"]["features"][0]["lead"], json!({"radius_mm":2.,"sweep_deg":120.}));
+    let v = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"lead_length":2}));
+    assert_eq!(v["data"]["features"][0]["lead"], json!({"length_mm":2.,"angle":0.}));
+    assert!(err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"lead_sweep":120})).contains("lead_radius"));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"lead_radius":1.5}));
+    let v = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_lead":true}));
+    assert!(v["data"]["features"][0]["lead"].is_null());
+
+    call(&mut s, "tube-add", None, json!({"section":"round","width":80,"wall":3,"length":350}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":2,"around":30,"across":9,"projected":true,"kind":"slot","length":28,"width":9,"angle":20,"along":135,"lead_radius":2,"lead_sweep":145}),
+    );
+    let v = call(&mut s, "tube-info", None, json!({"part":2,"points":true}));
+    assert_eq!(v["data"]["tube_parts"][0]["features"][0]["entry_preview"]["fixed_axis"], true);
+}
+
+#[test]
+fn an_agent_chooses_opening_entry_without_moving_the_opening_or_changing_tab_widths() {
+    let (d, job, mut s) = made_job("entry_choice", "DEMO.snjob", json!({}));
+    let settings = d.join("review.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":50,"wall":3,"length":300}));
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"rectangle","face":"bottom","width":20,"height":10,"along":90,"tabs":2,"tab_width":1,"entry_angle":-90}),
+    );
+    let feature = &r["data"]["features"][0];
+    assert_eq!(feature["entry_angle"], 270.);
+    assert_eq!(feature["cut_length"], 58.);
+    assert_eq!(feature["tab_spans"].as_array().unwrap().len(), 2);
+    assert!(feature["label"].as_str().unwrap().contains("entry 270°"));
+    for args in [
+        json!({"part":1,"feature":1,"entry_angle":361}),
+        json!({"part":1,"feature":1,"entry_angle":5,"auto_entry":true}),
+    ] {
+        assert!(!err(&mut s, "tube-feature-change", args).is_empty());
+    }
+    for kind in ["mark", "contour"] {
+        assert!(
+            !err(
+                &mut s,
+                "tube-feature",
+                json!({"part":1,"kind":kind,"face":"bottom","along":220,"entry_angle":0,"path":"0,0 10,0 10,10 0,0"})
+            )
+            .is_empty()
+        );
+    }
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let path = &r["data"]["tube_parts"][0]["features"][0]["path"];
+    assert_eq!(path[0]["p"], json!([90., 5., -25.]));
+    assert_eq!(path.as_array().unwrap().last().unwrap()["p"], path[0]["p"]);
+    let request = json!({"part":1,"settings":settings,"grade":"FE","paths":true});
+    let r = call(&mut s, "tube-lt8", None, request.clone());
+    let trace = &r["data"]["programs"][0]["trace"][1];
+    assert_eq!(trace["from_mm"], json!([210., 1., -25.]));
+    assert_eq!(trace["faces"][1]["path"][0]["position_mm"], json!([210., 5., -25.]));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"entry_angle":180}));
+    assert_eq!(r["data"]["features"][0]["cut_length"], 58.);
+    let r = call(&mut s, "tube-lt8", None, request);
+    let first = &r["data"]["programs"][0]["trace"][1]["faces"][1]["path"][0]["position_mm"];
+    assert_eq!(first[0], 220.);
+    assert!(first[1].as_f64().unwrap().abs() < 1e-10);
+    assert_eq!(first[2], -25.);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_entry":true}));
+    assert!(r["data"]["features"][0]["entry_angle"].is_null());
+    assert_eq!(r["data"]["features"][0]["cut_length"], 58.);
+}
+
+#[test]
+fn an_agent_reviews_incoming_lifts_for_one_program_without_saving_them_to_the_part() {
+    let (dir, _, mut s) = made_job("travel_requests", "DEMO.snjob", json!({}));
+    let settings = dir.join("review.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":80,"height":50,"wall":3,"corner":0,"length":400,"qty":2}),
+    );
+    for (along, face) in [(80, "bottom"), (120, "bottom"), (170, "top")] {
+        call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","diameter":12,"face":face,"along":along}));
+    }
+    let req = json!({"part":1,"settings":settings,"grade":"FE"});
+    let orig = call(&mut s, "tube-lt8", None, req.clone());
+    let mut suggested = req.clone();
+    suggested["down_before"] = json!("estimate");
+    suggested["cam_check"] = json!("require");
+    let study = call(&mut s, "tube-lt8", None, suggested);
+    let program = &study["data"]["programs"][0];
+    assert!(orig["data"]["programs"][0]["estimated_transfers"].is_null());
+    let moves = program["estimated_transfers"].as_array().unwrap();
+    assert_eq!(moves.len(), 3);
+    assert_eq!(moves[0]["from"], 1);
+    assert_eq!(moves[0]["to"], 2);
+    assert_eq!(moves[0]["rule"], "clear-line");
+    assert_eq!(moves[1]["rule"], "wall");
+    assert_eq!(program["trace"][1]["requested_head_down"], true);
+    assert_eq!(program["trace"][2]["requested_head_down"], false);
+    assert_eq!(program["cam_check"]["frames"]["travel"]["reverse_down_before"], json!([]));
+    for bad in ["1", "-2", "5", "2:2", "1:2,2", "0:1", "estimate,2"] {
+        let mut args = req.clone();
+        args["down_before"] = json!(bad);
+        assert!(!err(&mut s, "tube-lt8", args).is_empty(), "{bad}");
+    }
+    let mut args = req.clone();
+    args["down_before"] = json!("2,3");
+    let r = call(&mut s, "tube-lt8", None, args);
+    let trace = &r["data"]["programs"][0]["trace"];
+    assert_eq!(trace[0]["requested_head_down"], false);
+    assert_eq!(trace[1]["requested_head_down"], true);
+    assert_eq!(trace[1]["head_down"], true);
+    assert_eq!(trace[2]["requested_head_down"], true);
+    assert_eq!(trace[2]["head_down"], false);
+    assert_eq!(trace[3]["requested_head_down"], false);
+    assert_ne!(r["data"]["programs"][0]["main_program"], orig["data"]["programs"][0]["main_program"]);
+    assert_eq!(orig["data"], call(&mut s, "tube-lt8", None, req)["data"]);
+    call(&mut s, "tube-nest", None, json!({"length":1100,"common":true,"trim":5}));
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":settings,"grade":"FE","down_before":"2:2"}));
+    let programs = &r["data"]["programs"];
+    assert_eq!(programs[0]["trace"][1]["requested_head_down"], false);
+    assert_eq!(programs[1]["trace"][1]["requested_head_down"], true);
+    assert_eq!(programs[1]["trace"][1]["head_down"], true);
+}
+
+#[test]
+fn an_agent_transfers_just_straight_lead_dimensions_then_edits_or_clears_them() {
+    let (d, job, mut s) = made_job("straight_leads", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-ANGLE.bpf");
+    let bytes = super::tubebench::fixture::angle(|_, _| {});
+    std::fs::write(&file, &bytes).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let m = &r["data"]["drawing"]["straight_leads"];
+    assert_eq!(m["openings"], 1);
+    assert_eq!(m["measured"][0]["length_mm"], 5.);
+    assert_eq!(m["measured"][0]["angle"], -90.);
+    assert!(r["data"]["drawing"]["features"][0]["lead"].is_null());
+    assert!(r["data"]["trace"][1]["faces"][1].get("path").is_none());
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file,"paths":true}));
+    let cut = &review["data"]["trace"][1]["faces"][1]["path"][0];
+    assert_eq!(cut["saved_wall_mm"], 3.);
+    assert_eq!(cut["stock"], json!({"through_mm":3.,"next_wall_mm":null}));
+    assert!(review["data"]["trace"][0]["faces"][0]["path"][0].get("stock").is_none());
+    assert_eq!(review["data"]["main_program"], r["data"]["main_program"]);
+    let r =
+        call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","name":"Bracket","leads":true}));
+    let feature = &r["data"]["features"][0];
+    assert_eq!(feature["lead"], json!({"length_mm":5.,"angle":-90.}));
+    assert_eq!(feature["entry_angle"], 270.);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let entry = &r["data"]["tube_parts"][0]["features"][0]["entry_preview"];
+    assert_eq!(entry["path"][0]["p"], json!([90., -40., 3.]));
+    assert_eq!(entry["path"][1]["p"], json!([90., -40., -2.]));
+    assert_eq!(entry["path"][1]["stock"], cut["stock"]);
+    let request = json!({"part":1,"settings":file,"grade":"FE","paths":true});
+    let r = call(&mut s, "tube-lt8", job.to_str(), request.clone());
+    let before = &r["data"]["programs"][0]["trace"][1];
+    assert_eq!(before["from_mm"], json!([210., -40., 3.]));
+    let native = &before["faces"][1]["path"][0];
+    assert_eq!(native["stock"], cut["stock"]);
+    assert!(native.get("saved_wall_mm").is_none());
+    let mut short = request.clone();
+    short["lead_limit"] = json!(2.);
+    assert!(err(&mut s, "tube-lt8", short).contains("longer straight lead"));
+    for bad in [
+        json!({"lead_length":0}),
+        json!({"lead_angle":90}),
+        json!({"lead_angle":370}),
+        json!({"lead_length":10}),
+        json!({"lead_length":3,"auto_lead":true}),
+    ] {
+        let mut a = json!({"part":1,"feature":1});
+        a.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(!err(&mut s, "tube-feature-change", a).is_empty());
+    }
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"lead_length":2.5}));
+    assert_eq!(r["data"]["features"][0]["lead"], json!({"length_mm":2.5,"angle":-90.}));
+    let r = call(&mut s, "tube-lt8", None, request);
+    let after = &r["data"]["programs"][0]["trace"][1];
+    assert_eq!(after["from_mm"], json!([210., -40., 0.5]));
+    assert_eq!(after["faces"][1]["path"], before["faces"][1]["path"]);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_lead":true}));
+    assert!(r["data"]["features"][0]["lead"].is_null());
+    assert_eq!(r["data"]["features"][0]["entry_angle"], 270.);
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"along":160,"kind":"hole","face":"bottom","diameter":10,"lead_length":3,"lead_angle":25}),
+    );
+    assert_eq!(r["data"]["features"][1]["lead"], json!({"length_mm":3.,"angle":25.}));
+    assert!(
+        err(
+            &mut s,
+            "tube-feature",
+            json!({"part":1,"along":215,"kind":"hole","face":"bottom","diameter":12,"lead_angle":10})
+        )
+        .contains("lead_length")
+    );
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn an_agent_keeps_a_measured_span_gauge_separate_from_round_stock() {
+    let (d, job, mut s) = made_job("round_gauge", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-GAUGE.bpf");
+    use super::tubebench::fixture;
+    let measured = 2.012;
+    let b = fixture::with_outputs(fixture::round_join_gauge(measured), |_| {});
+    std::fs::write(&file, &b).unwrap();
+    let report = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let local = &report["data"]["repair_drawing"]["round_end_gauges"];
+    assert_eq!(local[0].as_array().unwrap().len(), 1);
+    assert_eq!(local[0][0]["span"], 2);
+    assert_eq!(local[1], json!([]));
+    assert!((local[0][0]["effective_mm"].as_f64().unwrap() - measured).abs() < 1e-9);
+    let edits = &report["data"]["verification"]["repair"]["changes"];
+    assert_eq!(edits.as_array().unwrap().iter().filter(|e| e["kind"] == "measured-gauge").count(), 31);
+    let args = json!({"file":file,"material":"steel","repair":true,"name":"Ring","end_readings":true});
+    let imported = call(&mut s, "tube-import-bpf", None, args);
+    assert_eq!(&imported["data"]["round_end_gauges"], local);
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    let p = &info["data"]["tube_parts"][0];
+    assert_eq!(&p["round_end_gauges"], local);
+    assert_eq!(&p["import_repairs"], edits);
+    let check = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":file,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"}),
+    );
+    let part = &check["data"]["programs"][0];
+    let faces = &part["trace"][0]["faces"];
+    for (i, w) in [(0, 2.), (1, measured), (2, 2.)] {
+        let q = &faces[i]["path"][1];
+        assert!((q["prepared_wall_mm"].as_f64().unwrap() - w).abs() < 1e-7);
+        assert!((q["stock"]["through_mm"].as_f64().unwrap() - 2.).abs() < 1e-7);
+    }
+    let clear = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","clear_readings":true}));
+    assert_eq!(clear["data"]["round_end_gauges"], json!([[], []]));
+    assert_eq!(clear["data"]["ends"], p["ends"]);
+    assert_eq!(&clear["data"]["import_repairs"], edits);
+    let plain = call(
+        &mut s,
+        "tube-import-bpf",
+        None,
+        json!({"file":file,"material":"steel","repair":true,"name":"Plain","end_readings":false}),
+    );
+    assert_eq!(plain["data"]["round_end_gauges"], json!([[], []]));
+    assert_eq!(std::fs::read(&file).unwrap(), b);
+}
+
+#[test]
+fn an_agent_sees_the_selected_wall_of_a_channel_and_the_back_of_a_round_tube() {
+    let (d, job, mut s) = made_job("tube_wall_view", "DEMO.snjob", json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":120,"height":80,"wall":4,"length":400}),
+    );
+    call(&mut s, "tube-add", None, json!({"name":"Pipe","section":"round","diameter":80,"wall":3,"length":400}));
+    for (part, position) in [
+        (1, json!({"face":"side"})),
+        (1, json!({"face":"bottom"})),
+        (1, json!({"face":"other-side"})),
+        (2, json!({"around":253})),
+        (2, json!({"around":315,"projected":true})),
+    ] {
+        let mut args = json!({"part":part,"kind":"hole","diameter":12,"along": (if part==1 {155}else{220})});
+        args.as_object_mut().unwrap().extend(position.as_object().unwrap().clone());
+        call(&mut s, "tube-feature", None, args);
+    }
+    let original = std::fs::read(&job).unwrap();
+    for (part, k, wall) in [(1, 1, "Side"), (1, 2, "Bottom"), (1, 3, "Other side"), (2, 1, "253"), (2, 2, "315")] {
+        let file = d.join(format!("wall-{part}-{k}.svg"));
+        let r = call(&mut s, "render", None, json!({"tube":part,"feature":k,"out":file}));
+        let label = r["message"].as_str().unwrap();
+        assert!(label.contains(wall), "{label}");
+        assert!(std::fs::read_to_string(file).unwrap().contains("rgb(0,91,192)"));
+    }
+    for args in [
+        json!({"feature":1}),
+        json!({"tube":1,"feature":0}),
+        json!({"tube":1,"feature":4}),
+        json!({"tube":1,"feature":1,"view":"end"}),
+        json!({"tube":2,"feature":1,"run":0}),
+    ] {
+        err(&mut s, "render", args);
+    }
+    assert_eq!(original, std::fs::read(&job).unwrap());
+}
+
+#[test]
+fn wall_view_points_at_the_reference_normal_on_both_sides_of_zero() {
+    use super::tube::{Face, On};
+    for a in (-720..=720).map(f64::from) {
+        let (sn, cs) = a.to_radians().sin_cos();
+        for on in [On::Around(a), On::Projected(a)] {
+            let cam = on.wall_view();
+            let q = cam.project([0., -sn, cs]);
+            assert!(q[2] > 0.999998, "{a} {q:?}");
+            assert_eq!(cam.slide, 0.);
+            assert_eq!(cam.roll, 0.);
+        }
+    }
+    for face in Face::ALL {
+        assert_eq!(On::Face(face).wall_view(), On::Around(face.angle()).wall_view());
+    }
+}
+
+#[test]
+fn an_agent_places_a_dxf_pattern_only_after_checking_the_file_layers_and_locations() {
+    let (d, job, mut s) = made_job("tube_face_dxf", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.dxf");
+    let settings = d.join("DEMO.ini");
+    let drawing = super::tubedxf::tests::demo();
+    std::fs::write(&file, &drawing).unwrap();
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","length":360,"qty":3,"width":80,"height":50,"wall":3,"corner":2,"root":4,"toe":1}),
+    );
+    call(&mut s, "tube-nest", None, json!({"length":1800}));
+    let original = std::fs::read(&job).unwrap();
+    let inv = call(&mut s, "tube-dxf", None, json!({"part":"Rail","file":file}));
+    let layers = &inv["data"]["layers"];
+    assert_eq!(layers[0]["role"], "cut");
+    assert_eq!(layers[1]["role"], "mark");
+    assert_eq!(inv["data"]["declared_units"], false);
+    let mut args = json!({"part":1,"file":file,"along":180,"face":"bottom","mirror":true,"angle":12.0,"expect":inv["data"]["source_sha256"]});
+    let plan = call(&mut s, "tube-dxf", None, args.clone());
+    assert_eq!(plan["data"]["openings"], 2);
+    assert_eq!(plan["data"]["marks"], 1);
+    assert_eq!(plan["data"]["features"][0]["kind"], "mark");
+    assert_eq!(plan["data"]["features"][2]["kind"], "hole");
+    args["expect_review"] = plan["data"]["review_sha256"].clone();
+    for patch in [
+        json!({"layers":"ETCH=cut"}),
+        json!({"layers":"absent=mark"}),
+        json!({"layers":"DRILL=cut,Drill=ignore"}),
+        json!({"layers":"etch=ignore"}),
+        json!({"angle":90}),
+        json!({"along":2}),
+        json!({"mirror":false}),
+        json!({"along":null}),
+        json!({"around":30}),
+        json!({"face":"top"}),
+        json!({"expect_review":"changed"}),
+    ] {
+        let mut bad = args.clone();
+        bad.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        err(&mut s, "tube-import-dxf", bad);
+    }
+    std::fs::write(&file, drawing.replace("Drill", "Holes")).unwrap();
+    assert!(err(&mut s, "tube-import-dxf", args.clone()).contains("DXF changed"));
+    std::fs::write(&file, drawing).unwrap();
+    assert_eq!(std::fs::read(&job).unwrap(), original);
+    let applied = call(&mut s, "tube-import-dxf", None, args.clone());
+    assert_eq!(applied["data"], plan["data"]);
+    let saved = std::fs::read(&job).unwrap();
+    assert_ne!(saved, original);
+    let mut reopened = Session::new(Ctx::builtin());
+    let data = call(&mut reopened, "tube-info", job.to_str(), json!({"part":1}));
+    assert_eq!(data["data"]["tube_parts"][0]["features"].as_array().unwrap().len(), 3);
+    args["along"] = json!(260);
+    assert!(err(&mut reopened, "tube-import-dxf", args).contains("placement changed"));
+    assert_eq!(std::fs::read(&job).unwrap(), saved);
+    call(&mut reopened, "tube-nest", None, json!({"length":1800}));
+    for target in ["part", "bar"] {
+        let mut check = json!({"settings":settings,"grade":"FE","cam_check":"require","package_check":"require","setup_check":true,"move_check":true,"end_check":true});
+        check[target] = json!(1);
+        call(&mut reopened, "tube-lt8", None, check);
+    }
+}
+
+#[test]
+fn an_agent_verifies_a_posted_join_and_keeps_the_original_measurements() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("posted_join", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let bytes = fixture::with_outputs(fixture::round_join(0.012), |_| {});
+    std::fs::write(&file, &bytes).unwrap();
+    let data = call(&mut s, "tube-bpf", None, json!({"file":file,"paths":true}));
+    let v = &data["data"]["verification"];
+    assert_eq!(v["editable_copy"]["available"], false);
+    assert!(data["data"]["drawing"].is_null());
+    assert_eq!(v["repair"]["fit"]["available"], true);
+    let changes = &v["repair"]["changes"];
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    let e = &changes[0];
+    assert_eq!(e["kind"], "posted-join");
+    assert_eq!(e["cut"], 1);
+    assert_eq!(e["point"], 91);
+    assert_eq!(e["prepared_point"], 92);
+    let p = &data["data"]["trace"][0]["faces"][0]["path"][91];
+    assert!((e["amount_mm"].as_f64().unwrap() - p["before_join"]["gap_mm"].as_f64().unwrap()).abs() < 1e-10);
+    assert!((e["amount_mm"].as_f64().unwrap() - 0.012).abs() < 1e-8);
+    assert_ne!(e["at_mm"], e["to_mm"]);
+    assert_eq!(p["output"]["spans"][0]["commands"][0]["line"], e["program_line"]);
+    assert!(e["program_line"].as_u64().unwrap() > 0);
+    let a = json!({"file":file, "name":"Demo","material":"steel"});
+    assert!(err(&mut s, "tube-import-bpf", a.clone()).contains("repair=true"));
+    let mut copy = a;
+    copy["repair"] = true.into();
+    copy["end_readings"] = true.into();
+    let r = call(&mut s, "tube-import-bpf", None, copy);
+    assert_eq!(&r["data"]["import_repairs"], changes);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    assert_eq!(&r["data"]["tube_parts"][0]["import_repairs"], changes);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let bench = json!({"folder":d.to_str().unwrap(),"require":"posted-join+repaired-study","study":"with-repairs"});
+    let r = call(&mut s, "tube-bench", None, bench);
+    assert_eq!(r["data"]["verification"]["matching_repair_studies"], 1);
+    assert_eq!(r["data"]["verification"]["matching_studies"], 0);
+}
+
+#[test]
+fn an_agent_can_inspect_and_accept_only_a_complete_round_end_repair() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("end_repair", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-A.bpf");
+    let bytes = fixture::with_outputs(fixture::round_with_offset(0.008), |_| {});
+    std::fs::write(&file, &bytes).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["editable_copy"]["available"], false);
+    assert_eq!(v["native_study"]["status"], "unavailable");
+    assert!(r["data"]["drawing"].is_null());
+    assert_eq!(v["repair"]["fit"]["available"], true);
+    assert_eq!(v["repair"]["study"]["status"], "match");
+    let changes = &v["repair"]["changes"];
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0]["kind"], "radius");
+    assert_eq!(changes[0]["point"], 46);
+    assert!((changes[0]["amount_mm"].as_f64().unwrap() - 0.008).abs() < 1e-8);
+    assert!(r["data"]["repair_drawing"].is_object());
+    assert!(err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"study":"all"})).contains("fresh study"));
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"study":"with-repairs","minimum_studies":1}))
+            .contains("distinct verified")
+    );
+    assert!(err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"require":"editable-copy"})).contains("editable-copy"));
+    let r = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({"folder":d.to_str().unwrap(),"study":"with-repairs","require":"round+round-end-repair+repaired-study"}),
+    );
+    let summary = &r["data"]["verification"];
+    assert_eq!(summary["matching_studies"], 0);
+    assert_eq!(summary["matching_repair_studies"], 1);
+    assert_eq!(summary["repair_parts"], 1);
+    assert_eq!(summary["repair_changes"], 1);
+    assert_eq!(summary["repair_distances"]["paths"], 2);
+    assert_eq!(summary["preparation"]["cuts"], 0);
+    assert_eq!(summary["repair_preparation"]["cuts"], 2);
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"study":"with-repairs","preparation":"blocks"})).contains("blocks")
+    );
+    let args = json!({"file":file, "material":"steel","name":"Sleeve"});
+    let before = std::fs::read(&job).unwrap();
+    assert!(err(&mut s, "tube-import-bpf", args.clone()).contains("repair=true"));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let mut copy = args;
+    copy["repair"] = true.into();
+    let r = call(&mut s, "tube-import-bpf", None, copy.clone());
+    assert_eq!(&r["data"]["import_repairs"], changes);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":"Sleeve"}));
+    let p = &r["data"]["tube_parts"][0];
+    assert_eq!(&p["import_repairs"], changes);
+    assert!(p["ends"][0]["profile"].as_array().is_some_and(|points| points.len() > 3));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    for offset in [0., 0.02] {
+        let file = d.join("DEMO-B.bpf");
+        std::fs::write(&file, fixture::round_with_offset(offset)).unwrap();
+        copy["file"] = json!(file);
+        assert!(err(&mut s, "tube-import-bpf", copy.clone()).contains("No complete round-end repair"));
+    }
+}
+
+#[test]
+fn an_agent_can_review_the_flange_across_an_uncut_channel() {
+    let (d, _, mut s) = made_job("channel_wall", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    for (section, flange, web, distance) in [("channel", "side", "bottom", 77.), ("c-channel", "top", "side", 47.)] {
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":section,"section":section,"width":80,"height":50,"wall":3,"length":360,"root":4,"toe":1}),
+        );
+        for (x, face) in [(90, flange), (180, web)] {
+            call(
+                &mut s,
+                "tube-feature",
+                None,
+                json!({"part":section,"kind":"hole","along":x,"face":face,"diameter":10}),
+            );
+        }
+        let r = call(&mut s, "tube-info", None, json!({"part":section,"points":true}));
+        let p = &r["data"]["tube_parts"][0]["features"];
+        let wall = json!({"through_mm":3.,"next_wall_mm":distance});
+        let open = json!({"through_mm":3.,"next_wall_mm":null});
+        assert_eq!(p[0]["path"][0]["stock"], wall);
+        assert_eq!(p[1]["path"][0]["stock"], open);
+        let r = call(&mut s, "tube-lt8", None, json!({"part":section,"settings":settings,"grade":"FE","paths":true}));
+        let cuts = &r["data"]["programs"][0]["trace"];
+        let stock = |i: usize| &cuts[i]["faces"][1]["path"][0]["stock"];
+        assert!((stock(1) == &wall && stock(2) == &open) || (stock(2) == &wall && stock(1) == &open));
+    }
+}
+
+#[test]
+fn an_agent_can_copy_edit_inspect_and_clear_closing_spans() {
+    let (d, job, mut s) = made_job("finish_dimensions", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-FLAT.bpf");
+    let raw = super::tubebench::fixture::finishing_angle(true, 5.011, 0.996);
+    std::fs::write(&file, &raw).unwrap();
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let drawing = &review["data"]["drawing"];
+    assert_eq!(drawing["finishes"]["measured"][0]["feature"], 1);
+    assert_eq!(drawing["finishes"]["measured"][0]["cut"], 2);
+    assert!(drawing["features"][0].get("finish").is_none());
+    let r = call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","finishes":true}));
+    let f = &r["data"]["features"][0];
+    assert_eq!(f["finish"]["join_along"], true);
+    assert!(f["lead"].is_null());
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let f = &r["data"]["tube_parts"][0]["features"][0];
+    assert!((f["finish"]["begin_mm"].as_f64().unwrap() - 5.011).abs() < 1e-7);
+    assert_eq!(f["finish_preview"]["automatic"], false);
+    let last = &f["finish_preview"]["last_uv"];
+    assert!((last[1].as_f64().unwrap() + 10. * (0.996_f64 / 10.).sin()).abs() < 1e-7);
+    let request = json!({"part":1,"settings":file,"grade":"FE","paths":true});
+    let cut_faces = |r: &Value| {
+        r["data"]["programs"][0]["trace"][1]["faces"].as_array().unwrap().iter().filter(|f| f["code"] == 10).count()
+    };
+    let r = call(&mut s, "tube-lt8", None, request.clone());
+    assert_eq!(cut_faces(&r), 4);
+    for bad in [
+        json!({"finish_begin":0.1}),
+        json!({"finish_begin":65}),
+        json!({"finish_last":0}),
+        json!({"tabs":2,"tab_width":2}),
+        json!({"auto_finish":true,"join_along":false}),
+    ] {
+        let mut args = json!({"part":1,"feature":1});
+        args.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(!err(&mut s, "tube-feature-change", args).is_empty());
+    }
+    let r =
+        call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_begin":6.2,"join_along":false}));
+    assert!((r["data"]["features"][0]["finish"]["last_mm"].as_f64().unwrap() - 0.996).abs() < 1e-7);
+    let r = call(&mut s, "tube-lt8", None, request);
+    assert_eq!(cut_faces(&r), 5);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    assert!(r["data"]["features"][0].get("finish").is_none());
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"face":"bottom","along":170,"kind":"slot","length":24,"width":10,"finish_last":1.2}),
+    );
+    assert_eq!(r["data"]["features"][1]["finish"], json!({"begin_mm":5.,"last_mm":1.2,"join_along":false}));
+    assert!(err(&mut s, "tube-feature-change", json!({"part":1,"feature":2,"join_along":true})).contains("diameter"));
+    assert_eq!(std::fs::read(file).unwrap(), raw);
+}
+
+#[test]
+fn an_agent_keeps_extra_flat_stops_on_angles_and_channels() {
+    let (d, job, mut s) = made_job("flat_stops", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    let file = d.join("DEMO-EXTENDED.bpf");
+    let raw = super::tubebench::fixture::finishing_angle_at(false, -0.04, &[5., 3.9, 1.0025, 1.], true);
+    std::fs::write(&file, &raw).unwrap();
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","finishes":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let a = &r["data"]["tube_parts"][0]["features"][0]["finish_preview"];
+    assert_eq!(a["stations_uv"].as_array().unwrap().len(), 4);
+    for (i, d) in [5., 3.9, 1.0025, 1.].into_iter().enumerate() {
+        assert!((a["stations_mm"][i].as_f64().unwrap() - d).abs() < 1e-7);
+    }
+    let study = |part: usize| json!({"part":part,"settings":settings,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"});
+    let count = |r: &Value| {
+        let feature = &r["data"]["programs"][0]["trace"][1];
+        assert_eq!(feature["operation"], "Closed cut");
+        feature["faces"].as_array().unwrap().iter().filter(|q| q["code"] == 10).count()
+    };
+    assert_eq!(count(&call(&mut s, "tube-lt8", None, study(1))), 7);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_stops":"none"}));
+    assert_eq!(count(&call(&mut s, "tube-lt8", None, study(1))), 5);
+    for (part, section) in [(2, "channel"), (3, "c-channel")] {
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":section,"section":section,"width":100,"height":70,"wall":4,"length":350}),
+        );
+        call(
+            &mut s,
+            "tube-feature",
+            None,
+            json!({"part":part,"kind":"slot","face":"side","along":130,"length":40,"width":20,"entry_angle":355,"finish_stops":"4,1.0025"}),
+        );
+        assert_eq!(count(&call(&mut s, "tube-lt8", None, study(part))), 9);
+        let before = std::fs::read(&job).unwrap();
+        for mut args in [
+            json!({"cap_run":0.01}),
+            json!({"arc_joins":"45,225"}),
+            json!({"finish_stops":"1.0003"}),
+            json!({"finish_stops":"4,4"}),
+        ] {
+            args["part"] = json!(part);
+            args["feature"] = json!(1);
+            let _ = err(&mut s, "tube-feature-change", args);
+            assert_eq!(std::fs::read(&job).unwrap(), before);
+        }
+        call(&mut s, "tube-feature-change", None, json!({"part":part,"feature":1,"auto_finish":true}));
+        assert_eq!(count(&call(&mut s, "tube-lt8", None, study(part))), 7);
+    }
+    assert_eq!(std::fs::read(file).unwrap(), raw);
+}
+
+#[test]
+fn an_agent_sets_projected_finishes_on_the_surface_and_reopens_the_part() {
+    let (d, job, mut s) = made_job("projected_finishes", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":40,"wall":2,"length":200}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"along":50,"around":15,"projected":true,"diameter":3.5,"kind":"hole","finish_last":1.008}),
+    );
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"along":145,"around":90,"across":4,"projected":true,"diameter":16,"kind":"hole","finish_begin":5.011,"finish_last":1.01,"join_along":false}),
+    );
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let features = &r["data"]["tube_parts"][0]["features"];
+    assert_eq!(features[0]["finish"]["join_along"], true);
+    assert_eq!(features[1]["finish_preview"]["join_along"], false);
+    let uv = &features[1]["finish_preview"]["begin_uv"];
+    let (x, y) = (uv[0].as_f64().unwrap(), uv[1].as_f64().unwrap());
+    assert!((x.hypot(y) - 8.).abs() < 1e-9);
+    assert!(8. * (-y).atan2(x) < 5.011);
+    let r = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":settings,"grade":"FE","paths":true}));
+    let cuts = r["data"]["programs"][0]["trace"].as_array().unwrap();
+    let opening = cuts.iter().find(|c| {
+        c["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == 10 && (p["path"][0]["position_mm"][0].as_f64().unwrap() - (55. - x)).abs() < 1e-7)
+    });
+    assert!(opening.is_some());
+    for bad in [
+        json!({"part":1,"feature":1,"finish_begin":12.}),
+        json!({"part":1,"feature":1,"tabs":1,"tab_width":1.}),
+        json!({"part":1,"feature":1,"projected":false}),
+    ] {
+        assert!(!err(&mut s, "tube-feature-change", bad).is_empty());
+    }
+    let r =
+        call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"projected":false,"auto_finish":true}));
+    assert!(r["data"]["features"][0]["finish"].is_null());
+}
+
+#[test]
+fn an_agent_divides_a_box_end_without_cutting_it_twice_or_losing_its_run_on_reopen() {
+    let (d, job, mut s) = made_job("corner_run", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"rectangular","width":96,"height":62,"wall":3,"corner":8,"length":350,"qty":2}),
+    );
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","corner_run":3}));
+    for args in [
+        json!({"part":1,"end":"left","corner_run":-1}),
+        json!({"part":1,"end":"right","corner_run":23}),
+        json!({"part":1,"end":"left","top":10}),
+    ] {
+        assert!(err(&mut s, "tube-end", args).contains("corner run"));
+    }
+    call(&mut s, "tube-nest", None, json!({"length":1000,"gap":0,"common":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let ends = &r["data"]["tube_parts"][0]["ends"];
+    for end in ends.as_array().unwrap() {
+        assert_eq!(end["corner_run_mm"], 3.);
+        let path = end["path"].as_array().unwrap();
+        assert!(path.iter().any(|q| q["p"][1] == 37. && q["p"][2] == 31.));
+    }
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":settings,"grade":"FE","paths":true}));
+    let first = &r["data"]["programs"][0];
+    assert_eq!(first["programmed_x_mm"], json!([0., 350.]));
+    assert_eq!(first["stock_trim_start"], false);
+    assert_eq!(first["copies"], 1);
+    let faces = first["trace"][0]["faces"].as_array().unwrap();
+    assert_eq!(faces.iter().filter(|f| f["code"] == 10).count(), 19);
+    assert_eq!(faces.last().unwrap()["code"], 28);
+    let r = call(&mut s, "tube-lt8", None, json!({"bar":2,"settings":settings,"grade":"FE"}));
+    assert_eq!(r["data"]["programs"][0]["shared_start"], false);
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"left","corner_run":0}));
+    let r = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":settings,"grade":"FE"}));
+    let alone = &r["data"]["programs"][0];
+    assert_eq!(alone["stock_trim_start"], true);
+    assert_eq!(alone["programmed_x_mm"], json!([0., 0.]));
+    assert_eq!(alone["length"], 350.);
+    for section in ["round", "angle", "channel"] {
+        let mut a = json!({"name":section,"section":section,"width":60,"wall":3,"length":350});
+        if section != "round" {
+            a["height"] = json!(40);
+        }
+        call(&mut s, "tube-add", None, a);
+        assert!(err(&mut s, "tube-end", json!({"part":section,"end":"both","corner_run":1})).contains("corner run"));
+    }
+}
+
+#[test]
+fn an_agent_compares_the_heel_and_wall_on_both_coped_ends() {
+    let (d, job, mut s) = made_job("heel_study", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Bracket","section":"angle","width":76,"height":48,"wall":4.7625,"root":4.75742,"corner":0,"toe":2,"length":410}),
+    );
+    call(
+        &mut s,
+        "tube-end",
+        None,
+        json!({"part":1,"end":"both","cope":"side","land":4.7625,"chamfer":4.7625,"setback":28}),
+    );
+    let before = std::fs::read(&job).unwrap();
+    let mut reopened = Session::new(Ctx::builtin());
+    let data =
+        call(&mut reopened, "tube-lt8", job.to_str(), json!({"part":1,"grade":"FE","settings":settings,"paths":true}));
+    let p = &data["data"]["programs"][0];
+    let turns = p["trace"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    for cut in turns {
+        let faces = cut["faces"].as_array().unwrap();
+        assert_eq!(faces.len(), 13);
+        let mut rotating: Vec<_> = faces
+            .iter()
+            .filter_map(|f| {
+                let points = f["path"].as_array()?;
+                (points.first()?["tool"] != points.last()?["tool"]).then_some(points.len() - 1)
+            })
+            .collect();
+        rotating.sort();
+        assert_eq!(rotating, [2, 5, 7, 11]);
+        assert!(
+            faces
+                .iter()
+                .flat_map(|f| f["path"].as_array().unwrap())
+                .any(|q| q["stock"]["through_mm"].as_f64().is_some_and(|v| v > 8.5))
+        );
+    }
+    assert!(p["main_program"].as_str().unwrap().contains("pSetNums(GEO_ANGLES,2,0.006,90)"));
+    assert_eq!(before, std::fs::read(&job).unwrap());
+}
+
+#[test]
+fn an_agent_reuses_a_tube_size_for_channels_stock_and_bar_review() {
+    use super::tubesizes::Book;
+    let (d, job, mut s) = made_job_on("size_stock", "DEMO.snjob", stock_ctx, json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    let path = Book::file(&s.ctx.library_dir);
+    let empty = call(&mut s, "tube-sizes", None, json!({}));
+    assert!(empty["data"]["sizes"].as_array().unwrap().is_empty());
+    assert!(!path.exists());
+    let before = std::fs::read(&job).unwrap();
+    let save = json!({"size":"  U 100 ","section":"channel","width":100,"height":60,"wall":4,"corner":3,"root":6,"toe":1.5,"bar_length":2000,"material":"0","also_materials":"1"});
+    let result = call(&mut s, "tube-size-save", None, save.clone());
+    let pin = &result["data"]["revision"];
+    assert_eq!(result["data"]["size"]["name"], "U 100");
+    assert!(err(&mut s, "tube-size-save", save.clone()).contains("already exists"));
+    let listed = call(&mut s, "tube-sizes", None, json!({"size":"u 100"}));
+    let row = &listed["data"]["sizes"][0];
+    assert_eq!(row["available"].as_array().unwrap().len(), 2);
+    assert_eq!(row["available"][1]["id"], 1);
+    assert_eq!(row["section"]["toe"], 1.5);
+    let mut fresh = Session::new(stock_ctx_again(&s.ctx.library_dir));
+    let receipt = call(
+        &mut fresh,
+        "tube-receive",
+        job.to_str(),
+        json!({"size":"U 100","size_revision":pin,"ref":"U-BAR","qty":3,"material":"1"}),
+    );
+    let lot = &receipt["data"]["record"]["change"]["lot"];
+    assert_eq!(lot["length"], 2000.);
+    assert_eq!(lot["section"], row["section"]);
+    assert_eq!(lot["material"], 1);
+    let mut drop = json!({"size":"u 100","ref":"DROP","remnant":true,"qty":1});
+    assert!(err(&mut fresh, "tube-receive", drop.clone()).contains("Measure"));
+    drop["length"] = json!(430.);
+    let added = call(&mut fresh, "tube-receive", None, drop);
+    assert_eq!(added["data"]["record"]["change"]["lot"]["length"], 430.);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let a = json!({"size":"u 100","name":"Demo rail","material":"1","size_revision":pin,"length":430,"qty":3});
+    let part = call(&mut fresh, "tube-add", None, a.clone());
+    assert_eq!(part["data"]["section"]["root"], 6.);
+    assert_eq!(part["data"]["section"]["toe"], 1.5);
+    assert_eq!(part["data"]["material"], row["available"][1]["name"]);
+    call(&mut fresh, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","along":180,"diameter":20}));
+    call(&mut fresh, "tube-nest", None, json!({"inventory":true}));
+    let review =
+        call(&mut fresh, "tube-lt8", None, json!({"bar":1,"settings":ini,"grade":"FE","package_check":"require"}));
+    assert_eq!(review["data"]["bar_check"]["status"], "match");
+    let old = std::fs::read(&job).unwrap();
+    let mut replacement = save.clone();
+    replacement["replace"] = pin.clone();
+    replacement["height"] = json!(70.);
+    let changed = call(&mut s, "tube-size-save", None, replacement);
+    let later = &changed["data"]["revision"];
+    assert_ne!(later, pin);
+    assert!(err(&mut fresh, "tube-add", a).contains("changed"));
+    assert!(
+        err(&mut fresh, "tube-receive", json!({"size":"U 100","size_revision":pin,"ref":"U-2","qty":1}))
+            .contains("changed")
+    );
+    assert!(err(&mut fresh, "tube-size-remove", json!({"size":"U 100","revision":pin})).contains("changed"));
+    let remaining = call(&mut fresh, "tube-size-remove", None, json!({"size":"U 100","revision":later}));
+    assert_eq!(remaining["data"]["sizes"], json!([]));
+    assert_eq!(std::fs::read(&job).unwrap(), old);
+    let inventory = call(&mut fresh, "tube-stock", None, json!({}));
+    assert_eq!(inventory["data"]["lots"][0]["section"]["height"], 60.);
+    assert_eq!(inventory["data"]["on_hand"], 4);
+}
+
+#[test]
+fn an_agent_saves_a_tube_size_from_a_part_and_changes_only_valid_drawings() {
+    let (_d, file, mut s) = made_job_on("size_angle", "DEMO.snjob", stock_ctx, json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"angle","width":110,"height":75,"wall":4,"corner":2,"root":6,"toe":1.5,"length":550,"qty":3,"material":"0"}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","along":120,"diameter":20}));
+    let saved = call(
+        &mut s,
+        "tube-size-from-part",
+        None,
+        json!({"part":1,"size":"Unequal","also_materials":"1","bar_length":6500}),
+    );
+    let size = &saved["data"]["size"];
+    assert_eq!(size["section"]["shape"], "angle");
+    assert_eq!(size["section"]["toe"], 1.5);
+    for field in ["features", "length", "qty", "ends", "min_web"] {
+        assert!(size.get(field).is_none());
+    }
+    let part = call(&mut s, "tube-add", None, json!({"size":"unequal","length":255}));
+    assert_eq!(part["data"]["section"]["root"], 6.);
+    assert_eq!(part["data"]["features"].as_array().unwrap().len(), 0);
+    let before = std::fs::read(&file).unwrap();
+    for bad in [
+        json!({"size":"Unequal","length":390,"wall":4}),
+        json!({"size":"Unequal","length":390,"material":"2"}),
+        json!({"size":"Unequal","section":"angle","length":390}),
+        json!({"size_revision":"old","length":390,"section":"round","diameter":65,"wall":1.5}),
+    ] {
+        let _ = err(&mut s, "tube-add", bad);
+    }
+    assert!(err(&mut s, "tube-receive", json!({"size":"Unequal","part":1,"ref":"X","qty":2})).contains("one source"));
+    let mut set = json!({"size":"Short leg","section":"angle","width":21,"height":50,"wall":3,"material":"0"});
+    call(&mut s, "tube-size-save", None, set.clone());
+    let _ = err(&mut s, "tube-change", json!({"part":1,"size":"Short leg"}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    set["size"] = json!("Wider");
+    set["width"] = json!(125.);
+    call(&mut s, "tube-size-save", None, set);
+    let copy =
+        call(&mut s, "tube-change", None, json!({"part":1,"size":"Wider","length":610,"copy":true,"from_right":true}));
+    assert_eq!(copy["data"]["section"]["width"], 125.);
+    assert_eq!(copy["data"]["section"]["corner_given"], false);
+    assert_eq!(copy["data"]["features"][0]["along"], 180.);
+    let original = call(&mut s, "tube-info", None, json!({"part":1}));
+    assert_eq!(original["data"]["tube_parts"][0]["section"]["width"], 110.);
+    assert_eq!(original["data"]["tube_parts"][0]["features"][0]["along"], 120.);
+}
+
+#[test]
+fn an_agent_checks_the_tube_size_weld_and_never_drops_a_drawing_requirement() {
+    let (_d, file, mut s) = made_job_on("size_weld", "DEMO.snjob", stock_ctx, json!({}));
+    let plain = json!({"size":"Box","section":"square","side":80,"wall":3,"material":"0"});
+    call(&mut s, "tube-size-save", None, plain.clone());
+    call(&mut s, "tube-add", None, json!({"size":"Box","length":320}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"top","along":100,"diameter":20}));
+    let mut top = plain.clone();
+    top["size"] = json!("Top");
+    top["weld"] = json!("top");
+    top["weld_clearance"] = json!(3.);
+    call(&mut s, "tube-size-save", None, top);
+    let original = std::fs::read(&file).unwrap();
+    assert!(err(&mut s, "tube-change", json!({"part":1,"size":"Top"})).contains("weld"));
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    call(&mut s, "tube-clearance", None, json!({"part":1,"weld":"side","weld_across":5.,"weld_clearance":2.}));
+    call(&mut s, "tube-size-from-part", None, json!({"part":1,"size":"Side"}));
+    let p = call(&mut s, "tube-add", None, json!({"size":"Side","length":250}));
+    assert_eq!(p["data"]["weld"]["across"], 5.);
+    let kept = call(&mut s, "tube-change", None, json!({"part":2,"size":"Box","copy":true}));
+    assert_eq!(kept["data"]["weld"], p["data"]["weld"]);
+    assert!(err(&mut s, "tube-change", json!({"part":2,"size":"Top"})).contains("different welds"));
+    for bad in [
+        json!({"size":"Open","section":"channel","width":100,"height":60,"wall":4,"material":"0","weld":"top"}),
+        json!({"size":"Box2","section":"square","side":95,"wall":3,"material":"0","weld_across":2}),
+        json!({"size":"Box3","section":"square","side":95,"wall":3,"material":"0","also_materials":"1;0"}),
+        json!({"size":"Oval","section":"flat-oval","width":95,"height":30,"wall":3,"material":"0","weld":"side"}),
+        json!({"size":"Bar","section":"round","diameter":60,"wall":2,"material":"0","bar_length":-1}),
+    ] {
+        let _ = err(&mut s, "tube-size-save", bad);
+    }
+    call(
+        &mut s,
+        "tube-size-save",
+        None,
+        json!({"size":"Pipe","section":"round","diameter":60,"wall":2,"material":"0","weld":"round","weld_around":-60}),
+    );
+    let part = call(&mut s, "tube-add", None, json!({"size":"Pipe","length":150}));
+    assert_eq!(part["data"]["weld"]["on"]["around"], 300.);
+}
+
+#[test]
+fn a_tube_size_keeps_its_secondary_material_in_use_before_the_first_receipt() {
+    let (_d, _lib, mut s) = page_session("material_size_used");
+    add_demo_316(&mut s);
+    let r = call(
+        &mut s,
+        "tube-size-save",
+        None,
+        json!({"size":"U rail","section":"channel","width":90,"height":50,"wall":3,"material":"0","also_materials":"DEMO 316 Stainless"}),
+    );
+    let e = delete_material(&mut s, "DEMO 316 Stainless").unwrap_err();
+    assert!(e.contains("tube size U rail"), "{e}");
+    call(&mut s, "tube-size-remove", None, json!({"size":"u rail","revision":r["data"]["revision"]}));
+    delete_material(&mut s, "DEMO 316 Stainless").unwrap();
+}
+
+#[test]
+fn an_agent_receives_bars_checks_the_layout_and_records_measured_returns_once() {
+    let (dir, file, mut s) = made_job_on("bar_stock", "DEMO-STOCK.snjob", stock_ctx, json!({}));
+    let target = dir.join("DEMO.ini");
+    std::fs::write(&target, super::tubebench::demo::MACHINE_INI).unwrap();
+    let stock_path = super::barstock::Book::file(&s.ctx.library_dir);
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":80,"height":50,"wall":3,"root":4,"length":500,"qty":3}),
+    );
+    let empty = call(&mut s, "tube-stock", None, json!({}));
+    assert_eq!(empty["data"]["on_hand"], 0);
+    assert!(!stock_path.exists());
+    assert!(err(&mut s, "tube-nest", json!({"inventory":true})).contains("Longest on hand"));
+    let receipt = json!({"part":"Rail","ref":"C1","qty":2,"length":1400});
+    let v = call(&mut s, "tube-receive", None, receipt.clone());
+    assert_eq!(v["data"]["record"]["change"]["lot"]["section"]["wall"], 3.);
+    assert!(err(&mut s, "tube-receive", receipt).contains("already exists"));
+    let count = call(&mut s, "tube-count", None, json!({"revision":v["data"]["revision"],"ref":"C1","qty":3}));
+    assert!(
+        err(&mut s, "tube-count", json!({"revision":v["data"]["revision"],"ref":"C1","qty":0})).contains("changed")
+    );
+    let before = std::fs::read(&stock_path).unwrap();
+    let nest = call(&mut s, "tube-nest", None, json!({"inventory":true,"trim":10,"tail":100,"gap":5,"remnant":200}));
+    assert_eq!(nest["data"]["settings"]["inventory"]["revision"], count["data"]["revision"]);
+    assert_eq!(nest["data"]["bars"][0]["stock_ref"], "C1");
+    assert_eq!(nest["data"]["bars"][1]["leftover"], 790.);
+    assert!(err(&mut s, "tube-nest", json!({"length":5000})).contains("inventory=false"));
+    let mut s = Session::new(stock_ctx(&dir));
+    assert_eq!(nest["data"], call(&mut s, "tube-bars", file.to_str(), json!({}))["data"]);
+    let prog = call(&mut s, "tube-program", None, json!({"bar":"all"}));
+    assert_eq!(prog["data"]["programs"][1]["stock_ref"], "C1");
+    let study = call(&mut s, "tube-lt8", None, json!({"bar":2,"grade":"FE","settings":target}));
+    assert_eq!(study["data"]["stock_ref"], "C1");
+    for bad in ["0:40", "2:450,2:620", "1:300,2:9999", "2:NaN", "2,100", ""] {
+        assert!(!err(&mut s, "tube-issue", json!({"returns":bad})).is_empty());
+    }
+    assert_eq!(before, std::fs::read(&stock_path).unwrap());
+    let saved = std::fs::read(&file).unwrap();
+    let issued = call(&mut s, "tube-issue", None, json!({"returns":"2:770.5"}));
+    assert_eq!(issued["data"]["record"]["change"]["usage"]["taken"]["C1"], 2);
+    assert!(err(&mut s, "tube-issue", json!({})).contains("already used"));
+    assert_eq!(saved, std::fs::read(&file).unwrap());
+    let after = call(&mut s, "tube-stock", None, json!({"history":true}));
+    assert_eq!(after["data"]["on_hand"], 2);
+    assert_eq!(after["data"]["history"].as_array().unwrap().len(), 3);
+    let drop = &after["data"]["lots"][1];
+    assert_eq!(drop["length"], 770.5);
+    assert_eq!(drop["remnant"], true);
+    assert_eq!(drop["qty"], 1);
+    assert_eq!(drop["section"]["root"], 4.);
+    let b = call(&mut s, "tube-nest", None, json!({}));
+    assert!(b["data"]["bars"].as_array().unwrap().iter().any(|row| row["stock_ref"] == drop["reference"]));
+    call(&mut s, "undo", None, json!({}));
+    assert!(err(&mut s, "tube-issue", json!({})).contains("already used"));
+    assert_eq!(call(&mut s, "tube-stock", None, json!({"history":true}))["data"], after["data"]);
+    let un = call(&mut s, "tube-nest", None, json!({"inventory":false,"length":2000}));
+    assert!(un["data"]["bars"][0]["stock_ref"].is_null());
+    assert!(err(&mut s, "tube-issue", json!({})).contains("Library stock"));
+}
+
+#[test]
+fn a_second_reader_cannot_spend_a_changed_lot_or_use_the_same_bars_twice() {
+    let (dir, job, mut s) = made_job_on("shared_bar_stock", "DEMO.snjob", stock_ctx, json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Angle","section":"angle","width":70,"height":50,"wall":4,"length":420}),
+    );
+    let stock = call(&mut s, "tube-receive", None, json!({"part":1,"ref":"D-1","qty":1,"length":900,"remnant":true}));
+    let opts = json!({"inventory":true,"tail":100});
+    call(&mut s, "tube-nest", None, opts.clone());
+    let mut other = Session::new(stock_ctx(&dir));
+    call(&mut other, "tube-count", None, json!({"ref":"D-1","revision":stock["data"]["revision"],"qty":2}));
+    assert!(err(&mut s, "tube-issue", json!({})).contains("changed since nesting"));
+    call(&mut s, "tube-nest", None, opts);
+    call(&mut other, "tube-bars", job.to_str(), json!({}));
+    call(&mut s, "tube-issue", None, json!({}));
+    assert!(err(&mut other, "tube-issue", json!({})).contains("already used"));
+    assert_eq!(call(&mut other, "tube-stock", None, json!({}))["data"]["on_hand"], 1);
+    let path = super::barstock::Book::file(&s.ctx.library_dir);
+    let old = std::fs::read(&path).unwrap();
+    let mut bad: Value = serde_json::from_slice(&old).unwrap();
+    bad["program_version"] = json!("999.0.0");
+    std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let later = std::fs::read(&path).unwrap();
+    let refusal = err(&mut s, "tube-count", json!({"ref":"D-1","revision":bad["stock"]["revision"],"qty":0}));
+    assert!(refusal.contains("read-only") && refusal.contains("999.0.0"), "{refusal}");
+    assert_eq!(later, std::fs::read(&path).unwrap());
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(err(&mut s, "tube-stock", json!({})).contains("Cannot read"));
+    assert!(err(&mut s, "tube-nest", json!({})).contains("Cannot read"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+}
+
+#[test]
+fn two_operators_racing_for_the_last_channel_issue_it_once() {
+    let (_dir, job, mut s) = made_job_on("bar_stock_race", "DEMO.snjob", stock_ctx, json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":100,"height":60,"wall":4,"length":700}),
+    );
+    call(&mut s, "tube-receive", None, json!({"part":"Rail","ref":"U-01","qty":1,"length":1500}));
+    call(&mut s, "tube-nest", None, json!({"inventory":true,"trim":10,"tail":100}));
+    let go = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let workers: Vec<_> = ["DEMO-A", "DEMO-B"]
+        .into_iter()
+        .map(|pc| {
+            let (lib, go, job) = (s.ctx.library_dir.clone(), go.clone(), job.clone());
+            std::thread::spawn(move || {
+                let mut ctx = stock_ctx_again(&lib);
+                ctx.who = Who::new("demo", pc).as_agent();
+                let mut worker = Session::new(ctx);
+                let open = worker.call("tube-bars", job.to_str(), &json!({})).map(|_| ());
+                go.wait();
+                open.unwrap();
+                worker.call("tube-issue", None, &json!({"returns":"1:550"})).map(|_| ())
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+    assert!(results.iter().any(|r| matches!(r,Err(e) if e.contains("already used"))), "{results:?}");
+    let rack = call(&mut s, "tube-stock", None, json!({"history":true}));
+    assert_eq!(rack["data"]["on_hand"], 1);
+    assert_eq!(rack["data"]["history"].as_array().unwrap().len(), 2);
+    assert_eq!(rack["data"]["lots"][0]["length"], 550.);
+    assert_eq!(rack["data"]["lots"][0]["remnant"], true);
+}
+
+#[test]
+fn an_agent_changes_a_tube_keeps_the_ends_and_can_copy_a_second_size_from_the_right() {
+    let (dir, file, mut s) = made_job("tube_revision", "DEMO.snjob", json!({}));
+    let target = dir.join("DEMO.ini");
+    std::fs::write(&target, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","length":400,"qty":2,"width":80,"height":50,"wall":3,"root":4,"toe":1}),
+    );
+    call(&mut s, "tube-end", None, json!({"part":"Rail","end":"both","cope":"both","setback":20,"chamfer":3}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"rectangle","face":"bottom","along":300,"width":20,"height":12,"tabs":2,"tab_width":1,"entry_angle":-90}),
+    );
+    let r = call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","diameter":9,"face":"side","along":170}));
+    let original = &r["data"];
+    let layouts = call(&mut s, "tube-nest", None, json!({"length":1600}));
+    let snapshot = std::fs::read(&file).unwrap();
+    for args in [
+        json!({"part":"Rail","length":305,"qty":1,"name":"Lost"}),
+        json!({"part":1,"length":200,"from_right":true}),
+        json!({"part":1,"section":"angle","copy":true}),
+        json!({"part":1,"width":18}),
+        json!({"part":1,"material":"DEMO-UNKNOWN"}),
+        json!({"part":1,"name":"rail","copy":true}),
+        json!({"part":1,"qty":-3}),
+        json!({"part":1,"wall":0}),
+    ] {
+        assert!(!err(&mut s, "tube-change", args).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), snapshot);
+    }
+    assert_eq!(call(&mut s, "tube-bars", None, json!({}))["data"], layouts["data"]);
+    let change = json!({"part":"Rail","copy":true,"from_right":true,"length":470,"width":90,"height":55,"qty":1});
+    let copy = call(&mut s, "tube-change", None, change.clone());
+    let p = &copy["data"];
+    assert_eq!(p["name"], "Rail (2)");
+    assert_eq!(p["features"][0]["along"], 370.);
+    assert_eq!(p["features"][1]["along"], 240.);
+    assert_eq!(p["features"][0]["tabs"], original["features"][0]["tabs"]);
+    assert_eq!(p["features"][0]["entry_angle"], 270.);
+    assert_eq!(p["section"]["root"], 4.);
+    assert_eq!(p["section"]["toe_given"], true);
+    assert_eq!(p["ends"][0]["copes"], original["ends"][0]["copes"]);
+    assert_eq!(p["layout_needs_nesting"], true);
+    assert!(err(&mut s, "tube-bars", json!({})).contains("Nest bars"));
+    call(&mut s, "undo", None, json!({}));
+    assert_eq!(call(&mut s, "tube-bars", None, json!({}))["data"], layouts["data"]);
+    assert_eq!(call(&mut s, "tube-change", None, change)["data"], *p);
+    let r = call(
+        &mut s,
+        "tube-change",
+        None,
+        json!({"part":"RAIL","name":"Beam","material":"stainless","length":480,"qty":3,"default_radii":true,"toe":2}),
+    );
+    assert_eq!(r["data"]["features"][0]["along"], 300.);
+    assert_eq!(r["data"]["section"]["root_given"], false);
+    assert_eq!(r["data"]["section"]["toe"], 2.);
+    assert_ne!(r["data"]["material"], original["material"]);
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", file.to_str(), json!({}));
+    let parts = &info["data"]["tube_parts"];
+    assert_eq!(parts[0]["qty"], 3);
+    assert_eq!(parts[0]["name"], "Beam");
+    assert_eq!(parts[1]["length"], 470.);
+    assert_eq!(parts[1]["features"], p["features"]);
+    let nest = call(&mut s, "tube-nest", None, json!({}));
+    // 1,390 usable after trim and tail. Three 480 mm pieces need two
+    // bars and the copy needs a different section and grade.
+    let bars = nest["data"]["bars"].as_array().unwrap();
+    assert_eq!(bars.len(), 3);
+    assert_eq!(bars.iter().map(|b| b["pieces"].as_array().unwrap().len()).sum::<usize>(), 4);
+    let study = call(&mut s, "tube-lt8", None, json!({"part":"Rail (2)","settings":target,"grade":"FE"}));
+    assert!(study["data"]["programs"][0]["main_program"].as_str().unwrap().contains("MAT_DIM_HOR,90"));
+}
+
+#[test]
+fn an_agent_changes_a_tube_section_without_converting_faces_or_losing_automatic_radii() {
+    let (_dir, _job, mut s) = made_job("tube_revision_shapes", "DEMO.snjob", json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Frame","section":"angle","width":85,"height":45,"wall":3,"root":3,"length":400}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","diameter":9,"face":"bottom","along":130}));
+    assert!(err(&mut s, "tube-change", json!({"part":"Frame","section":"round","diameter":50})).contains("rotation"));
+    let r = call(&mut s, "tube-change", None, json!({"part":1,"section":"channel","wall":4}));
+    assert_eq!(r["data"]["section"]["root"], 3.);
+    let c = call(&mut s, "tube-change", None, json!({"part":"Frame","copy":true,"section":"square","side":50,"qty":0}));
+    assert_eq!(c["data"]["section"]["corner"], 8.);
+    assert_eq!(c["data"]["section"]["corner_given"], false);
+    let r = call(&mut s, "tube-change", None, json!({"part":2,"side":70,"wall":3,"qty":2}));
+    assert_eq!(r["data"]["section"]["corner"], 6.);
+    assert_eq!(r["data"]["section"]["height"], 70.);
+    assert!(err(&mut s, "tube-change", json!({"part":2,"side":72,"height":73})).contains("one size"));
+    assert!(err(&mut s, "tube-change", json!({"part":2,"name":"Frame"})).contains("already"));
+    call(&mut s, "tube-add", None, json!({"section":"round","diameter":60,"wall":3,"length":500}));
+    let r = call(&mut s, "tube-change", None, json!({"part":3,"diameter":72}));
+    assert_eq!(r["data"]["section"]["width"], 72.);
+    assert_eq!(r["data"]["section"]["height"], 72.);
+}
+
+#[test]
+fn an_agent_requests_rapid_cutting_for_only_marks_then_checks_the_prepared_tool() {
+    let (d, job, mut s) = made_job("rapid_cut_channel", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    let profile = crate::lt8::rapid::tests::TARGET;
+    std::fs::write(&ini, profile).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","width":80,"height":50,"wall":3,"length":360,"qty":2}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","along":120,"diameter":9}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"mark","face":"side","along":190,"path":"0,0 12,0 6,5 0,5"}),
+    );
+    call(&mut s, "tube-nest", None, json!({"length":1300}));
+    let original = std::fs::read(&job).unwrap();
+    let run = |mode: &str| json!({"bar":1,"paths":true,"settings":ini,"grade":"FE","rapid_cut":mode});
+    let base = call(&mut s, "tube-lt8", None, run("off"));
+    let review = call(&mut s, "tube-lt8", None, run("mark"));
+    let p = &review["data"]["programs"][0];
+    let before = &base["data"]["programs"][0];
+    assert_eq!(p["copies"], 2);
+    let r = &p["calculated"]["rapid_cut"];
+    assert_eq!(r["requested"], "mark");
+    assert_eq!(r["selected"], "mark");
+    assert_eq!(r["effective"], "mark");
+    assert_eq!(r["changed_cuts"], json!([3]));
+    assert_eq!(p["cuts"][2]["max_tilt"], 0.);
+    assert!(p["trace"][2]["max_head_tilt_degrees"].as_f64().unwrap() > 1.);
+    assert_eq!(p["trace"][2]["rapid_cut"], true);
+    assert_eq!(p["trace"][1]["rapid_cut"], false);
+    assert_eq!(r["excluded_cuts"], json!([1, 2, 4]));
+    assert!(r["moved_points"].as_u64().unwrap() > 1);
+    assert_ne!(p["main_program"], before["main_program"]);
+    assert_eq!(review["data"]["straight_trim"], base["data"]["straight_trim"]);
+    assert_eq!(review["data"]["support_table"], base["data"]["support_table"]);
+    for i in 0..4 {
+        let after = &p["trace"][i]["faces"];
+        let old = &before["trace"][i]["faces"];
+        if i != 2 {
+            assert_eq!(after, old);
+        } else {
+            assert_ne!(after[0]["path"][0]["tool"], old[0]["path"][0]["tool"]);
+            assert_eq!(after[0]["path"][0]["position_mm"], old[0]["path"][0]["position_mm"]);
+            assert_eq!(after[0]["path"][0]["normal"], old[0]["path"][0]["normal"]);
+        }
+    }
+    let all = call(&mut s, "tube-lt8", None, run("auto"));
+    let rc = &all["data"]["programs"][0]["calculated"]["rapid_cut"];
+    assert_eq!(rc["selected"], "both");
+    assert_eq!(rc["effective"], "both");
+    assert!(rc["warning"].as_str().unwrap().contains("Estimated LT8 motion"));
+    assert!(rc["changed_cuts"].as_array().unwrap().contains(&json!(2)));
+    assert_eq!(std::fs::read(&job).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&ini).unwrap(), profile);
+    assert!(err(&mut s, "tube-lt8", run("all")).contains("rapid_cut"));
+    std::fs::write(&ini, profile.replace("bRc=1", "bRc=0")).unwrap();
+    assert!(err(&mut s, "tube-lt8", run("both")).contains("does not enable"));
+    let disabled = call(&mut s, "tube-lt8", None, run("auto"));
+    assert_eq!(disabled["data"]["programs"][0]["main_program"], before["main_program"]);
+}
+
+#[test]
+fn an_agent_requests_rapid_cut_coverage_only_for_an_actual_change() {
+    use super::{bpf, tubebench::fixture};
+    let (d, _, mut s) = made_job("rapid_cut_gate", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let args = json!({"folder":d.to_str().unwrap(),"require":"angle+rapid-cut","package":true});
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    assert!(err(&mut s, "tube-bench", args.clone()).contains("rapid-cut"));
+    let angle = fixture::profiled_angle(|_| {});
+    let mut items = Vec::new();
+    for e in bpf::entries(&angle).unwrap() {
+        let contents = if e.id == "1.2.1.1" {
+            crate::lt8::rapid::tests::TARGET.to_owned()
+        } else {
+            crate::formats::mec::latin1(&bpf::block(&angle, &e.id).unwrap())
+        };
+        items.push((e.id, contents));
+    }
+    let generated = fixture::with_outputs(bpf::test_compact(&items), |_| {});
+    std::fs::write(&file, generated).unwrap();
+    let result = call(&mut s, "tube-bench", None, args.clone());
+    assert_eq!(result["data"]["verification"]["verified_parts"], 1);
+    let target = &mut items.iter_mut().find(|(id, _)| id == "1.2.1.1").unwrap().1;
+    *target = target.replace("dMKSmaxZ=205", "dMKSmaxZ=5");
+    let constrained = fixture::with_outputs(bpf::test_compact(&items), |_| {});
+    std::fs::write(&file, constrained).unwrap();
+    assert!(err(&mut s, "tube-bench", args).contains("Maximum head Z"));
+}
+
+#[test]
+fn an_agent_prints_the_reviewed_bars_and_checks_the_plan_revision() {
+    let (dir, file, mut s) = made_job_on("bar_paper", "DEMO.snjob", stock_ctx, json!({}));
+    let pdf = dir.join("DEMO.pdf");
+    let out = json!({"out":pdf});
+    assert!(err(&mut s, "tube-print", out.clone()).contains("tube-nest"));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"U-01","section":"channel","width":80,"height":55,"wall":3,"length":500,"qty":3}),
+    );
+    call(&mut s, "tube-receive", None, json!({"part":1,"ref":"U-STOCK","qty":2,"length":1400}));
+    let nest = call(&mut s, "tube-nest", None, json!({"inventory":true,"tail":100,"common":true}));
+    let layout = &nest["data"];
+    let stock = super::barstock::Book::file(&s.ctx.library_dir);
+    let before = std::fs::read(&stock).unwrap();
+    let job = std::fs::read(&file).unwrap();
+    let mut s = Session::new(stock_ctx(&dir));
+    let result = call(&mut s, "tube-print", file.to_str(), out.clone());
+    let paper = &result["data"];
+    assert_eq!(paper["paper"], "a4");
+    assert_eq!(paper["pages"], 2);
+    assert_eq!(paper["pieces"], 3);
+    assert_eq!(paper["plan_sha256"], layout["plan_sha256"]);
+    assert_eq!(paper["plan_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(paper["bars"][0]["cuts"], 3);
+    assert_eq!(paper["bars"][0]["shared"], 1);
+    assert_eq!(paper["bars"][1]["stock_ref"], "U-STOCK");
+    assert_eq!(paper["bars"][1]["leftover"], 790.);
+    assert_eq!(paper["bars"][1]["program_name"], layout["bars"][1]["program_name"]);
+    assert_eq!(result["files"][0], json!(pdf));
+    let saved = std::fs::read(&pdf).unwrap();
+    assert!(saved.starts_with(b"%PDF-"));
+    assert!(err(&mut s, "tube-print", out).contains("already exists"));
+    assert_eq!(std::fs::read(&pdf).unwrap(), saved);
+    let target = dir.join("DEMO.ini");
+    std::fs::write(&target, super::tubebench::demo::MACHINE_INI).unwrap();
+    let review = call(&mut s, "tube-program", None, json!({"bar":2}));
+    let lt8 = call(&mut s, "tube-lt8", None, json!({"bar":2,"grade":"FE","settings":target}));
+    let single = dir.join("one.PDF");
+    for (args, reason) in [
+        (json!({"bar":0,"out":single}), "bar=1"),
+        (json!({"bar":9,"out":single}), "tube-bars"),
+        (json!({"paper":"A5","out":single}), "paper=a4"),
+        (json!({"out":dir.join("plan.json")}), ".pdf"),
+    ] {
+        assert!(err(&mut s, "tube-print", args).contains(reason));
+    }
+    assert!(!single.exists());
+    let letter = call(&mut s, "tube-print", None, json!({"bar":2,"out":single,"paper":"letter"}));
+    assert_eq!(letter["data"]["pages"], 1);
+    assert_eq!(letter["data"]["bars"][0]["bar"], 2);
+    for r in [&letter, &review, &lt8] {
+        assert_eq!(r["data"]["plan_sha256"], paper["plan_sha256"]);
+    }
+    let name = &letter["data"]["bars"][0]["program_name"];
+    assert_eq!(review["data"]["programs"][0]["program_name"], *name);
+    assert_eq!(lt8["data"]["program_name"], *name);
+    assert_eq!(std::fs::read(&file).unwrap(), job);
+    assert_eq!(std::fs::read(&stock).unwrap(), before);
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"side","along":80,"diameter":12}));
+    let changed = call(&mut s, "tube-bars", None, json!({}));
+    assert_ne!(changed["data"]["plan_sha256"], paper["plan_sha256"]);
+    call(&mut s, "tube-change", None, json!({"part":1,"length":520}));
+    let stale = dir.join("stale.pdf");
+    assert!(err(&mut s, "tube-print", json!({"out":stale})).contains("Nest bars again"));
+    assert!(!stale.exists());
+}
+
+#[test]
+fn an_agent_can_check_an_intermediate_unload_and_cannot_lose_it_on_import() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("intermediate_unload", "DEMO.snjob", json!({}));
+    let part = d.join("DEMO-CROP.bpf");
+    std::fs::write(&part, fixture::cropped_angle(|_| {})).unwrap();
+    let v = call(&mut s, "tube-bpf", None, json!({"file":part,"paths":true}));
+    assert_eq!(v["data"]["verification"]["calculated"]["intermediate_unloads"], json!([3]));
+    assert!(v["data"]["trace"][2]["release_face"].is_number());
+    let result =
+        call(&mut s, "tube-bench", None, json!({"folder":d.to_str().unwrap(),"require":"angle+intermediate-unload"}));
+    let check = &result["data"]["verification"];
+    assert_eq!(check["intermediate_unloads"], 1);
+    assert_eq!(check["verified_parts"], 1);
+    assert_eq!(check["editable_parts"], 0);
+    let before = std::fs::read(&job).unwrap();
+    let error = err(&mut s, "tube-import-bpf", json!({"file":part,"name":"Rail","material":"steel"}));
+    assert!(error.contains("intermediate"), "{error}");
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_checks_cam_compensation_separately_from_controller_kerf() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("angle_cam_offset", "DEMO.snjob", json!({}));
+    let part = d.join("DEMO-CORRECTION.bpf");
+    std::fs::write(&part, fixture::compensated_angle()).unwrap();
+    let v = call(&mut s, "tube-bpf", None, json!({"file":part,"paths":true}));
+    let correction = &v["data"]["verification"]["calculated"]["compensation"];
+    assert_eq!(correction["requested"], json!([2]));
+    assert_eq!(correction["applied"], json!([2]));
+    assert_eq!(v["data"]["trace"][1]["cam_kerf_applied"], true);
+    assert_eq!(v["data"]["trace"][1]["kerf_side"], 0);
+    let folder = d.to_str().unwrap();
+    let result = call(&mut s, "tube-bench", None, json!({"folder":folder,"require":"angle+cam-kerf"}));
+    assert_eq!(result["data"]["verification"]["cam_kerf_cuts"], 1);
+    assert_eq!(result["data"]["verification"]["controller_kerf_cuts"], 0);
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":folder,"require":"controller-kerf"})).contains("controller-kerf")
+    );
+    let before = std::fs::read(&job).unwrap();
+    assert!(err(&mut s, "tube-import-bpf", json!({"file":part,"name":"Rail","material":"steel"})).contains("kerf"));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_can_import_a_flat_oval_with_split_arcs_and_edit_the_flats() {
+    let (dir, job, mut s) = made_job("step_oval", "DEMO-OVAL.snjob", json!({}));
+    let file = dir.join("DEMO-OVAL.stp");
+    let sample = super::tubestep::tests::flat_oval_sample;
+    std::fs::write(&file, sample(true, 0.)).unwrap();
+    let data = call(&mut s, "tube-step", None, json!({"file":file,"section":"flat-oval"}));
+    let r = &data["data"];
+    assert_eq!(r["orientations"], json!(["flat-oval"]));
+    assert_eq!(r["drawing"]["section"]["width"], 80.);
+    assert_eq!(r["lt8_orientation_problem"], Value::Null);
+    let args = json!({"file":file,"section":"flat-oval","qty":3,"material":"steel","expect":r["source_sha256"]});
+    let saved = call(&mut s, "tube-import-step", None, args);
+    assert_eq!(saved["data"]["section"]["shape"], "flat-oval");
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"top","kind":"hole","diameter":8,"along":45}));
+    let before = std::fs::read(&job).unwrap();
+    std::fs::write(&file, sample(true, 0.5)).unwrap();
+    let reason =
+        err(&mut s, "tube-import-step", json!({"file":file,"name":"Other","section":"flat-oval","material":"steel"}));
+    assert!(reason.contains("contours") || reason.contains("ends"), "{reason}");
+    assert_eq!(before, std::fs::read(job).unwrap());
+}
+
+#[test]
+fn an_agent_reviews_a_step_channel_checks_the_source_then_posts_the_edited_part() {
+    let (dir, job, mut s) = made_job("step_channel", "DEMO-STEP.snjob", json!({}));
+    let source = super::tubestep::tests::sample(true, true, true);
+    let file = dir.join("DEMO-CHANNEL.step");
+    let out = dir.join("review.json");
+    let target = dir.join("DEMO.ini");
+    std::fs::write(&target, super::tubebench::demo::MACHINE_INI).unwrap();
+    std::fs::write(&file, &source).unwrap();
+    let review = call(&mut s, "tube-step", None, json!({"file":file}));
+    let d = &review["data"];
+    assert_eq!(d["drawing"]["section"]["shape"], "channel");
+    assert_eq!(d["drawing"]["length_mm"], 300.);
+    assert_eq!(d["drawing"]["features"][0]["on"]["face"], "bottom");
+    assert_eq!(d["orientations"], json!(["channel", "c-channel", "c-channel-mirrored"]));
+    assert!(d["drawing"].get("material").is_none());
+    let expect = d["source_sha256"].as_str().unwrap();
+    call(&mut s, "tube-step", None, json!({"file":file,"section":"c-channel","out":out}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["drawing"]["section"]["width"], 50.);
+    assert_eq!(saved["drawing"]["section"]["height"], 80.);
+    assert!(saved["lt8_orientation_problem"].as_str().unwrap().contains("Channel (U)"));
+    assert_eq!(d["lt8_orientation_problem"], Value::Null);
+    assert_eq!(saved["drawing"]["features"][0]["on"]["face"], "side");
+    assert!(err(&mut s, "tube-step", json!({"file":file,"out":out})).contains("already exists"));
+    let args = json!({"file":file,"name":"Rail","qty":2,"material":"steel","expect":expect});
+    assert!(err(&mut s, "tube-import-step", json!({"file":file})).contains("material"));
+    let before = std::fs::read(&job).unwrap();
+    std::fs::write(&file, format!("{source}\n")).unwrap();
+    assert!(err(&mut s, "tube-import-step", args.clone()).contains("source_sha256"));
+    std::fs::write(&file, source.replace("PLANE(", "CONICAL_SURFACE(")).unwrap();
+    assert!(err(&mut s, "tube-import-step", args.clone()).contains("STEP"));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    std::fs::write(&file, &source).unwrap();
+    let r = call(&mut s, "tube-import-step", None, args.clone());
+    assert_eq!(r["data"]["source_sha256"], expect);
+    assert_eq!(r["data"]["qty"], 2);
+    assert_eq!(r["data"]["section"]["shape"], "channel");
+    assert_eq!(r["data"]["features"][0]["along"], 60.);
+    assert!((r["data"]["ends"][1]["top"].as_f64().unwrap() - 26.565051).abs() < 1e-5);
+    assert!(err(&mut s, "tube-import-step", args).contains("already has a tube part"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    std::fs::remove_file(file).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "tube-feature-change", job.to_str(), json!({"part":"Rail","feature":1,"along":85}));
+    call(&mut s, "tube-nest", None, json!({"length":1800}));
+    let info = call(&mut s, "tube-info", None, json!({"part":"Rail"}));
+    assert_eq!(info["data"]["tube_parts"][0]["features"][0]["along"], 85.);
+    let study = call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":target,"grade":"FE"}));
+    assert_eq!(study["data"]["programs"][0]["copies"], 2);
+}
+
+#[test]
+fn an_agent_rolls_a_channel_with_every_cut_then_nests_it_for_review() {
+    let (dir, file, mut s) = made_job("roll_with_cuts", "DEMO.snjob", json!({}));
+    let target = dir.join("DEMO.ini");
+    std::fs::write(&target, super::tubebench::demo::MACHINE_INI).unwrap();
+    let c = call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"c-channel","length":400,"qty":2,"width":50,"height":80,"wall":3,"root":4,"toe":1}),
+    );
+    assert!(c["data"]["lt8_orientation_problem"].as_str().unwrap().contains("Channel (U)"));
+    assert_eq!(c["data"]["section"]["orientations"], json!(["channel", "c-channel", "c-channel-mirrored"]));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"left","cope":"top","setback":20,"chamfer":3}));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","top":17,"side":-8}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":9,"along":110,"across":19,"face":"side"}),
+    );
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"slot","length":23,"width":9,"angle":23,"along":240,"across":3,"face":"top"}),
+    );
+    call(&mut s, "tube-nest", None, json!({"length":1600}));
+    let review = json!({"part":1,"grade":"FE","settings":target});
+    assert!(err(&mut s, "tube-lt8", review.clone()).contains("Channel (U)"));
+    let before = std::fs::read(&file).unwrap();
+    for args in [
+        json!({"part":1,"section":"channel"}),
+        json!({"part":1,"roll":true}),
+        json!({"part":1,"roll":true,"section":"angle"}),
+        json!({"part":1,"roll":true,"section":"c-channel"}),
+        json!({"part":1,"roll":true,"section":"channel","width":26}),
+    ] {
+        assert!(!err(&mut s, "tube-change", args).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+    let result = call(&mut s, "tube-change", None, json!({"part":"Rail","roll":true,"section":"channel"}));
+    let p = &result["data"];
+    assert_eq!(p["turned_faces"], json!({"top":"side","side":"bottom","bottom":"other-side"}));
+    assert_eq!(p["section"]["width"], 80.);
+    assert_eq!(p["section"]["height"], 50.);
+    assert_eq!(p["section"]["root"], 4.);
+    assert_eq!(p["lt8_orientation_problem"], Value::Null);
+    assert_eq!(p["features"][0]["on"]["face"], "bottom");
+    assert_eq!(p["features"][0]["across"], 19.);
+    assert_eq!(p["features"][1]["on"]["face"], "side");
+    assert_eq!(p["ends"][0]["copes"][0]["leg"], "side");
+    assert_eq!(p["ends"][1]["top"], -8.);
+    assert_eq!(p["ends"][1]["side"], -17.);
+    // Only one design on unlimited lengths. The fit and piece offsets
+    // stay the same when both copies turn together.
+    assert_eq!(p["layout_needs_nesting"], false);
+    let mut reopened = Session::new(Ctx::builtin());
+    let info = call(&mut reopened, "tube-info", file.to_str(), json!({"part":1}));
+    assert_eq!(info["data"]["tube_parts"][0]["features"], p["features"]);
+    call(&mut reopened, "tube-bars", None, json!({}));
+    let r = call(&mut reopened, "tube-lt8", None, review);
+    assert!(r["data"]["programs"][0]["main_program"].as_str().unwrap().contains("MAT_DIM_HOR,80"));
+    let r = call(
+        &mut reopened,
+        "tube-change",
+        None,
+        json!({"part":1,"section":"c-channel-mirrored","roll":true,"copy":true,"from_right":true,"length":445,"width":55,"qty":3}),
+    );
+    let q = &r["data"];
+    assert_eq!(q["section"]["width"], 55.);
+    assert_eq!(q["section"]["height"], 80.);
+    assert_eq!(q["features"][0]["along"], 155.);
+    assert_eq!(q["features"][0]["on"]["face"], "other-side");
+    assert_eq!(q["qty"], 3);
+    assert!(q["lt8_orientation_problem"].as_str().unwrap().contains("Mirrored C"));
+    assert_eq!(q["layout_needs_nesting"], true);
+    assert!(err(&mut reopened, "tube-bars", json!({})).contains("Nest bars"));
+    let bars = call(&mut reopened, "tube-nest", None, json!({}));
+    assert_eq!(bars["data"]["bars"].as_array().unwrap().len(), 2);
+    let info = call(&mut reopened, "tube-info", None, json!({"part":"Rail"}));
+    assert_eq!(info["data"]["tube_parts"][0]["features"], p["features"]);
+}
+
+#[test]
+fn an_agent_can_keep_and_clear_a_measured_lead_midpoint() {
+    let (d, job, mut s) = made_job("projected_lead", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-PIERCE.bpf");
+    std::fs::write(&file, super::tubebench::fixture::lead_midpoint()).unwrap();
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","leads":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let args = json!({"part":1,"points":true});
+    let before = call(&mut s, "tube-info", job.to_str(), args.clone());
+    let a = &before["data"]["tube_parts"][0]["features"][0];
+    let read = &a["lead"]["midpoint"];
+    assert!((read["axial_mm"].as_f64().unwrap() + 0.000008).abs() < 1e-8);
+    assert!((read["across_mm"].as_f64().unwrap() - 0.000012).abs() < 1e-8);
+    let post =
+        json!({"part":1,"settings":file,"grade":"FE","paths":true,"package_check":"require","cam_check":"require"});
+    let with = call(&mut s, "tube-lt8", None, post.clone());
+    let edit = json!({"part":1,"feature":1,"clear_lead_midpoint":true});
+    assert!(
+        err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"lead_length":2.,"clear_lead_midpoint":true}))
+            .contains("midpoint")
+    );
+    call(&mut s, "tube-feature-change", None, edit.clone());
+    assert!(err(&mut s, "tube-feature-change", edit).contains("midpoint"));
+    let after = call(&mut s, "tube-info", None, args);
+    let b = &after["data"]["tube_parts"][0]["features"][0];
+    assert!(b["lead"]["midpoint"].is_null());
+    for k in ["angle", "length_mm"] {
+        assert_eq!(a["lead"][k], b["lead"][k]);
+    }
+    for k in ["pierce_uv", "contact_uv"] {
+        assert_eq!(a["entry_preview"][k], b["entry_preview"][k]);
+    }
+    let without = call(&mut s, "tube-lt8", None, post);
+    let path = |p: &Value| p["data"]["programs"][0]["trace"][1]["faces"][0]["path"].clone();
+    let (a, b) = (path(&with), path(&without));
+    assert_eq!(a.as_array().unwrap().len(), 4);
+    for k in [0, 1, 3] {
+        assert_eq!(a[k]["position_mm"], b[k]["position_mm"]);
+    }
+    assert!(
+        (a[2]["position_mm"][0].as_f64().unwrap() - b[2]["position_mm"][0].as_f64().unwrap() - 0.000008).abs() < 1e-8
+    );
+}
+
+#[test]
+fn an_agent_recovers_and_checks_a_verified_round_chord_without_a_repair() {
+    let (d, job, mut s) = made_job("round_chord", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-CHORD.bpf");
+    std::fs::write(&file, super::tubebench::fixture::round_chord()).unwrap();
+    let report = call(&mut s, "tube-bpf", None, json!({"file":file,"paths":true}));
+    let v = &report["data"]["verification"];
+    assert_eq!(v["editable_copy"]["available"], true, "{:?}", v["editable_copy"]["reason"]);
+    assert!(v["repair"].is_null());
+    let chords = &report["data"]["drawing"]["round_end_chords"];
+    assert_eq!(chords[1], json!([]));
+    assert_eq!(chords[0][0]["span"], 1);
+    let depth = 18. * (1. - 1.6_f64.to_radians().cos());
+    assert!((chords[0][0]["midpoint_below_mm"].as_f64().unwrap() - depth).abs() < 1e-8);
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","end_readings":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    let p = &info["data"]["tube_parts"][0];
+    assert_eq!(p["round_end_chords"], *chords);
+    assert_eq!(p["end_reading_counts"][0], 11);
+    let args =
+        json!({"part":1,"settings":file,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"});
+    let study = call(&mut s, "tube-lt8", None, args.clone());
+    let run = &study["data"]["programs"][0];
+    assert_eq!(run["cuts"][0]["end_readings"]["matched"], 11);
+    let chord = &run["trace"][0]["faces"][0]["path"];
+    assert_eq!(chord.as_array().unwrap().len(), 4);
+    for k in 0..3 {
+        let x = |i: usize| chord[i]["position_mm"][k].as_f64().unwrap();
+        assert!((x(2) - 0.5 * (x(1) + x(3))).abs() < 1e-7);
+    }
+    let clear = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","clear_readings":true}));
+    assert_eq!(clear["data"]["round_end_chords"], json!([[], []]));
+    assert_eq!(clear["data"]["ends"], p["ends"]);
+    let fresh = call(&mut s, "tube-lt8", None, args);
+    assert!(fresh["data"]["programs"][0]["cuts"][0]["end_readings"].is_null());
+    let plain = call(
+        &mut s,
+        "tube-import-bpf",
+        None,
+        json!({"file":file,"name":"Plain","material":"steel","end_readings":false}),
+    );
+    assert_eq!(plain["data"]["end_reading_counts"], json!([0, 0]));
+    assert_eq!(plain["data"]["round_end_chords"], json!([[], []]));
+}
+
+#[test]
+fn an_agent_can_preserve_a_chamfer_guide_and_clear_either_end() {
+    let (d, job, mut s) = made_job("chamfer_guides", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-ANGLE.bpf");
+    std::fs::write(&file, super::tubebench::fixture::sharp_chamfer()).unwrap();
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","end_readings":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    let p = &info["data"]["tube_parts"][0];
+    assert_eq!(p["end_reading_counts"], json!([1, 1]));
+    let args = json!({"part":1,"settings":file,"grade":"FE","paths":true,"move_check":true,"cam_check":"require","package_check":"require"});
+    let posted = call(&mut s, "tube-lt8", None, args.clone());
+    for c in posted["data"]["programs"][0]["cuts"].as_array().unwrap() {
+        assert_eq!(c["end_readings"]["chamfer_guides"], 1);
+        assert_eq!(c["end_readings"]["changed"], 0);
+    }
+    let left = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","clear_readings":true}));
+    assert_eq!(left["data"]["ends"], p["ends"]);
+    let next = call(&mut s, "tube-lt8", None, args);
+    let cuts = &next["data"]["programs"][0]["cuts"];
+    assert!(cuts[0]["end_readings"].is_null());
+    assert_eq!(cuts[1]["end_readings"]["chamfer_guides"], 1);
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","name":"Copy","end_readings":false}));
+    let saved = jobfile::load(&job).unwrap();
+    assert_eq!(saved.tube_parts[0].end_reading_counts(), [0, 1]);
+    assert_eq!(saved.tube_parts[1].end_reading_counts(), [0, 0]);
+}
+
+#[test]
+fn an_agent_can_compare_and_clear_round_shoulder_returns() {
+    let (d, job, mut s) = made_job("round_shoulders", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO-ROUND.bpf");
+    std::fs::write(&file, super::tubebench::fixture::round_shoulders()).unwrap();
+    let study = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let measured = &study["data"]["drawing"]["round_end_returns"];
+    assert_eq!(measured[0].as_array().unwrap().len(), 4);
+    assert_eq!(measured[1].as_array().unwrap().len(), 2);
+    assert_eq!(measured[0][0]["on_shoulder"], true);
+    assert_eq!(measured[0][3]["on_shoulder"], false);
+    assert!((measured[0][0]["before_entry_mm"].as_f64().unwrap() - 5.2505).abs() < 1e-7);
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","end_readings":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    let p = &info["data"]["tube_parts"][0];
+    assert_eq!(p["end_reading_counts"], json!([5, 3]));
+    assert_eq!(&p["round_end_returns"], measured);
+    let args = json!({"part":1,"settings":file,"grade":"FE","paths":true,"move_check":true,"cam_check":"require","package_check":"require"});
+    let posted = call(&mut s, "tube-lt8", None, args.clone());
+    let cuts = &posted["data"]["programs"][0]["cuts"];
+    assert_eq!(cuts[0]["end_readings"]["matched"], 5);
+    assert_eq!(cuts[1]["end_readings"]["matched"], 3);
+    let left = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","clear_readings":true}));
+    assert_eq!(left["data"]["ends"], p["ends"]);
+    assert_eq!(left["data"]["round_end_returns"][0], json!([]));
+    assert_eq!(left["data"]["round_end_returns"][1], measured[1]);
+    call(&mut s, "tube-lt8", None, args);
+    let edited = call(&mut s, "tube-end-step", None, json!({"part":1,"step":1,"end":"right","depth":5.}));
+    assert_eq!(edited["data"]["round_end_returns"], json!([[], []]));
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","name":"Plain","end_readings":false}));
+    let after = jobfile::load(&job).unwrap();
+    assert_eq!(after.tube_parts[1].end_reading_counts(), [0, 0]);
+}
+
+#[test]
+fn an_agent_imports_changes_and_clears_measured_wrapped_sides() {
+    let (d, job, mut s) = made_job("wrapped_sides", "DEMO.snjob", json!({}));
+    let input = d.join("DEMO-ROUND.bpf");
+    std::fs::write(&input, super::tubelt8::wrapped::demo_file()).unwrap();
+    let study = call(&mut s, "tube-bpf", None, json!({"file":input}));
+    let finishes = &study["data"]["drawing"]["finishes"];
+    assert_eq!(finishes["wrapped_openings"], 1);
+    let measured = &finishes["measured"][0]["wrapped_reading"];
+    assert_eq!(measured["reverse_grid"], json!([true, false]));
+    call(&mut s, "tube-import-bpf", None, json!({"file":input,"material":"steel","name":"Leg","finishes":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let f = &info["data"]["tube_parts"][0]["features"][0];
+    let entry = f["entry_preview"]["contact_uv"][1].as_f64().unwrap();
+    assert!((entry - 0.000004).abs() < 1e-8);
+    let stop = f["finish_preview"]["begin_uv"][1].as_f64().unwrap();
+    assert!((entry - stop - 5.0013).abs() < 1e-7);
+    assert_eq!(&f["finish_preview"]["wrapped_reading"], measured);
+    let target =
+        json!({"part":1,"settings":input,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"});
+    let lt = call(&mut s, "tube-lt8", None, target.clone());
+    let plan = &lt["data"]["programs"][0]["cuts"][1]["finish_plan"];
+    assert_eq!(&plan["wrapped_reading"], measured);
+    let change = json!({"part":1,"feature":1,"width":14.});
+    assert!(err(&mut s, "tube-feature-change", change.clone()).contains("clear_wrapped_reading"));
+    assert!(
+        !err(
+            &mut s,
+            "tube-feature-change",
+            json!({"part":1,"feature":1,"clear_wrapped_reading":true,"auto_finish":true})
+        )
+        .is_empty()
+    );
+    let moved = call(
+        &mut s,
+        "tube-feature-change",
+        None,
+        json!({"part":1,"feature":1,"around":358.,"along":145.,"finish_last":1.2}),
+    );
+    assert_eq!(&moved["data"]["features"][0]["finish"]["wrapped_reading"], measured);
+    let mut change = change;
+    change["clear_wrapped_reading"] = json!(true);
+    let updated = call(&mut s, "tube-feature-change", None, change);
+    let line = &updated["data"]["features"][0]["finish"];
+    assert!(line.get("wrapped_reading").is_none());
+    assert_eq!(line["last_mm"], 1.2);
+    assert_eq!(line["begin_mm"], plan["begin_mm"]);
+    assert!(!err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"clear_wrapped_reading":true})).is_empty());
+    call(&mut s, "tube-lt8", None, target);
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"rectangle","around":90.,"width":20.,"height":24.,"along":230.,"finish_begin":14.,"finish_last":3.}),
+    );
+    assert!(!err(&mut s, "tube-feature-change", json!({"part":1,"feature":2,"corner":2})).is_empty());
+}
+
+#[test]
+fn an_agent_edits_the_short_returns_of_a_rectangular_window_on_an_angle() {
+    let (dir, job, mut s) = made_job("rectangle_returns", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO-ANGLE.bpf");
+    let source = super::tubebench::fixture::narrow_window(4e-10, -3e-10);
+    std::fs::write(&file, &source).unwrap();
+    let study = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let measured = &study["data"]["drawing"]["finishes"]["measured"][0]["rectangle_reading"];
+    assert!(measured.is_object());
+    let r = call(
+        &mut s,
+        "tube-import-bpf",
+        None,
+        json!({"file":file,"material":"steel","name":"Tab","finishes":true,"leads":true}),
+    );
+    let f = &r["data"]["features"][0];
+    assert_eq!(&f["finish"]["rectangle_reading"], measured);
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    assert_eq!(&info["data"]["tube_parts"][0]["features"][0]["finish_preview"]["rectangle_reading"], measured);
+    let cfg = json!({"part":1,"settings":file,"grade":"FE","paths":true,"move_check":true,"package_check":"require"});
+    let lt = call(&mut s, "tube-lt8", None, cfg.clone());
+    assert!(
+        lt["data"]["programs"][0]["cuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cut| &cut["finish_plan"]["rectangle_reading"] == measured)
+    );
+    let saved = std::fs::read(&job).unwrap();
+    let mut change = json!({"part":1,"feature":1,"width":40});
+    assert!(err(&mut s, "tube-feature-change", change.clone()).contains("clear_rectangle_reading"));
+    assert!(
+        err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"finish_last":1.25}))
+            .contains("clear_rectangle_reading")
+    );
+    assert!(
+        err(
+            &mut s,
+            "tube-feature-change",
+            json!({"part":1,"feature":1,"clear_rectangle_reading":true,"auto_finish":true})
+        )
+        .contains("auto_finish")
+    );
+    assert_eq!(std::fs::read(&job).unwrap(), saved);
+    let moved = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"along":102}));
+    assert_eq!(&moved["data"]["features"][0]["finish"]["rectangle_reading"], measured);
+    call(&mut s, "tube-lt8", None, cfg);
+    change["clear_rectangle_reading"] = json!(true);
+    let r = call(&mut s, "tube-feature-change", None, change);
+    let now = &r["data"]["features"][0];
+    assert!(now["finish"].get("rectangle_reading").is_none());
+    assert_eq!(now["finish"]["last_mm"], f["finish"]["last_mm"]);
+    assert_eq!(now["finish"]["begin_mm"], f["finish"]["begin_mm"]);
+    assert_eq!(now["lead"], f["lead"]);
+    assert!(
+        err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"clear_rectangle_reading":true}))
+            .contains("No measured returns")
+    );
+    assert_eq!(std::fs::read(file).unwrap(), source);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_checks_cam_gauges_without_changing_stock_or_engraving() {
+    use super::{tubebench::fixture, tubecam::face, tubelt8};
+    let (dir, job, mut s) = made_job("tube_cam_gauge", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO-ANGLE.bpf");
+    let mut cam = tubelt8::chamfered_angle();
+    std::fs::write(&file, fixture::demo_cut(&cam)).unwrap();
+    let r = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({
+            "folder":dir.to_str().unwrap(), "cut_check":"angle/any/span-depths","require":"angle+span-depths",
+            "preparation":"depths,supplied-depths,process-depths,span-depths"
+        }),
+    );
+    let prep = &r["data"]["parts"][0]["verification"]["native_study"]["preparation"];
+    let gauge = &prep["cuts"][0]["spans"]["contacts"]["depths"];
+    assert_eq!(gauge["status"], "match");
+    assert!(gauge["compared"].as_u64().unwrap() > 0);
+    let f = cam.contours[0].faces.iter_mut().find(|f| f.kind == face::CUT).unwrap();
+    f.start.wall += 0.02;
+    f.points[0].wall += 0.02;
+    std::fs::write(&file, fixture::demo_cut(&cam)).unwrap();
+    let e = err(&mut s, "tube-bench", json!({"folder":dir.to_str().unwrap(),"preparation":"span-depths"}));
+    assert!(e.contains("span-depths") && e.contains("contact 1"), "{e}");
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":dir.to_str().unwrap(),"require":"angle+span-depths"}))
+            .contains("span-depths")
+    );
+    std::fs::write(&file, fixture::mark_gauge(0.0013, true, false)).unwrap();
+    let r = call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","mark_heights":true}));
+    assert_eq!(r["data"]["features"][0]["kind"]["mark"]["heights"]["half_gauge"], true);
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    let args =
+        json!({"part":1,"settings":ini,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"});
+    let mut s = Session::new(Ctx::builtin());
+    let half = call(&mut s, "tube-lt8", job.to_str(), args.clone());
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"mark_half_gauge":false}));
+    let full = call(&mut s, "tube-lt8", None, args);
+    let a = &half["data"]["programs"][0];
+    let b = &full["data"]["programs"][0];
+    assert!(a["main_program"].is_string());
+    assert_eq!(a["main_program"], b["main_program"]);
+    let first = |p: &serde_json::Value| {
+        p["trace"].as_array().unwrap().iter().find(|c| c["operation"] == "Mark").unwrap()["faces"][0]["path"][0].clone()
+    };
+    let q = first(a);
+    let r = first(b);
+    assert_eq!(q["position_mm"], r["position_mm"]);
+    assert!(q.get("saved_wall_mm").is_none());
+    assert!((q["prepared_wall_mm"].as_f64().unwrap() * 2. - r["prepared_wall_mm"].as_f64().unwrap()).abs() < 1e-8);
+    let info = jobfile::load(&job).unwrap();
+    assert_eq!(info.tube_parts[0].section.wall, 2.);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_copies_mark_heights_moves_them_and_returns_to_the_nominal_cylinder() {
+    let (dir, job, mut s) = made_job("mark_heights", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO-MARK.bpf");
+    let source = super::tubebench::fixture::wrapped_mark(0.0013);
+    std::fs::write(&file, &source).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let marks = &r["data"]["drawing"]["mark_heights"];
+    assert_eq!(marks["wrapped"], 1);
+    let h = &marks["measured"][0]["heights"];
+    assert_eq!(h["chord_start"], true);
+    assert_eq!(h["measured"]["offsets"][0]["point"], 3);
+    let nominal = call(&mut s, "tube-import-bpf", None, json!({"file":file,"name":"Plain","material":"steel"}));
+    assert!(nominal["data"]["features"][0]["kind"]["mark"].get("heights").is_none());
+    let r = call(
+        &mut s,
+        "tube-import-bpf",
+        None,
+        json!({"file":file,"name":"Formed","material":"steel","mark_heights":true}),
+    );
+    assert_eq!(&r["data"]["features"][0]["kind"]["mark"]["heights"], h);
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", job.to_str(), json!({"part":2,"points":true}));
+    assert_eq!(&r["data"]["tube_parts"][0]["features"][0]["kind"]["mark"]["heights"], h);
+    let before = std::fs::read(&job).unwrap();
+    for changes in [
+        json!({"part":2,"feature":1,"projected":true}),
+        json!({"part":2,"feature":1,"joins":"2"}),
+        json!({"part":2,"feature":1,"clear_mark_heights":true,"mark_chord":true}),
+        json!({"part":1,"feature":1,"clear_mark_heights":true}),
+    ] {
+        assert!(!err(&mut s, "tube-feature-change", changes).is_empty());
+    }
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let moved = call(&mut s, "tube-feature-change", None, json!({"part":2,"feature":1,"around":357,"along":130}));
+    assert_eq!(&moved["data"]["features"][0]["kind"]["mark"]["heights"], h);
+    let r = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":2,"settings":file,"grade":"FE","paths":true,"move_check":true,"cam_check":"require"}),
+    );
+    let trace = &r["data"]["programs"][0]["trace"];
+    let mark = trace.as_array().unwrap().iter().find(|v| v["operation"] == "Mark").unwrap();
+    let radial = |p: &serde_json::Value| p[1].as_f64().unwrap().hypot(p[2].as_f64().unwrap());
+    let first = &mark["faces"][0]["path"][0]["position_mm"];
+    assert!((radial(first) - (625. - 0.0625f64).sqrt()).abs() < 1e-7);
+    assert_eq!(mark["faces"][2]["path"].as_array().unwrap().last().unwrap()["position_mm"], *first);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":2,"feature":1,"clear_mark_heights":true}));
+    let plain = &r["data"]["features"][0]["kind"]["mark"];
+    assert!(plain.get("heights").is_none());
+    assert_eq!(plain["joins"], json!([2, 5]));
+    assert_eq!(std::fs::read(file).unwrap(), source);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_designs_wrapped_marks_with_a_chord_start_and_replaces_the_path() {
+    let (dir, job, mut s) = made_job("mark_midpoint", "DEMO.snjob", json!({}));
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","diameter":50,"length":420,"wall":2}));
+    let path = "0,0 0,0.25 3,0.25 3,-0.25 0,-0.25 0,0";
+    let mut mk = json!({"part":1,"kind":"mark","around":359.9,"along":80,"path":path,"mark_chord":true,"mark_half_gauge":true});
+    assert!(err(&mut s, "tube-feature", mk.clone()).contains("midway"));
+    assert!(
+        err(
+            &mut s,
+            "tube-feature",
+            json!({"part":1,"kind":"hole","around":0,"along":80,"diameter":6,"mark_chord":true})
+        )
+        .contains("mark_chord")
+    );
+    mk["joins"] = json!("2,5");
+    let r = call(&mut s, "tube-feature", None, mk);
+    let h = &r["data"]["features"][0]["kind"]["mark"]["heights"];
+    assert_eq!(h["chord_start"], true);
+    assert_eq!(h["half_gauge"], true);
+    assert!(h.get("measured").is_none());
+    let mut s = Session::new(Ctx::builtin());
+    let study = call(
+        &mut s,
+        "tube-lt8",
+        job.to_str(),
+        json!({"part":1,"settings":ini,"grade":"FE","paths":true,"cam_check":"require","package_check":"require"}),
+    );
+    let faces = &study["data"]["programs"][0]["trace"][0]["faces"];
+    assert_eq!(faces.as_array().unwrap().len(), 3);
+    let q = &faces[0]["path"][0]["position_mm"];
+    assert!((q[1].as_f64().unwrap().hypot(q[2].as_f64().unwrap()) - 25. * 0.01f64.cos()).abs() < 1e-8);
+    // TL464. The two halves meet at the midpoint, with equal
+    // and opposite signed fronts at the two corners.
+    let front = |i: usize, j: usize| faces[i]["path"][j]["cam_front_degrees"].as_f64().unwrap();
+    assert!(front(0, 1).abs() < 1e-7 && front(2, 2).abs() < 1e-7);
+    assert!((front(2, 1) - 0.01_f64.to_degrees()).abs() < 1e-7);
+    assert!((front(0, 2) + 0.01_f64.to_degrees()).abs() < 1e-7);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"mark_chord":false,"mark_half_gauge":false}));
+    assert!(r["data"]["features"][0]["kind"]["mark"].get("heights").is_none());
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"mark_chord":true}));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"path":"-3,0 3,0"}));
+    let mark = &r["data"]["features"][0]["kind"]["mark"];
+    assert!(mark.get("heights").is_none() && mark.get("joins").is_none());
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_preserves_two_mark_joins_across_the_seam_and_edits_the_stroke() {
+    let (d, job, mut s) = made_job("mark_spans", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.ini");
+    std::fs::write(&file, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"name":"Leg","section":"round","diameter":80,"wall":4,"length":450}));
+    let path = "0,0 11,7 23,-5 11,-6 0,0";
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"mark","around":358,"along":80,"path":path,"joins":"2,4"}),
+    );
+    assert_eq!(r["data"]["features"][0]["kind"]["mark"]["joins"], json!([2, 4]));
+    assert_eq!(r["data"]["run"]["pierces"], 2);
+    let length = &r["data"]["mark_length"];
+    let mut s = Session::new(Ctx::builtin());
+    let args = json!({"part":1,"settings":file,"grade":"FE","paths":true});
+    let r = call(&mut s, "tube-lt8", job.to_str(), args.clone());
+    let trace = &r["data"]["programs"][0]["trace"];
+    // The stock trim supplies the first square end on round stock.
+    assert_eq!(trace[0]["operation"], "Mark");
+    let faces = trace[0]["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 3);
+    assert!(faces.iter().all(|f| f["code"] == 10));
+    assert_eq!(faces[1]["path"][0]["laser_switch"], 0);
+    let saved = std::fs::read(&job).unwrap();
+    for val in ["1", "5", "2,2", "4,2", "3.1", "split", "2,", "-3"] {
+        assert!(!err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"joins":val})).is_empty());
+    }
+    assert!(
+        err(&mut s, "tube-feature", json!({"part":1,"kind":"hole","diameter":11,"along":170,"around":35,"joins":"2"}))
+            .contains("joins")
+    );
+    assert_eq!(std::fs::read(&job).unwrap(), saved);
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"along":165}));
+    assert_eq!(r["data"]["features"][0]["kind"]["mark"]["joins"], json!([2, 4]));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"joins":"none"}));
+    assert_eq!(&r["data"]["mark_length"], length);
+    let r = call(&mut s, "tube-lt8", None, args);
+    assert_eq!(r["data"]["programs"][0]["trace"][0]["faces"].as_array().unwrap().len(), 1);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"joins":"3"}));
+    let r = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"path":"0,0 16,0"}));
+    assert!(r["data"]["features"][0]["kind"]["mark"].get("joins").is_none());
+    assert_eq!(r["data"]["mark_length"], 16.);
+}
+
+#[test]
+fn an_agent_checks_an_artube_design_before_copying_a_bpf() {
+    use super::tubebench::design::tests::{bpf_file, sample};
+    let (dir, job, mut s) = made_job("design_match", "DEMO-LINK.snjob", json!({}));
+    let design = dir.join("DEMO-DESIGN.ARTUBE");
+    let file = dir.join("DEMO-CUT.bpf");
+    let out = dir.join("preview.json");
+    std::fs::write(&file, bpf_file()).unwrap();
+    std::fs::write(&design, sample(300.)).unwrap();
+    let report = call(&mut s, "tube-design", None, json!({"file":design}));
+    call(&mut s, "tube-design", None, json!({"file":design,"out":out}));
+    let png = dir.join("end.png");
+    let ask = json!({"file":design,"view":"end","out":png});
+    call(&mut s, "tube-design", None, ask.clone());
+    let img = image::open(&png).unwrap().into_rgba8();
+    assert_eq!(img.dimensions(), (800, 800));
+    assert_eq!(img[(400, 400)][3], 0);
+    assert_eq!(img[(52, 400)][3], 255);
+    assert_eq!(img[(400, 613)][3], 255);
+    assert!(err(&mut s, "tube-design", ask).contains("new review filename"));
+    assert!(err(&mut s, "tube-design", json!({"file":design,"view":"back"})).contains(".png"));
+    let view = &report["data"];
+    assert_eq!(view["dimensions"]["length_mm"], 300.);
+    assert_eq!(view["preview"]["matches_drawing"], true);
+    assert_eq!(view["section"]["shape"], "angle");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["source_sha256"], view["source_sha256"]);
+    assert!(saved["preview"].get("points").is_none());
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file,"design":design}));
+    let c = &r["data"]["design"]["comparison"];
+    assert_eq!(c["status"], "match");
+    assert_eq!(c["saved_cam_matches"], true);
+    let before = std::fs::read(&job).unwrap();
+    let expect = c["bpf_sha256"].as_str().unwrap().to_uppercase();
+    let args = json!({"name":"Bracket","material":"steel","file":file,"design":design,
+        "expect":expect,"expect_design":view["source_sha256"]});
+    assert!(
+        err(&mut s, "tube-import-bpf", json!({"file":file,"material":"steel","expect_design":"abc"}))
+            .contains("Supply design")
+    );
+    assert!(err(&mut s, "tube-bpf", json!({"file":file,"design":design,"expect":"abc"})).contains("BPF fingerprint"));
+    std::fs::write(&design, sample(306.35)).unwrap();
+    assert!(err(&mut s, "tube-import-bpf", args.clone()).contains("design fingerprint"));
+    let pair = json!({"file":file,"design":design,"material":"steel"});
+    let blocked = err(&mut s, "tube-import-bpf", pair);
+    assert!(blocked.contains("drawing length") && blocked.contains("+6.350"), "{blocked}");
+    let conflict = call(&mut s, "tube-bpf", None, json!({"file":file,"design":design}));
+    assert_eq!(conflict["data"]["design"]["comparison"]["status"], "different");
+    assert_eq!(conflict["data"]["design"]["comparison"]["saved_cam_matches"], true);
+    assert!(conflict["message"].as_str().unwrap().contains("Copy blocked"));
+    assert_eq!(before, std::fs::read(&job).unwrap());
+    std::fs::write(&design, sample(300.)).unwrap();
+    let part = call(&mut s, "tube-import-bpf", None, args);
+    assert_eq!(part["data"]["section"]["shape"], "angle");
+    assert_eq!(part["data"]["features"][0]["along"], 90.);
+    assert_eq!(std::fs::read(&design).unwrap(), sample(300.));
+}
+
+#[test]
+fn an_agent_checks_an_artube_design_set_without_matching_names() {
+    use super::tubebench::design::tests::{bpf_file, sample};
+    let d = dir("design-folder");
+    let folder = d.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let bpf = d.join("DEMO-A.bpf");
+    std::fs::write(&bpf, bpf_file()).unwrap();
+    let report = json!({"folder":folder,"designs":"report"});
+    let matched = json!({"folder":folder,"designs":"match"});
+    let linked = json!({"folder":folder,"designs":"linked"});
+    assert!(err(&mut s, "tube-bench", linked.clone()).contains("0 design"));
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":folder,"designs":"match","part":"DEMO-A"})).contains("Omit part")
+    );
+    std::fs::create_dir_all(d.join("drawings")).unwrap();
+    let design = d.join("drawings/DEMO-B.artube");
+    std::fs::write(&design, sample(300.)).unwrap();
+    let r = call(&mut s, "tube-bench", None, matched.clone());
+    let rows = &r["data"]["designs"];
+    assert_eq!(rows["linked"], 1);
+    assert_eq!(rows["matches"], 1);
+    let pinned = json!({"folder":folder,"designs":"linked","expect_designs":rows["set_sha256"]});
+    let moved = d.join("DEMO-C.artube");
+    std::fs::rename(&design, &moved).unwrap();
+    call(&mut s, "tube-bench", None, pinned.clone());
+    std::fs::write(&moved, sample(306.35)).unwrap();
+    let c = call(&mut s, "tube-bench", None, linked.clone());
+    assert_eq!(c["data"]["designs"]["matching_lengths"], 0);
+    assert!(err(&mut s, "tube-bench", matched).contains("comparison failed"));
+    assert!(err(&mut s, "tube-bench", pinned).contains("design set changed"));
+    std::fs::write(&design, sample(300.)).unwrap();
+    let c = call(&mut s, "tube-bench", None, report.clone());
+    assert_eq!(c["data"]["designs"]["ambiguous"], 2);
+    assert!(c["data"]["designs"]["items"][0]["check"].is_null());
+    std::fs::write(&design, b"bad").unwrap();
+    let c = call(&mut s, "tube-bench", None, report.clone());
+    assert_eq!(c["data"]["designs"]["unreadable"], 1);
+    assert!(c["data"]["designs"]["set_sha256"].is_null());
+    std::fs::remove_file(&design).unwrap();
+    std::fs::copy(&bpf, d.join("DEMO-D.bpf")).unwrap();
+    let c = call(&mut s, "tube-bench", None, report);
+    assert_eq!(c["data"]["designs"]["ambiguous"], 1);
+    assert!(err(&mut s, "tube-bench", linked).contains("1 ambiguous"));
+}
+
+#[test]
+fn an_agent_checks_the_stored_bytes_of_an_angle() {
+    let d = dir("repack_check");
+    let folder = d.to_str().unwrap();
+    let file = d.join("DEMO.bpf");
+    let mut s = Session::new(Ctx::builtin());
+    let mut bytes = super::tubebench::fixture_record();
+    bytes[2..6].copy_from_slice(b"DEMO");
+    std::fs::write(&file, &bytes).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    let b = &v["rebuild"];
+    assert_eq!(b["status"], "match");
+    assert_eq!(b["retained_fields"], 2);
+    assert_eq!(b["support_timer"], true);
+    let data = &b["storage"];
+    assert_eq!(data["original_sizes_matched"], 14);
+    assert_eq!(data["readback_matches"], true);
+    assert_eq!(data["reference_layout_sha256"], data["rebuilt_layout_sha256"]);
+    assert_ne!(data["reference_layout_sha256"], v["bpf_sha256"]);
+    let r = call(&mut s, "tube-bench", None, json!({"folder":folder,"rebuild":true,"require":"angle+rebuilt-package"}));
+    let t = &r["data"]["verification"]["rebuild"];
+    for field in ["compared", "matched", "read_back", "matching_layouts", "support_timers"] {
+        assert_eq!(t[field], 1, "{field}");
+    }
+    for field in ["records", "matching_payloads", "matching_sizes"] {
+        assert_eq!(t[field], 14, "{field}");
+    }
+    assert_eq!(t["source_bytes"], bytes.len());
+    assert_eq!(t["ignored_bytes"], 71);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1);
+    let legacy = super::tubebench::fixture::compact(|_| {});
+    std::fs::write(&file, &legacy).unwrap();
+    let v = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &v["data"]["verification"];
+    assert_eq!(v["package"]["status"], "match");
+    assert_eq!(v["rebuild"]["status"], "different");
+    assert_eq!(v["rebuild"]["storage"]["readback_matches"], true);
+    call(&mut s, "tube-bench", None, json!({"folder":folder,"package":true}));
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"rebuild":true})).contains("Check stored records"));
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":folder,"require":"angle+rebuilt-package"}))
+            .contains("rebuilt-package")
+    );
+    std::fs::write(&file, super::tubebench::fixture::angle(|_, _| {})).unwrap();
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    assert!(review["data"]["verification"].get("rebuild").is_none());
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"rebuild":true})).contains("package"));
+}
+
+#[test]
+fn an_agent_inspects_a_missing_exit_in_the_drawing_and_prepared_path() {
+    let (dir, job, mut s) = made_job("tilted_exit", "DEMO-END.snjob", json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"angle","width":116,"height":75,"wall":2,"corner":0,"root":4,"toe":2,"length":500}),
+    );
+    for side in ["left", "right"] {
+        call(&mut s, "tube-end", None, json!({"part":1,"end":side,"top":30,"side":-15,"bevel":10}));
+    }
+    let profile = dir.join("DEMO.ini");
+    std::fs::write(&profile, super::tubebench::demo::MACHINE_INI).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let info = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    let end = &info["data"]["tube_parts"][0]["ends"][0];
+    let record = &end["tilted_wall"];
+    assert!(info["data"]["end_wall_issues"].as_u64().unwrap() > 0);
+    assert!(record["unresolved"].as_u64().unwrap() > 0);
+    let i = record["first_unresolved"].as_u64().unwrap() as usize;
+    let missing = &end["path"][i - 1];
+    assert!(missing["tool"].is_array() && missing.get("stock").is_none());
+    let issue = err(&mut s, "tube-info", json!({"end_walls":true}));
+    assert!(issue.contains(&format!("drawing point {i}")) && issue.contains("Part 1"), "{issue}");
+    let review = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":profile,"grade":"FE","paths":true,"package_check":"report"}),
+    );
+    let p = &review["data"]["programs"][0];
+    let contacts = &p["package_check"]["contacts"];
+    let j = &contacts["first_unresolved_path"];
+    assert_eq!(j[0], contacts["first_unresolved_tilt"][0]);
+    let cut = &p["trace"][j[0].as_u64().unwrap() as usize - 1];
+    let point = cut["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["path"].as_array().unwrap())
+        .nth(j[1].as_u64().unwrap() as usize - 1)
+        .unwrap();
+    assert!(point.get("stock").is_none());
+    for field in ["position_mm", "tool"] {
+        let k = if field == "tool" { "first_unresolved_tool" } else { "first_unresolved_mm" };
+        for n in 0..3 {
+            assert!((point[field][n].as_f64().unwrap() - contacts[k][n].as_f64().unwrap()).abs() < 1e-7);
+        }
+    }
+    let compact = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":profile,"grade":"FE","paths":false,"package_check":"report"}),
+    );
+    let cc = &compact["data"]["programs"][0]["package_check"]["contacts"];
+    assert_eq!(cc["first_unresolved_tilt"], contacts["first_unresolved_tilt"]);
+    assert!(cc.get("first_unresolved_path").is_none());
+    let skip = dir.join("DEMO-failed.json");
+    let reason = err(
+        &mut s,
+        "tube-lt8",
+        json!({"part":1,"settings":profile,"grade":"FE","package_check":"require","out":skip}),
+    );
+    assert!(reason.contains("no verified exit"), "{reason}");
+    assert!(!skip.exists());
+    assert_eq!(before, std::fs::read(&job).unwrap());
+    for side in ["left", "right"] {
+        call(&mut s, "tube-end", None, json!({"part":1,"end":side,"top":0,"side":0,"bevel":17}));
+    }
+    let ok = call(&mut s, "tube-info", None, json!({"part":1,"end_walls":true}));
+    assert_eq!(ok["data"]["end_wall_issues"], 0);
+    for end in ok["data"]["tube_parts"][0]["ends"].as_array().unwrap() {
+        assert_eq!(end["tilted_wall"]["unresolved"], 0);
+        assert!(end["tilted_wall"].get("first_unresolved").is_none());
+        assert!(end["tilted_wall"]["max_overhang_mm"].as_f64().unwrap() > 0.);
+    }
+}
+
+#[test]
+fn an_agent_checks_packages_and_separates_shared_starts_from_square_starts() {
+    use super::tubebench::demo;
+    let (dir, job, mut s) = made_job("package_check", "DEMO-READ.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let profile = dir.join("DEMO.ini");
+    let settings = format!("{}\r\n; DEMO-KEEP-PRIVATE\r\n", demo::MACHINE_INI);
+    std::fs::write(&profile, &settings).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let original = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":profile,"grade":"FE"}));
+    let p = &original["data"]["programs"][0];
+    assert!(p.get("package_check").is_none());
+    let report =
+        call(&mut s, "tube-lt8", None, json!({"part":1,"settings":profile,"grade":"FE","package_check":"report"}));
+    let q = &report["data"]["programs"][0];
+    assert_eq!(q["main_program"], p["main_program"]);
+    assert_eq!(q["cam_check"]["status"], "match");
+    assert_eq!(q["package_check"]["status"], "match", "{}", q["package_check"]);
+    assert!(!report.to_string().contains("DEMO-KEEP-PRIVATE"));
+    let out = dir.join("DEMO.json");
+    call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"bar":1,"settings":profile,"grade":"FE","package_check":"require","out":out}),
+    );
+    let raw = std::fs::read_to_string(out).unwrap();
+    assert!(!raw.contains("DEMO-KEEP-PRIVATE"));
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    let checked = &data["bar_check"];
+    assert_eq!(checked["status"], "match");
+    assert_eq!(checked["counters"], 3);
+    assert_eq!(checked["shared_starts"], 2);
+    assert_eq!(checked["rows"][0]["start_source"], "own cut");
+    assert_eq!(checked["rows"][1]["start_source"], "previous separation");
+    assert_eq!(checked["rows"][2]["program"], 2);
+    assert_eq!(checked["rows"][2]["front_mm"], json!([610., 910.]));
+    assert_eq!(checked["rows"][2]["tail_offset_mm"], 5090.);
+    assert_eq!(checked["linked_programs"], 2);
+    assert!(report["data"].get("bar_check").is_none());
+    let progs = data["programs"].as_array().unwrap();
+    assert_eq!(progs.len(), 2);
+    for program in progs {
+        let c = &program["package_check"];
+        assert_eq!(c["records"].as_array().unwrap().len(), 14);
+        assert_eq!(c["settings_match"], true);
+        assert_eq!(c["matching_outputs"], 4);
+        assert_eq!(c["matching_payloads"], 14);
+        assert_eq!(c["matching_sizes"], 14);
+        assert_eq!(c["checked_fields"], c["index_fields"]);
+        assert_eq!(c["offset_rows"], program["cuts"].as_array().unwrap().len());
+    }
+    assert_eq!(progs[1]["copies"], 2);
+    assert_ne!(progs[0]["package_check"]["draft_sha256"], progs[1]["package_check"]["draft_sha256"]);
+    assert!(
+        err(&mut s, "tube-lt8", json!({"part":1,"settings":profile,"grade":"FE","package_check":"write"}))
+            .contains("package_check")
+    );
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","side":5}));
+    let after = std::fs::read(&job).unwrap();
+    let out = dir.join("DEMO-mixed.json");
+    call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":profile,"grade":"FE","package_check":"require","end_check":true,"out":out}),
+    );
+    let body: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    let q = &body["programs"][0];
+    assert_eq!(q["cam_check"]["status"], "match");
+    assert_eq!(q["package_check"]["status"], "match");
+    assert_eq!(q["end_check"]["part_type"], 3);
+    assert_eq!(q["end_check"]["type_alone_loses_start"], true);
+    assert_eq!(q["end_check"]["start"]["end_type"], 1);
+    assert_eq!(q["end_check"]["start"]["cut"], 1);
+    assert_eq!(q["end_check"]["separation"]["end_type"], 2);
+    assert_eq!(q["end_check"]["separation"]["cut"], 3);
+    assert_eq!(q["end_check"]["separation"]["peak_tilt_deg"], 5.);
+    assert_eq!(std::fs::read(&job).unwrap(), after);
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"left","side":-10}));
+    let after = std::fs::read(&job).unwrap();
+    let report = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":profile,"grade":"FE","package_check":"require"}),
+    );
+    let program = &report["data"]["programs"][0];
+    assert_eq!(program["package_check"]["status"], "match");
+    let ends = &program["end_check"];
+    assert_eq!(ends["part_type"], 3);
+    assert!(ends.get("type_alone_loses_start").is_none());
+    assert_eq!(ends["nesting_checked"], true);
+    for (key, peak) in [("start", 10.), ("separation", 5.)] {
+        let e = &ends[key];
+        assert_eq!(e["peak_tilt_deg"], peak);
+        assert_eq!(e["limits_only"], false);
+        assert!(e["tilted_degrees"].as_u64().unwrap() > 0);
+        assert_eq!(e["profile_tilt_deg"].as_array().unwrap().len(), e["profile"].as_array().unwrap().len());
+    }
+    assert!(ends["start"]["max_shift_mm"].as_f64().unwrap() > 0.5);
+    assert_eq!(ends["separation"]["max_shift_mm"], 0.);
+    assert_eq!(std::fs::read(job).unwrap(), after);
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), settings);
+}
+
+#[test]
+fn an_agent_checks_new_cam_for_individual_and_shared_channel_cuts() {
+    use super::tubebench::demo;
+    let (dir, job, mut s) = made_job("cam_check", "DEMO-CAM.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let profile = dir.join("DEMO.ini");
+    std::fs::write(&profile, demo::MACHINE_INI).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let first = call(&mut s, "tube-lt8", None, json!({"part":1,"settings":profile,"grade":"FE","down_before":"2"}));
+    let part = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":profile,"grade":"FE","down_before":"2","cam_check":"report"}),
+    );
+    let program = &part["data"]["programs"][0];
+    let check = &program["cam_check"];
+    assert_eq!(check["status"], "match", "{check}");
+    assert_eq!(check["head_down_requests"], 1);
+    assert_eq!(check["samples"], 2);
+    assert_eq!(check["cuts"], 3);
+    assert_eq!(check["moves"], 4);
+    assert_eq!(check["supports"], 360);
+    assert_eq!(check["frames"]["travel"]["forward_endpoints"], 6);
+    let t = &check["frames"]["travel"];
+    assert_eq!(t["reverse_endpoints"], 6);
+    assert_eq!(t["reverse_order"], json!([3, 2, 1]));
+    assert_eq!(t["reverse_samples"], json!([3, 1]));
+    assert_eq!(t["reverse_down_before"], json!([]));
+    assert_eq!(t["reverse_modes"], 4);
+    assert_eq!(t["repeated_fields"], 14 * 20);
+    assert_eq!(t["front_angles"],14);
+    assert_eq!(check["frames"]["front_angles"],check["frames"]["points"]);
+    assert_eq!(t["order_matches"], true);
+    assert!(check["reverse_assumption"].as_str().unwrap().contains("lifted"));
+    assert_eq!(check["matched_outputs"], 4);
+    assert!(check["outputs"].as_array().unwrap().iter().all(|row| row["matches"] == true
+        && row["bytes"] == row["readback_bytes"]
+        && row["first_different_line"].is_null()));
+    let original = &first["data"]["programs"][0];
+    assert!(original.get("cam_check").is_none());
+    assert_eq!(program["main_program"], original["main_program"]);
+    let out = dir.join("DEMO-check.json");
+    call(&mut s, "tube-lt8", None, json!({"bar":1,"settings":profile,"grade":"FE","cam_check":"require","out":out}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    let rows = saved["programs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let c = &row["cam_check"];
+        assert_eq!(c["status"], "match");
+        assert_eq!(c["cam_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(c["calculations_match"], true);
+        assert_eq!(c["fields_match"], true);
+    }
+    assert_ne!(rows[0]["cam_check"]["cam_sha256"], rows[1]["cam_check"]["cam_sha256"]);
+    assert_eq!(rows[1]["copies"], 2);
+    assert!(
+        err(&mut s, "tube-lt8", json!({"part":1,"settings":profile,"grade":"FE","cam_check":"write"}))
+            .contains("cam_check")
+    );
+    assert_eq!(std::fs::read(job).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), demo::MACHINE_INI);
+}
+
+#[test]
+fn an_agent_checks_a_sections_balance_and_gross_weight_without_cutting() {
+    let (d, job, mut s) = made_job("section_measure", "DEMO.snjob", json!({}));
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"DEMO-L","section":"angle","width":60,"height":60,"wall":4,"root":5,"toe":2,"length":500,"qty":3}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":150}));
+    let before = std::fs::read(&job).unwrap();
+    let r = call(&mut s, "tube-section", None, json!({"part":"DEMO-L"}));
+    let v = &r["data"];
+    assert_eq!(v["format"], "nestpro-tube-stock-v1");
+    let outside = v["outline"]["outside"].as_array().unwrap();
+    assert_eq!(outside.len(), 9);
+    assert_eq!(v["outline"]["inside"], json!([]));
+    let perimeter = outside.iter().map(|e| e["length_mm"].as_f64().unwrap()).sum::<f64>();
+    assert!((v["outline"]["perimeter_mm"].as_f64().unwrap() - perimeter).abs() < 1e-8);
+    let root = outside.iter().find(|e| e["arc"]["sweep_deg"] == -90.).unwrap();
+    assert_eq!(root["arc"]["radius_mm"], 5.);
+    let blank = &v["blank"];
+    let area = blank["section"]["area_mm2"].as_f64().unwrap();
+    assert!((area - (4. * 116. + (1. - std::f64::consts::FRAC_PI_4) * 17.)).abs() < 1e-8);
+    assert_eq!(v["planes"].as_array().unwrap().len(), 3);
+    let plane = &v["planes"][1];
+    assert_eq!(plane["angle_deg"], 135.);
+    assert_eq!(plane["contacts_yz_mm"].as_array().unwrap().len(), 2);
+    assert_eq!(v["support_mm"].as_array().unwrap().len(), 360);
+    assert_eq!(v["across_mm"][135], v["support_mm"][45]);
+    assert!(v["support_mm"][225].as_f64().unwrap() < 5.);
+    let weight = &blank["mass"];
+    let kg = weight["kg_per_m"].as_f64().unwrap();
+    let density = weight["density_g_cm3"].as_f64().unwrap();
+    assert!((kg - density * area / 1000.).abs() < 1e-8);
+    assert!((weight["order_kg"].as_f64().unwrap() - 1.5 * kg).abs() < 1e-8);
+    assert_eq!(&call(&mut s, "tube-info", None, json!({"part":1}))["data"]["tube_parts"][0]["blank"], blank);
+    let out = d.join("DEMO-stock.json");
+    call(&mut s, "tube-section", None, json!({"part":1,"out":out}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["format"], v["format"]);
+    assert_eq!(saved["planes"][1]["angle_deg"], 135.);
+    assert!(err(&mut s, "tube-section", json!({"part":1,"out":out})).contains("already exists"));
+    assert!(err(&mut s, "tube-section", json!({"part":1,"out":d.join("DEMO.bpf")})).contains(".json"));
+    assert_eq!(std::fs::read(job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_requires_a_separate_stock_comparison_even_when_programs_match() {
+    use super::{bpf, tubebench::fixture};
+    let folder = dir("stock_geometry_bench");
+    let file = folder.join("DEMO.bpf");
+    let base = fixture::round_with_offset(0.);
+    let mut s = Session::new(Ctx::builtin());
+    let write = |wrong: bool, flags: bool| {
+        let area = 96. * std::f64::consts::PI + if wrong { 0.5 } else { 0. };
+        let clearance = 25_f64.hypot(25.) + 10.;
+        let mut xml=bpf::cam_xml(&base).unwrap().replace("</sezione>",&format!(r#"<superficie>{area}</superficie><baricentro x="0" y="0" z="0"/><piani_equilibrio n="0"/></sezione><raggio_ingombro>25</raggio_ingombro><raggio_svincolo>{clearance}</raggio_svincolo>"#)).replace("</w>","</w><w1>25</w1>");
+        let circle = |name: &str, r: f64| {
+            format!(
+                r#"<{name}><topologie n="1"><top id="1"><tipot>2</tipot><normale x="1" y="0" z="0"/><centro x="0" y="0" z="0"/><raggio>{r}</raggio></top></topologie></{name}>"#
+            )
+        };
+        let edges = format!("<profili>{}{}</profili>", circle("profilo_esterno", 25.), circle("profilo_interno", 23.));
+        xml = xml.replace("</sezione>", &format!("{edges}</sezione>"));
+        if flags {
+            xml = xml.replacen("<info_geo>", "<info_geo id=\"1\"><tb_in>0</tb_in><tb_out>1</tb_out>", 1).replacen(
+                "<info_geo>",
+                "<info_geo id=\"2\"><tb_in>1</tb_in><tb_out>0</tb_out>",
+                1,
+            );
+        }
+        let part = bpf::test_file(&[
+            ("0.1.0.0", xml.as_bytes()),
+            ("0.3.0.0", &bpf::block(&base, "0.3.0.0").unwrap()),
+            ("1.2.0.0", &bpf::block(&base, "1.2.0.0").unwrap()),
+            ("1.2.1.1", &bpf::block(&base, "1.2.1.1").unwrap()),
+        ]);
+        std::fs::write(&file, fixture::with_outputs(part, |_| {})).unwrap();
+    };
+    let dir = folder.to_str().unwrap();
+    write(false, true);
+    let r = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({"folder":dir,"stock_check":true,"require":"round+stock-geometry+stock-edges+head-flags"}),
+    );
+    let v = &r["data"]["verification"];
+    assert_eq!(v["stock_geometry"]["matched"], 1);
+    assert_eq!(v["stock_geometry"]["across_positions"], 360);
+    assert_eq!(v["stock_geometry"]["outlines"], 1);
+    assert_eq!(v["stock_geometry"]["outside_edges"], 1);
+    assert_eq!(v["stock_geometry"]["inside_edges"], 1);
+    assert_eq!(v["head_flags"], 4);
+    assert_eq!(v["requested_transfers"], 1);
+    write(true, true);
+    let r = call(&mut s, "tube-bench", None, json!({"folder":dir,"strict":true}));
+    assert_eq!(r["data"]["verification"]["stock_geometry"]["different"], 1);
+    assert!(err(&mut s, "tube-bench", json!({"folder":dir,"stock_check":true})).contains("section area"));
+    write(false, false);
+    assert!(err(&mut s, "tube-bench", json!({"folder":dir,"stock_check":true})).contains("head flags"));
+}
+
+#[test]
+fn an_agent_sets_projected_arc_joins_and_intermediate_stations_in_one_edit() {
+    let (d, job, mut s) = made_job("arc_measures", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":56,"wall":3,"length":240}));
+    let feature = json!({"part":1, "along":80, "kind":"hole","around":90,"projected":true,
+        "diameter":14,"across":1.,"entry_angle":15.,"arc_joins":"48,227.9","finish_stops":"4,3"});
+    call(&mut s, "tube-feature", None, feature.clone());
+    let mut s = Session::new(Ctx::builtin());
+    let report = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let f = &report["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(f["finish"]["arc_joins_deg"], json!([48., 227.9]));
+    let v = &f["finish_preview"];
+    assert_eq!(v["stations_mm"], json!([5., 4., 3., 1.]));
+    assert_eq!(v["stations_uv"].as_array().unwrap().len(), 4);
+    assert_eq!(v["begin_uv"], v["stations_uv"][0]);
+    assert_eq!(v["last_uv"], v["stations_uv"][3]);
+    assert!((v["arc_joins_uv"][0][0].as_f64().unwrap() - 7. * 48_f64.to_radians().cos()).abs() < 1e-9);
+    let r = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"grade":"FE","settings":settings,"paths":true,"cam_check":"require"}),
+    );
+    let path = r["data"]["programs"][0]["trace"].as_array().unwrap();
+    assert!(path.iter().any(|q| q["faces"].as_array().unwrap().iter().filter(|f| f["code"] == 10).count() == 7));
+    let angles=path.iter().flat_map(|c|c["faces"].as_array().unwrap()).flat_map(|f|f["path"].as_array().unwrap())
+        .filter_map(|p|p["cam_front_degrees"].as_f64()).collect::<Vec<_>>();
+    assert!(angles.iter().any(|a| *a< -1.) && angles.iter().any(|a| *a>1.));
+    let before = std::fs::read(&job).unwrap();
+    for mut change in [
+        json!({"arc_joins":"90"}),
+        json!({"arc_joins":"83,90,99"}),
+        json!({"arc_joins":"-1,330"}),
+        json!({"arc_joins":"0,360"}),
+        json!({"arc_joins":"0,359.9999"}),
+        json!({"arc_joins":"NaN,40"}),
+        json!({"join_along":true,"arc_joins":"0,180"}),
+        json!({"finish_stops":"1,3"}),
+        json!({"finish_stops":"4,3,2"}),
+        json!({"finish_stops":"4,4"}),
+        json!({"finish_stops":"4,"}),
+        json!({"finish_stops":"4,1.0001"}),
+        json!({"finish_stops":"inf"}),
+        json!({"finish_stops":""}),
+        json!({"finish_stops":"3","auto_finish":true}),
+        json!({"arc_joins":"45,225","auto_finish":true}),
+    ] {
+        change["part"] = json!(1);
+        change["feature"] = json!(1);
+        let _ = err(&mut s, "tube-feature-change", change);
+        assert_eq!(std::fs::read(&job).unwrap(), before);
+    }
+    let mut flat = feature;
+    flat["projected"] = json!(false);
+    flat["across"] = json!(0.);
+    flat["along"] = json!(170.);
+    let _ = err(&mut s, "tube-feature", flat);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_stops":"2","arc_joins":"10,185"}));
+    let report = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    let f = &report["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(f["finish"]["arc_joins_deg"], json!([10., 185.]));
+    assert_eq!(f["finish_preview"]["stations_mm"], json!([5., 2., 1.]));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_stops":"none","join_along":true}));
+    let report = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    let f = &report["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(f["finish"], json!({"begin_mm":5.,"last_mm":1.,"join_along":true}));
+    assert_eq!(f["finish_preview"]["stations_mm"], json!([5., 1.]));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let report = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    assert_eq!(report["data"]["tube_parts"][0]["features"][0]["finish_preview"]["automatic"], true);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn an_agent_rejects_a_wrong_angle_toe_even_if_the_posted_text_is_the_same() {
+    use super::tubebench::fixture;
+    let (dir, job, mut s) = made_job("stock_angle_edges", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO-ANGLE.bpf");
+    let generate = |toe: &str| {
+        let source = fixture::angle(|cam, _| {
+            let mut k = 0;
+            let mut element = |data: String| {
+                k += 1;
+                format!(r#"<top id="{k}">{data}</top>"#)
+            };
+            let arc = |y: i32, z: i32, r: &str, axis: &str| {
+                format!(
+                    r#"<tipot>4</tipot><normale x="1" y="0" z="0"/><centro x="0" y="{y}" z="{z}"/><asse_rif x="0" y="{axis}" z="0"/><raggio>{r}</raggio><angolo>90</angolo>"#
+                )
+            };
+            let mut edges = element(arc(-33, -18, "4", "-0.004"));
+            edges.push_str(&element(arc(-38, 24, "1", "0.001")));
+            edges.push_str(&element(arc(39, -23, "1", "0.001")));
+            for (y, z, u, v) in [
+                (-37, 24, -37, -18),
+                (-33, -22, 39, -22),
+                (40, -23, 40, -25),
+                (-38, 25, -40, 25),
+                (-40, -25, 40, -25),
+                (-40, 25, -40, -25),
+            ] {
+                edges.push_str(&element(format!(
+                    r#"<tipot>1</tipot><p_ini x="0" y="{y}" z="{z}"/><p_fin x="0" y="{u}" z="{v}"/>"#
+                )));
+            }
+            let shape = format!(
+                r#"<profili><profilo_esterno><topologie n="9">{edges}</topologie></profilo_esterno><profilo_interno><topologie n="0"/></profilo_interno></profili>"#
+            );
+            *cam = cam.replace("</sezione>", &format!("{shape}</sezione>"));
+        });
+        std::fs::write(
+            &file,
+            fixture::with_outputs(source, |blocks| {
+                let xml = &mut blocks.iter_mut().find(|(id, _)| id == "0.1.0.0").unwrap().1;
+                *xml = xml.replacen("<raggio>1</raggio>", &format!("<raggio>{toe}</raggio>"), 1);
+            }),
+        )
+        .unwrap()
+    };
+    generate("1");
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    let o = &v["stock_geometry"]["outline"];
+    assert_eq!(o["status"], "match", "{o}");
+    assert_eq!(o["lines"], 6);
+    assert_eq!(o["arcs"], 3);
+    assert_eq!(o["inside"], 0);
+    assert_eq!(v["editable_copy"]["available"], true);
+    let before = std::fs::read(&job).unwrap();
+    generate("1.2");
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["stock_geometry"]["outline"]["status"], "different");
+    assert_eq!(v["editable_copy"]["available"], false);
+    assert_eq!(v["outputs"][0]["status"], "match");
+    let msg = err(&mut s, "tube-import-bpf", json!({"file":file,"material":"steel"}));
+    assert!(msg.contains("stock outline") && msg.contains("outside edge 2"), "{msg}");
+    assert_eq!(std::fs::read(job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_compares_both_travel_lists_even_when_every_forward_output_matches() {
+    use super::{bpf, tubebench::fixture};
+    let folder = dir("return_travel_bench");
+    let file = folder.join("DEMO.bpf");
+    let base = fixture::round_with_offset(0.);
+    let mut s = Session::new(Ctx::builtin());
+    let mut xml = bpf::cam_xml(&base).unwrap().replace("<pt_2d>", "<ang_fronte>0</ang_fronte><pt_2d>");
+    xml = xml.replacen("<info_geo>", r#"<info_geo id="1">"#, 1).replacen("<info_geo>", r#"<info_geo id="2">"#, 1);
+    let contacts = xml
+        .split("<info_faccia>")
+        .skip(1)
+        .map(|face| {
+            let enter = face.split_once("<pt_inizio>").unwrap().1.split_once("</pt_inizio>").unwrap().0;
+            let exit = face
+                .split_once("</punti>")
+                .unwrap()
+                .0
+                .rsplit_once("<punto>")
+                .unwrap()
+                .1
+                .strip_suffix("</punto>")
+                .unwrap();
+            (enter.to_string(), exit.to_string())
+        })
+        .collect::<Vec<_>>();
+    let travel = |first: usize, second: usize, kind: usize| {
+        let mut list = String::new();
+        for (i, (from, to, mode)) in [(0, first, 0), (first, second, kind), (second, 0, 99)].into_iter().enumerate() {
+            list.push_str(&format!(r#"<info_rapido id="{}"><tipo>{mode}</tipo><geo_iniziale>{from}</geo_iniziale><geo_finale>{to}</geo_finale>"#,i+1));
+            if from > 0 {
+                list.push_str(&format!("<pt_inizio>{}</pt_inizio>", contacts[from - 1].1));
+            }
+            if to > 0 {
+                list.push_str(&format!("<pt_fine>{}</pt_fine>", contacts[to - 1].0));
+            }
+            list.push_str("</info_rapido>");
+        }
+        list
+    };
+    let write = |ret: String| {
+        let prefix = xml.split_once("<rapidi>").unwrap().0;
+        let fwd = travel(1, 2, 10);
+        let xml = format!("{prefix}<rapidi>{fwd}</rapidi><rapidi_invertiti>{ret}</rapidi_invertiti></Progetto>");
+        let part = bpf::test_file(&[
+            ("0.1.0.0", xml.as_bytes()),
+            ("0.3.0.0", &bpf::block(&base, "0.3.0.0").unwrap()),
+            ("1.2.0.0", &bpf::block(&base, "1.2.0.0").unwrap()),
+            ("1.2.1.1", &bpf::block(&base, "1.2.1.1").unwrap()),
+        ]);
+        std::fs::write(&file, fixture::with_outputs(part, |_| {})).unwrap();
+    };
+    let dir = folder.to_str().unwrap();
+    let good = travel(2, 1, 20);
+    write(good.clone());
+    let r = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({"folder":dir,"travel_check":true,"front_check":true,"require":"round+complete-travel+reverse-links+recorded-fronts"}),
+    );
+    let v = &r["data"]["verification"];
+    assert_eq!(v["travel_matched"], 1);
+    assert_eq!(v["forward_modes"], 3);
+    assert_eq!(v["reverse_modes"], 3);
+    assert_eq!(v["reverse_requests"], 0);
+    assert_eq!(v["paired_travel_fields"], 160);
+    assert_eq!(v["paired_front_angles"], 8);
+    assert_eq!(v["complete_fronts"],1);
+    assert_eq!(v["recorded_fronts"],732);
+    // A connected, complete walk can still be in the wrong order.
+    write(travel(1, 2, 10));
+    let check = json!({"folder":dir,"travel_check":true});
+    assert!(err(&mut s, "tube-bench", check.clone()).contains("alternate order"));
+    write(good.replacen("<ang_fronte>0</ang_fronte>", "", 1));
+    let r = call(&mut s, "tube-bench", None, json!({"folder":dir,"strict":true}));
+    assert_eq!(r["data"]["verification"]["travel_matched"], 0);
+    assert_eq!(r["data"]["verification"]["recorded_fronts"],731);
+    assert!(err(&mut s,"tube-bench",json!({"folder":dir,"front_check":true})).contains("731 cutting-front angles"));
+    assert!(err(&mut s, "tube-bench", check.clone()).contains("cutting-front angles"));
+    assert!(err(&mut s, "tube-bench", json!({"folder":dir,"require":"complete-travel"})).contains("complete-travel"));
+    write(good.replacen("<ang_fronte>0", "<ang_fronte>1", 1));
+    let r = call(&mut s, "tube-bench", None, json!({"folder":dir}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["matching_program_sets"], 1);
+    assert_eq!(v["consistent_frames"], 0);
+    assert!(err(&mut s, "tube-bench", check).contains("cutting-front angle"));
+}
+
+#[test]
+fn an_agent_can_audit_each_restart_and_require_the_printed_lines() {
+    use super::tubebench::fixture;
+    let folder = dir("restart_folder");
+    let file = folder.join("DEMO.bpf");
+    let mut s = Session::new(Ctx::builtin());
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    let args = json!({"folder":folder.to_str().unwrap(),"restart_check":true,"require":"angle+restart-decisions"});
+    let result = call(&mut s, "tube-bench", None, args.clone());
+    let v = &result["data"]["verification"];
+    assert_eq!(v["complete_restarts"], 1);
+    assert_eq!(v["restart_main"]["cuts"], 3);
+    assert_eq!(v["restart_trim"]["cuts"], 1);
+    assert_eq!(v["restart_main"]["verified"], v["restart_main"]["contacts"]);
+    assert_eq!(v["restart_trim"]["verified"], v["restart_trim"]["contacts"]);
+    let before = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file,"paths":true}));
+    let data = &review["data"];
+    assert_eq!(before["data"]["main_program"], data["main_program"]);
+    assert_eq!(v["restart_main"], data["verification"]["restart_main"]);
+    let mut found = 0;
+    for (trace, program) in [("trace", "main_program"), ("trim_trace", "straight_trim")] {
+        let lines: Vec<_> = data[program].as_str().unwrap().lines().collect();
+        for (i, c) in data[trace].as_array().unwrap().iter().enumerate() {
+            let r = &c["restarts"];
+            assert_eq!(r["totals"]["errors"], 0);
+            assert!(before["data"][trace][i]["restarts"].get("decisions").is_none());
+            for d in r["decisions"].as_array().into_iter().flatten() {
+                found += 1;
+                let line = lines[d["line"].as_u64().unwrap() as usize - 1];
+                assert!(line.starts_with(&format!(";pRst({},", d["number"])));
+                let a = d["at"][0].as_u64().unwrap() as usize - 1;
+                let b = d["at"][1].as_u64().unwrap() as usize - 1;
+                assert!(c["faces"][a]["path"][b]["position_mm"].is_array());
+                assert!(d["step"]["projection_mm"].is_number());
+                assert!(d["step"]["margin_mm"].is_number());
+                for j in 0..3 {
+                    let printed = line.split(',').nth(8 + j).unwrap();
+                    assert_eq!(printed, crate::lt8::num3(d["step"]["direction"][j].as_f64().unwrap()));
+                }
+            }
+        }
+    }
+    assert!(found > 0);
+    std::fs::write(
+        &file,
+        fixture::compact(|entries| {
+            let main = &mut entries.iter_mut().find(|(key, _)| key == "1.7.0.0").unwrap().1;
+            let at = main.find(";pRst(1,").unwrap();
+            main.replace_range(at..at + 1, "!");
+        }),
+    )
+    .unwrap();
+    let msg = err(&mut s, "tube-bench", args);
+    assert!(msg.contains("First failure") && msg.contains("main"), "{msg}");
+}
+
+
+#[test]
+fn an_agent_can_inspect_and_clear_measured_arc_spacing_separately() {
+    use super::{
+        tube::ClosingSpans,
+        tubelt8::{pitch, target::DEMO_INI},
+    };
+    let (dir, path, mut session) = made_job("tube_arc_spacing", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(&mut session, "tube-add", None, json!({"section":"round","diameter":40,"wall":2,"length":400}));
+    call(
+        &mut session,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":12,"projected":true,
+         "along":110,"across":1,"around":35,"entry_angle":15,"arc_joins":"45,225","finish_last":1.01}),
+    );
+    let mut job = jobfile::load(&path).unwrap();
+    let part = &mut job.tube_parts[0];
+    let hole = &mut part.features[0];
+    let before = hole.finish.clone().unwrap();
+    assert_ne!(before, ClosingSpans::default());
+    let grid = pitch::example(&part.section, hole);
+    let count = grid.knot_count();
+    hole.finish.as_mut().unwrap().arc_spacing = Some(grid);
+    jobfile::save(&path, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", path.to_str(), json!({"part":1,"points":true}));
+    let f = &info["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(f["finish_preview"]["arc_spacing"]["stations"], count);
+    let study = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"setup_check":true,"move_check":true,"package_check":"require"});
+    let run = call(&mut s, "tube-lt8", None, study.clone());
+    assert!(run["data"]["programs"][0]["cuts"][0]["finish_plan"]["arc_spacing"].is_object());
+    let saved = std::fs::read(&path).unwrap();
+    let mut edit = json!({"part":1,"feature":1,"diameter":13});
+    assert!(err(&mut s, "tube-feature-change", edit.clone()).contains("clear_arc_spacing"));
+    assert!(
+        !err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"clear_arc_spacing":true,"auto_finish":true}))
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"along":130,"around":70}));
+    let current = jobfile::load(&path).unwrap();
+    assert!(current.tube_parts[0].features[0].finish.as_ref().unwrap().arc_spacing.is_some());
+    edit["clear_arc_spacing"] = json!(true);
+    call(&mut s, "tube-feature-change", None, edit.clone());
+    let current = jobfile::load(&path).unwrap();
+    assert_eq!(current.tube_parts[0].features[0].finish.as_ref(), Some(&before));
+    assert!(err(&mut s, "tube-feature-change", edit).contains("No measured arc spacing"));
+    let run = call(&mut s, "tube-lt8", None, study);
+    assert!(run["data"]["programs"][0]["cuts"][0]["finish_plan"]["arc_spacing"].is_null());
+}
+
+#[test]
+fn an_agent_checks_and_removes_a_short_first_interval_on_a_small_hole() {
+    use super::tubelt8::{pitch, target::DEMO_INI};
+    let (dir, path, mut s) = made_job("tube_short_pitch", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","diameter":40,"wall":2,"length":400}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":4,"along":110,"around":35,"projected":true,"finish_last":1}),
+    );
+    let mut job = jobfile::load(&path).unwrap();
+    let part = &mut job.tube_parts[0];
+    let f = &mut part.features[0];
+    let before = f.finish.clone().unwrap();
+    let grid = pitch::run_example(&part.section, f);
+    f.finish.as_mut().unwrap().arc_spacing = Some(grid);
+    jobfile::save(&path, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", path.to_str(), json!({"part":1,"points":true}));
+    let reading = &info["data"]["tube_parts"][0]["features"][0]["finish_preview"]["arc_spacing"];
+    assert!((reading["pitch_change"].as_f64().unwrap() + 22e-6).abs() < 1e-9);
+    assert!((reading["first_interval_mm"].as_f64().unwrap() - 4e-6).abs() < 1e-10);
+    let study = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"setup_check":true,"move_check":true,"package_check":"require","cam_check":"require"});
+    let posted = call(&mut s, "tube-lt8", None, study.clone());
+    let count = |v: &serde_json::Value| v["data"]["programs"][0]["cuts"][0]["points"].as_u64().unwrap();
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"clear_arc_spacing":true}));
+    assert_eq!(jobfile::load(&path).unwrap().tube_parts[0].features[0].finish.as_ref(), Some(&before));
+    let plain = call(&mut s, "tube-lt8", None, study);
+    assert_eq!(count(&posted), count(&plain) + 1);
+}
+
+#[test]
+fn an_agent_reopens_a_measured_wall_and_restores_the_nominal_projection() {
+    use super::{tube::ClosingSpans, tubelt8::target::DEMO_INI};
+    let (d, job, mut s) = made_job("slot_projection", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":40,"wall":2.5,"length":400}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"along":110,"around":50,"projected":true,
+        "kind":"slot","length":16,"width":12,"angle":90,"entry_angle":8.530765609948133}),
+    );
+    let mut data = jobfile::load(&job).unwrap();
+    data.tube_parts[0].features[0].finish = Some(ClosingSpans::example_projection());
+    jobfile::save(&job, &data).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let f = &info["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(f["finish_preview"]["projection_reading"]["outside_mm"], 40.);
+    assert!(f["entry_preview"]["error"].is_null());
+    let study = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"cam_check":"require","move_check":true});
+    let replay = call(&mut s, "tube-lt8", None, study.clone());
+    let plan = replay["data"]["programs"][0]["cuts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|v| v["finish_plan"].as_object())
+        .unwrap();
+    assert_eq!(plan["projection_reading"]["entry_across_mm"], 0.9);
+    let before = std::fs::read(&job).unwrap();
+    let mut args = json!({"part":1,"feature":1,"entry_angle":0});
+    assert!(err(&mut s, "tube-feature-change", args.clone()).contains("clear_projection_reading"));
+    assert!(
+        !err(
+            &mut s,
+            "tube-feature-change",
+            json!({"part":1,"feature":1,"auto_finish":true,"clear_projection_reading":true})
+        )
+        .is_empty()
+    );
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    args["clear_projection_reading"] = json!(true);
+    call(&mut s, "tube-feature-change", None, args);
+    let finish = jobfile::load(&job).unwrap().tube_parts[0].features[0].finish.clone().unwrap();
+    assert_eq!(finish, ClosingSpans::default());
+    assert!(
+        err(&mut s, "tube-feature-change", json!({"part":1,"feature":1,"clear_projection_reading":true}))
+            .contains("no measured projection")
+    );
+    let replay = call(&mut s, "tube-lt8", None, study);
+    let plan = replay["data"]["programs"][0]["cuts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|v| v["finish_plan"].as_object())
+        .unwrap();
+    assert!(!plan.contains_key("projection_reading"));
+}
+
+#[test]
+fn an_agent_reopens_flat_cap_joins_and_drops_a_reading_before_resizing() {
+    use super::{tube::ClosingSpans, tubelt8::target::DEMO_INI};
+    let (dir, file, mut s) = made_job("cap_runs", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":100,"height":60,"wall":4,"length":500}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"slot","face":"side","angle":90,"length":18,"width":8,"along":160,"cap_run":1.25}),
+    );
+    let study = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"cam_check":"require","move_check":true});
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", file.to_str(), json!({"part":1,"points":true}));
+    let data = &info["data"]["tube_parts"][0]["features"][0];
+    assert_eq!(data["finish"]["cap_run_mm"], 1.25);
+    assert_eq!(data["finish_preview"]["measured_caps"], false);
+    let joins = data["finish_preview"]["cap_joins_uv"].as_array().unwrap();
+    assert_eq!(joins.len(), 4);
+    for pt in joins {
+        assert!((pt[0].as_f64().unwrap().abs() - 4.).abs() < 1e-7);
+        assert!((pt[1].as_f64().unwrap().abs() - 3.75).abs() < 1e-7);
+    }
+    let posted = call(&mut s, "tube-lt8", None, study.clone());
+    let slot = &posted["data"]["programs"][0]["cuts"][1]["finish_plan"];
+    assert_eq!(slot["cap_run_mm"], 1.25);
+    let before = std::fs::read(&file).unwrap();
+    for bad in [
+        json!({"cap_run":5}),
+        json!({"cap_run":-1}),
+        json!({"auto_finish":true,"cap_run":1}),
+        json!({"clear_cap_reading":true}),
+    ] {
+        let mut a = bad;
+        a["part"] = json!(1);
+        a["feature"] = json!(1);
+        assert!(!err(&mut s, "tube-feature-change", a).is_empty());
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let mut job = jobfile::load(&file).unwrap();
+    job.tube_parts[0].features[0].finish = Some(ClosingSpans::example_slot());
+    jobfile::save(&file, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let replay = call(&mut s, "tube-lt8", file.to_str(), study.clone());
+    assert!(replay["data"]["programs"][0]["cuts"][1]["finish_plan"]["cap_reading"].is_object());
+    let change = json!({"part":1,"feature":1,"length":20.});
+    assert!(err(&mut s, "tube-feature-change", change.clone()).contains("measured caps"));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"clear_cap_reading":true}));
+    call(&mut s, "tube-feature-change", None, change);
+    let saved = jobfile::load(&file).unwrap().tube_parts[0].features[0].finish.clone().unwrap();
+    assert_eq!(saved.cap_run_mm, 0.012);
+    assert!(saved.cap_reading.is_none());
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"cap_run":0}));
+    assert_eq!(jobfile::load(&file).unwrap().tube_parts[0].features[0].finish.clone().unwrap().cap_run_mm, 0.);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    assert!(jobfile::load(&file).unwrap().tube_parts[0].features[0].finish.is_none());
+}
+
+#[test]
+fn an_agent_can_set_projected_slot_finishes_from_the_true_outside_distance() {
+    let (d, job, mut s) = made_job("slot_finish", "DEMO.snjob", json!({}));
+    let settings = d.join("DEMO.ini");
+    std::fs::write(&settings, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","width":60,"wall":3,"length":300}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"along":125,"around":0,"projected":true,
+        "kind":"slot","length":14,"width":8,"angle":90,"entry_angle":0,"finish_begin":5.15,"finish_last":1.25}),
+    );
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let preview = &info["data"]["tube_parts"][0]["features"][0]["finish_preview"];
+    assert_eq!(preview["automatic"], false);
+    assert_eq!(preview["stations_mm"], json!([5.15, 1.25]));
+    assert!(preview["arc_joins_uv"].is_null());
+    let last = &preview["last_uv"];
+    assert!((last[0].as_f64().unwrap() - 4.).abs() < 1e-9);
+    let y = -30. * (1.25_f64 / 30.).sin();
+    assert!((last[1].as_f64().unwrap() - y).abs() < 1e-9);
+    let study = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"grade":"FE","settings":settings,"paths":true,"cam_check":"require"}),
+    );
+    let cuts = study["data"]["programs"][0]["trace"].as_array().unwrap();
+    let slot = cuts.iter().find(|cut| cut["operation"] == "Closed cut").unwrap();
+    let faces = slot["faces"].as_array().unwrap();
+    assert!(faces.iter().filter(|f| f["code"] == 10).any(|f| {
+        let p = &f["path"][0]["position_mm"];
+        (p[0].as_f64().unwrap() - 171.).abs() < 1e-8 && (p[1].as_f64().unwrap() - y).abs() < 1e-8
+    }));
+    let before = std::fs::read(&job).unwrap();
+    for bad in [
+        json!({"join_along":true}),
+        json!({"arc_joins":"25,205"}),
+        json!({"finish_stops":"3"}),
+        json!({"finish_begin":1.25}),
+        json!({"tabs":1,"tab_width":2}),
+        json!({"projected":false}),
+    ] {
+        let mut args = bad;
+        args["part"] = json!(1);
+        args["feature"] = json!(1);
+        assert!(!err(&mut s, "tube-feature-change", args).is_empty());
+        assert_eq!(std::fs::read(&job).unwrap(), before);
+    }
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"angle":37,"finish_last":0.85}));
+    let r = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    assert_eq!(r["data"]["tube_parts"][0]["features"][0]["finish_preview"]["stations_mm"], json!([5.15, 0.85]));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    let r = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    assert_eq!(r["data"]["tube_parts"][0]["features"][0]["finish_preview"]["automatic"], true);
+}
+
+#[test]
+fn an_agent_can_set_check_and_clear_the_web_across_a_channel_heel() {
+    let (d, job, mut s) = made_job("tube_web", "DEMO.snjob", json!({}));
+    let profile = d.join("DEMO.ini");
+    std::fs::write(&profile, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"channel","length":400,"width":100,"height":60,"wall":4,"corner":2,"root":6,"toe":2}),
+    );
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":"Rail","kind":"hole","diameter":8,"face":"side","along":100,"across":-14}),
+    );
+    let r = call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":8,"face":"bottom","along":100,"across":34}),
+    );
+    assert!(r["data"]["min_web"].is_null());
+    assert_eq!(r["data"]["web"]["pairs"], 1);
+    assert!((r["data"]["web"]["closest"]["outside_mm"].as_f64().unwrap() - 20. - std::f64::consts::PI).abs() < 1e-6);
+    let w = call(&mut s, "tube-clearance", None, json!({"part":1,"min_web":15}));
+    assert_eq!(w["data"]["web"]["below_minimum"], 1);
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":"Rail"}));
+    let rail = &info["data"]["tube_parts"][0];
+    assert_eq!(rail["web"], w["data"]["web"]);
+    assert_eq!(rail["min_web"], 15.);
+    assert!((rail["web"]["closest"]["inside_mm"].as_f64().unwrap() - 4. - 3. * std::f64::consts::PI).abs() < 1e-6);
+    assert_eq!(rail["problems"][0]["rule"], "TU330");
+    assert!(err(&mut s, "tube-program", json!({"part":1})).contains("web"));
+    assert!(err(&mut s, "tube-lt8", json!({"part":1,"settings":profile,"grade":"FE"})).contains("web"));
+    let saved = std::fs::read(&job).unwrap();
+    for args in [json!({"part":1}), json!({"part":"Rail","min_web":-1}), json!({"part":2,"min_web":0})] {
+        assert!(!err(&mut s, "tube-clearance", args).is_empty());
+        assert_eq!(saved, std::fs::read(&job).unwrap());
+    }
+    let fixed = call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":2,"along":140}));
+    assert_eq!(fixed["data"]["web"]["below_minimum"], 0);
+    call(&mut s, "tube-program", None, json!({"part":1}));
+    let copy = call(&mut s, "tube-change", None, json!({"part":1,"name":"Long","copy":true,"length":490}));
+    assert_eq!(copy["data"]["min_web"], 15.);
+    call(&mut s, "tube-clearance", None, json!({"part":"Long","min_web":0}));
+    let r = call(&mut s, "tube-info", None, json!({}));
+    assert!(r["data"]["tube_parts"][1]["min_web"].is_null());
+    assert_eq!(r["data"]["tube_parts"][0]["min_web"], 15.);
+}
+
+#[test]
+fn an_agent_positions_the_weld_and_checks_conflicts_before_programming() {
+    let (d, job, mut s) = made_job("weld_position", "DEMO.snjob", json!({}));
+    let profile = d.join("DEMO.ini");
+    std::fs::write(&profile, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"name":"Round","section":"round","diameter":80,"wall":4,"length":300}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"hole","diameter":1,"along":100,"around":0,"projected":true,"across":30}),
+    );
+    let review = json!({"part":1,"settings":profile,"grade":"FE"});
+    let before = call(&mut s, "tube-lt8", None, review.clone());
+    let angle = -(30. / 38_f64).asin().to_degrees();
+    let bad = call(
+        &mut s,
+        "tube-clearance",
+        None,
+        json!({"part":1,"weld":"round","weld_around":angle,"weld_clearance":0.5,"min_web":3}),
+    );
+    let r = &bad["data"]["weld_check"];
+    let g = &r["closest"];
+    assert!(g["outside_mm"].as_f64().unwrap() > 1. && g["inside_mm"].as_f64().unwrap() > 1.);
+    assert_eq!(g["minimum_mm"], 0.);
+    assert_eq!(r["crossing"], json!([1]));
+    let mut s = Session::new(Ctx::builtin());
+    let saved = std::fs::read(&job).unwrap();
+    let report = call(&mut s, "tube-info", job.to_str(), json!({"part":"Round","points":true,"suggest_weld":true}));
+    let part = &report["data"]["tube_parts"][0];
+    assert_eq!(part["problems"][0]["rule"], "TU339");
+    assert_eq!(part["weld_lines"].as_array().unwrap().len(), 1);
+    assert_eq!(part["suggested_weld"]["crossing"], json!([]));
+    assert_eq!(part["min_web"], 3.);
+    for (name, args) in [("tube-program", json!({"part":1})), ("tube-lt8", review.clone())] {
+        assert!(err(&mut s, name, args).to_lowercase().contains("weld"));
+    }
+    for args in [
+        json!({"part":1,"weld":"off","weld_clearance":1,"min_web":4}),
+        json!({"part":1,"weld":"round","min_web":0}),
+        json!({"part":1,"weld":"side"}),
+        json!({"part":1,"weld":"auto","weld_clearance":250.0}),
+        json!({"part":1,"weld_clearance":-1.0}),
+        json!({"part":1,"weld":"auto","min_web":-1.0}),
+        json!({"part":1,"weld":"auto","weld_around":30}),
+    ] {
+        assert!(!err(&mut s, "tube-clearance", args).is_empty());
+        assert_eq!(saved, std::fs::read(&job).unwrap());
+    }
+    let fixed = call(&mut s, "tube-clearance", None, json!({"part":1,"weld":"auto"}));
+    assert_eq!(fixed["data"]["weld_check"]["conflicts"], json!([]));
+    assert_eq!(fixed["data"]["weld"]["clearance_mm"], 0.5);
+    assert_eq!(fixed["data"]["weld"]["on"], part["suggested_weld"]["position"]["on"]);
+    let after = call(&mut s, "tube-lt8", None, review);
+    assert!(after["data"]["weld_position"].as_str().unwrap().ends_with("° round"));
+    let main = &after["data"]["programs"][0]["main_program"];
+    assert!(!main.is_null());
+    assert_eq!(main, &before["data"]["programs"][0]["main_program"]);
+    let copy = call(&mut s, "tube-change", None, json!({"part":1,"name":"Long","copy":true,"length":400}));
+    assert_eq!(copy["data"]["weld"], fixed["data"]["weld"]);
+    call(&mut s, "tube-clearance", None, json!({"part":2,"weld_around":90}));
+    let nest = call(&mut s, "tube-nest", None, json!({"length":1500}));
+    let bars = nest["data"]["bars"].as_array().unwrap();
+    assert_eq!(bars.len(), 2);
+    assert_ne!(bars[0]["weld_position"], bars[1]["weld_position"]);
+    let check = call(&mut s, "tube-bars", None, json!({}));
+    assert_eq!(check["data"]["bars"], nest["data"]["bars"]);
+    let p = call(&mut s, "tube-program", None, json!({"bar":1}));
+    assert_eq!(p["data"]["programs"][0]["weld_position"], bars[0]["weld_position"]);
+    let cleared = call(&mut s, "tube-clearance", None, json!({"part":"Long","weld":"off"}));
+    assert!(cleared["data"]["weld_check"].is_null());
+    assert_eq!(cleared["data"]["min_web"], 3.);
+    let combined = call(&mut s, "tube-nest", None, json!({"length":1500}));
+    assert_eq!(combined["data"]["bars"].as_array().unwrap().len(), 1);
+    assert_eq!(combined["data"]["bars"][0]["weld_position"], after["data"]["weld_position"]);
+    let file = d.join("DEMO.BPX");
+    let xml = super::tubebpx::tests::DEMO.replace("</Options>", "<AlignWeld>1</AlignWeld></Options>");
+    std::fs::write(&file, xml).unwrap();
+    let b = call(&mut s, "tube-bpx", None, json!({"file":file}));
+    assert_eq!(b["data"]["sections"][0]["align_weld"], true);
+}
+
+#[test]
+fn an_agent_can_require_the_initial_table_and_detect_a_changed_but_inactive_origin() {
+    use super::tubebench::fixture::initial_table;
+    let (d, _, mut s) = made_job("table_origin", "DEMO.snjob", json!({}));
+    let folder = d.join("pair");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("DEMO.bpf");
+    let bytes = initial_table("-1.2501", |_| {});
+    std::fs::write(&file, &bytes).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file,"paths":true}));
+    let t = &r["data"]["verification"]["offsets"]["initial"];
+    assert_eq!(t["status"], "match");
+    assert_eq!(t["origin_mm"], -1.2501);
+    assert_eq!(t["rows"], 3);
+    assert!(t["retained_prefix_bytes"].as_u64().unwrap() > 0);
+    let args = json!({"folder":folder,"require":"angle+rebuilt-offsets"});
+    let r = call(&mut s, "tube-bench", None, args.clone());
+    assert_eq!(r["data"]["verification"]["matching_initial_rows"], 3);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    std::fs::write(&file, initial_table("-2", |_| {})).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["offsets"]["applied"], false);
+    assert_eq!(v["offsets"]["initial"]["status"], "different");
+    assert!(v["offsets"]["initial"]["first_different_line"].is_number());
+    assert!(err(&mut s, "tube-bench", args).contains("rebuilt-offsets"));
+    std::fs::write(&file, initial_table("-1.25", |s| *s = s.replace("<dX>0", "<dX>1"))).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let o = &r["data"]["verification"]["offsets"];
+    assert_eq!(o["applied"], false);
+    assert!(o["initial"].is_null());
+}
+
+#[test]
+fn an_agent_inspects_cut_shifts_without_mistaking_an_unchanged_span_for_an_unchanged_part() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("inspect_cut_shifts", "DEMO.snjob", json!({}));
+    let part = d.join("DEMO-SHIFT.bpf");
+    let bytes = fixture::shifted_window();
+    std::fs::write(&part, &bytes).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let result = call(&mut s, "tube-bpf", None, json!({"file":part,"paths":true}));
+    let v = &result["data"]["verification"];
+    let o = &v["offsets"];
+    assert_eq!(o["applied"], true);
+    assert_eq!(o["shifted_cuts"], 1);
+    assert_eq!(o["x_mm"], 0.);
+    assert_eq!(o["a_deg"], 0.);
+    assert_eq!(o["before_x_mm"], json!([0., 300.]));
+    assert_eq!(o["before_x_mm"], o["after_x_mm"]);
+    assert_eq!(o["datum_cut"], 3);
+    assert_eq!(o["high_cut"], 1);
+    assert_eq!(o["group_origin_mm"], -1.25);
+    assert_eq!(o["cuts"][0]["role"], "Start");
+    assert_eq!(o["cuts"][1]["role"], "Feature");
+    assert_eq!(o["cuts"][2]["role"], "Separation");
+    let cut = &o["cuts"][1];
+    assert_eq!(cut["requested_x_mm"], 5.5);
+    assert_eq!(cut["requested_a_deg"], 15.);
+    assert_eq!(cut["x_mm"], 3.5);
+    assert_eq!(cut["a_deg"], 0.);
+    assert_eq!(cut["rapid_ends"], 2);
+    assert_eq!(cut["after_x_mm"], json!([203.5, 223.5]));
+    assert_eq!(result["data"]["trace"][1]["number"], 2);
+    assert_eq!(result["data"]["trace"][1]["x_range_mm"], cut["after_x_mm"]);
+    assert_eq!(v["nesting"]["status"], "review");
+    assert_eq!(v["nesting"]["lengths_match"], true);
+    let folder = d.to_str().unwrap();
+    let verified = call(
+        &mut s,
+        "tube-bench",
+        None,
+        json!({"folder":folder,"require":"angle+cut-roles+axial-shift+internal-shift+shifted"}),
+    );
+    let stats = &verified["data"]["verification"];
+    assert_eq!(stats["offset_tables"], 1);
+    assert_eq!(stats["offset_rows"], 3);
+    assert_eq!(stats["offset_roles"], 3);
+    assert_eq!(stats["offset_origins_nonzero"], 1);
+    assert_eq!(stats["shifted_cuts"], 1);
+    assert!(stats["shifted_points"].as_u64().unwrap() > 0);
+    for key in ["turn-shift", "changed-high-cut", "split-shift", "sample-shift", "sparse-shifts"] {
+        assert!(err(&mut s, "tube-bench", json!({"folder":folder,"require":key})).contains(key));
+    }
+    assert!(!err(&mut s, "tube-import-bpf", json!({"file":part,"name":"Beam","material":"steel"})).is_empty());
+    assert_eq!(std::fs::read(&part).unwrap(), bytes);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_cuts_from_flange_to_flange_and_splits_from_the_web() {
+    let (d, job, mut s) = made_job("heel_window", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    let add = call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"channel","width":100,"height":60,"corner":2,"root":6,"toe":2,"wall":4,"length":360}),
+    );
+    let st = &add["data"]["section"];
+    let pitch = st["heel_pitch_mm"].as_f64().unwrap();
+    assert!((pitch - (76. + std::f64::consts::PI)).abs() < 1e-8);
+    let bounds = st["faces"][0]["window_across_mm"].as_array().unwrap();
+    assert_eq!(bounds[1], 28.);
+    assert!((bounds[0].as_f64().unwrap() + 2. * pitch + 28.).abs() < 1e-8);
+    let mut args =
+        json!({"part":1,"kind":"contour","face":"side","along":110,"path":"-12,0 12,0 12,-190 -12,-190 -12,0"});
+    assert!(err(&mut s, "tube-feature", args.clone()).contains("free edge"));
+    let end = -2. * pitch;
+    args["path"] = json!(format!("-12,0 12,0 12,{end} -12,{end} -12,0"));
+    call(&mut s, "tube-feature", None, args);
+    let r = call(&mut s, "tube-split", None, json!({"part":1,"feature":1,"face":"bottom","across":0,"gap":0.25}));
+    assert!(r["data"]["problems"].as_array().unwrap().is_empty());
+    assert_eq!(r["data"]["features"][0]["cut_length"], 23.5);
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let window = &info["data"]["tube_parts"][0]["features"][1];
+    assert_eq!(window["crosses_heel"], true);
+    let points = window["path"].as_array().unwrap();
+    assert!(points.len() > 70);
+    assert!(points.iter().all(|q| q["stock"]["through_mm"].is_number()));
+    assert!(points.iter().any(|q| q["stock"]["through_mm"].as_f64().unwrap() > 5.));
+    assert!(points.iter().any(|q| q["normal"][1] == 1.));
+    let r = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":ini,"grade":"FE","paths":true,"cam_check":"require"}),
+    );
+    let g = &r["data"]["programs"][0];
+    assert_eq!(g["cam_check"]["status"], "match");
+    assert_eq!(g["trace"][1]["faces"][0]["code"], 13);
+    assert_eq!(g["cuts"][2]["open"], false);
+    call(&mut s, "tube-nest", None, json!({"length":1500}));
+    for v in ["unrolled", "front"] {
+        call(&mut s, "render", None, json!({"tube":1,"view":v,"out":d.join(format!("{v}.png"))}));
+    }
+}
+
+#[test]
+fn an_agent_requires_the_original_ends_and_reads_the_new_ones_back_before_cut_review() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("end_record", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"channel","width":100,"height":60,"corner":2,"root":6,"toe":2,"wall":4,"length":360}),
+    );
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","cope":"side","setback":25,"land":15,"chamfer":5}));
+    let args = json!({"part":1,"settings":ini,"grade":"FE","end_check":true,"cam_check":"require"});
+    let r = call(&mut s, "tube-lt8", None, args.clone());
+    let v = &r["data"]["programs"][0]["end_check"];
+    assert_eq!(v["status"], "estimated");
+    assert_eq!(v["part_type"], 3);
+    assert!(v["packed_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(v["start"]["cut"], 1);
+    assert_eq!(v["separation"]["cut"], 2);
+    for k in ["start", "separation"] {
+        let u = &v[k];
+        assert_eq!(u["treatment"], "shaped");
+        assert!(u["profile"].as_array().unwrap().len() > 1);
+        assert!(u["positions"].as_u64().unwrap() < 360);
+        assert!(u["common"].is_null());
+    }
+    let file = d.join("DEMO-ENDS.bpf");
+    let before = std::fs::read(&job).unwrap();
+    let bytes = fixture::square_ends(|_| {}, true);
+    std::fs::write(&file, &bytes).unwrap();
+    let review = call(&mut s, "tube-bpf", None, json!({"file":file,"end_check":true}));
+    let ends = &review["data"]["verification"]["end_check"];
+    assert_eq!(ends["status"], "match");
+    assert_eq!(ends["packed_match"], true);
+    assert_eq!(ends["start"]["common"]["angle_deg"], 359.);
+    assert!(ends["start"]["common"].get("code").is_none());
+    let request = json!({"folder":d.to_str().unwrap(),"end_check":true,"require":"angle+part-ends+part-type-4+common-square+packed-ends+end-angles"});
+    let score = call(&mut s, "tube-bench", None, request.clone());
+    let e = &score["data"]["verification"]["ends"];
+    assert_eq!(e["common_ends"], 2);
+    assert_eq!(e["packed_matched"], 1);
+    assert_eq!(e["header_fields"], 31);
+    assert!(err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"require":"part-type-5"})).contains("part-type-5"));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let bad = fixture::square_ends(
+        |items| {
+            let t = &mut items.iter_mut().find(|x| x.0 == "0.3.0.0").unwrap().1;
+            *t = t.replace("<AngIn>180", "<AngIn>270");
+        },
+        false,
+    );
+    std::fs::write(&file, &bad).unwrap();
+    assert!(err(&mut s, "tube-bpf", json!({"file":file,"end_check":true})).contains("tool direction"));
+    assert!(
+        err(&mut s, "tube-import-bpf", json!({"file":file,"end_check":true,"material":"steel"}))
+            .contains("tool direction")
+    );
+    assert!(err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"end_check":true})).contains("tool direction"));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    std::fs::write(&file, bytes).unwrap();
+    let copy = call(
+        &mut s,
+        "tube-import-bpf",
+        None,
+        json!({"file":file,"end_check":true,"name":"Demo bracket","material":"steel"}),
+    );
+    assert_eq!(copy["data"]["name"], "Demo bracket");
+}
+
+#[test]
+fn an_agent_draws_a_flat_oval_and_requires_a_listed_target_for_a_bar() {
+    use super::tubelt8::target::DEMO_INI;
+    let (dir, job, mut s) = made_job("flat_oval", "DEMO-OVAL.snjob", json!({}));
+    let stock = json!({"section":"flat-oval","width":80,"height":50,"wall":3,"length":350,"qty":3});
+    for (field, bad, msg) in [("width", 50, "round tube"), ("wall", 25, "thinner wall"), ("corner", 25, "semicircular")]
+    {
+        let mut v = stock.clone();
+        v[field] = json!(bad);
+        let reason = err(&mut s, "tube-add", v);
+        assert!(reason.contains(msg), "{reason}");
+    }
+    let add = call(&mut s, "tube-add", None, stock);
+    let sec = &add["data"]["section"];
+    assert_eq!(sec["corner"], 25.);
+    assert_eq!(sec["corner_given"], false);
+    let faces = sec["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 2);
+    for (row, face) in faces.iter().zip(["top", "bottom"]) {
+        assert_eq!(row["face"], face);
+        assert_eq!(row["min_across"], -15.);
+        assert_eq!(row["max_across"], 15.);
+    }
+    let mut feature = json!({"part":1,"kind":"slot","along":85,"face":"side","length":30,"width":8});
+    let why = err(&mut s, "tube-feature", feature.clone());
+    assert!(why.contains("top and bottom"), "{why}");
+    feature["face"] = json!("bottom");
+    call(&mut s, "tube-feature", None, feature);
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"contour","face":"top","along":205,"across":12,"path":"-4,-25 4,-25 4,25 -4,25 -4,-25"}),
+    );
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let info = call(&mut s, "tube-info", job.to_str(), json!({}));
+    assert_eq!(info["data"]["tube_parts"][0]["section"], *sec);
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let args = json!({"settings":ini,"grade":"FE","bar":1,"settings_check":true,"paths":true,"cam_check":"require","package_check":"require"});
+    let before = std::fs::read(&job).unwrap();
+    let failure = err(&mut s, "tube-lt8", args.clone());
+    assert!(failure.contains("isn't enabled"), "{failure}");
+    std::fs::write(&ini, DEMO_INI.replace("iNumSections=6", "iNumSections=7\niSectionCode(6)=4")).unwrap();
+    let r = call(&mut s, "tube-lt8", None, args);
+    assert_eq!(r["data"]["bar_check"]["counters"], 3);
+    for p in r["data"]["programs"].as_array().unwrap() {
+        assert_eq!(p["cam_check"]["status"], "match");
+        assert_eq!(p["package_check"]["status"], "match");
+    }
+    assert_eq!(std::fs::read(job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_reuses_a_checked_lt8_preset_for_a_channel_and_an_angle() {
+    use super::tubelt8::{preset::Book, target::DEMO_INI};
+    let (d, job, mut s) = made_job_on("tube_preset", "DEMO.snjob", stock_ctx, json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let path = Book::file(&s.ctx.library_dir);
+    let empty = call(&mut s, "tube-presets", None, json!({}));
+    assert_eq!(empty["data"]["revision"], "empty");
+    assert!(!path.exists());
+    let target = call(&mut s, "tube-target", None, json!({"settings":ini}));
+    let pin = &target["data"]["settings_sha256"];
+    let mut save = json!({"settings":ini,"preset":"  DEMO steel ", "grade":"fe","nozzle":9,"extension":2,"short":15.,"medium":30.,"lead_limit":3.,"mark_gas":"nitrogen","expect_settings":pin,"settings_check":true});
+    let result = call(&mut s, "tube-preset-save", None, save.clone());
+    let v = &result["data"];
+    let first = &v["revision"];
+    assert_eq!(v["preset"]["grade"], "FE");
+    assert_eq!(v["preset"]["name"], "DEMO steel");
+    assert_eq!(v["preset"]["settings_sha256"], *pin);
+    assert_eq!(v["target"], target["data"]);
+    save["preset"] = json!("Demo Steel");
+    assert!(err(&mut s, "tube-preset-save", save.clone()).contains("already exists"));
+    let load =
+        call(&mut s, "tube-target", None, json!({"preset":"demo steel","preset_revision":first,"settings_check":true}));
+    assert_eq!(load["data"], target["data"]);
+    for conflict in [
+        json!({"preset":"DEMO steel","settings":ini}),
+        json!({"preset":"DEMO steel","machine":1}),
+        json!({"settings":ini,"preset_revision":first}),
+    ] {
+        assert!(err(&mut s, "tube-target", conflict).contains("preset"));
+    }
+    for (i, shape) in ["channel", "angle"].into_iter().enumerate() {
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":format!("Rail-{i}"),"section":shape,"width":100,"height":65,"wall":4,"length":410}),
+        );
+        for x in [100, 280] {
+            call(
+                &mut s,
+                "tube-feature",
+                None,
+                json!({"part":i+1,"kind":"hole","face":"bottom","diameter":18,"along":x}),
+            );
+        }
+    }
+    let before = std::fs::read(&job).unwrap();
+    let mut restored = Session::new(stock_ctx_again(&s.ctx.library_dir));
+    for part in [1, 2] {
+        let opts = json!({"part":part,"preset":"DEMO STEEL","preset_revision":first,"expect_settings":pin,"settings_check":true,"cam_check":"require","package_check":"require"});
+        let study = call(&mut restored, "tube-lt8", job.to_str(), opts.clone());
+        let p = &study["data"]["programs"][0];
+        assert_eq!(p["calculated"]["setting_check"]["nozzle"]["code"], 9);
+        assert_eq!(p["calculated"]["setting_check"]["extension"]["code"], 2);
+        assert_eq!(study["data"]["technology"]["lead_limit_mm"], 3.);
+        assert_eq!(study["data"]["technology"]["marking_row"], 29);
+        assert_eq!(study["data"]["technology"]["medium_mm"], 30.);
+        assert_eq!(p["package_check"]["status"], "match");
+        assert!(p["estimated_transfers"].is_null());
+        let mut direct = save.clone();
+        direct.as_object_mut().unwrap().remove("preset");
+        direct["part"] = json!(part);
+        let plain = call(&mut s, "tube-lt8", None, direct);
+        assert_eq!(study["data"]["technology"], plain["data"]["technology"]);
+        let order =
+            call(&mut s, "tube-order", None, json!({"part":part,"preset":"demo steel","auto":"travel","preview":true}));
+        assert!(order["data"].to_string().contains(pin.as_str().unwrap()));
+        let mut over = opts;
+        over["grade"] = json!("AL");
+        over["nozzle"] = json!(0);
+        over["short"] = json!(4.);
+        assert!(err(&mut s, "tube-lt8", over.clone()).contains("medium"));
+        over["medium"] = json!(9.);
+        let new = call(&mut s, "tube-lt8", None, over);
+        let actual = &new["data"]["technology"]["requested"];
+        assert_eq!(actual["nozzle"], 0);
+        assert_eq!(actual["extension"], 2);
+        assert_eq!(actual["medium_mm"], 9.);
+    }
+    let file = d.join("angle-review.json");
+    call(&mut s, "tube-lt8", None, json!({"preset":"demo steel","part":2,"out":file}));
+    let status = call(&mut s, "program-status", None, json!({"preset":"demo steel","reviews":[file]}));
+    assert_eq!(status["data"]["files"][0]["status"], "current");
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let listing = call(&mut s, "tube-presets", None, json!({}));
+    assert_eq!(listing["data"]["presets"][0], v["preset"]);
+    assert_eq!(listing["data"]["revision"], *first);
+
+    let initial = std::fs::read(&path).unwrap();
+    std::fs::write(&ini, format!("{DEMO_INI}\n")).unwrap();
+    for (op, args) in [
+        ("tube-target", json!({"preset":"demo steel"})),
+        ("tube-lt8", json!({"preset":"demo steel","part":1})),
+        ("tube-order", json!({"preset":"demo steel","part":1,"auto":"rotation"})),
+        ("program-status", json!({"preset":"demo steel","reviews":[file]})),
+        ("tube-preset-save", save.clone()),
+    ] {
+        assert!(err(&mut s, op, args).contains("settings changed"), "{op}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    save["replace"] = first.clone();
+    save.as_object_mut().unwrap().remove("expect_settings");
+    let replacement = call(&mut s, "tube-preset-save", None, save.clone());
+    let second = &replacement["data"]["revision"];
+    assert_ne!(first, second);
+    assert!(err(&mut restored, "tube-preset-save", save).contains("changed"));
+    assert!(
+        err(&mut restored, "tube-target", json!({"preset":"demo steel","preset_revision":first})).contains("changed")
+    );
+    assert!(
+        err(&mut restored, "tube-preset-remove", json!({"preset":"demo steel","revision":first})).contains("changed")
+    );
+    let source = std::fs::read(&ini).unwrap();
+    let removed = call(&mut restored, "tube-preset-remove", None, json!({"preset":"demo steel","revision":second}));
+    assert_eq!(removed["data"]["presets"], json!([]));
+    assert_eq!(std::fs::read(ini).unwrap(), source);
+    assert!(file.is_file());
+    assert!(err(&mut s, "tube-target", json!({"preset":"demo steel"})).contains("Refresh"));
+}
+
+#[test]
+fn an_agent_cannot_save_a_broken_or_ambiguous_preset() {
+    use super::{
+        tubebench::fixture,
+        tubelt8::{preset::Book, target::DEMO_INI},
+    };
+    let (d, _, mut s) = made_job_on("tube_preset_errors", "DEMO.snjob", stock_ctx, json!({}));
+    let file = d.join("DEMO.bpf");
+    std::fs::write(&file, fixture::target_angle(DEMO_INI)).unwrap();
+    let path = Book::file(&s.ctx.library_dir);
+    let args = json!({"settings":file,"preset":"Shared","grade":"FE","machine":1,"extension":0,"nozzle":0});
+    for (key, value) in [
+        ("grade", json!("NO-GRADE")),
+        ("preset", json!("   ")),
+        ("preset", json!("A\nB")),
+        ("extension", json!(37)),
+        ("nozzle", json!(12)),
+        ("machine", json!(3)),
+        ("short", json!(4.)),
+        ("lead_limit", json!(0.)),
+        ("replace", json!("empty")),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        let _ = err(&mut s, "tube-preset-save", bad);
+        assert!(!path.exists(), "{key}");
+    }
+    let value = call(&mut s, "tube-preset-save", None, args.clone());
+    assert_eq!(value["data"]["preset"]["machine"], 1);
+    assert_eq!(value["data"]["preset"]["choices"]["nozzle"], 0);
+    let current = call(&mut s, "tube-target", None, json!({"preset":"Shared"}));
+    assert_eq!(current["data"]["machine"], 1);
+    std::fs::remove_file(&file).unwrap();
+    let list = call(&mut s, "tube-presets", None, json!({}));
+    assert_eq!(list["data"]["presets"].as_array().unwrap().len(), 1);
+    assert!(err(&mut s, "tube-target", json!({"preset":"shared"})).contains("Cannot use preset"));
+    let old = std::fs::read(&path).unwrap();
+    let mut stored: Value = serde_json::from_slice(&old).unwrap();
+    stored["entries"] = json!([stored["entries"][0], stored["entries"][0]]);
+    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(err(&mut s, "tube-presets", json!({})).contains("duplicate"));
+    std::fs::write(&path, b"broken").unwrap();
+    assert!(err(&mut s, "tube-presets", json!({})).contains("Cannot read"));
+    assert!(
+        err(&mut s, "tube-preset-remove", json!({"preset":"Shared","revision":list["data"]["revision"]}))
+            .contains("Cannot read")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+}
+
+#[test]
+fn an_agent_reviews_the_target_and_rejects_a_settings_change_on_every_path() {
+    use super::tubebench::fixture;
+    use super::tubelt8::target::DEMO_INI;
+    let (d, job, mut s) = made_job("read_target", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    let out = d.join("DEMO.json");
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    call(&mut s, "tube-target", None, json!({"settings":ini,"settings_check":true,"out":out}));
+    let read = call(&mut s, "tube-target", None, json!({"settings":ini,"settings_check":true}));
+    let v = &read["data"];
+    let written: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(v, &written);
+    assert_eq!(v["catalogue"]["status"], "checked");
+    assert_eq!(v["catalogue"]["nozzle_lengths_mm"], json!([14., 17., 20.]));
+    assert_eq!(v["catalogue"]["extension_lengths_mm"], json!([0., 35.]));
+    assert_eq!(v["catalogue"]["materials"], json!(["FE", "AL"]));
+    assert_eq!(v["software_assumed"], true);
+    let pin = &v["settings_sha256"];
+    assert_eq!(pin.as_str().unwrap().len(), 64);
+    let sections = v["presentations"].as_array().unwrap();
+    assert_eq!(sections.len(), 9);
+    for shape in sections {
+        let id = shape["code"].as_i64().unwrap();
+        let listed = matches!(id, 1 | 2 | 3 | 9 | 10 | 11);
+        assert_eq!(shape["listed"], listed);
+        assert_eq!(shape["native_trim"], id != 68);
+        assert_eq!(shape["eligible"], listed);
+    }
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"section":"channel","width":100,"height":60,"wall":4,"corner":2,"root":6,"toe":2,"length":500}),
+    );
+    let before = std::fs::read(&job).unwrap();
+    let mut fresh =
+        json!({"settings":ini,"part":1,"grade":"FE","settings_check":true,"expect_settings":pin,"cam_check":"require"});
+    let study = call(&mut s, "tube-lt8", None, fresh.clone());
+    let applied = &study["data"]["programs"][0]["calculated"]["setting_check"];
+    assert_eq!(applied["status"], "checked");
+    assert_eq!(applied["nozzle"]["row"], 1);
+    assert_eq!(applied["extension"]["codes_checked"], 1);
+    assert_eq!(applied["longest_unload_mm"], 4500.);
+    assert_eq!(applied["head_to_rest_mm"], 120.);
+    assert!(applied["checked"].as_u64() > v["catalogue"]["checked"].as_u64());
+    let file = d.join("DEMO-ANGLE.bpf");
+    let saved = fixture::target_angle(DEMO_INI);
+    std::fs::write(&file, &saved).unwrap();
+    let target = call(&mut s, "tube-target", None, json!({"settings":file,"machine":1,"settings_check":true}));
+    assert_eq!(target["data"]["machine"], 1);
+    assert_eq!(target["data"]["settings_sha256"], *pin);
+    let mut args = json!({"file":file,"settings_check":true,"expect_settings":pin});
+    let report = call(&mut s, "tube-bpf", None, args.clone());
+    let applied = &report["data"]["verification"]["calculated"]["setting_check"];
+    assert_eq!(applied["status"], "checked");
+    assert_eq!(applied["nozzle"]["length_mm"], 14.);
+    let mut request = json!({"folder":d.to_str().unwrap(),"settings_check":true,"expect_settings":pin,"require":"angle+checked-settings+multiple-nozzles+multiple-extensions"});
+    let scores = call(&mut s, "tube-bench", None, request.clone());
+    let count = &scores["data"]["verification"]["settings_inputs"];
+    assert_eq!(count["complete"], 1);
+    assert_eq!(count["tool_lengths"], 5);
+    assert_eq!(count["tool_codes"], 2);
+    assert_eq!(count["unload_lengths"], 2);
+    assert_eq!(count["required_inputs"], applied["checked"]);
+    for a in [&mut request, &mut fresh, &mut args] {
+        a["expect_settings"] = json!("0".repeat(64));
+    }
+    for (name, a) in [("tube-lt8", fresh), ("tube-bpf", args.clone()), ("tube-bench", request)] {
+        assert!(err(&mut s, name, a).contains("settings changed"));
+    }
+    args["material"] = json!("steel");
+    assert!(err(&mut s, "tube-import-bpf", args).contains("settings changed"));
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    std::fs::write(&ini, super::tubebench::demo::MACHINE_INI).unwrap();
+    let minimal = call(&mut s, "tube-target", None, json!({"settings":ini}));
+    assert_eq!(minimal["data"]["catalogue"]["status"], "unversioned");
+    assert!(err(&mut s, "tube-target", json!({"settings":ini,"settings_check":true})).contains("unversioned"));
+    assert!(
+        err(&mut s, "tube-lt8", json!({"settings":ini,"part":1,"grade":"FE","settings_check":true}))
+            .contains("unversioned")
+    );
+    std::fs::write(&file, fixture::square_ends(|_| {}, true)).unwrap();
+    assert!(err(&mut s, "tube-bpf", json!({"file":file,"settings_check":true})).contains("unversioned"));
+    assert!(
+        err(&mut s, "tube-import-bpf", json!({"file":file,"settings_check":true,"material":"steel"}))
+            .contains("unversioned")
+    );
+    assert!(
+        err(&mut s, "tube-bench", json!({"folder":d.to_str().unwrap(),"settings_check":true})).contains("unversioned")
+    );
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_chooses_installed_tools_by_code_and_uses_them_on_the_complete_bar() {
+    use super::tubelt8::target::DEMO_INI;
+    let (d, job, mut s) = made_job("tool_codes", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let r = call(&mut s, "tube-target", None, json!({"settings":ini,"settings_check":true}));
+    let table = &r["data"]["tools"];
+    assert_eq!(table["nozzles"][1]["code"], 9);
+    assert_eq!(table["nozzles"][1]["row"], 2);
+    assert_eq!(table["nozzles"][1]["selectable"], true);
+    assert_eq!(table["extensions"][1]["length_mm"], 35.);
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":80,"height":60,"wall":4,"length":400,"qty":3}));
+    call(&mut s, "tube-nest", None, json!({"length":2500,"common":true}));
+    let bytes = std::fs::read(&job).unwrap();
+    let args = json!({"settings":ini,"bar":1,"grade":"FE","nozzle":9,"extension":2,"cam_check":"require","settings_check":true,"expect_settings":r["data"]["settings_sha256"]});
+    let study = call(&mut s, "tube-lt8", None, args.clone());
+    let v = &study["data"];
+    assert_eq!(v["technology"]["requested"]["nozzle"], 9);
+    assert_eq!(v["technology"]["requested"]["extension"], 2);
+    let q = v["programs"].as_array().unwrap();
+    assert_eq!(q.len(), 2);
+    assert_eq!(v["placements"].as_array().unwrap().len(), 3);
+    for program in q {
+        let c = &program["calculated"]["setting_check"];
+        assert_eq!(c["nozzle"]["length_mm"], 17.);
+        assert_eq!(c["nozzle"]["basis"], "matched");
+        assert_eq!(c["extension"]["code"], 2);
+        assert_eq!(c["head_configuration"], 2);
+        assert_eq!(program["cam_check"]["status"], "match");
+    }
+    assert!(v["straight_trim"].as_str().unwrap().contains("pSetNum(MACH_HEAD_INSERT_LEN,35)"));
+    for (field, bad) in [("nozzle", 17), ("extension", 35), ("extension", -1), ("nozzle", 63)] {
+        let mut test = args.clone();
+        test[field] = json!(bad);
+        assert!(err(&mut s, "tube-lt8", test).contains(field));
+    }
+    // Different codes may have identical lengths. Even if the text is
+    // unchanged, the new packed CAM must retain the selected code.
+    std::fs::write(&ini, DEMO_INI.replace("dLunghUgello(2)=20", "dLunghUgello(2)=17")).unwrap();
+    let mut hashes = Vec::new();
+    for code in [9, 30] {
+        let a = json!({"settings":ini,"part":1,"grade":"FE","nozzle":code,"extension":0,"cam_check":"require"});
+        let single = call(&mut s, "tube-lt8", None, a);
+        let program = &single["data"]["programs"][0];
+        assert_eq!(program["calculated"]["setting_check"]["nozzle"]["code"], code);
+        assert_eq!(program["calculated"]["setting_check"]["extension"]["requested"], 0);
+        assert_eq!(program["calculated"]["setting_check"]["nozzle"]["length_mm"], 17.);
+        hashes.push(program["cam_check"]["cam_sha256"].as_str().unwrap().to_string());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(std::fs::read(&job).unwrap(), bytes);
+}
+
+#[test]
+fn an_agent_checks_whole_new_programs_and_an_inch_drawing_keeps_its_metric_cut_lengths() {
+    use super::{bpf, tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (d, job, mut s) = made_job("fresh_records", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let base = fixture::profiled_angle(|_| {});
+    let blocks = bpf::entries(&base)
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            let text = String::from_utf8(bpf::block(&base, &e.id).unwrap()).unwrap();
+            let data = match e.id.as_str() {
+                "1.2.1.1" => DEMO_INI.to_owned(),
+                "0.1.0.0" => text.replace(">mm</unita_di_misura_cad>", ">in</unita_di_misura_cad>").replace(
+                    "<info_tubo>",
+                    "<guid_doc>DEMO-A</guid_doc><guid_cam>DEMO-B</guid_cam><path_doc>DEMO.step</path_doc><info_tubo>",
+                ),
+                _ => text,
+            };
+            (e.id, data)
+        })
+        .collect::<Vec<_>>();
+    let original = fixture::with_outputs(bpf::test_compact(&blocks), |_| {});
+    std::fs::write(&file, &original).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let r = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    let v = &r["data"]["verification"];
+    assert_eq!(v["cam_unit"], "mm");
+    assert_eq!(v["drawing_unit"], "in");
+    let pair = &v["native_study"]["fresh"];
+    assert!(pair["estimated_cuts"].as_u64().unwrap() > 0);
+    for pass in ["automatic", "estimated", "measured"] {
+        let records = &pair[pass]["outputs"];
+        assert_eq!(records.as_array().unwrap().len(), 5);
+        assert_eq!(records[1]["status"], "source_only");
+        assert_eq!(records[2]["status"], "match");
+        assert_eq!(records[4]["status"], "not_applicable");
+        assert_eq!(records[1]["first_difference"]["area"], "source records");
+        assert!(!records[1]["first_difference"].to_string().contains("DEMO.step"));
+    }
+    assert!(err(&mut s, "tube-bpf", json!({"file":file,"allow_source_only":true})).contains("fresh_check"));
+    for name in ["tube-bpf", "tube-import-bpf", "tube-bench"] {
+        let mut a = if name == "tube-bench" { json!({"folder":d.to_str().unwrap()}) } else { json!({"file":file}) };
+        if name == "tube-import-bpf" {
+            a["material"] = json!("steel");
+        }
+        a["fresh_check"] = json!("automatic/straight_trim");
+        let msg = err(&mut s, name, a);
+        assert!(msg.contains("source_only"), "{name} {msg}");
+    }
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let args = json!({"folder":d.to_str().unwrap(),"fresh_check":"automatic/support,estimated/support,measured/straight_trim","allow_source_only":true});
+    let scores = call(&mut s, "tube-bench", None, args);
+    let group = &scores["data"]["verification"]["fresh_outputs"];
+    assert_eq!(group["automatic"]["attempts"], 1);
+    assert_eq!(group["estimated"]["attempts"], 1);
+    assert_eq!(group["estimated_cuts"], pair["estimated_cuts"]);
+    let folder = d.to_str().unwrap();
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"transfer_check":"both"})).contains("transfer_check"));
+    assert!(err(&mut s, "tube-bench", json!({"folder":folder,"transfer_check":"reverse"})).contains("reverse"));
+    assert_eq!(pair["transfers"]["counts"]["unexpected_lift"], 2);
+    let why = err(&mut s, "tube-bench", json!({"folder":folder,"transfer_check":"drawn"}));
+    assert!(why.contains("drawn estimate would lift") && why.contains("cut 1 to cut 2"), "{why}");
+    assert_eq!(group["measured"]["by_output"]["straight_trim"]["source_only"], 1);
+    let add = json!({"file":file,"material":"steel","fresh_check":"automatic/straight_trim","allow_source_only":true});
+    call(&mut s, "tube-import-bpf", None, add);
+    let info = call(&mut s, "tube-info", Some(job.to_str().unwrap()), json!({}));
+    let p = &info["data"]["tube_parts"][0];
+    assert_eq!(p["drawing_unit"], "in");
+    assert_eq!(p["length"], 300.);
+    let copy = call(&mut s, "tube-change", None, json!({"part":1,"copy":true,"name":"DEMO-COPY","length":330}));
+    assert_eq!(copy["data"]["drawing_unit"], "in");
+    let study = call(&mut s, "tube-lt8", None, json!({"part":2,"settings":file,"grade":"FE","cam_check":"require"}));
+    let a = &study["data"]["programs"][0];
+    assert_eq!(a["length"], 330.);
+    assert!(a["main_program"].as_str().unwrap().contains("pSetStr(INFO_UNIT,\"mm_in\")"));
+    assert!(!a["main_program"].as_str().unwrap().contains("DEMO.step"));
+    assert_eq!(a["cam_check"]["status"], "match");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn an_agent_distinguishes_two_angle_drawings_from_three_files_and_two_settings() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (dir, _, mut s) = made_job("lt8_matrix", "DEMO.snjob", json!({}));
+    let input = dir.join("set");
+    let nested = input.join("Copies");
+    std::fs::create_dir_all(&nested).unwrap();
+    let a = fixture::target_angle(DEMO_INI);
+    std::fs::write(input.join("Angle.bpf"), &a).unwrap();
+    std::fs::write(nested.join("Angle.BPF"), &a).unwrap();
+    std::fs::write(nested.join("note.txt"), b"DEMO").unwrap();
+    let once = call(&mut s, "tube-coverage", None, json!({"folder":input,"require":"angle","minimum_settings":1}));
+    let v = &once["data"]["coverage"];
+    assert_eq!(v["sections"]["angle"]["files"], 2);
+    assert_eq!(v["sections"]["angle"]["distinct_verified"], 1);
+    assert_eq!(v["sections"]["channel"]["files"], 0);
+    assert_eq!(v["sections"]["c-channel"]["files"], 0);
+    assert_eq!(v["distinct_verified_settings"], 1);
+    assert!(once["data"]["files"].as_array().unwrap().iter().any(|r| r["file"] == "Copies/Angle.BPF"));
+    for command in ["tube-coverage", "tube-bench"] {
+        let fail = |s: &mut Session, terms: &str| err(s, command, json!({"folder":input,"require":terms}));
+        assert!(fail(&mut s, "angle:2").contains("1 of 2 distinct CAM"));
+        for bad in ["angle:0", "angle:5001", "angle:-1", "angle:2:2", "angle:2+open-end", "angle:"] {
+            assert!(fail(&mut s, bad).contains("distinct example count"));
+        }
+        assert!(
+            err(&mut s, command, json!({"folder":input,"minimum_settings":2})).contains("1 distinct verified settings")
+        );
+    }
+    let b = fixture::square_ends(|_| {}, true);
+    std::fs::write(input.join("Other angle.bpf"), &b).unwrap();
+    let required =
+        json!({"folder":input,"require":"angle+editable-copy:2,angle+checked-settings","minimum_settings":2});
+    let compact = call(&mut s, "tube-coverage", None, required.clone());
+    let c = &compact["data"]["coverage"];
+    assert_eq!(c["total"]["files"], 3);
+    assert_eq!(c["total"]["verified"], 3);
+    assert_eq!(c["distinct_verified_inputs"], 2);
+    assert_eq!(c["cases"]["angle"]["distinct_verified"], 2);
+    assert_eq!(c["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        c["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["sections"]["angle"]["verified"].as_u64().unwrap())
+            .sum::<u64>(),
+        3
+    );
+    assert_eq!(call(&mut s, "tube-bench", None, required)["data"]["verification"]["coverage"], *c);
+    assert!(err(&mut s, "tube-coverage", json!({"folder":input,"expect":v["set_sha256"]})).contains("changed"));
+    let out = dir.join("LT8.json");
+    call(&mut s, "tube-coverage", None, json!({"folder":input,"out":out,"expect":c["set_sha256"]}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved, compact["data"]);
+    assert!(err(&mut s, "tube-coverage", json!({"folder":input,"out":out})).contains("already exists"));
+    std::fs::write(input.join("Broken.bpf"), b"bad data").unwrap();
+    let broken = call(&mut s, "tube-coverage", None, json!({"folder":input}));
+    let totals = &broken["data"]["coverage"];
+    assert_eq!(totals["total"]["files"], 4);
+    assert_eq!(totals["total"]["verified"], 3);
+    assert_eq!(totals["sections"]["unclassified"]["files"], 1);
+    assert!(totals["set_sha256"].is_null());
+    assert!(err(&mut s, "tube-coverage", json!({"folder":input,"strict":true})).contains("Broken.bpf"));
+    assert_eq!(std::fs::read(input.join("Angle.bpf")).unwrap(), a);
+}
+
+#[test]
+fn an_agent_patterns_channel_slots_and_checks_the_program_before_nesting() {
+    let (d, job, mut s) = made_job("paired_slots", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":100,"height":70,"wall":4,"length":650}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"slot","length":24,"width":8,"angle":15,"face":"side","along":70,"across":5}),
+    );
+    let before = std::fs::read(&job).unwrap();
+    let mut args = json!({"part":1,"feature":1,"stations":4,"pitch":150,"opposite":true,"preview":true});
+    let draft = call(&mut s, "tube-pattern", None, args.clone());
+    let v = &draft["data"];
+    assert_eq!(v["pattern"]["placements"], 8);
+    assert_eq!(v["pattern"]["added"], 7);
+    assert_eq!(v["pattern"]["features"], json!([1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(v["features"][7]["on"]["face"], "other-side");
+    assert_eq!(v["features"][7]["kind"]["slot"]["angle"], -15.);
+    assert_eq!(v["features"][7]["along"], 520.);
+    assert_eq!(v["features"][7]["across"], -5.);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    args["preview"] = json!(false);
+    for (key, value) in [
+        ("stations", json!(500)),
+        ("feature", json!(i64::MIN)),
+        ("pitch", json!(210.)),
+        ("positions", json!("70,450")),
+        ("stations", json!(-3)),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        assert!(!err(&mut s, "tube-pattern", bad).is_empty());
+        assert_eq!(std::fs::read(&job).unwrap(), before);
+    }
+    let applied = call(&mut s, "tube-pattern", None, args);
+    assert_eq!(applied["data"]["features"], v["features"]);
+    let output = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"settings":ini,"part":1,"grade":"FE","cam_check":"require","end_check":true}),
+    );
+    let program = &output["data"]["programs"][0];
+    assert_eq!(program["cam_check"]["status"], "match");
+    assert_eq!(program["cuts"].as_array().unwrap().len(), 10);
+    call(&mut s, "tube-nest", None, json!({"length":1800}));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":7,"along":540}));
+    let edited = call(&mut s, "tube-info", None, json!({"part":1}));
+    assert_eq!(edited["data"]["tube_parts"][0]["features"][6]["along"], 540.);
+    assert_eq!(edited["data"]["tube_parts"][0]["features"][7]["along"], 520.);
+}
+
+#[test]
+fn an_agent_patterns_an_angle_and_changes_the_start_of_an_alternating_ring() {
+    let (_d, job, mut s) = made_job("alternating_rows", "DEMO.snjob", json!({}));
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":70,"height":50,"wall":4,"length":350}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","diameter":12,"face":"side","along":280}));
+    assert!(err(&mut s, "tube-pattern", json!({"part":1,"feature":1,"opposite":true})).contains("opposite wall"));
+    call(&mut s, "tube-split", None, json!({"part":1,"feature":1}));
+    let a = call(&mut s, "tube-pattern", None, json!({"part":1,"feature":2,"stations":4,"pitch":-60}));
+    assert_eq!(a["data"]["pattern"]["features"], json!([2, 4, 6, 8]));
+    assert_eq!(a["data"]["features"][7]["along"], 100.);
+    call(&mut s, "tube-add", None, json!({"section":"round","diameter":90,"wall":3,"length":340}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":2,"kind":"hole","diameter":8,"projected":true,"around":15,"along":45}),
+    );
+    let pat = json!({"part":2,"feature":1,"positions":"45,110,175,235","rows":5,"spacing":45,"advance":22.5,"alternate":true,"alternate_rows":6,"snake":true,"starts":"2,2"});
+    let r = call(&mut s, "tube-pattern", None, pat);
+    assert_eq!(r["data"]["pattern"]["spacing_unit"], "degrees");
+    assert_eq!(r["data"]["pattern"]["placements"], 22);
+    let holes = &r["data"]["features"];
+    for (k, angle) in [(0, 15.), (4, 330.), (5, 37.5), (11, 330.), (16, 217.5), (21, 352.5)] {
+        assert_eq!(holes[k]["on"]["projected"], angle);
+    }
+    let before = std::fs::read(&job).unwrap();
+    assert!(err(&mut s, "tube-pattern", json!({"part":2,"feature":1,"rows":4,"spacing":120})).contains("repeats"));
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_reviews_the_approach_on_saved_and_new_angle_cuts() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (dir, _, mut s) = made_job("approach", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO.bpf");
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let args = json!({"file":file,"setup_check":true,"paths":true});
+    let saved = call(&mut s, "tube-bpf", None, args);
+    let header = call(&mut s, "tube-bpf", None, json!({"file":file,"setup_check":true}));
+    let folder = json!({"folder":dir.to_str().unwrap(),"require":"angle+printed-setup+approach-paths","setup_check":true});
+    let coverage = call(&mut s, "tube-coverage", None, folder.clone());
+    assert_eq!(coverage["data"]["coverage"]["cases"]["approach-paths"]["distinct_verified"], 1);
+    let bench = call(&mut s, "tube-bench", None, folder);
+    call(&mut s, "tube-import-bpf", None, json!({"file":file,"material":"steel","setup_check":true}));
+    let new =
+        call(&mut s, "tube-lt8", None, json!({"part":1,"settings":ini,"grade":"FE","setup_check":true,"paths":true}));
+    let a = &saved["data"];
+    let b = &new["data"];
+    let total = &a["verification"]["setup"]["main"]["travel"];
+    assert_eq!(total, &bench["data"]["verification"]["main_setup"]["travel"]);
+    assert_eq!(total, &a["verification"]["saved_setup"]["main"]["travel"]);
+    assert_eq!(total, &header["data"]["verification"]["setup"]["main"]["travel"]);
+    assert!(header["data"]["trace"][1]["setup"]["travel"]["route"].get("stations").is_none());
+    for (cuts, counts) in [(&a["trace"], total), (&b["programs"][0]["trace"], &b["setup"]["main"]["travel"])] {
+        assert_eq!(counts["routes"], 2);
+        assert_eq!(counts["starts"], 1);
+        let mut n = 0;
+        for (i, c) in cuts.as_array().unwrap().iter().enumerate() {
+            let t = &c["setup"]["travel"];
+            assert_eq!(t["lift"]["head_down"], c["head_down"]);
+            assert!(t["lift"]["rule"].is_string());
+            if i == 0 {
+                assert!(t.get("route").is_none());
+                continue;
+            }
+            let route = &t["route"];
+            let pts = route["stations"].as_array().unwrap();
+            n += pts.len();
+            assert_eq!(
+                pts.len(),
+                route["intervals"].as_u64().unwrap() as usize
+                    + 1
+                    + usize::from(route["added_target"].as_bool().unwrap())
+            );
+            assert_eq!(pts[0]["distance_mm"], 0.);
+            let end = pts.last().unwrap();
+            assert_eq!(end["position_mm"], route["to_mm"]);
+            assert_eq!(end["distance_mm"], route["distance_mm"]);
+            let row = c["setup"]["rows"].as_array().unwrap().iter().find(|r| r["command"] == "OPT_APP_PROP").unwrap();
+            assert_eq!(row["fields"][1]["calculated"], route["distance_mm"]);
+        }
+        assert_eq!(counts["stations"], n);
+    }
+}
+
+#[test]
+fn an_agent_checks_cut_setup_in_both_texts_and_refuses_changed_settings_before_import() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (dir, job, mut s) = made_job("cut_setup", "DEMO.snjob", json!({}));
+    let file = dir.join("DEMO.bpf");
+    let ini = dir.join("DEMO.ini");
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let read = json!({"file":file,"setup_check":true});
+    let detail = call(&mut s, "tube-bpf", None, json!({"file":file,"setup_check":true,"paths":true}));
+    let short = call(&mut s, "tube-bpf", None, read.clone());
+    let data = &detail["data"];
+    let v = &data["verification"];
+    assert_eq!(v["setup"], v["saved_setup"]);
+    assert_eq!(v["setup"], short["data"]["verification"]["setup"]);
+    let folder = json!({"folder":dir.to_str().unwrap(),"setup_check":true,"require":"angle+printed-setup"});
+    let bench = call(&mut s, "tube-bench", None, folder.clone());
+    let coverage = call(&mut s, "tube-coverage", None, folder.clone());
+    let report = &bench["data"]["verification"];
+    assert_eq!(report["complete_setups"], 1);
+    assert_eq!(coverage["data"]["coverage"]["cases"]["printed-setup"]["distinct_verified"], 1);
+    for (part, trace, program) in [("main", "trace", "main_program"), ("trim", "trim_trace", "straight_trim")] {
+        let t = &v["setup"][part];
+        assert_eq!(*t, report[format!("{part}_setup")]);
+        assert_eq!(*t, report[format!("saved_{part}_setup")]);
+        let lines = data[program].as_str().unwrap().lines().collect::<Vec<_>>();
+        let mut count = 0;
+        for (i, c) in data[trace].as_array().unwrap().iter().enumerate() {
+            let setup = &c["setup"];
+            assert!(short["data"][trace][i]["setup"].get("rows").is_none());
+            assert_eq!(setup["totals"]["verified"], 1);
+            let rows = setup["rows"].as_array().unwrap();
+            assert!(rows.len() >= 6);
+            assert_eq!(rows.last().unwrap()["command"], "pGeoInit");
+            for r in rows {
+                let line = lines[r["line"].as_u64().unwrap() as usize - 1];
+                assert!(line.contains(r["command"].as_str().unwrap()));
+                let fields = r["fields"].as_array().unwrap();
+                for field in fields {
+                    assert!(line.contains(field["printed"].as_str().unwrap()));
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(t["fields"], count);
+    }
+    let add = json!({"file":file,"material":"steel","setup_check":true});
+    call(&mut s, "tube-import-bpf", None, add.clone());
+    let study = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":ini,"grade":"FE","setup_check":true,"move_check":true,"cam_check":"require","paths":true}),
+    );
+    let check = &study["data"]["setup"];
+    assert_eq!(check["main"]["verified"], 3);
+    assert_eq!(check["trim"]["verified"], 1);
+    assert!(study["data"]["programs"][0]["trace"][0]["setup"]["rows"].is_array());
+    let before = std::fs::read(&job).unwrap();
+    for (record, part) in [("1.7.0.0", "main"), ("1.8.0.0", "trim")] {
+        std::fs::write(
+            &file,
+            fixture::compact(|entries| {
+                let source = &mut entries.iter_mut().find(|(key, _)| key == record).unwrap().1;
+                let pos = source.find("OPT_MEAS_POS,4,").unwrap() + "OPT_MEAS_POS,".len();
+                source.replace_range(pos..pos + 1, "3");
+            }),
+        )
+        .unwrap();
+        let bad = call(&mut s, "tube-bpf", None, json!({"file":file}));
+        let v = &bad["data"]["verification"];
+        assert!(v["setup"].get("issue").is_none());
+        assert!(v["saved_setup"]["issue"].as_str().unwrap().contains("OPT_MEAS_POS"));
+        assert!(v["saved_setup"][part]["verified"].as_u64() < v["setup"][part]["verified"].as_u64());
+        for (op, args) in
+            [("tube-coverage", &folder), ("tube-bench", &folder), ("tube-bpf", &read), ("tube-import-bpf", &add)]
+        {
+            assert!(!err(&mut s, op, args.clone()).is_empty(), "{op}");
+            assert_eq!(std::fs::read(&job).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn an_agent_follows_the_printed_moves_checks_a_folder_and_protects_the_job() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (d, job, mut s) = made_job("move_read", "DEMO.snjob", json!({}));
+    let file = d.join("DEMO.bpf");
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    let folder = json!({"folder":d.to_str().unwrap(),"move_check":true,"require":"angle+printed-moves"});
+    let b = call(&mut s, "tube-bench", None, folder.clone());
+    let v = &b["data"]["verification"];
+    assert_eq!(v["complete_moves"], 1);
+    assert_eq!(v["main_motion"]["cuts"], 3);
+    assert_eq!(v["trim_motion"]["cuts"], 1);
+    let c = call(&mut s, "tube-coverage", None, folder.clone());
+    assert_eq!(c["data"]["coverage"]["cases"]["printed-moves"]["distinct_verified"], 1);
+    let brief = call(&mut s, "tube-bpf", None, json!({"file":file,"move_check":true}));
+    let detail = call(&mut s, "tube-bpf", None, json!({"file":file,"move_check":true,"paths":true}));
+    for (part, trace, program) in [("main", "trace", "main_program"), ("trim", "trim_trace", "straight_trim")] {
+        let data = &detail["data"];
+        let totals = &data["verification"]["motion"][part];
+        assert_eq!(*totals, v[format!("{part}_motion")]);
+        assert_eq!(*totals, brief["data"]["verification"]["motion"][part]);
+        assert_eq!(data[program], brief["data"][program]);
+        let lines: Vec<_> = data[program].as_str().unwrap().lines().collect();
+        let mut counts = (0u64, 0u64, 0u64);
+        for (i, cut) in data[trace].as_array().unwrap().iter().enumerate() {
+            assert!(brief["data"][trace][i]["faces"][0].get("path").is_none());
+            assert_eq!(cut["motion"]["totals"]["verified"], 1);
+            let mut pos = 0u64;
+            let mut printed = 0;
+            for f in cut["faces"].as_array().unwrap() {
+                for p in f["path"].as_array().unwrap() {
+                    pos += 1;
+                    counts.0 += 1;
+                    let link = &p["output"];
+                    assert!(!link["status"].as_str().unwrap().is_empty());
+                    if let Some(n) = link["previous"].as_u64() {
+                        assert!(n > 0 && n < pos)
+                    }
+                    for span in link["spans"].as_array().into_iter().flatten() {
+                        let range = &span["program_lines"];
+                        let a = range[0].as_u64().unwrap() as usize;
+                        let z = range[1].as_u64().unwrap() as usize;
+                        assert!(a > printed && a <= z && z <= lines.len());
+                        assert!(!lines[a - 1].is_empty() && !lines[z - 1].is_empty());
+                        printed = z;
+                        counts.1 += u64::from(span["name"] == "Move");
+                        counts.2 += span["cycles"].as_u64().unwrap();
+                    }
+                }
+            }
+        }
+        for (field, n) in [("points", counts.0), ("moves", counts.1), ("cycles", counts.2)] {
+            assert_eq!(totals[field], n)
+        }
+    }
+    let add = json!({"file":file,"material":"steel","move_check":true});
+    call(&mut s, "tube-import-bpf", None, add.clone());
+    let fresh = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"settings":ini,"part":1,"grade":"FE","move_check":true,"cam_check":"require","paths":true}),
+    );
+    let m = &fresh["data"]["motion"];
+    assert_eq!(m["trim"]["cuts"], 1);
+    assert_eq!(m["main"]["verified"], m["main"]["cuts"]);
+    assert!(m["main"]["moves"].as_u64().unwrap() > 0);
+    assert!(fresh["data"]["programs"][0]["trace"][0]["faces"][0]["path"][0]["output"]["status"].is_string());
+    let before = std::fs::read(&job).unwrap();
+    std::fs::write(
+        &file,
+        fixture::compact(|entries| {
+            let main = &mut entries.iter_mut().find(|(key, _)| key == "1.7.0.0").unwrap().1;
+            let at = main.find("pGeoInit(").unwrap();
+            main.replace_range(at..at + 1, "!");
+        }),
+    )
+    .unwrap();
+    for (name, args) in [
+        ("tube-coverage", folder.clone()),
+        ("tube-bench", folder),
+        ("tube-bpf", json!({"file":file,"move_check":true})),
+        ("tube-import-bpf", add),
+    ] {
+        let msg = err(&mut s, name, args);
+        assert!(!msg.is_empty(), "{name}");
+    }
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_plays_a_saved_angle_and_both_channel_start_programs() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (d, job, mut s) = made_job("tube_play", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    let file = d.join("DEMO.bpf");
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    std::fs::write(&ini, DEMO_INI).unwrap();
+    let basic = call(&mut s, "tube-bpf", None, json!({"file":file}));
+    assert!(basic["data"].get("playback").is_none());
+    for (target, key, trace) in [("main", "main_program", "trace"), ("trim", "straight_trim", "trim_trace")] {
+        let review = call(&mut s, "tube-bpf", None, json!({"file":file,"playback":target,"move_check":true}));
+        let data = &review["data"];
+        assert_eq!(data[key], basic["data"][key]);
+        let text: Vec<_> = data[key].as_str().unwrap().lines().collect();
+        let run = &data["playback"];
+        let stats = &data["verification"]["motion"][target];
+        assert_eq!(run["totals"]["moves"], stats["moves"]);
+        assert_eq!(run["totals"]["guarded_moves"], stats["guarded"]);
+        assert_eq!(run["totals"]["cycles"], stats["cycles"]);
+        let mut restarts = 0u64;
+        let mut at = 0;
+        for e in run["events"].as_array().unwrap() {
+            let c = &data[trace][e["cut"].as_u64().unwrap() as usize - 1];
+            let f = &c["faces"][e["face"].as_u64().unwrap() as usize - 1];
+            let q = &f["path"][e["point_in_face"].as_u64().unwrap() as usize - 1];
+            if let Some(line) = e["program_lines"][0].as_u64() {
+                assert!(line > at);
+                at = line;
+                let line_text = text[line as usize - 1];
+                if e["kind"] == "Restart marker" {
+                    assert!(line_text.starts_with(";pRst("));
+                    restarts += 1;
+                } else {
+                    let cmd = q["output"]["spans"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|span| span["commands"].as_array().unwrap())
+                        .find(|v| v["line"] == line)
+                        .unwrap();
+                    assert_eq!(e["kind"], cmd["name"]);
+                    assert_eq!(e["position_mm"], cmd["position_mm"]);
+                    assert_eq!(e["conditional"], cmd["condition"].is_string());
+                    if let Some(guard) = cmd["condition"].as_str() {
+                        assert!(line_text.starts_with(guard))
+                    }
+                }
+            }
+        }
+        assert_eq!(run["totals"]["restarts"], restarts);
+        assert!(at > 0);
+    }
+    assert!(err(&mut s, "tube-bpf", json!({"file":file,"playback":"invalid"})).contains("playback"));
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":48,"wall":3,"length":300,"qty":3}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"face":"bottom","kind":"hole","diameter":12,"along":50}));
+    call(&mut s, "tube-nest", None, json!({"common":true}));
+    let before = std::fs::read(&job).unwrap();
+    let mut args =
+        json!({"bar":1,"settings":ini,"grade":"FE","move_check":true,"cam_check":"require","playback":"main"});
+    assert!(err(&mut s, "tube-lt8", args.clone()).contains("program number"));
+    let mut counts = vec![];
+    for number in [1, 2] {
+        args["playback"] = json!(number.to_string());
+        let result = call(&mut s, "tube-lt8", None, args.clone());
+        let data = &result["data"];
+        let run = &data["playback"];
+        assert_eq!(run["trim"], false);
+        assert_eq!(run["program"], number);
+        let n = data["programs"][number as usize - 1]["trace"].as_array().unwrap().len();
+        assert_eq!(run["totals"]["cuts"], n);
+        counts.push(n);
+    }
+    assert_ne!(counts[0], counts[1]);
+    let out = d.join("review.json");
+    args["out"] = json!(out);
+    args["playback"] = json!("trim");
+    call(&mut s, "tube-lt8", None, args.clone());
+    let bytes = std::fs::read(&out).unwrap();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    let run = &data["playback"];
+    assert!(run["program"].is_null());
+    assert_eq!(run["trim"], true);
+    assert_eq!(run["totals"]["cuts"], 1);
+    assert_eq!(run["totals"]["moves"], data["motion"]["trim"]["moves"]);
+    assert!(err(&mut s, "tube-lt8", args).contains("already exists"));
+    assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_orders_with_steady_rest_limits_and_verifies_the_new_cuts() {
+    let (d, job, mut s) = made_job("rest_order", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    let settings = call(&mut s, "tube-target", None, json!({"settings":ini,"settings_check":true}));
+    let digest = &settings["data"]["settings_sha256"];
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":80,"height":50,"wall":3,"length":2100}));
+    for x in [1800., 200., 900.] {
+        call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","along":x,"diameter":12}));
+    }
+    let before = std::fs::read(&job).unwrap();
+    for bad in [
+        json!({"part":1,"auto":"travel","settings":ini}),
+        json!({"part":1,"auto":"travel","grade":"FE"}),
+        json!({"part":1,"auto":"travel","nozzle":9}),
+        json!({"part":1,"auto":"travel","settings":ini,"grade":"FE","machine":1}),
+        json!({"part":1,"auto":"travel","settings":ini,"grade":"FE","expect_settings":"wrong"}),
+        json!({"part":1,"auto":"travel","settings":ini,"grade":"FE","short":5}),
+        json!({"part":1,"auto":"travel","settings":ini,"grade":"FE","extension":42}),
+        json!({"part":1,"auto":"travel","settings":ini,"grade":"DEMO"}),
+        json!({"part":1,"feature":1,"to":2,"settings":ini,"grade":"FE"}),
+    ] {
+        assert!(!err(&mut s, "tube-order", bad).is_empty());
+        assert_eq!(std::fs::read(&job).unwrap(), before);
+    }
+    let common = json!({"part":1,"settings":ini,"grade":"FE","expect_settings":digest,"settings_check":true,
+        "nozzle":9,"extension":2,"lead_limit":1.2,"short":10,"medium":100,"controller_kerf":true,"mark_gas":"standard","rapid_cut":"off"});
+    assert!(err(&mut s, "tube-lt8", common.clone()).contains("steady rest"));
+    let mut args = common.clone();
+    args["auto"] = json!("travel");
+    args["fixed"] = json!("1");
+    assert!(err(&mut s, "tube-order", args.clone()).contains("feature 2 before feature 1"));
+    args["fixed"] = json!("");
+    args["preview"] = json!(true);
+    let preview = call(&mut s, "tube-order", None, args.clone());
+    let c = &preview["data"]["order"]["target"];
+    assert_eq!(c["nozzle"], 9);
+    assert_eq!(c["extension"], 2);
+    assert_eq!(c["settings_sha256"], *digest);
+    assert!(c["settings_issue"].is_null());
+    assert_eq!(c["over_before"], json!([3, 4]));
+    assert_eq!(c["required_pairs"], 2);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    args["preview"] = json!(false);
+    let applied = call(&mut s, "tube-order", None, args);
+    assert_eq!(applied["data"]["order"]["target"], *c);
+    assert_ne!(std::fs::read(&job).unwrap(), before);
+    let mut study = common;
+    study["paths"] = json!(true);
+    study["move_check"] = json!(true);
+    study["cam_check"] = json!("require");
+    study["end_check"] = json!(true);
+    let posted = call(&mut s, "tube-lt8", None, study);
+    let cuts = posted["data"]["programs"][0]["trace"].as_array().unwrap();
+    assert_eq!(cuts.len(), 5);
+    for (k, cut) in cuts.iter().enumerate() {
+        assert_eq!(cut["steady_rest"], c["after"][k]);
+    }
+}
+
+#[test]
+fn an_agent_compares_and_applies_an_automatic_order_with_fixed_pairs() {
+    let (d, job, mut s) = made_job("order_openings", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":100,"height":60,"wall":3,"length":720}));
+    for x in [320., 120., 415., 632., 550.] {
+        call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"side","along":x,"diameter":12}));
+    }
+    call(&mut s, "tube-split", None, json!({"part":1,"feature":3,"face":"side"}));
+    let before = std::fs::read(&job).unwrap();
+    for args in [
+        json!({"auto":"travel","to":1}),
+        json!({"auto":"travel","feature":2}),
+        json!({"auto":"travel","fixed":"0"}),
+        json!({"auto":"time"}),
+        json!({"auto":"rotation","fixed":"3-1"}),
+        json!({"feature":1,"to":4,"fixed":"2"}),
+        json!({"auto":"travel","fixed":"99"}),
+    ] {
+        let mut bad = args;
+        bad["part"] = json!(1);
+        assert!(!err(&mut s, "tube-order", bad).is_empty());
+        assert_eq!(std::fs::read(&job).unwrap(), before);
+    }
+    let manual = call(&mut s, "tube-order", None, json!({"part":1,"feature":2,"to":1,"preview":true}));
+    assert_eq!(manual["data"]["features"][0]["along"], 120.);
+    let mut args = json!({"part":1,"auto":"travel","fixed":"4","preview":true});
+    let preview = call(&mut s, "tube-order", None, args.clone());
+    let order = &preview["data"]["order"];
+    assert_eq!(order["pairs"], 1);
+    assert_eq!(order["changed"], 4);
+    assert_eq!(order["steps"][0]["original"], 2);
+    assert_eq!(order["steps"][2]["hold"], "fixed");
+    assert_eq!(order["steps"][2]["partner"], 4);
+    assert_eq!(order["steps"][3]["partner"], 3);
+    assert_eq!(order["steps"][4]["original"], 6);
+    assert!(order["after"]["travel_mm"].as_f64().unwrap() < order["before"]["travel_mm"].as_f64().unwrap());
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    args["preview"] = json!(false);
+    let applied = call(&mut s, "tube-order", None, args);
+    assert_eq!(applied["data"]["features"], preview["data"]["features"]);
+    let mut s = Session::new(Ctx::builtin());
+    let check = call(&mut s, "tube-info", job.to_str(), json!({"part":1}));
+    assert_eq!(check["data"]["tube_parts"][0]["features"], preview["data"]["features"]);
+    let after = std::fs::read(&job).unwrap();
+    let again = call(&mut s, "tube-order", None, json!({"part":1,"auto":"rotation","fixed":"3"}));
+    assert_eq!(again["data"]["order"]["changed"], 0);
+    assert_eq!(std::fs::read(&job).unwrap(), after);
+    let program = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"part":1,"settings":ini,"grade":"FE","cam_check":"require","move_check":true,"end_check":true}),
+    );
+    let cuts = program["data"]["programs"][0]["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 8);
+    assert_eq!(cuts[0]["label"], "Start");
+    assert_eq!(cuts[3]["open"], true);
+    assert_eq!(cuts[4]["open"], false);
+    assert_eq!(cuts[7]["label"], "Separation");
+}
+
+#[test]
+fn an_agent_can_override_the_estimated_flat_hole_finish() {
+    let (d, job, mut s) = made_job("auto_close", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"angle","width":80,"height":60,"wall":4,"length":400}));
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","diameter":12,"along":80}));
+    let args = json!({"part":1,"settings":ini,"grade":"FE","cam_check":"require","move_check":true,"paths":true});
+    let info = json!({"part":1,"points":true});
+    let before = std::fs::read(&job).unwrap();
+    let reviewed = call(&mut s, "tube-info", None, info.clone());
+    let f = &reviewed["data"]["tube_parts"][0]["features"][0];
+    assert!(f.get("finish").is_none());
+    let preview = &f["finish_preview"];
+    assert_eq!(preview["automatic"], true);
+    assert_eq!(preview["basis"], "estimated-quarter");
+    assert_eq!(preview["stations_mm"], json!([4.999882, 1.003014]));
+    let automatic = call(&mut s, "tube-lt8", None, args.clone());
+    let program = &automatic["data"]["programs"][0];
+    assert_eq!(program["cam_check"]["status"], "match");
+    for i in [0, 2] {
+        assert!(program["cuts"][i].get("finish_plan").is_none());
+    }
+    let plan = &program["cuts"][1]["finish_plan"];
+    assert_eq!(plan["basis"], preview["basis"]);
+    assert_eq!(plan["begin_mm"], preview["stations_mm"][0]);
+    assert_eq!(plan["last_mm"], preview["stations_mm"][1]);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    let block = |p: &Value| {
+        let range = &p["trace"][1]["program_lines"];
+        let first = range[0].as_u64().unwrap() as usize - 1;
+        let end = range[1].as_u64().unwrap() as usize;
+        p["main_program"].as_str().unwrap().lines().skip(first).take(end - first).collect::<Vec<_>>().join("\n")
+    };
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_begin":5.,"finish_last":1.}));
+    let specified = call(&mut s, "tube-lt8", None, args.clone());
+    let manual = &specified["data"]["programs"][0];
+    assert_eq!(manual["cuts"][1]["finish_plan"]["basis"], "specified");
+    assert_ne!(block(manual), block(program));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"auto_finish":true}));
+    let mut s = Session::new(Ctx::builtin());
+    let restored = call(&mut s, "tube-lt8", job.to_str(), args);
+    assert_eq!(block(&restored["data"]["programs"][0]), block(program));
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"entry_angle":13}));
+    let other = call(&mut s, "tube-info", None, info);
+    let preview = &other["data"]["tube_parts"][0]["features"][0]["finish_preview"];
+    assert_eq!(preview["basis"], "nominal");
+    assert_eq!(preview["stations_mm"], json!([5., 1.]));
+}
+
+#[test]
+fn an_agent_sees_the_same_finish_on_a_channel_slot_and_a_round_cap() {
+    let (d, job, mut s) = made_job("axial_end", "DEMO.snjob", json!({}));
+    let ini = d.join("DEMO.ini");
+    std::fs::write(&ini, super::tubelt8::target::DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"channel","width":100,"height":65,"wall":4,"length":480}));
+    call(
+        &mut s,
+        "tube-feature",
+        None,
+        json!({"part":1,"kind":"slot","face":"bottom","width":36,"length":64,"along":120}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"bottom","diameter":36,"along":270}));
+    let before = std::fs::read(&job).unwrap();
+    let args = json!({"part":1,"settings":ini,"grade":"FE","cam_check":"require","move_check":true,"down_before":"estimate","paths":true});
+    let info = call(&mut s, "tube-info", None, json!({"part":1,"points":true}));
+    let shapes = &info["data"]["tube_parts"][0]["features"];
+    let posted = call(&mut s, "tube-lt8", None, args);
+    let main = &posted["data"]["programs"][0];
+    for (index, f) in shapes.as_array().unwrap().iter().enumerate() {
+        let preview = &f["finish_preview"];
+        assert!(f.get("finish").is_none());
+        assert_eq!(preview["basis"], "estimated-quarter");
+        assert_eq!(preview["stations_mm"], json!([5.000124, 1.000071]));
+        let cut = &main["cuts"][index + 1]["finish_plan"];
+        assert_eq!(cut["basis"], preview["basis"]);
+        assert_eq!(cut["begin_mm"], preview["stations_mm"][0]);
+        assert_eq!(cut["last_mm"], preview["stations_mm"][1]);
+        assert_eq!(main["estimated_transfers"][index]["request_down"], false);
+    }
+    let first = |k: usize| shapes[k]["finish_preview"]["stations_uv"][0][0].as_f64().unwrap();
+    assert!((first(0) - first(1) - 14.).abs() < 1e-8);
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+    call(&mut s, "tube-feature-change", None, json!({"part":1,"feature":1,"finish_begin":5.,"finish_last":1.}));
+    let mut s = Session::new(Ctx::builtin());
+    let reopened = call(&mut s, "tube-info", job.to_str(), json!({"part":1,"points":true}));
+    let shapes = &reopened["data"]["tube_parts"][0]["features"];
+    assert_eq!(shapes[0]["finish_preview"]["basis"], "specified");
+    assert_eq!(shapes[0]["finish_preview"]["stations_mm"], json!([5., 1.]));
+    assert_eq!(shapes[1]["finish_preview"]["basis"], "estimated-quarter");
+}
+
+#[test]
+fn an_agent_can_check_an_assembly_on_open_stock_and_a_saved_angle() {
+    use super::{tubebench::fixture, tubelt8::target::DEMO_INI};
+    let (dir, job, mut s) = made_job("tube_head_access", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Channel","section":"channel","width":100,"height":60,"wall":4,"length":500,"qty":2,"corner":6,"root":5,"toe":2}),
+    );
+    call(&mut s, "tube-feature", None, json!({"part":1,"kind":"hole","face":"side","along":120,"diameter":10}));
+    call(&mut s, "tube-nest", None, json!({"length":2400}));
+    let before = std::fs::read(&job).unwrap();
+    let base =
+        json!({"part":1,"settings":settings,"grade":"FE","setup_check":true,"move_check":true,"cam_check":"require"});
+    let baseline = call(&mut s, "tube-lt8", None, base.clone());
+    assert!(baseline["data"].get("head_check").is_none());
+    let mut opts = base;
+    opts["head_check"] = json!("report");
+    assert!(err(&mut s, "tube-lt8", opts.clone()).contains("head_profile"));
+    opts["head_profile"] = json!("1:0.75,5:1.5,14:3,30:12");
+    let run = call(&mut s, "tube-lt8", None, opts.clone());
+    let h = &run["data"]["head_check"];
+    assert_eq!(h["assembly"]["from_target"], false);
+    assert_eq!(h["cuts"].as_array().unwrap().len(), 4);
+    assert_eq!(h["cuts"][3]["program"], Value::Null);
+    assert!(h["minimum_gap_mm"].as_f64().unwrap() > 0.);
+    assert_eq!(h["positions"].as_u64().unwrap(), h["intervals"].as_u64().unwrap() + 4);
+    assert_eq!(baseline["data"]["programs"][0]["main_program"], run["data"]["programs"][0]["main_program"]);
+    assert_eq!(baseline["data"]["straight_trim"], run["data"]["straight_trim"]);
+    assert!(h.get("approaches").is_none());
+    let mut request = opts.clone();
+    request["head_approach"] = json!(true);
+    let swept = call(&mut s, "tube-lt8", None, request.clone());
+    let a = &swept["data"]["head_check"]["approaches"];
+    assert_eq!(a["routes"], 2);
+    assert_eq!(a["samples"], 3);
+    assert_eq!(a["unknown_arrivals"], 2);
+    let limit = &a["items"][0]["closest"];
+    assert!(limit["to_location"]["role"].is_string() && limit["to"]["position_mm"].is_array());
+    assert_eq!(a["items"].as_array().unwrap().len(), 4);
+    assert_eq!(swept["data"]["programs"][0]["main_program"], baseline["data"]["programs"][0]["main_program"]);
+    request["head_check"] = json!("require");
+    request["head_margin"] = a["minimum_gap_mm"].clone();
+    request["out"] = json!(dir.join("blocked-approach.json"));
+    let issue = err(&mut s, "tube-lt8", request);
+    assert!(issue.contains("clearance needs review"), "{issue}");
+    assert!(!dir.join("blocked-approach.json").exists());
+    opts["head_check"] = json!("require");
+    call(&mut s, "tube-lt8", None, opts.clone());
+    opts["head_margin"] = h["minimum_gap_mm"].clone();
+    opts["out"] = json!(dir.join("blocked.json"));
+    let e = err(&mut s, "tube-lt8", opts.clone());
+    assert!(e.contains("face") && e.contains("point") && e.contains("head_check=report"), "{e}");
+    assert!(!dir.join("blocked.json").exists());
+    opts.as_object_mut().unwrap().remove("out");
+    opts["head_margin"] = json!(-0.01);
+    assert!(err(&mut s, "tube-lt8", opts.clone()).contains("margin"));
+    opts["head_margin"] = json!(50.);
+    opts["head_check"] = json!("report");
+    opts.as_object_mut().unwrap().remove("part");
+    opts["bar"] = json!(1);
+    let bar = call(&mut s, "tube-lt8", None, opts);
+    let h = &bar["data"]["head_check"];
+    assert_eq!(h["cuts_within_margin"].as_u64().unwrap() as usize, h["cuts"].as_array().unwrap().len());
+    assert!(h["within_positions"].as_u64().unwrap() > 0);
+    let file = dir.join("DEMO-angle.bpf");
+    std::fs::write(&file, fixture::compact(|_| {})).unwrap();
+    let angle = call(
+        &mut s,
+        "tube-bpf",
+        None,
+        json!({"file":file,"head_profile":"1:2,8:4","head_margin":3,"playback":"main","head_approach":true}),
+    );
+    assert!(angle["data"]["head_check"]["within_intervals"].as_u64().unwrap() > 0);
+    assert!(angle["data"]["head_check"]["approaches"]["samples"].as_u64().unwrap() > 0);
+    assert!(angle["data"]["playback"].is_object());
+
+    // TL385–388. Check the station measured from the cutting point
+    // at each change of nozzle or extension, including the zero datum.
+    let target = DEMO_INI.replace(
+        "iNumNodi=1",
+        "iNumNodi=4\nd_Xnodo(1)=40\nd_Znodo(1)=0\nd_Xnodo(2)=18\nd_Znodo(2)=90\nd_Xnodo(3)=8\nd_Znodo(3)=130",
+    );
+    std::fs::write(&settings, target).unwrap();
+    for (nozzle, extension, heights) in
+        [(0, 0, [84., 124., 214.]), (9, 0, [87., 127., 217.]), (9, 2, [87., 127., 252.])]
+    {
+        let mut a = json!({"part":1,"settings":settings,"grade":"FE","nozzle":nozzle,"extension":extension,"settings_check":true,"head_check":"report"});
+        let report = call(&mut s, "tube-lt8", None, a.clone());
+        let b = &report["data"]["head_check"]["assembly"];
+        assert_eq!(b["from_target"], true);
+        assert_eq!(b["rings"].as_array().unwrap().len(), 3);
+        for (i, radius) in [8., 18., 40.].into_iter().enumerate() {
+            assert_eq!(b["rings"][i], json!({"height_mm":heights[i],"radius_mm":radius}));
+        }
+        a["head_profile"] = json!("1:2,10:3");
+        let measured = call(&mut s, "tube-lt8", None, a);
+        assert_eq!(measured["data"]["head_check"]["assembly"]["from_target"], false);
+        assert_eq!(measured["data"]["programs"][0]["calculated"]["setting_check"]["head_body"], *b);
+    }
+    assert_eq!(std::fs::read(&job).unwrap(), before);
+}
+
+#[test]
+fn an_agent_can_keep_the_round_stations_or_remove_them_without_moving_the_start() {
+    use super::{
+        tube::readings::Edge,
+        tubecam::{CamContour, CamFace, CamPoint, face},
+        tubelt8::target::DEMO_INI,
+    };
+    let (dir, file, mut s) = made_job("tube_round_end_stations", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(&mut s, "tube-add", None, json!({"section":"round","diameter":32,"wall":2,"length":320}));
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","start_at":12.0}));
+    let args =
+        json!({"part":1,"settings":settings,"grade":"FE","paths":true,"package_check":"require","move_check":true});
+    let study = call(&mut s, "tube-lt8", None, args.clone());
+    assert_eq!(study["data"]["programs"][0]["stock_trim_start"], true);
+    let faces = study["data"]["programs"][0]["trace"][0]["faces"].as_array().unwrap();
+    let mut edge = CamContour::default();
+    for f in faces.iter().filter(|f| f["code"] == face::CUT) {
+        let points = f["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(|q| {
+                let p = serde_json::from_value(q["position_mm"].clone()).unwrap();
+                let n = serde_json::from_value(q["normal"].clone()).unwrap();
+                CamPoint { p, n, v: n, ..Default::default() }
+            })
+            .collect();
+        edge.faces.push(CamFace { kind: face::CUT, points, sensor: true, ..Default::default() });
+    }
+    assert_eq!(edge.faces.len(), 5);
+    let mut job = jobfile::load(&file).unwrap();
+    let p = &mut job.tube_parts[0];
+    p.end_readings[1] = Edge::recover(&p.section, p.length, true, &p.ends[1], &edge).unwrap();
+    assert_eq!(p.end_reading_counts(), [0, 3]);
+    jobfile::save(&file, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", file.to_str(), json!({"part":1}));
+    assert_eq!(info["data"]["tube_parts"][0]["end_reading_counts"], json!([0, 3]));
+    let measured = call(&mut s, "tube-lt8", None, args.clone());
+    let study = &measured["data"]["programs"][0];
+    assert_eq!(study["cuts"][0]["end_readings"]["matched"], 3);
+    let entry = &study["trace"][0]["faces"][0]["path"][0]["position_mm"];
+    assert!(entry.is_array());
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","clear_readings":true}));
+    let plain = call(&mut s, "tube-lt8", None, args);
+    assert_eq!(plain["data"]["programs"][0]["trace"][0]["faces"][0]["path"][0]["position_mm"], *entry);
+    assert!(plain["data"]["programs"][0]["cuts"][0]["end_readings"].is_null());
+    let after = jobfile::load(&file).unwrap();
+    assert_eq!(after.tube_parts[0].ends[1].start_at_mm, Some(12.));
+}
+
+#[test]
+fn an_agent_can_inspect_the_measured_finish_over_a_corner() {
+    use super::{
+        tube::readings::Edge,
+        tubecam::{CamContour, CamFace, CamPoint, face},
+        tubelt8::target::DEMO_INI,
+    };
+    let (dir, file, mut s) = made_job("stepped_corner_stations", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"square","length":320,"width":60,"wall":3,"corner":8}),
+    );
+    call(
+        &mut s,
+        "tube-end-step",
+        None,
+        json!({"part":1,"end":"right","kind":"tongue","face":"top","width":12,"depth":5}),
+    );
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"right","start_at":24.5}));
+    let args = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"move_check":true,"cam_check":"require","package_check":"require"});
+    let plain = call(&mut s, "tube-lt8", None, args.clone());
+    let mut faces = Vec::new();
+    assert_eq!(plain["data"]["programs"][0]["cuts"][0]["label"], "Separation");
+    let src = plain["data"]["programs"][0]["trace"][0]["faces"].as_array().unwrap();
+    for f in src.iter().filter(|f| f["code"] == face::CUT) {
+        let mut points = Vec::new();
+        for q in &f["path"].as_array().unwrap()[1..] {
+            let p = serde_json::from_value(q["position_mm"].clone()).unwrap();
+            let n = serde_json::from_value(q["normal"].clone()).unwrap();
+            let v = serde_json::from_value(q["tool"].clone()).unwrap();
+            points.push(CamPoint { p, n, v, ..Default::default() });
+        }
+        let flat = points.iter().all(|q| q.n == points[0].n);
+        faces.push(CamFace { kind: face::CUT, flat, points, sensor: true, ..Default::default() });
+    }
+    let last = faces.len() - 1;
+    let u = (2.5 - 1.0013_f64) / 8.;
+    let (sn, cs) = u.sin_cos();
+    let axis = [0., -sn, cs];
+    let q = CamPoint { p: [5., -22. - 8. * sn, 22. + 8. * cs], n: axis, v: axis, ..Default::default() };
+    *faces[last - 1].points.last_mut().unwrap() = q.clone();
+    faces[last].points[0] = q;
+    let mut job = jobfile::load(&file).unwrap();
+    let p = &mut job.tube_parts[0];
+    p.end_readings[1] =
+        Edge::recover(&p.section, p.length, true, &p.ends[1], &CamContour { faces, ..Default::default() }).unwrap();
+    assert_eq!(p.end_reading_counts(), [0, 1]);
+    jobfile::save(&file, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let r = call(&mut s, "tube-info", file.to_str(), json!({"part":1}));
+    let m = &r["data"]["tube_parts"][0]["end_corner_stations_mm"];
+    assert_eq!(m[0], json!([]));
+    assert!((m[1][0].as_f64().unwrap() - 1.0013).abs() < 1e-8);
+    let guided = call(&mut s, "tube-lt8", None, args.clone());
+    let r = &guided["data"]["programs"][0];
+    assert_eq!(r["cuts"][0]["end_readings"]["matched"], 1);
+    assert_ne!(r["trace"][0]["faces"], json!(src));
+    let cleared = call(&mut s, "tube-end", None, json!({"part":1,"end":"right","clear_readings":true}));
+    assert_eq!(cleared["data"]["end_corner_stations_mm"], json!([[], []]));
+    let restored = call(&mut s, "tube-lt8", None, args);
+    assert_eq!(restored["data"]["programs"][0]["trace"][0]["faces"], json!(src));
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_can_keep_and_clear_previous_straight_end_breaks() {
+    use super::{
+        tube::readings::Edge,
+        tubecam::{CamContour, CamFace, CamPoint, face},
+        tubelt8::target::DEMO_INI,
+    };
+    let (dir, file, mut s) = made_job("kept_end_breaks", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(
+        &mut s,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"rectangular","length":340,"width":84,"height":35,"wall":4,"corner":0}),
+    );
+    let path = "0,0 12,0 12,6 17,6 17,0 end,0";
+    call(&mut s, "tube-end", None, json!({"part":1,"end":"both","profile":path}));
+    let cfg = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"setup_check":true,"move_check":true,"cam_check":"require"});
+    let first = call(&mut s, "tube-lt8", None, cfg.clone());
+    let right = &first["data"]["programs"][0]["trace"][1]["faces"];
+    let orig = right.as_array().unwrap();
+    let mut job = jobfile::load(&file).unwrap();
+    let p = &mut job.tube_parts[0];
+    let mut contour = CamContour::default();
+    let mut expected = Vec::new();
+    for run in orig.iter().filter(|f| f["code"] == face::CUT) {
+        let points = run["path"].as_array().unwrap();
+        let get = |q: &serde_json::Value| -> [f64; 3] { serde_json::from_value(q["position_mm"].clone()).unwrap() };
+        let a = get(&points[1]);
+        let b = get(points.last().unwrap());
+        if (a[2] - b[2]).abs() < 22.99 || a[1] != b[1] {
+            continue;
+        }
+        let n = serde_json::from_value(points[1]["normal"].clone()).unwrap();
+        let at = |t: f64| CamPoint { p: std::array::from_fn(|j| a[j] + t * (b[j] - a[j])), n, ..Default::default() };
+        for [lo, hi] in [[0., 0.25], [0.25, 0.75], [0.75, 1.]] {
+            contour.faces.push(CamFace { kind: face::CUT, points: vec![at(lo), at(hi)], ..Default::default() });
+        }
+        expected = vec![at(0.25).p, at(0.75).p];
+        break;
+    }
+    assert_eq!(expected.len(), 2);
+    p.end_readings[1] = Edge::recover(&p.section, p.length, true, &p.ends[1], &contour).unwrap();
+    jobfile::save(&file, &job).unwrap();
+    let mut opened = Session::new(Ctx::builtin());
+    let now = call(&mut opened, "tube-lt8", file.to_str(), cfg.clone());
+    let run = &now["data"]["programs"][0];
+    let faces = run["trace"][1]["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), orig.len() + 2);
+    assert_eq!(run["cuts"][1]["end_readings"]["matched"], 6);
+    for q in expected {
+        assert!(faces.iter().any(|f| f["code"] == face::CUT && f["path"][1]["position_mm"] == json!(q)));
+    }
+    assert_eq!(run["trace"][0]["faces"], first["data"]["programs"][0]["trace"][0]["faces"]);
+    call(&mut opened, "tube-end", None, json!({"part":1,"end":"right","clear_readings":true}));
+    let restored = call(&mut opened, "tube-lt8", None, cfg);
+    assert_eq!(&restored["data"]["programs"][0]["trace"][1]["faces"], right);
+    drop(opened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_agent_can_review_reopen_and_remove_independent_end_readings() {
+    use super::{
+        tube::readings::Edge,
+        tubecam::{CamContour, CamFace, CamPoint, face},
+        tubelt8::target::DEMO_INI,
+    };
+    let (dir, file, mut session) = made_job("tube_measured_ends", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    call(
+        &mut session,
+        "tube-add",
+        None,
+        json!({"name":"Rail","section":"rectangular","length":400,"width":60,"height":30,"wall":2,"corner":0}),
+    );
+    call(&mut session, "tube-end", None, json!({"part":1,"end":"both","top":30,"radial":true}));
+    let args = json!({"part":1,"settings":settings,"grade":"FE","paths":true,"setup_check":true,"move_check":true,"cam_check":"require"});
+    let nominal = call(&mut session, "tube-lt8", None, args.clone());
+    let mut job = jobfile::load(&file).unwrap();
+    let part = &mut job.tube_parts[0];
+    for side in 0..2 {
+        let mut edge = CamContour::default();
+        let faces = nominal["data"]["programs"][0]["trace"][side]["faces"].as_array().unwrap();
+        for f in faces.iter().filter(|f| f["code"] == face::CUT) {
+            let mut points = Vec::new();
+            for q in f["path"].as_array().unwrap() {
+                let mut p: [f64; 3] = serde_json::from_value(q["position_mm"].clone()).unwrap();
+                p[0] += if side == 0 { -0.0000003 } else { 0.0000003 };
+                let n = serde_json::from_value(q["normal"].clone()).unwrap();
+                points.push(CamPoint { p, n, ..Default::default() });
+            }
+            edge.faces.push(CamFace { kind: face::CUT, points, ..Default::default() });
+        }
+        part.end_readings[side] =
+            Edge::recover(&part.section, part.length, side == 1, &part.ends[side], &edge).unwrap();
+    }
+    let counts = part.end_reading_counts();
+    assert!(counts.iter().all(|&n| n >= 20));
+    let shape = part.ends.clone();
+    jobfile::save(&file, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", file.to_str(), json!({"part":1}));
+    assert_eq!(info["data"]["tube_parts"][0]["end_reading_counts"], json!(counts));
+    let renamed = call(&mut s, "tube-change", None, json!({"part":1,"name":"Rename","qty":2}));
+    assert_eq!(renamed["data"]["end_reading_counts"], json!(counts));
+    let measured = call(&mut s, "tube-lt8", None, args.clone());
+    for c in measured["data"]["programs"][0]["cuts"].as_array().unwrap() {
+        let r = &c["end_readings"];
+        assert!(r["matched"].as_u64().unwrap() > 10);
+        assert!(r["largest_shift_mm"].as_f64().unwrap() <= 0.001);
+        assert!(r["changed"].as_u64().unwrap() > 10);
+    }
+    let bar = call(&mut s, "tube-nest", None, json!({"length":1800}));
+    assert_eq!(bar["data"]["bars"].as_array().unwrap().len(), 1);
+    let posted = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"bar":1,"settings":settings,"grade":"FE","setup_check":true,"cam_check":"require"}),
+    );
+    assert!(posted["data"]["programs"][0]["cuts"][0]["end_readings"]["matched"].as_u64().unwrap() > 10);
+    let before = std::fs::read(&file).unwrap();
+    for invalid in [json!({"clear_readings":true,"square":true}), json!({"clear_readings":true,"top":10})] {
+        let mut a = invalid;
+        a["part"] = json!(1);
+        a["end"] = json!("both");
+        assert!(err(&mut s, "tube-end", a).contains("alone"));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+    let clear = json!({"part":1,"end":"right","clear_readings":true});
+    let removed = call(&mut s, "tube-end", None, clear.clone());
+    assert_eq!(removed["data"]["end_reading_counts"], json!([counts[0], 0]));
+    assert_eq!(jobfile::load(&file).unwrap().tube_parts[0].ends, shape);
+    assert!(err(&mut s, "tube-end", clear).contains("No readings"));
+    let changed = call(&mut s, "tube-end", None, json!({"part":1,"end":"left","square":true}));
+    assert_eq!(changed["data"]["end_reading_counts"], json!([0, 0]));
+    let copy = dir.join("DEMO-2.snjob");
+    jobfile::save(&copy, &job).unwrap();
+    let resized = call(&mut s, "tube-change", copy.to_str(), json!({"part":1,"length":450}));
+    assert_eq!(resized["data"]["end_reading_counts"], json!([0, 0]));
+    let angle = dir.join("DEMO-angle.bpf");
+    std::fs::write(&angle, super::tubebench::fixture::compact(|_| {})).unwrap();
+    let imported = call(&mut s, "tube-import-bpf", None, json!({"file":angle,"material":"steel","end_readings":false}));
+    assert_eq!(imported["data"]["end_reading_counts"], json!([0, 0]));
+}
+
+#[test]
+fn an_agent_keeps_rounded_flat_readings_out_of_stock_identity() {
+    use super::{tube::precision::FlatReadings, tubelt8::target::DEMO_INI};
+    let (dir, file, mut s) = made_job("tube_centre_precision", "DEMO.snjob", json!({}));
+    let settings = dir.join("DEMO.ini");
+    std::fs::write(&settings, DEMO_INI).unwrap();
+    for name in ["Measured", "Plain"] {
+        call(
+            &mut s,
+            "tube-add",
+            None,
+            json!({"name":name,"section":"rectangular","length":400,"width":60,"height":30.0000000001,"wall":2,"corner":0}),
+        );
+    }
+    let mut job = jobfile::load(&file).unwrap();
+    assert_eq!(job.tube_parts[1].flat_readings, None);
+    let mut limits = vec![30.; 360];
+    limits[0] = 15.0000000001;
+    limits[180] = 15.0000000001;
+    let measured = FlatReadings::recover(&job.tube_parts[0].section, &limits, &[]).unwrap();
+    job.tube_parts[0].flat_readings = Some(measured);
+    jobfile::save(&file, &job).unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    let info = call(&mut s, "tube-info", file.to_str(), json!({"part":1}));
+    assert_eq!(info["data"]["tube_parts"][0]["flat_readings"]["z_mm"], 15.0000000001);
+    assert_eq!(info["data"]["tube_parts"][0]["flat_readings"]["support_z_mm"], json!([15.0000000001, 15.0000000001]));
+    let change = call(&mut s, "tube-change", None, json!({"part":1,"name":"Repeat","qty":2}));
+    assert_eq!(change["data"]["flat_readings"]["z_mm"], 15.0000000001);
+    let items = call(&mut s, "tube-nest", None, json!({"length":1800}));
+    assert_eq!(items["data"]["bars"].as_array().unwrap().len(), 1);
+    let reloaded = jobfile::load(&file).unwrap();
+    assert_eq!(reloaded.tube_parts[0].section, reloaded.tube_parts[1].section);
+    assert_eq!(reloaded.tube_parts[0].flat_readings, Some(measured));
+    let study = call(
+        &mut s,
+        "tube-lt8",
+        None,
+        json!({"settings":settings,"grade":"FE","setup_check":true,"paths":true,"part":1}),
+    );
+    assert_eq!(study["data"]["programs"][0]["trace"][0]["from_mm"][2], 15.0000000001);
+    let revised = call(&mut s, "tube-change", None, json!({"part":1,"height":32}));
+    assert!(revised["data"]["flat_readings"].is_null());
+    assert_eq!(jobfile::load(&file).unwrap().tube_parts[0].flat_readings, None);
+}
+
+#[test]
+fn an_agent_checks_fresh_setup_separately_from_saved_requests() {
+    use super::tubebench::fixture;
+    let (d, job, mut s) = made_job("tube_fresh_setup", "DEMO.snjob", json!({}));
+    std::fs::write(d.join("DEMO-angle.bpf"), fixture::compact(|_| {})).unwrap();
+    let before = std::fs::read(&job).unwrap();
+    let folder = d.to_str().unwrap();
+    let report =
+        call(&mut s, "tube-bench", None, json!({"folder":folder,"setup_check":true,"require":"angle+printed-setup"}));
+    let result = &report["data"];
+    let counts = &result["verification"]["preparation"];
+    let cuts = &result["parts"][0]["verification"]["native_study"]["preparation"]["cuts"];
+    for (key, case) in [
+        ("setup", "prepared-setup"),
+        ("supplied-setup", "supplied-setup"),
+        ("process-setup", "process-setup"),
+        ("span-setup", "span-setup"),
+    ] {
+        let rows = &counts["setups"][key];
+        assert_eq!(rows["cuts"], 3);
+        assert_eq!(rows["exact"], 0);
+        assert_eq!(rows["requests"]["OPT_APP_PROP"]["compared"], 3);
+        assert_eq!(counts["matches"][key], 0);
+        let message = err(&mut s, "tube-bench", json!({"folder":folder,"preparation":key}));
+        assert!(message.contains(key) && message.contains("Head angle") && message.contains("line "), "{message}");
+        let error = err(&mut s, "tube-bench", json!({"folder":folder,"cut_check":format!("angle/any/{key}")}));
+        assert!(error.contains("cut_check") && error.contains(key), "{error}");
+        let missing = err(&mut s, "tube-bench", json!({"folder":folder,"require":format!("angle+{case}")}));
+        assert!(missing.contains(case), "{missing}");
+    }
+    let head = &cuts[1]["setup"]["changes"][0];
+    assert_eq!(
+        (head["field"].as_str(), head["original"].as_str(), head["native"].as_str()),
+        (Some("Head down"), Some("1"), Some("0"))
+    );
+    assert_eq!(cuts[1]["supplied_setup"]["changes"][0]["field"], "Kerf side");
+    assert_eq!(std::fs::read(&job).unwrap(), before);
 }

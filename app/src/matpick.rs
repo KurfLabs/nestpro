@@ -127,6 +127,10 @@ pub fn list(ui: &mut egui::Ui, salt: &str, material: &mut Id, in_stock: &[(Id, i
 /// list doesn't have, JOB-86); its list closes once a material is picked.
 /// True when the material changed.
 pub fn combo(ui: &mut egui::Ui, salt: &str, material: &mut Id, width: f32, in_stock: &[(Id, i32)]) -> bool {
+    combo_with_prompt(ui, salt, material, width, in_stock, "?")
+}
+
+pub fn combo_with_prompt(ui: &mut egui::Ui, salt: &str, material: &mut Id, width: f32, in_stock: &[(Id, i32)], prompt: &str) -> bool {
     let before = *material;
     let list_w = width.max(298.0);
     let height = design::picker_height(ui, 446.0);
@@ -134,7 +138,7 @@ pub fn combo(ui: &mut egui::Ui, salt: &str, material: &mut Id, width: f32, in_st
         .width(width)
         .height(height)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .selected_text(material::name_or(*material, "?"))
+        .selected_text(material::name_or(*material, prompt))
         .show_ui(ui, |ui| {
             if list(ui, salt, material, in_stock, list_w, (height - 56.0).max(48.0)) {
                 ui.close();

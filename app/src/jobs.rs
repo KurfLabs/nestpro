@@ -236,10 +236,17 @@ impl App {
             }
             let r = crate::drawing::dropdown(ui, Icon::Folder, "Open\njob", true, "Recent jobs, the Library, or any job file (Ctrl + O)");
             crate::design::popup(&r, egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| self.open_job_menu(ui));
+            if ribbon_button(ui, Icon::Verify, "Program\nstatus", false, true,
+                "Check sheet exports and saved tube programs against this job. Each nested bar counts once.").clicked() {
+                self.show_program_status();
+            }
         });
         if self.in_tube() {
             let part = self.shown_tube().or((!self.tube_parts().is_empty()).then_some(0));
             ribbon_group(ui, "Tube parts", |ui| {
+                if ribbon_button(ui, Icon::Import, "Import\nSTEP", false, true, "Review a solid as an editable tube, angle or channel").clicked() {
+                    self.choose_step_part(ui.ctx());
+                }
                 if ribbon_button(ui, Icon::AddTube, "New tube\npart", false, true, "Choose a section, length, material and quantity").clicked() {
                     self.open_tube(None);
                 }
@@ -482,7 +489,7 @@ impl App {
             let open = ui.horizontal_wrapped(|ui| {
                 let compact = ui.available_width() < 710.0;
                 ui.label(design::heading(ui, &p.name, 15.0));
-                let description = format!("{}  ·  {}  ·  {} mm", p.section.shape.name(), p.section.label(), tube::fmt(p.length));
+                let description = format!("{}  ·  {}  ·  {} mm", p.section.shape.name(), p.section.dimensions(), tube::fmt(p.length));
                 if compact {
                     ui.label(design::secondary(format!("{}  ·  {} mm", p.section.label(), tube::fmt(p.length)))).on_hover_text(description);
                 } else { ui.label(description); }
@@ -515,7 +522,7 @@ impl App {
             design::strip(ui, "Tube parts", |ui| {
                 let review = self.tube.job_checks.iter().filter(|(_, issues)| !issues.is_empty()).count();
                 if review == 0 {
-                    design::badge(ui, Tone::Good, "Checks passed");
+                    design::badge(ui, Tone::Good, "Drawings checked");
                 } else {
                     design::badge(ui, Tone::Warning, &format!("{review} to review"));
                 }
@@ -565,7 +572,7 @@ impl App {
             let p = &self.tube_parts()[i];
             let issues = &self.tube.job_checks[i].1;
             let material = crate::engine::material::name_or(p.material, if p.material_name.is_empty() { "?" } else { &p.material_name });
-            let section = format!("{}  {}", p.section.shape.name(), p.section.label());
+            let section = format!("{}  {}", p.section.shape.name(), p.section.dimensions());
             let length = tube::fmt(p.length);
             let features = design::count(p.features.len(), "feature");
             let (state, tone) = if issues.is_empty() { ("Passed".to_owned(), Tone::Good) }
@@ -1308,7 +1315,7 @@ impl App {
                 if let Some(p) = self.tube_parts().get(self.shown_tube().unwrap_or(0)) {
                     ui.separator();
                     ui.label(design::heading(ui, &p.name, 14.0));
-                    ui.label(format!("{} · {} mm", p.section.shape.name(), p.section.label()));
+                    ui.label(format!("{} · {} mm", p.section.shape.name(), p.section.dimensions()));
                     ui.label(format!("{} mm long · {}", tube::fmt(p.length), design::count(p.qty, "pc")));
                 }
                 ui.separator();
@@ -2110,6 +2117,44 @@ mod product_list_tests {
     }
 
     #[test]
+    fn inspect_program_status_from_jobs_and_detect_a_changed_settings_file() {
+        use crate::engine::{tubelt8, tubeplan};
+        let (mut a, mut l, d) = tube_window("tube_status");
+        l.draw = |app, ui| {
+            app.frame_ui(ui);
+            app.tube_review_window(ui.ctx());
+        };
+        l.click(&mut a, "Program\nstatus", Modifiers::NONE);
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        assert!(l.shows("Tube reviews…") && l.shows("Check programs"));
+        let file = d.join("Bar.json");
+        let settings = d.join("Settings.ini");
+        std::fs::write(&settings, tubelt8::target::DEMO_INI).unwrap();
+        a.tube_review = None;
+        a.nest_bars(Default::default());
+        let plan = a.bar_plan().unwrap();
+        let review = tubeplan::Review::make(&a.job_name, a.tube_parts(), Some(plan), tubeplan::Target::Bar(0)).unwrap();
+        tubeplan::save_with(&file, &review, Some(&review.receipt)).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        a.demo_program_status(file.to_str(), settings.to_str(), Some("FE".into()), None);
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        assert!(l.shows("Selected reviews") && l.shows("current"));
+        std::fs::write(&settings, format!("{}\n", tubelt8::target::DEMO_INI)).unwrap();
+        l.click(&mut a, "Check again", Modifiers::NONE);
+        let start = std::time::Instant::now();
+        while !l.shows("LT8 settings changed. Select the settings file again.") && start.elapsed().as_secs() < 3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+            std::thread::yield_now();
+        }
+        assert!(l.shows("LT8 settings changed. Select the settings file again."));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
     fn tube_jobs_selects_and_opens_the_right_part_and_keeps_sheet_work() {
         let (mut a, mut l, _dir) = tube_window("tube_jobs_select");
         let job = a.cur_job;
@@ -2129,6 +2174,1131 @@ mod product_list_tests {
         assert!(a.in_tube() && a.shown_tube() == Some(1));
         assert_eq!(a.cur_job, job);
         assert_eq!(a.result.sheets, sheets);
+    }
+
+    #[test]
+    fn turn_the_step_channel_and_pick_the_grade_before_the_job_changes() {
+        let (mut a, mut l, dir) = tube_window("step_channel_dialog");
+        l.draw = |app, ui| {
+            app.frame_ui(ui);
+            app.tube_review_window(ui.ctx());
+        };
+        let parts = a.tube_parts().to_vec();
+        let path = dir.join("DEMO.step");
+        std::fs::write(&path, crate::engine::tubestep::tests::sample(true, true, true)).unwrap();
+        a.tube_review = Some(crate::tubeoutput::Review::open_step(&path));
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        assert!(l.shows("Add STEP part"));
+        l.click(&mut a, "Add STEP part", Modifiers::NONE);
+        assert_eq!(a.tube_parts(), parts);
+        l.click(&mut a, "Channel (C)", Modifiers::NONE);
+        let name = crate::matpick::groups("")[0].choices[0].name.clone();
+        l.click(&mut a, "Choose material…", Modifiers::NONE);
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        // Pick the foreground row. Its text can also appear on the job behind it.
+        l.out.as_mut().unwrap().shapes.reverse();
+        l.click(&mut a, &name, Modifiers::NONE);
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        assert!(!l.shows("Choose material…"));
+        assert_eq!(a.tube_parts(), parts);
+        // The import uses the very same checked solid after review.
+        std::fs::write(&path, b"incomplete").unwrap();
+        l.click(&mut a, "Add STEP part", Modifiers::NONE);
+        assert!(a.tube_review.is_none(), "{}", crate::ui_parts::shown_text(l.out.as_ref().unwrap()));
+        assert!(a.screen == Screen::Part3D);
+        assert_eq!(a.tube_parts().len(), parts.len() + 1);
+        let part = &a.tube_parts()[a.shown_tube().unwrap()];
+        assert_eq!(part.section.shape, crate::engine::tube::Shape::CChannel);
+        assert_eq!(part.features.len(), 1);
+        assert_eq!(part.material_name, name);
+        assert_eq!(std::fs::read(path).unwrap(), b"incomplete");
+    }
+
+    #[test]
+    fn join_mark_spans_at_the_inserted_point_and_drop_it_again() {
+        use crate::engine::tube::Kind;
+        let (mut a, mut l, _dir) = tube_window("mark_join");
+        a.screen = Screen::Part3D;
+        a.pick_tube(0);
+        let mut mark = a.tube_parts()[0].features[0].clone();
+        mark.along = 40.;
+        mark.kind = Kind::Mark { points: vec![[0., 0.], [16., 0.]], joins: Default::default(), heights: Default::default() };
+        let i = a.add_tube_feature(0, mark.clone()).unwrap();
+        for _ in 0..3 {
+            l.frame(&mut a, vec![], Modifiers::NONE);
+        }
+        l.click(&mut a, "Add point", Modifiers::NONE);
+        l.click(&mut a, "1 span", Modifiers::NONE);
+        let Kind::Mark { points, joins, .. } = &a.tube_parts()[0].features[i].kind else { panic!() };
+        assert_eq!(points[1], [8., 0.]);
+        assert!(joins.contains(2));
+        assert!(l.shows("2 spans"));
+        l.click(&mut a, "Drop point", Modifiers::NONE);
+        assert_eq!(a.tube_parts()[0].features[i], mark);
+    }
+
+    #[test]
+    fn inspect_measured_caps_and_restore_the_nominal_slot_in_part_3d() {
+        use crate::engine::tube::{ClosingSpans, Face, Kind, On};
+        let (mut app, mut list, _dir) = tube_window("slot_caps");
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        let mut slot = app.tube_parts()[0].features[0].clone();
+        app.jobs[app.cur_job].tube_parts[0].features.clear();
+        slot.along = 220.;
+        slot.across = 0.;
+        slot.on = On::Face(Face::Top);
+        slot.kind = Kind::Slot { width: 8., length: 18., angle: 90. };
+        slot.finish = Some(ClosingSpans::example_slot());
+        let i = app.add_tube_feature(0, slot.clone()).unwrap();
+        for _ in 0..3 { list.frame(&mut app, vec![], Modifiers::NONE); }
+        for label in ["Cap run", "Clear reading", "Cap joins"] {
+            assert!(list.shows(label), "missing {label}");
+        }
+        list.click(&mut app, "Clear reading", Modifiers::NONE);
+        slot.finish.as_mut().unwrap().cap_reading = None;
+        assert_eq!(app.tube_parts()[0].features[i], slot);
+    }
+
+    #[test]
+    fn inspect_short_returns_and_clear_them_on_the_angle() {
+        use crate::engine::tubebench::{fixture, review};
+        let result = review(&fixture::narrow_window(4e-10, -3e-10), None).unwrap();
+        let d = result.drawing.unwrap();
+        let mut part = d.copy("Demo", 1, "Demo", 1, false, true).unwrap();
+        let (mut app, mut list, _dir) = tube_window("angle_returns");
+        app.jobs[app.cur_job].tube_parts = vec![part.clone()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        app.tube.sel_feature = Some(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        list.click(&mut app, "Clear returns", Modifiers::NONE);
+        assert!(part.features[0].finish.as_mut().unwrap().rectangle_reading.take().is_some());
+        assert_eq!(app.tube_parts()[0].features, part.features);
+    }
+
+    #[test]
+    fn inspect_mark_heights_and_clear_without_moving_the_joins() {
+        use crate::engine::{
+            tube::Kind,
+            tubebench::{fixture, review},
+        };
+        let result = review(&fixture::wrapped_mark(0.0013), None).unwrap();
+        let d = result.drawing.unwrap();
+        let plain = d.part("Demo", 1, "Demo", 1).unwrap();
+        let mut measured = plain.clone();
+        // Apply the same measured drawing used by Copy mark heights.
+        if let Kind::Mark { heights, .. } = &mut measured.features[0].kind {
+            *heights = d.mark_heights.measured[0].heights.clone();
+        }
+        assert_ne!(measured.features, plain.features);
+        let (mut app, mut list, _dir) = tube_window("mark_heights");
+        app.jobs[app.cur_job].tube_parts = vec![measured];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        app.tube.sel_feature = Some(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        list.click(&mut app, "Clear heights", Modifiers::NONE);
+        assert_eq!(app.tube_parts()[0].features, plain.features);
+    }
+
+    #[test]
+    fn a_round_new_feature_shows_its_bearing_without_flat_limits() {
+        use crate::engine::tube::{Section, Shape, TubePart};
+        let (mut app, mut list, _dir) = tube_window("round_reference");
+        let s = Section::new(Shape::Round, 40., None, 2., None).unwrap();
+        app.jobs[app.cur_job].tube_parts = vec![TubePart::new("Demo", 1, "Demo", s, 400., 1).unwrap()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        assert!(list.shows("Around · 0°"));
+        assert!(list.shows("On wall · 0°"));
+        assert!(list.shows("Bore Ø36 mm"));
+        assert!(!list.shows("Flat across 0 to 0 mm"));
+    }
+
+    #[test]
+    fn inspect_measured_arc_spacing_and_restore_the_projected_hole() {
+        use crate::engine::{
+            tube::{ClosingSpans, Kind, On, Section, Shape, TubePart},
+            tubelt8::pitch,
+        };
+        let (mut app, mut list, _dir) = tube_window("projected_arc_spacing");
+        let section = Section::new(Shape::Round, 40., None, 2., None).unwrap();
+        let mut hole = app.tube_parts()[0].features[0].clone();
+        app.jobs[app.cur_job].tube_parts = vec![TubePart::new("Demo", 1, "Demo", section.clone(), 400., 1).unwrap()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        hole.on = On::Projected(35.);
+        hole.kind = Kind::Hole { diameter: 12. };
+        hole.along = 110.;
+        hole.across = 1.;
+        hole.entry_angle = Some(15.);
+        hole.finish = Some(ClosingSpans::default());
+        let spacing = pitch::example(&section, &hole);
+        hole.finish.as_mut().unwrap().arc_spacing = Some(spacing);
+        let i = app.add_tube_feature(0, hole.clone()).unwrap();
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        assert!(list.shows("Arc spacing"));
+        list.click(&mut app, "Clear spacing", Modifiers::NONE);
+        hole.finish.as_mut().unwrap().arc_spacing = None;
+        assert_eq!(app.tube_parts()[0].features[i], hole);
+    }
+
+    #[test]
+    fn inspect_the_extra_flat_stops_on_an_imported_angle() {
+        use crate::engine::tubebench::{fixture, review};
+        let raw = fixture::finishing_angle_at(false, -0.04, &[5., 4., 1.0025, 1.], true);
+        let d = review(&raw, None).unwrap().drawing.unwrap();
+        let part = d.copy("Demo", 1, "Demo", 1, false, true).unwrap();
+        let (mut app, mut list, _dir) = tube_window("flat_finish");
+        app.jobs[app.cur_job].tube_parts = vec![part.clone()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        app.tube.sel_feature = Some(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        for label in ["Set finish", "Extra stops", "First stop", "Second stop", "4 finish points", "Join along bar"] {
+            assert!(list.shows(label), "missing {label} in {}", crate::ui_parts::shown_text(list.out.as_ref().unwrap()));
+        }
+        assert!(!list.shows("Arc angles"));
+        assert_eq!(app.tube_parts()[0].features, part.features);
+    }
+
+    #[test]
+    fn inspect_projected_arc_joins_and_four_stations_in_part_3d() {
+        use crate::engine::tube::{ClosingSpans, Kind, On};
+        let (mut app, mut list, _dir) = tube_window("angle_of_join");
+        app.screen = Screen::Part3D;
+        app.pick_tube(1);
+        let mut hole = app.tube_parts()[0].features[0].clone();
+        app.jobs[app.cur_job].tube_parts[1].features.clear();
+        hole.on = On::Projected(20.);
+        hole.along = 125.;
+        hole.across = 1.;
+        hole.kind = Kind::Hole { diameter: 16. };
+        hole.finish = Some(ClosingSpans {
+            arc_joins_deg: Some([45., 225.]), intermediate_mm: [Some(4.), Some(3.)], ..Default::default()
+        });
+        let i = app.add_tube_feature(1, hole.clone()).unwrap();
+        for _ in 0..3 { list.frame(&mut app, vec![], Modifiers::NONE); }
+        for label in ["Set finish", "Extra stops", "First stop", "Second stop", "Arc angles", "First join", "Second join", "4 finish points", "Arc joins"] {
+            assert!(list.shows(label), "missing {label} in {}", crate::ui_parts::shown_text(list.out.as_ref().unwrap()));
+        }
+        assert_eq!(app.tube_parts()[1].features[i], hole);
+        assert!(!list.shows("Join along bar"));
+    }
+
+    #[test]
+    fn inspect_measured_wrapped_sides_and_clear_only_the_guide() {
+        let (mut app, mut list, _dir) = tube_window("wrapped_sides");
+        let (p, _) = crate::engine::tubelt8::wrapped::demo();
+        app.jobs[app.cur_job].tube_parts = vec![p.clone()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        app.tube.sel_feature = Some(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        for label in ["Set finish", "Begin finish", "Last span", "Clear wrap"] {
+            assert!(list.shows(label), "{label} missing in {}", crate::ui_parts::shown_text(list.out.as_ref().unwrap()));
+        }
+        list.click(&mut app, "Clear wrap", Modifiers::NONE);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        assert!(!list.shows("Clear wrap"));
+        let mut f = p.features[0].clone();
+        f.finish.as_mut().unwrap().wrapped_reading = None;
+        assert_eq!(app.tube_parts()[0].features[0], f);
+    }
+
+    #[test]
+    fn inspect_the_window_finish_in_the_developed_view() {
+        use crate::engine::tube::{ClosingSpans, Face, Kind, On, Section, Shape, TubePart};
+        let (mut app, mut list, _dir) = tube_window("window_exit");
+        let section = Section::with_radii(Shape::Channel, 100., Some(60.), 4., Some(0.), Some(0.), Some(0.)).unwrap();
+        let mut p = TubePart::new("DEMO", app.spec.material, "", section, 360., 1).unwrap();
+        let mut opening = app.tube_parts()[0].features[0].clone();
+        opening.on = On::Face(Face::Side);
+        opening.along = 145.;
+        opening.across = 0.;
+        opening.kind = Kind::Contour { points: vec![[-12., 0.], [12., 0.], [12., -160.], [-12., -160.], [-12., 0.]] };
+        opening.finish = Some(ClosingSpans { begin_mm: 35., last_mm: 4., ..Default::default() });
+        p.add_feature(opening).unwrap();
+        app.jobs[app.cur_job].tube_parts = vec![p.clone()];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        app.tube.sel_feature = Some(0);
+        for _ in 0..3 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        for label in ["Set finish", "Begin finish", "Last span", "2 finish points", "Pierce to entry"] {
+            assert!(list.shows(label), "missing {label} in {}", crate::ui_parts::shown_text(list.out.as_ref().unwrap()));
+        }
+        assert!(!list.shows("Join along bar") && !list.shows("Extra stops") && !list.shows("Set entry"));
+        assert_eq!(app.tube_parts()[0].features, p.features);
+    }
+
+    #[test]
+    fn inspect_heel_window_and_offer_a_split_on_the_web() {
+        use crate::engine::tube::{Face, Kind, On, Section, Shape, TubePart};
+        let (mut app, mut list, _dir) = tube_window("heel_window");
+        let section = Section::with_radii(Shape::Channel, 100., Some(60.), 4., Some(2.), Some(6.), Some(2.)).unwrap();
+        let p = TubePart::new("DEMO", app.spec.material, "", section, 360., 1).unwrap();
+        let mut opening = app.tube_parts()[0].features[0].clone();
+        app.jobs[app.cur_job].tube_parts = vec![p];
+        app.screen = Screen::Part3D;
+        app.pick_tube(0);
+        opening.on = On::Face(Face::Side);
+        opening.along = 100.;
+        opening.across = 0.;
+        opening.kind = Kind::Contour { points: vec![[-12., 0.], [12., 0.], [12., -158.], [-12., -158.], [-12., 0.]] };
+        app.add_tube_feature(0, opening).unwrap();
+        for _ in 0..3 { list.frame(&mut app, vec![], Modifiers::NONE); }
+        let shown = crate::ui_parts::shown_text(list.out.as_ref().unwrap());
+        assert!(shown.contains("Across the heels") && shown.contains("79.142"), "{shown}");
+        assert!(list.shows("View face"));
+        list.click(&mut app, "Split scrap", Modifiers::NONE);
+        for _ in 0..3 { list.frame(&mut app, vec![], Modifiers::NONE); }
+        assert!(list.shows("Split face"));
+        assert!(list.shows("Add scrap split"));
+        assert_eq!(app.tube_parts()[0].features.len(), 1);
+    }
+
+    #[test]
+    fn target_order_ignores_stale_reviews_and_detects_a_replaced_settings_file() {
+        use crate::engine::{
+            tube::{Face, On, Section, Shape, TubePart},
+            tubelt8::target::DEMO_INI,
+        };
+        let (mut a, mut l, dir) = tube_window("target_channel");
+        a.shot = None;
+        let section = Section::new(Shape::Channel, 100., Some(60.), 3., None).unwrap();
+        let mut p = TubePart::new("DEMO", a.spec.material, "", section, 2100., 2).unwrap();
+        let mut hole = a.tube_parts()[0].features[0].clone();
+        hole.on = On::Face(Face::Side);
+        hole.across = 4.;
+        for x in [1800., 200., 900.] {
+            hole.along = x;
+            p.add_feature(hole.clone()).unwrap();
+        }
+        a.jobs[a.cur_job].tube_parts = vec![p.clone()];
+        a.pick_tube(0);
+        a.screen = Screen::Part3D;
+        let path = dir.join("DEMO.ini");
+        std::fs::write(&path, DEMO_INI).unwrap();
+        let wait = |l: &mut List, a: &mut App, word: &str| {
+            let start = std::time::Instant::now();
+            loop {
+                l.frame(a, vec![], Modifiers::NONE);
+                let text = crate::ui_parts::shown_text(l.out.as_ref().unwrap());
+                if text.contains(word) {
+                    break;
+                }
+                if !text.contains("Checking the proposed order")
+                    && text.contains("Review cut order")
+                    && start.elapsed().as_secs() >= 3
+                {
+                    panic!("Missing {word} from {text}");
+                }
+                assert!(start.elapsed().as_secs() < 12, "{word} missing from {text}");
+                std::thread::yield_now();
+            }
+            for _ in 0..3 {
+                l.frame(a, vec![], Modifiers::NONE);
+            }
+        };
+        a.begin_tube_order(0);
+        a.tube_order_settings(&path, "FE".into());
+        a.tube_order_settings(&path, "DEMO".into());
+        wait(&mut l, &mut a, "Choose the LT8 material");
+        l.click(&mut a, "FE", Modifiers::NONE);
+        wait(&mut l, &mut a, "120.00 → 120.00 mm peak");
+        assert!(!crate::ui_parts::shown_text(l.out.as_ref().unwrap()).contains("over limit in original"));
+        std::fs::write(&path, format!("{DEMO_INI}\n")).unwrap();
+        l.click(&mut a, "Apply order", Modifiers::NONE);
+        wait(&mut l, &mut a, "settings changed");
+        assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+        l.click(&mut a, "Cancel", Modifiers::NONE);
+        for f in &mut p.features {
+            f.on = On::Face(Face::Bottom);
+            f.across = 0.;
+        }
+        a.jobs[a.cur_job].tube_parts = vec![p.clone()];
+        a.begin_tube_order(0);
+        a.tube_order_settings(&path, "FE".into());
+        wait(&mut l, &mut a, "over limit in original");
+        l.click(&mut a, "Apply order", Modifiers::NONE);
+        assert_eq!(a.tube_parts()[0].features[0].along, 200.);
+        a.undo();
+        assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+    }
+
+    #[test]
+    fn inspect_the_order_preserve_the_selected_hole_and_undo_in_one_step() {
+        use crate::engine::tube::{Face, On, Section, Shape, TubePart};
+        let (mut a, mut l, _dir) = tube_window("order_channel");
+        let section = Section::new(Shape::Channel, 100., Some(60.), 3., None).unwrap();
+        let mut p = TubePart::new("DEMO", a.spec.material, "", section, 540., 2).unwrap();
+        let mut hole = a.tube_parts()[0].features[0].clone();
+        hole.on = On::Face(Face::Side);
+        hole.across = 4.;
+        for x in [300., 70., 440., 185.] {
+            hole.along = x;
+            p.add_feature(hole.clone()).unwrap();
+        }
+        a.jobs[a.cur_job].tube_parts = vec![p.clone()];
+        a.pick_tube(0);
+        a.screen = Screen::Part3D;
+        a.tube.sel_feature = Some(0);
+        let wait = |l: &mut List, a: &mut App| {
+            for _ in 0..3 { l.frame(a, vec![], Modifiers::NONE); }
+        };
+        for choice in ["Auto order", "Less rotation", "Shorter travel", "Apply order"] {
+            wait(&mut l, &mut a);
+            assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+            l.click(&mut a, choice, Modifiers::NONE);
+        }
+        wait(&mut l, &mut a);
+        assert_eq!(a.tube.sel_feature, Some(2));
+        let f = &a.tube_parts()[0].features;
+        assert_eq!(f[2], p.features[0]);
+        assert_eq!(f.iter().map(|v| v.along).collect::<Vec<_>>(), [70., 185., 300., 440.]);
+        a.undo();
+        assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+        a.begin_tube_order(0);
+        wait(&mut l, &mut a);
+        let j = a.cur_job;
+        a.jobs[j].tube_parts[0].length = 580.;
+        l.click(&mut a, "Apply order", Modifiers::NONE);
+        wait(&mut l, &mut a);
+        assert_eq!(a.tube_parts()[0].length, 580.);
+        assert_eq!(a.tube_parts()[0].features, p.features);
+        assert!(crate::ui_parts::shown_text(l.out.as_ref().unwrap()).contains("This part changed"));
+        l.click(&mut a, "Cancel", Modifiers::NONE);
+    }
+
+    #[test]
+    fn inspect_a_feature_pattern_and_undo_the_whole_pair_series() {
+        use crate::engine::tube::{Face, On, Section, Shape, TubePart};
+        let (mut a, mut l, _dir) = tube_window("pattern_channel");
+        let section = Section::new(Shape::Channel, 100., Some(60.), 3., None).unwrap();
+        let mut p = TubePart::new("DEMO", a.spec.material, "", section, 520., 2).unwrap();
+        let mut hole = a.tube_parts()[0].features[0].clone();
+        hole.on = On::Face(Face::Side);
+        hole.along = 55.;
+        hole.across = 4.;
+        p.add_feature(hole).unwrap();
+        a.jobs[a.cur_job].tube_parts = vec![p.clone()];
+        a.pick_tube(0);
+        a.screen = Screen::Part3D;
+        a.tube.sel_feature = Some(0);
+        let wait = |l: &mut List, a: &mut App| {
+            for _ in 0..3 { l.frame(a, vec![], Modifiers::NONE); }
+        };
+        for choice in ["Pattern", "Pair on opposite wall", "Apply pattern"] {
+            wait(&mut l, &mut a);
+            assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+            l.click(&mut a, choice, Modifiers::NONE);
+        }
+        wait(&mut l, &mut a);
+        let f = &a.tube_parts()[0].features;
+        assert_eq!(f.len(), 6, "{}", crate::ui_parts::shown_text(l.out.as_ref().unwrap()));
+        assert_eq!(f[5].on, On::Face(Face::OtherSide));
+        assert_eq!(f[5].across, -4.);
+        assert_eq!(a.tube.sel_feature, Some(5));
+        a.undo();
+        assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+        a.begin_tube_pattern(0, 0);
+        wait(&mut l, &mut a);
+        let j = a.cur_job;
+        a.jobs[j].tube_parts[0].length = 550.;
+        l.click(&mut a, "Apply pattern", Modifiers::NONE);
+        wait(&mut l, &mut a);
+        assert_eq!(a.tube_parts()[0].length, 550.);
+        assert_eq!(a.tube_parts()[0].features.len(), 1);
+        assert!(crate::ui_parts::shown_text(l.out.as_ref().unwrap()).contains("This part changed"));
+        l.click(&mut a, "Cancel", Modifiers::NONE);
+    }
+
+    #[test]
+    fn inspect_roll_then_turn_the_copy_with_its_cuts() {
+        use crate::engine::tube::{Face, On, Section, Shape, TubePart};
+        let (mut a, mut l, _dir) = tube_window("turn_channel");
+        l.draw = |app, ui| {
+            app.frame_ui(ui);
+            app.tube_revision_window(ui.ctx());
+        };
+        let section = Section::new(Shape::CChannel, 50., Some(80.), 3., None).unwrap();
+        let mut p = TubePart::new("DEMO", a.spec.material, "", section, 500., 2).unwrap();
+        let mut hole = a.tube_parts()[0].features[0].clone();
+        hole.on = On::Face(Face::Side);
+        p.add_feature(hole).unwrap();
+        a.jobs[a.cur_job].tube_parts = vec![p.clone()];
+        a.begin_tube_revision(0, true);
+        for choice in ["Channel (U)", "Keep faces", "Mirrored C", "Channel (U)", "Create copy"] {
+            for _ in 0..3 {
+                l.frame(&mut a, vec![], Modifiers::NONE);
+            }
+            assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
+            l.click(&mut a, choice, Modifiers::NONE);
+        }
+        assert_eq!(a.tube_parts().len(), 2, "{}", crate::ui_parts::shown_text(l.out.as_ref().unwrap()));
+        assert_eq!(a.tube_parts()[0], p);
+        let revised = &a.tube_parts()[1];
+        assert_eq!(revised.section.shape, Shape::Channel);
+        assert_eq!((revised.section.width, revised.section.height), (80., 50.));
+        assert_eq!(revised.features[0].on, On::Face(Face::Bottom));
+    }
+
+    #[test]
+    fn inspect_stock_properties_and_select_a_different_contact_line() {
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, _dir) = tube_window("inspect_section");
+        app.pick_tube(0);
+        app.screen = Screen::Part3D;
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let before = app.tube_parts().to_vec();
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Stock\nproperties", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Metal area") && list.shows("Resting line") && list.shows("Weight per metre"));
+        list.click(&mut app, "270°", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(matches!(app.tube_review, Some(Review::Section(_, 3, None))));
+        list.click(&mut app, "Outline edges", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Outside") && list.shows("Inside") && list.shows("From"));
+        list.click(&mut app, "03", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(matches!(app.tube_review, Some(Review::Section(_, 3, Some(2)))));
+        list.click(&mut app, "Balance and weight", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(matches!(app.tube_review, Some(Review::Section(_, 3, None))));
+        list.click(&mut app, "Close", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(app.tube_review.is_none());
+        app.tube_review = Some(Review::stock(&before[1]));
+        wait(&mut list, &mut app);
+        assert!(list.shows("Round stock has no preferred flat."));
+        assert_eq!(app.tube_parts(), before);
+    }
+
+    #[test]
+    fn inspect_cam_with_a_second_post_without_changing_the_drawing() {
+        use crate::engine::{tubebench, tubeplan::Target};
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_cam");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let ini = dir.join("DEMO.ini");
+        std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
+        let before = app.tube_parts().to_vec();
+        app.tube_review = Some(Review::open_study(&ini, Target::Part(0)));
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Check CAM read-back", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        list.click(&mut app, "FE", Modifiers::NONE);
+        let start = std::time::Instant::now();
+        while matches!(app.tube_review, Some(Review::CheckingCam(_))) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
+            list.frame(&mut app, vec![], Modifiers::NONE);
+            std::thread::yield_now();
+        }
+        wait(&mut list, &mut app);
+        assert!(list.shows("CAM agrees") && list.shows("Read-back (bytes)"));
+        list.click(&mut app, "Main", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(!list.shows("CAM agrees"));
+        list.click(&mut app, "CAM read-back", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("CAM agrees"));
+        assert_eq!(app.tube_parts(), before);
+        assert_eq!(std::fs::read_to_string(ini).unwrap(), tubebench::demo::MACHINE_INI);
+    }
+
+    #[test]
+    fn choose_tools_by_code_and_see_the_result_in_the_post() {
+        use crate::engine::{tubelt8::target::DEMO_INI, tubeplan::Target};
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("choose_tools");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let ini = dir.join("DEMO.ini");
+        std::fs::write(&ini, DEMO_INI).unwrap();
+        let before = app.tube_parts().to_vec();
+        app.tube_review = Some(Review::open_study(&ini, Target::Part(0)));
+        wait(&mut list, &mut app);
+        for name in ["Automatic nozzle", "Nozzle 9  ·  17 mm", "Automatic extension", "Extension 2  ·  35 mm", "FE", "Target"] {
+            list.click(&mut app, name, Modifiers::NONE);
+            wait(&mut list, &mut app);
+        }
+        let Some(Review::Study(r, _, selected, _)) = &app.tube_review else { panic!("Missing review") };
+        assert_eq!(*selected, 14);
+        let applied = &r.programs[0].calculated.setting_check;
+        assert_eq!((applied.nozzle.code, applied.extension.code), (Some(9), Some(2)));
+        assert_eq!(applied.head_configuration, 2);
+        assert!(list.shows("17 mm") && list.shows("35 mm"));
+        assert_eq!(app.tube_parts(), before.as_slice());
+    }
+
+    #[test]
+    fn inspect_an_lt8_reference_folder_without_changing_the_job() {
+        use crate::engine::{tubebench::fixture, tubelt8::target::DEMO_INI};
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_set");
+        list.draw = |a, ui| { a.frame_ui(ui); a.tube_review_window(ui.ctx()); };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let folder = dir.join("Samples");
+        std::fs::create_dir(&folder).unwrap();
+        let before = app.tube_parts().to_vec();
+        std::fs::write(folder.join("DEMO.bpf"), fixture::target_angle(DEMO_INI)).unwrap();
+        app.tube_review = Some(Review::open_coverage(&folder));
+        wait(&mut list, &mut app);
+        assert!(list.shows("LT8 coverage") && list.shows("U channel") && list.shows("No data"));
+        for (tab, label) in [("Targets", "Reference set SHA-256"), ("Cases", "Missing examples only"), ("Files", "DEMO.bpf")] {
+            list.click(&mut app, tab, Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(list.shows(label), "{tab}");
+        }
+        list.click(&mut app, "DEMO.bpf", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(matches!(app.tube_review, Some(Review::Lt8(..))));
+        assert_eq!(app.tube_parts(),before.as_slice());
+    }
+
+    #[test]
+    fn inspect_the_target_and_the_tools_chosen_for_an_angle() {
+        use crate::engine::{tubebench::fixture, tubelt8::target::DEMO_INI};
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_target");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let file = dir.join("DEMO.bpf");
+        let bytes = fixture::target_angle(DEMO_INI);
+        std::fs::write(&file, &bytes).unwrap();
+        let before = app.tube_parts().to_vec();
+        app.tube_review = Some(Review::open_target(&file));
+        wait(&mut list, &mut app);
+        assert!(list.shows("LT8 target") && list.shows("Machine list"));
+        app.tube_review = Some(Review::open_lt8(&file));
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Target", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Tool selection") && list.shows("Nozzle"));
+        list.click(&mut app, "Fresh outputs", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("New drawing against saved programs") && list.shows("Measured"));
+        assert_eq!(app.tube_parts(), before.as_slice());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn inspect_and_reopen_an_end_in_the_correct_direction() {
+        use crate::engine::tubebench;
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_part_ends");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let file = dir.join("DEMO.bpf");
+        let bytes = tubebench::fixture::square_ends(|_|{}, true);
+        std::fs::write(&file, &bytes).unwrap();
+        let before = app.tube_parts().to_vec();
+        app.tube_review = Some(Review::open_lt8(&file));
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Part ends", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Packed ends agree") && list.shows("Separation"));
+        list.click(&mut app, "Cut 3", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        let Some(Review::Lt8(r, view, cursor, _)) = &app.tube_review else { panic!("Missing review") };
+        assert_eq!((*view, cursor.cut, cursor.point + 1), (6, 2, r.programs.trace[2].points));
+        list.click(&mut app, "Part ends", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Cut 1", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        let Some(Review::Lt8(_, view, cursor, _)) = &app.tube_review else { panic!("Missing review") };
+        assert_eq!((*view, cursor.cut, cursor.point), (6, 0, 0));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(app.tube_parts(), before);
+    }
+
+    #[test]
+    fn inspect_offsets_and_open_the_corrected_window() {
+        use crate::engine::tubebench;
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_offsets");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let file = dir.join("DEMO.bpf");
+        let bytes = tubebench::fixture::shifted_window();
+        std::fs::write(&file, &bytes).unwrap();
+        let before = app.tube_parts().to_vec();
+        app.tube_review = Some(Review::open_lt8(&file));
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Cut shifts", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Individual cut shifts"));
+        assert!(list.shows("+3.5 mm") && list.shows("203.5 to 223.5"));
+        list.click(&mut app, "Cut 2", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        let Some(Review::Lt8(_, view, cursor, _)) = &app.tube_review else { panic!("Missing review") };
+        assert_eq!((*view, cursor.cut, cursor.point), (6, 1, 0));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(app.tube_parts(), before);
+    }
+
+    #[test]
+    fn inspect_stored_records_and_return_to_the_main_program() {
+        use crate::engine::tubebench;
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_stored");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let file = dir.join("DEMO.bpf");
+        let before = app.tube_parts().to_vec();
+        for (bytes, result) in [
+            (tubebench::fixture_record(), "Rebuild matches"),
+            (tubebench::fixture::compact(|_| {}), "Rebuild differs"),
+        ] {
+            std::fs::write(&file, &bytes).unwrap();
+            app.tube_review = Some(Review::open_lt8(&file));
+            wait(&mut list, &mut app);
+            assert_eq!(list.shows("Check stored records"), result == "Rebuild differs");
+            list.click(&mut app, "Stored records", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(list.shows(result));
+            assert!(list.shows("Read-back agrees"));
+            assert!(list.shows("Stored bytes") && list.shows("Original size"));
+            list.click(&mut app, "Main", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(!list.shows("Stored bytes"));
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert_eq!(app.tube_parts(), before);
+        }
+    }
+
+    #[test]
+    fn inspect_design_dimensions_and_block_a_copy_until_the_conflict_is_cleared() {
+        use crate::engine::tubebench::design::tests::{bpf_file, sample};
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("inspect_design");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let file = dir.join("DEMO.bpf");
+        let design = dir.join("DEMO.artube");
+        std::fs::write(&file, bpf_file()).unwrap();
+        std::fs::write(&design, sample(300.)).unwrap();
+        app.tube_review = Some(Review::open_design(&design));
+        wait(&mut list, &mut app);
+        assert!(list.shows("Preview size agrees"));
+        assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("0.005 mm"));
+        assert!(list.shows("Save review…"));
+        app.tube_review = Some(Review::open_lt8(&file));
+        let Some(Review::Lt8(r, ..)) = &mut app.tube_review else { panic!() };
+        r.check_design(&design).unwrap();
+        assert!(r.require_design_match().is_ok());
+        std::fs::write(&design, b"broken").unwrap();
+        assert!(r.check_design(&design).is_err());
+        assert!(r.design.is_none() && r.require_design_match().is_err());
+        std::fs::write(&design, sample(306.35)).unwrap();
+        r.check_design(&design).unwrap();
+        let before = app.tube_parts().to_vec();
+        wait(&mut list, &mut app);
+        list.click(&mut app, "Compare design", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(list.shows("Copy blocked"));
+        assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("+6.350 mm"));
+        list.click(&mut app, "Copy to job", Modifiers::NONE);
+        wait(&mut list, &mut app);
+        assert!(!list.shows("Add editable copy"));
+        assert!(list.shows("Use Compare design to review the source."));
+        for text in ["Compare design", "Remove comparison", "Copy to job"] {
+            list.click(&mut app, text, Modifiers::NONE);
+            wait(&mut list, &mut app);
+        }
+        assert!(list.shows("Add editable copy"));
+        assert_eq!(app.tube_parts(), before);
+    }
+
+    #[test]
+    fn inspect_the_first_missing_exit_from_the_package() {
+        use crate::engine::{
+            tube::{EndCut, Section, Shape, TubePart},
+            tubebench, tubelt8,
+            tubeplan::Target,
+        };
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("end_contacts");
+        list.draw = |app, ui| {
+            app.frame_ui(ui);
+            app.tube_review_window(ui.ctx());
+        };
+        let ini = dir.join("DEMO.ini");
+        std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
+        let mut profile = tubelt8::Profile::read(&ini, None).unwrap();
+        profile.check_package = true;
+        let section = Section::with_radii(Shape::Angle, 116., Some(75.), 2., Some(0.), Some(4.), Some(2.)).unwrap();
+        let mut part = TubePart::new("Crosspiece", 1, "Demo", section, 500., 1).unwrap();
+        let e = EndCut { top: 30., side: -15., bevel: 10., ..Default::default() };
+        part.set_ends([e.clone(), e]).unwrap();
+        let report = tubelt8::Review::make("DEMO", &[part], None, Target::Part(0), &profile, "FE").unwrap();
+        let contacts = report.programs[0].package_check.as_ref().unwrap().contacts.as_ref().unwrap();
+        let [cut, point] = contacts.first_unresolved_path.unwrap();
+        app.tube_review = Some(Review::study(Ok(report)));
+        for _ in 0..4 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        assert!(matches!(app.tube_review.as_ref(), Some(Review::Study(_, 0, 17, _))));
+        list.click(&mut app, "Show missing exit", Modifiers::NONE);
+        for _ in 0..4 {
+            list.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        let Some(Review::Study(_, 0, 6, cursor)) = app.tube_review.as_ref() else { panic!("Expected the prepared path") };
+        assert_eq!([cursor.cut + 1, cursor.point + 1], [cut, point]);
+        assert!(!cursor.show_setup && cursor.playback.is_none());
+        assert!(list.shows("Next point"));
+    }
+
+    #[test]
+    fn inspect_bar_links_open_the_package_for_each_placement() {
+        use crate::engine::{
+            bars,
+            tube::{Section, Shape, TubePart},
+            tubebench, tubelt8,
+            tubeplan::{Plan, Target},
+        };
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("bar_links");
+        list.draw = |app, ui| {
+            app.frame_ui(ui);
+            app.tube_review_window(ui.ctx());
+        };
+        let ini = dir.join("DEMO.ini");
+        std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
+        let mut profile = tubelt8::Profile::read(&ini, None).unwrap();
+        profile.check_package = true;
+        let s = Section::new(Shape::Channel, 100., Some(60.), 4., None).unwrap();
+        let parts = [
+            TubePart::new("Crosspiece", 1, "Demo", s.clone(), 575., 3).unwrap(),
+            TubePart::new("Spacer", 1, "Demo", s, 365., 2).unwrap(),
+        ];
+        let plan = Plan::new(
+            &parts,
+            bars::Settings { length: 3200., trim: 12., tail: 180., common: true, ..Default::default() },
+        )
+        .unwrap();
+        let report = tubelt8::Review::make("DEMO", &parts, Some(&plan), Target::Bar(0), &profile, "FE").unwrap();
+        app.tube_review = Some(Review::study(Ok(report)));
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..4 {
+                list.frame(app, vec![], Modifiers::NONE);
+            }
+        };
+        wait(&mut list, &mut app);
+        for (row, index) in [0, 1, 1, 2, 2].into_iter().enumerate() {
+            assert!(matches!(app.tube_review.as_ref(), Some(Review::Study(_, _, 18, _))));
+            assert!(!list.shows("Next program"));
+            let mut centres = Vec::new();
+            fn links(s: &egui::Shape, centres: &mut Vec<Pos2>) {
+                match s {
+                    egui::Shape::Text(x) if matches!(x.galley.text(), "P1" | "P2" | "P3") => {
+                        centres.push(x.pos + x.galley.rect.center().to_vec2());
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| links(s, centres)),
+                    _ => {}
+                }
+            }
+            for c in &list.out.as_ref().unwrap().shapes {
+                links(&c.shape, &mut centres);
+            }
+            centres.sort_by(|a, b| a.y.total_cmp(&b.y));
+            assert_eq!(centres.len(), 5);
+            list.click_at(&mut app, centres[row], PointerButton::Primary, Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(
+                matches!(app.tube_review.as_ref(), Some(Review::Study(_, p, 17, _)) if *p == index),
+                "piece {}",
+                row + 1
+            );
+            assert!(list.shows("Part package") && list.shows("Next program"));
+            list.click(&mut app, "Bar layout", Modifiers::NONE);
+            wait(&mut list, &mut app);
+        }
+    }
+
+    #[test]
+    fn review_head_clearance_and_jump_to_the_limiting_station() {
+        use crate::engine::{tubebench, tubelt8, tubeplan::Target};
+        use crate::tubeoutput::Review;
+        for saved in [false, true] {
+            let (mut app, mut list, dir) = tube_window(if saved { "head_saved" } else { "head_drawing" });
+            list.draw = |app, ui| {
+                app.frame_ui(ui);
+                app.tube_review_window(ui.ctx());
+            };
+            let mut review = if saved {
+                let file = dir.join("DEMO.bpf");
+                std::fs::write(&file, tubebench::fixture::compact(|_| {})).unwrap();
+                Review::open_lt8(&file)
+            } else {
+                let ini = dir.join("DEMO.ini");
+                std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
+                let profile = tubelt8::Profile::read(&ini, None).unwrap();
+                Review::study(tubelt8::Review::make("DEMO", app.tube_parts(), None, Target::Part(0), &profile, "FE"))
+            };
+            let cursor = match &mut review {
+                Review::Lt8(_, _, c, _) | Review::Study(_, _, _, c) => c,
+                _ => unreachable!(),
+            };
+            cursor.head.profile = "1:2,10:3,30:9".into();
+            cursor.head.margin = 5.;
+            app.tube_review = Some(review);
+            let wait = |list: &mut List, app: &mut App| {
+                for _ in 0..4 {
+                    list.frame(app, vec![], Modifiers::NONE);
+                }
+            };
+            wait(&mut list, &mut app);
+            for text in ["Head", "Check head"] {
+                list.click(&mut app, text, Modifiers::NONE);
+                wait(&mut list, &mut app);
+            }
+            let report = match app.tube_review.as_ref().unwrap() {
+                Review::Study(r, _, 16, _) => r.head_check.as_ref().unwrap(),
+                Review::Lt8(r, 16, ..) => r.programs.head_check.as_ref().unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(report.cuts_within_margin > 0);
+            let row = &report.cuts[report.closest_cut_index - 1];
+            let (cut, point, trim) = (row.cut, row.closest.point_in_cut, row.program.is_none());
+            list.click(&mut app, "Open on path", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            let (tab, cursor) = match app.tube_review.as_ref().unwrap() {
+                Review::Study(_, _, tab, c) | Review::Lt8(_, tab, c, _) => (*tab, c),
+                _ => unreachable!(),
+            };
+            assert_eq!((tab, cursor.cut + 1, cursor.point + 1), (if trim { 9 } else { 6 }, cut, point));
+            assert!(list.shows("Next point"));
+            for text in ["Head", "Include approaches","Check head"]{
+                list.click(&mut app,text,Modifiers::NONE);
+                wait(&mut list,&mut app);
+            }
+            let approach=match app.tube_review.as_ref().unwrap(){
+                Review::Study(r,_,16,_)=>r.head_check.as_ref().unwrap().approaches.as_ref().unwrap(),
+                Review::Lt8(r,16,..)=>r.programs.head_check.as_ref().unwrap().approaches.as_ref().unwrap(),
+                _=>unreachable!(),
+            };
+            if let Some(k)=approach.closest_approach{
+                let picked=&approach.items[k-1];
+                let (cut,trim)=(picked.cut,picked.program.is_none());
+                list.click(&mut app,"Show approach setup",Modifiers::NONE);
+                wait(&mut list,&mut app);
+                let (tab,cursor)=match app.tube_review.as_ref().unwrap(){
+                    Review::Study(_,_,tab,c) | Review::Lt8(_,tab,c,_) =>(*tab,c),
+                    _=>unreachable!(),
+                };
+                assert_eq!((tab,cursor.cut+1),(if trim{9}else{6},cut));
+                assert!(cursor.show_setup);
+                assert!(list.shows("Approach travel"));
+            } else{
+                assert!(approach.items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn inspect_trim_and_return_to_the_saved_part_point_in_both_lt8_reviews() {
+        use crate::engine::{tubebench, tubelt8, tubeplan::Target};
+        use crate::tubeoutput::Review;
+        for original in [false, true] {
+            let (mut app, mut list, dir) = tube_window(if original { "trim_from_part" } else { "trim_from_study" });
+            list.draw = |a, ui| {
+                a.frame_ui(ui);
+                a.tube_review_window(ui.ctx());
+            };
+            app.tube_review = Some(if original {
+                let bpf = dir.join("DEMO.bpf");
+                std::fs::write(&bpf, tubebench::fixture::compact(|_| {})).unwrap();
+                Review::open_lt8(&bpf)
+            } else {
+                let ini = dir.join("DEMO.ini");
+                std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
+                let profile = tubelt8::Profile::read(&ini, None).unwrap();
+                Review::study(tubelt8::Review::make("DEMO", app.tube_parts(), None, Target::Part(0), &profile, "FE"))
+            });
+            let wait = |list: &mut List, app: &mut App| {
+                for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+            };
+            wait(&mut list, &mut app);
+            for text in ["Path", "Next point", "Trim path"] {
+                list.click(&mut app, text, Modifiers::NONE);
+                wait(&mut list, &mut app);
+            }
+            assert!(list.shows("Show in trim"));
+            assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("Point 1 of"));
+            for text in ["Next point", "Next point", "Path"] {
+                list.click(&mut app, text, Modifiers::NONE);
+                wait(&mut list, &mut app);
+            }
+            assert!(list.shows("Show in main"));
+            assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("Point 2 of"));
+            list.click(&mut app, "Trim path", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("Point 3 of"));
+            list.click(&mut app, "Cut setup", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            let body = crate::ui_parts::shown_text(list.out.as_ref().unwrap());
+            assert!(body.contains("Before cutting") && body.contains("Head range") && body.contains("Printed"));
+            list.click(&mut app, "Cut setup", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("Point 3 of"));
+            list.click(&mut app, "Show in trim", Modifiers::NONE);
+            wait(&mut list, &mut app);
+            assert!(matches!(&app.tube_review, Some(Review::Lt8(_, 1, ..) | Review::Study(_, _, 2, _))));
+            assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("pGeoInit("));
+            for (tab, trim) in [("Path", false), ("Trim path", true)] {
+                for text in [tab, "Next move"] {
+                    list.click(&mut app, text, Modifiers::NONE);
+                    wait(&mut list, &mut app);
+                }
+                let (trace, cursor) = match app.tube_review.as_ref().unwrap() {
+                    Review::Lt8(p, _, cursor, _) => (
+                        if trim { p.programs.stock_path() } else { &p.programs.trace[..] }, cursor),
+                    Review::Study(r, program, _, cursor) => (
+                        if trim { &r.trim_trace[..] } else { &r.programs[*program].trace[..] }, cursor),
+                    _ => unreachable!(),
+                };
+                let c = &trace[cursor.cut];
+                let output = c.at(cursor.point).unwrap().2.output.as_deref().unwrap();
+                let range = output.spans[0].program_lines;
+                assert!(list.shows("Move lines"));
+                list.click(&mut app, "Move lines", Modifiers::NONE);
+                wait(&mut list, &mut app);
+                let (tab, program, cursor) = match app.tube_review.as_ref().unwrap() {
+                    Review::Lt8(_, tab, cursor, _) => (*tab, 0, cursor),
+                    Review::Study(_, program, tab, cursor) => (*tab, *program, cursor),
+                    _ => unreachable!(),
+                };
+                assert_eq!(tab, usize::from(!original) + usize::from(trim));
+                assert_eq!(cursor.highlight, Some((tab, program, range)));
+                assert!(cursor.jump.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn play_the_whole_prepared_angle_and_check_trim_has_its_own_cursor() {
+        use crate::engine::tubebench;
+        use crate::tubeoutput::Review;
+        let (mut app, mut list, dir) = tube_window("play_angle");
+        list.draw = |a, ui| {
+            a.frame_ui(ui);
+            a.tube_review_window(ui.ctx());
+        };
+        let bpf = dir.join("DEMO.bpf");
+        std::fs::write(&bpf, tubebench::fixture::compact(|_| {})).unwrap();
+        app.tube_review = Some(Review::open_lt8(&bpf));
+        let wait = |list: &mut List, app: &mut App| {
+            for _ in 0..3 { list.frame(app, vec![], Modifiers::NONE); }
+        };
+        let click = |list: &mut List, app: &mut App, text: &str| {
+            list.click(app, text, Modifiers::NONE);
+            wait(list, app);
+        };
+        let position = |a: &App| match a.tube_review.as_ref().unwrap() {
+            Review::Lt8(_, tab, cursor, _) => (*tab, cursor.cut, cursor.point, cursor.playback.is_some()),
+            _ => unreachable!(),
+        };
+        wait(&mut list,&mut app);
+        for text in ["Path","Play path","Pause","Rewind","Next cut"]{
+            click(&mut list,&mut app,text);
+        }
+        assert_eq!(position(&app),(6,1,0,true));
+        for text in ["Focus cut","Turn stock","5/s","Next event","Previous event"]{
+            click(&mut list,&mut app,text);
+        }
+        for _ in 0..10 {
+            if list.shows("Open line"){break;}
+            click(&mut list,&mut app,"Next event");
+        }
+        let (_,cut,point,_)=position(&app);
+        assert_eq!(cut,1);
+        click(&mut list,&mut app,"Open line");
+        assert_eq!(position(&app),(0,cut,point,false));
+        if let Review::Lt8(_,_,cursor,_)=app.tube_review.as_ref().unwrap(){
+            let (tab,program,[a,b])=cursor.highlight.unwrap();
+            assert_eq!((tab,program,a),(0,0,b));
+            assert!(a>0);
+        }
+        click(&mut list,&mut app,"Trim path");
+        assert_eq!(position(&app),(9,0,0,false));
+        for text in ["Play path","Pause","Point details"]{
+            click(&mut list,&mut app,text);
+        }
+        assert!(!position(&app).3);
+        click(&mut list,&mut app,"Path");
+        assert_eq!(position(&app),(6,cut,point,false));
+        assert!(list.shows("Play path"));
     }
 
     #[test]

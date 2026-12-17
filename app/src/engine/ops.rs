@@ -160,10 +160,48 @@ const CUT_QUALITIES: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8", "9", "1
 const TEXTS: &[&str] = &["mark", "special", "note"];
 const CONTOUR_STATES: &[&str] = &["cut", "mark", "no-cut", "bend-line", "leave-out"];
 const GRAIN_LOCKS: &[&str] = &["free", "grain", "fixed"];
+const LT8_PRESET: Arg = a("preset", Ty::Str, "Saved name from tube-presets instead of settings and machine. Study options and grade can override saved choices for one run.");
+const LT8_PRESET_REV: Arg = a("preset_revision", Ty::Str, "With preset, require this revision from tube-presets.");
+const LT8_NOZZLE: Arg = a("nozzle", Ty::Int, "Nozzle code from tube-target tools.nozzles, including zero. Omit for automatic. Applies to the study and its trim.");
+const LT8_EXTENSION: Arg = a("extension", Ty::Int, "Focal extension code from tube-target tools.extensions. Omit for automatic. Use the code, not the length or head number.");
+const LT8_SETTINGS_CHECK: Arg = a("settings_check", Ty::Bool, "Require complete versioned LT8 settings for each part including tool lengths and needed trim values. Reject a substitute nozzle.");
+const LT8_EXPECT_SETTINGS: Arg = a("expect_settings", Ty::Str, "Require the settings_sha256 fingerprint reviewed with tube-target.");
+const LT8_HEAD_CHECK: Arg = c("head_check", &["report","require"], "Estimate head clearance to the uncut section along each prepared cut, including trim. Require stops at or within the margin. Includes paths. Excludes transfers and chucks.");
+const LT8_HEAD_MARGIN: Arg = a("head_margin", Ty::Num, "Required gap in mm, default 0. Supplying a margin or a profile requests a head report.");
+const LT8_HEAD_APPROACH: Arg = a("head_approach", Ty::Bool, "Also screen estimated approach stations and height samples. The first arrival and the actual controller path remain unknown. Default false.");
+const LT8_HEAD_PROFILE: Arg = a("head_profile", Ty::Str, "Measured height:radius pairs in mm, nearest first, comma separated. Include stand-off in heights. Omit to estimate only the listed target body, excluding the nozzle.");
+const LT8_CONTROLLER_KERF: Arg = a("controller_kerf", Ty::Bool, "Request controller compensation toward the waste for untabbed openings (default true). No drawing offset. Check kerf_side in the trace for the posted code.");
+const LT8_LEAD_LIMIT: Arg = a("lead_limit", Ty::Num, "Limit the lead length in the drawing plane to at least 0.01 mm. Checks arc length along the curve. Omit for a wall-based estimate on automatic leads.");
+const LT8_SHORT: Arg = a("short", Ty::Num, "Below this opening perimeter in mm select speed level 1. Give medium as well or omit both for estimates. Also applies to mark lengths.");
+const LT8_MEDIUM: Arg = a("medium", Ty::Num, "Through this perimeter in mm select level 2, above it level 3. Must exceed short. Ends, scrap splits and stock trims have separate rules.");
+const LT8_RAPID_CUT: Arg = c("rapid_cut", &["auto","off","mark","cut","both"], "Small head angle changes within runs. Requires an enabled LT8 target. Default auto follows the target and wall thickness");
+const LT8_MARK_GAS: Arg = a("mark_gas", Ty::Str, "Marking row. auto estimates nitrogen for AISI, otherwise standard. Or choose standard (28) or nitrogen (29).");
 const TUBE: Arg = r("part", Ty::Str, "The tube part: its number (from 1, as tube-info lists them) or its name");
-const TUBE_SECTIONS: &[&str] = &["round", "square", "rectangular"];
-const TUBE_FEATURES: &[&str] = &["hole", "slot", "rectangle"];
+const SIZE_NAME: Arg = r("size", Ty::Str, "Saved size name");
+const SIZE_REVISION: Arg = a("size_revision", Ty::Str, "With size, require this revision from tube-sizes");
+const SIZE_REPLACE: Arg = a("replace", Ty::Str, "For replacement only, current revision from tube-sizes");
+const SIZE_GRADES: Arg = a("also_materials", Ty::Str, "Additional allowed material names or numbers separated by semicolons");
+const SIZE_BAR: Arg = a("bar_length", Ty::Num, "Usual full bar length in mm, for receipts only");
+const SAVED_SIZE: Arg = a("size", Ty::Str, "Use a named size from tube-sizes instead of section dimensions. Its first material is the default. Give material to choose another listed grade.");
+const TUBE_SECTIONS: &[&str] = &["round", "square", "rectangular", "flat-oval", "angle", "angle-mirrored", "channel", "c-channel", "c-channel-mirrored"];
+const TUBE_FEATURES: &[&str] = &["hole", "slot", "rectangle", "mark", "contour"];
 const TUBE_FACES: &[&str] = &["top", "side", "bottom", "other-side"];
+
+const TUBE_DXF_ARGS: &[Arg] = &[
+    TUBE, r("file", Ty::Path, "ASCII DXF drawing with the features for one face in model space"),
+    a("layers", Ty::Str, "Layer roles separated by commas, e.g. HOLES=cut,ETCH=mark,BORDER=ignore. List defaults with tube-dxf."),
+    c("units", &["mm", "inch"], "Fallback for a drawing without declared units (default mm)"),
+    c("face", TUBE_FACES, "Flat to work on, or cardinal position on round stock"),
+    a("around", Ty::Num, "Position in degrees on round stock, in place of face"),
+    a("projected", Ty::Bool, "Project onto a round tube in one direction (default wraps the pattern)"),
+    a("along", Ty::Num, "Position of the pattern reference from the start in mm"),
+    a("across", Ty::Num, "Reference offset from the face centre in mm (default 0, must be 0 for wrap)"),
+    c("origin", &["center","drawing"], "Use the centre of the selected paths (default) or drawing zero"),
+    a("angle", Ty::Num, "Rotate the whole pattern from Along toward Across, −360 to 360 degrees"),
+    a("mirror", Ty::Bool, "Reflect the pattern across its length axis before rotation"),
+    a("expect", Ty::Str, "Refuse if the source_sha256 from tube-dxf differs"),
+    a("expect_review", Ty::Str, "Refuse if the review_sha256 for the drawing, part, layer choices and placement differs"),
+];
 
 pub static OPS: &[Op] = &[
     // --- job ---
@@ -286,59 +324,402 @@ pub static OPS: &[Op] = &[
         a("copy", Ty::Bool, "save-job: save as a new job under the first free name (\"DEMO-7 (1)\") instead of over its record; the copy holds no stock of the original (default false)"),
     ] },
     // --- tube parts (Tube cutting, TUB-19) ---
-    Op { name: "tube-add", group: "Tube", kind: Kind::Write, help: "Add a tube part to the job (TUB-3): a section (round, square or rectangular tube with its wall and outside corner radius, TU2, TU3), its length end to end and how many; both ends square (TU9; tube-end cuts a mitre or a bevel). The part's frame (TU1): X along the bar from the left end, Y across, Z up, the origin on the tube's axis; faces Top, Side (towards you in the starting view), Bottom and Other side. Refused with what to change when the sizes can't be a tube, or another tube part has the name.", args: &[
+    Op { name: "tube-sizes", group: "Tube", kind: Kind::Global, help: "List named tube, angle and channel sizes in the Library. Includes current material choices in order, the weld requirement if set, optional full bar length and a revision.", args: &[
+        a("size", Ty::Str, "Limit the list to this name"),
+    ] },
+    Op { name: "tube-size-save", group: "Tube", kind: Kind::Global, help: "Save an uncut stock size with its material choices. Use the complete specification to replace a saved size. Jobs and stock counts keep their copies.", args: &[
+        SIZE_NAME, SIZE_REPLACE,
+        Arg { name: "section", ty: Ty::Str, required: true, help: "Section shape and orientation", choices: TUBE_SECTIONS },
+        a("diameter", Ty::Num, "Outside round diameter in mm"), a("side", Ty::Num, "Outside square side in mm"),
+        a("width", Ty::Num, "Outside size across Y in mm"), a("height", Ty::Num, "Outside size along Z in mm"),
+        r("wall", Ty::Num, "Wall thickness in mm"), a("corner", Ty::Num, "Outside bend radius in mm"),
+        a("root", Ty::Num, "Inside root radius on angle or channel in mm"), a("toe", Ty::Num, "Free edge radius on angle or channel in mm"),
+        r("material", Ty::Str, "Default material name or number"), SIZE_GRADES, SIZE_BAR,
+        c("weld", &["round", "top", "side", "bottom", "other-side"], "Weld on a closed section. Omit to leave the station unspecified"),
+        a("weld_around", Ty::Num, "Weld angle on round tube in degrees from top toward side"),
+        a("weld_across", Ty::Num, "Weld offset on the flat in mm"), a("weld_clearance", Ty::Num, "Keep openings this far from the weld centre line in mm"),
+    ] },
+    Op { name: "tube-size-from-part", group: "Tube", kind: Kind::Write, help: "Save the section, material and weld requirement from a drawing as a Library size. Excludes cuts and order details. The Library change is separate from job undo.", args: &[
+        TUBE, SIZE_NAME, SIZE_REPLACE, SIZE_GRADES, SIZE_BAR,
+    ] },
+    Op { name: "tube-size-remove", group: "Tube", kind: Kind::Global, help: "Remove one named size without changing parts or counted stock.", args: &[
+        SIZE_NAME, r("revision", Ty::Str, "Current revision from tube-sizes"),
+    ] },
+    Op { name: "tube-add", group: "Tube", kind: Kind::Write, help: "Add tube, L angle or U/C channel with square ends. X runs along the bar from the left end. The section is centred on the outside box, Y across and Z up. Looking at the right end, angle has its upright on the left, channel opens up and c-channel opens right. Mirrored sections swap left and right. The reply lists the faces available for holes and their usable across limits. Set mitres and bevels with tube-end.", args: &[
         a("name", Ty::Str, "The part's name (default Tube 1, Tube 2…); no two tube parts of a job share one"),
-        Arg { name: "section", ty: Ty::Str, required: true, help: "The section's shape", choices: TUBE_SECTIONS },
+        SAVED_SIZE, SIZE_REVISION,
+        Arg { name: "section", ty: Ty::Str, required: false, help: "Section shape. Required unless using a saved size.", choices: TUBE_SECTIONS },
         a("diameter", Ty::Num, "round: the outside diameter, mm"), a("side", Ty::Num, "square: the outside side, mm"),
-        a("width", Ty::Num, "rectangular: the outside width across (Y), mm (also a square's side or a round tube's diameter)"), a("height", Ty::Num, "rectangular: the outside height (Z), mm"),
-        r("wall", Ty::Num, "The wall thickness, mm"), a("corner", Ty::Num, "square and rectangular: the outside corner radius, mm (default 2 × the wall, TU2)"),
+        a("width", Ty::Num, "Outside width along Y in mm for rectangular tube, flat oval (width greater than height), angle or channel. Also accepted for round and square tube"), a("height", Ty::Num, "Outside height along Z in mm for rectangular tube, flat oval (width greater than height), angle or channel"),
+        a("wall", Ty::Num, "The wall thickness, mm. Required unless using a saved size."), a("corner", Ty::Num, "Outside bend radius in mm. Omit for round or flat oval. Defaults to twice the wall for square and rectangular tube, zero for angle and channel"),
+        a("root", Ty::Num, "Angle and channel inside root radius in mm. Defaults to the outside bend less the wall, at least zero"),
+        a("toe", Ty::Num, "Angle and channel radius on the inside of each free edge in mm, from zero (default) to the wall thickness"),
         r("length", Ty::Num, "The part's length end to end, mm"), a("material", Ty::Str, "Material name or number (see catalog); default the job's"), a("qty", Ty::Int, "How many (default 1)"),
     ] },
+    Op { name: "tube-change", group: "Tube", kind: Kind::Write, help: "Change a tube part or make a copy. Keep omitted sizes, grade, quantity, cuts and order. Changing between open, box and round stock resets omitted radii. Refuse a size that loses a feature or end. Check the layout again with tube-bars.", args: &[
+        TUBE, SAVED_SIZE, SIZE_REVISION, a("name", Ty::Str, "New reference, unique within this job. A copy defaults to a numbered name"),
+        a("copy", Ty::Bool, "Add a separate design and leave the original in the order"),
+        a("reverse", Ty::Bool, "Turn the part end for end with its cuts before any roll or resize. Interchanges angle leg sizes. Omit measured readings first. Use copy=true to keep the original."),
+        a("roll", Ty::Bool, "Turn an angle or channel with all its cuts. Give another section from its orientations. Swaps width and height on quarter turns before applying size edits"),
+        a("from_right", Ty::Bool, "Keep all feature distances from the right end when changing length. Default from the left"),
+        a("default_radii", Ty::Bool, "Reset omitted radii to the section defaults. Otherwise keep previous settings in the same family"),
+        Arg { name: "section", ty: Ty::Str, required: false, help: "New section. Keep named faces unless roll=true", choices: TUBE_SECTIONS },
+        a("diameter", Ty::Num, "round: the outside diameter, mm"), a("side", Ty::Num, "square: the outside side, mm"),
+        a("width", Ty::Num, "Outside width along Y in mm for rectangular tube, flat oval (width greater than height), angle or channel. Also accepted for round and square tube"), a("height", Ty::Num, "Outside height along Z in mm for rectangular tube, flat oval (width greater than height), angle or channel"),
+        a("wall", Ty::Num, "The wall thickness, mm"), a("corner", Ty::Num, "Outside bend radius in mm. Omit for round or flat oval. Defaults to twice the wall for square and rectangular tube, zero for angle and channel"),
+        a("root", Ty::Num, "Angle and channel inside root radius in mm. Defaults to the outside bend less the wall, at least zero"),
+        a("toe", Ty::Num, "Angle and channel radius on the inside of each free edge in mm, from zero (default) to the wall thickness"),
+        a("length", Ty::Num, "The part's length end to end, mm"), a("material", Ty::Str, "Material name or number (see catalog); omit to keep the recorded grade"), a("qty", Ty::Int, "Pieces to make. Zero keeps only the design"),
+    ] },
     Op { name: "tube-remove", group: "Tube", kind: Kind::Write, help: "Take a tube part out of the job, with its features.", args: &[TUBE] },
-    Op { name: "tube-feature", group: "Tube", kind: Kind::Write, help: "Put a feature on a tube part (TUB-6): a round hole, a slot or a rectangle with corner radii, cut square to the face. Placed by face (square and rectangular tube) or by the angle round the tube (round tube; a face name is taken as its angle, TU1), the distance along the bar from the left end to its centre, and on a face the offset across from the face's centre line (TU4: seen from outside with the bar running left to right, + is up the face). Sizes that can't be cut are refused (TU10); where it lands is checked (TU6 on the flat, TU7 clear of the ends, TU8 not over another feature) and any problem is in the reply and in tube-info.", args: &[
+    Op { name: "tube-dxf", group: "Tube", kind: Kind::Read, help: "List layers, omitted objects and units for one face drawing. Add along and face or around to preview placement on the part with feature numbers, joins and review_sha256. Leaves the job unchanged.", args: TUBE_DXF_ARGS },
+    Op { name: "tube-import-dxf", group: "Tube", kind: Kind::Write, help: "Append all checked DXF marks and openings on one wall as editable features. Give along and face or around. For the reviewed placement supply expect_review from tube-dxf. A failed placement adds nothing.", args: TUBE_DXF_ARGS },
+    Op { name: "tube-label", group: "Tube", kind: Kind::Write, help: "Mark a centred label on a face or round tube. Each uninterrupted stroke becomes an editable mark. A failed placement adds nothing.", args: &[
+        TUBE, r("text", Ty::Str, "Part label, up to 64 characters. Letters, numbers, spaces and -+=.,:/#_()*"),
+        r("height", Ty::Num, "Capital height in mm, at least the configured marking minimum"),
+        a("angle", Ty::Num, "Text rotation on the face in degrees. Zero runs along the bar"),
+        c("face", TUBE_FACES, "Outside face to mark"), a("around",Ty::Num,"Centre angle on round tube in degrees"),
+        a("projected",Ty::Bool,"Keep the head direction fixed on round tube"),
+        r("along",Ty::Num,"Centre position along the tube in mm"),a("across",Ty::Num,"Centre offset in mm on a face or fixed projection"),
+    ] },
+    Op { name: "tube-feature", group: "Tube", kind: Kind::Write, help: "Put a feature on a tube part (TUB-6): a round hole, slot, rectangle with corner radii, continuous surface mark or closed contour. An entered contour may cross a box corner, a flat oval return or the heels on angle or channel. Use section.heel_pitch_mm and faces[].window_across_mm in tube-info. Keep clear of both free toes. On round tube choose a wrapped outline or a fixed head. Placed by outside face (square or rectangular tube, flat oval, angle or channel) or by the angle round the tube (round tube; a face name is taken as its angle, TU1), the distance along the bar from the left end to its centre, and on a face the offset across from the face's centre line (TU4: seen from outside with the bar running left to right, + is up the face). Sizes that can't be cut are refused (TU10); where it lands is checked (TU6 on the flat, TU7 clear of the ends, TU8 not over another feature) and any problem is in the reply and in tube-info.", args: &[
         TUBE, Arg { name: "kind", ty: Ty::Str, required: true, help: "What it cuts", choices: TUBE_FEATURES },
-        c("face", TUBE_FACES, "square and rectangular tube: the face it is on"), a("around", Ty::Num, "round tube: degrees round the tube from the top (0 top, 90 side, 180 bottom, 270 other side)"),
-        r("along", Ty::Num, "From the part's left end to the feature's centre, mm"), a("across", Ty::Num, "On a face: from the face's centre line to the feature's centre, mm (default 0)"),
+        c("face", TUBE_FACES, "Outside face. See section.faces in tube-info for available faces and across limits"), a("around", Ty::Num, "round tube: degrees round the tube from the top (0 top, 90 side, 180 bottom, 270 other side)"),
+        a("mark_chord", Ty::Bool, "Closed wrapped marks only. Place the start midway along the chord between point 2 and the last distinct point. Join both points and centre point 1 between them. The chord drop must be 0.000001 to 0.0025 mm."),
+        a("mark_half_gauge", Ty::Bool, "Closed wrapped marks only. Store half the CAM point gauge. This does not set engraving depth, power or stock thickness."),
+        a("joins", Ty::Str, "Mark only. Interior point numbers where two spans meet, in order, for example 2,5. No extra pierce. Use none to clear. Replacing the path clears omitted joins"),
+        a("path", Ty::Str, "For a mark or contour give along,across pairs in mm from the anchor. Repeat the first point to close a contour, for example 0,0 10,0 10,5 0,0."),
+        a("projected", Ty::Bool, "For round tube, hold one head direction and measure on a plane facing it. False wraps the outline around the tube."),
+        r("along", Ty::Num, "From the part's left end to the feature's centre, mm"), a("across", Ty::Num, "Offset from the face centre or fixed head centre line in mm (default 0)"),
         a("diameter", Ty::Num, "hole: its diameter, mm"), a("length", Ty::Num, "slot: end to end, mm"), a("width", Ty::Num, "slot: across it, mm; rectangle: along the bar, mm"),
         a("height", Ty::Num, "rectangle: across the face, mm"), a("corner", Ty::Num, "rectangle: the radius of its corners, mm (default 0)"),
         a("angle", Ty::Num, "slot: its angle on the face, degrees; 0 along the bar, counter-clockwise seen from outside (default 0)"),
+        a("entry_angle", Ty::Num, "Start a hole, slot or rectangle on a ray from its centre. Degrees from positive Along toward Across, independent of slot angle. Omit for the usual start"),
+        a("lead_length", Ty::Num, "Straight entry length in the opening plane, in mm. At least 0.01. The pierce must lie strictly inside the opening"),
+        a("lead_angle", Ty::Num, "Bearing from pierce to entry in degrees from Along toward Across. Defaults to the usual direction on a new lead"),
+        a("lead_radius", Ty::Num, "Tangent arc radius in mm. Its whole circle must fit inside the opening. Use a side or a rounded corner. Replaces a straight lead"),
+        a("lead_sweep", Ty::Num, "Arc sweep in degrees from 1 to 180. Defaults to 90 on a new arc. Projected arcs keep the head direction fixed"),
+        a("finish_begin", Ty::Num, "First closing boundary on a continuous flat opening, entered contour, wrapped sharp rectangle or projected hole or slot. Measure back from closure on the outside surface in mm. Defaults to 5."),
+        a("finish_last", Ty::Num, "Last closing boundary in mm before closure. Defaults to 1. Keep below finish_begin."),
+        a("cap_run", Ty::Num, "Flat slot only. Include this much straight from each tangency with the adjoining cap, in mm. Zero for tangent joins. A change clears any fitted cap reading."),
+        a("join_along", Ty::Bool, "Join the two semicircles of a flat or projected hole along the bar. Defaults to across, except on small projected holes. Replaces arc_joins."),
+        a("arc_joins", Ty::Str, "Projected hole only. Two arc bearings from Along toward Across in degrees, e.g. 45,225. Each in [0,360). Replaces join_along."),
+        a("finish_stops", Ty::Str, "Flat hole, flat slot with separate caps or projected hole. One or two intermediate distances back from closure in mm, e.g. 4,3 between finish_begin and finish_last. Use none to clear."),
+        a("tabs", Ty::Int, "Number of micro-joints, from 1 to 32. Optional with tab_positions. Use 0 alone to remove"),
+        a("tab_width", Ty::Num, "Width of each uncut tab on the developed path in mm. Required when adding tabs"),
+        a("tab_at", Ty::Num, "Restore equal spacing. Centre of the first tab as a percentage of one spacing from the start. Default 50"),
+        a("tab_positions", Ty::Str, "Individual tab centres as percentages of the entire developed outline from the start, e.g. 15,41,76. Use increasing order and omit tab_at."),
+        a("optional_tabs", Ty::Bool, "Use optional LT8 joints. Preview keeps both standard and optional tabs in place"),
+    ] },
+    Op { name: "tube-split", group: "Tube", kind: Kind::Write, help: "Cut the waste of a window into two pieces. Insert the split on a flat immediately before a closed opening. For a window across a corner or heel you can choose another face. Keep both ends in the waste on both walls. The opening and later features move up one number. Edit or remove the split like a feature.", args: &[
+        TUBE, r("feature", Ty::Int, "The existing opening, from 1. Use a hole, window or slot without tabs."),
+        c("face", TUBE_FACES, "The face to split. Defaults to the opening's anchor face."),
+        a("across", Ty::Num, "Line position in mm on that face. Defaults to the anchor on its own face, otherwise the face centre."),
+        a("gap", Ty::Num, "Gap in mm inside each edge of the opening. Estimated default 0.1."),
     ] },
     Op { name: "tube-feature-remove", group: "Tube", kind: Kind::Write, help: "Take a feature off a tube part (the others keep their order, renumbered).", args: &[TUBE, r("feature", Ty::Int, "The feature's number on the part, from 1 (as tube-info lists them)")] },
     Op { name: "tube-feature-change", group: "Tube", kind: Kind::Write, help: "Change a feature on a tube part (TU17): where it is (face or around, along, across) and its sizes (a hole's diameter; a slot's length, width and angle; a rectangle's width, height and corner radius); each value given replaces the one it had, the rest stay. Its kind can't change: take it off with tube-feature-remove and put the new one on with tube-feature. The same checks as a new feature: sizes that can't be cut are refused (TU10), where it lands is checked (TU6–TU8) and any problem is in the reply and in tube-info. It keeps its number and its place in the cut order.", args: &[
         TUBE, r("feature", Ty::Int, "The feature's number on the part, from 1 (as tube-info lists them)"),
-        c("face", TUBE_FACES, "square and rectangular tube: the face it goes on"), a("around", Ty::Num, "round tube: degrees round the tube from the top (0 top, 90 side, 180 bottom, 270 other side)"),
-        a("along", Ty::Num, "From the part's left end to the feature's centre, mm"), a("across", Ty::Num, "On a face: from the face's centre line to the feature's centre, mm"),
+        a("clear_mark_heights", Ty::Bool, "Return a mark to the nominal cylinder and full CAM gauge. Replacing path also clears both. Keep the same path to preserve the measurements on a move."),
+        c("face", TUBE_FACES, "Outside face. See section.faces in tube-info for available faces and across limits"), a("around", Ty::Num, "round tube: degrees round the tube from the top (0 top, 90 side, 180 bottom, 270 other side)"),
+        a("mark_chord", Ty::Bool, "Closed wrapped marks only. Place the start midway along the chord between point 2 and the last distinct point. Join both points and centre point 1 between them. The chord drop must be 0.000001 to 0.0025 mm."),
+        a("mark_half_gauge", Ty::Bool, "Closed wrapped marks only. Store half the CAM point gauge. This does not set engraving depth, power or stock thickness."),
+        a("joins", Ty::Str, "Mark only. Interior point numbers where two spans meet, in order, for example 2,5. No extra pierce. Use none to clear. Replacing the path clears omitted joins"),
+        a("path", Ty::Str, "For a mark or contour give along,across pairs in mm from the anchor. Repeat the first point to close a contour, for example 0,0 10,0 10,5 0,0."),
+        a("projected", Ty::Bool, "For round tube, hold one head direction and measure on a plane facing it. False wraps the outline around the tube."),
+        a("along", Ty::Num, "From the part's left end to the feature's centre, mm"), a("across", Ty::Num, "Offset from the face centre or fixed head centre line in mm"),
         a("diameter", Ty::Num, "hole: its diameter, mm"), a("length", Ty::Num, "slot: end to end, mm"), a("width", Ty::Num, "slot: across it, mm; rectangle: along the bar, mm"),
         a("height", Ty::Num, "rectangle: across the face, mm"), a("corner", Ty::Num, "rectangle: the radius of its corners, mm"),
         a("angle", Ty::Num, "slot: its angle on the face, degrees; 0 along the bar, counter-clockwise seen from outside"),
+        a("clear_cap_reading", Ty::Bool, "Keep the closing distances and cap run on a measured flat slot but return to nominal caps."),
+        a("clear_wrapped_reading", Ty::Bool, "Return the two arcs of a wrapped sharp rectangle to their nominal entry and direction. Keep the lead and closing distances."),
+        a("clear_rectangle_reading", Ty::Bool, "Return a narrow rectangular window to the nominal straight lengths. Keep its entry, lead and finish distances."),
+        a("clear_lead_midpoint", Ty::Bool, "Drop just the measured halfway position on a projected straight lead and keep its length, direction and entry."),
+        a("clear_arc_spacing", Ty::Bool, "Return a projected hole to calculated spacing. Keep the entry, arc joins and finish distances."),
+        a("clear_projection_reading", Ty::Bool, "Keep the closing distances on a projected slot and return to the nominal cylinder and slot ends."),
+        a("auto_finish", Ty::Bool, "Clear the closing boundaries, joins, cap measurements and measured arc spacing together."),
+        a("auto_lead", Ty::Bool, "Clear a straight or arc lead and restore automatic entry"),
+        a("auto_entry", Ty::Bool, "Set true to clear the entry angle and return to the usual start"),
+        a("entry_angle", Ty::Num, "Start a hole, slot or rectangle on a ray from its centre. Degrees from positive Along toward Across, independent of slot angle. Omit for the usual start"),
+        a("lead_length", Ty::Num, "Straight entry length in the opening plane, in mm. At least 0.01. The pierce must lie strictly inside the opening"),
+        a("lead_angle", Ty::Num, "Bearing from pierce to entry in degrees from Along toward Across. Defaults to the usual direction on a new lead"),
+        a("lead_radius", Ty::Num, "Tangent arc radius in mm. Its whole circle must fit inside the opening. Use a side or a rounded corner. Replaces a straight lead"),
+        a("lead_sweep", Ty::Num, "Arc sweep in degrees from 1 to 180. Defaults to 90 on a new arc. Projected arcs keep the head direction fixed"),
+        a("finish_begin", Ty::Num, "First closing boundary on a continuous flat opening, entered contour, wrapped sharp rectangle or projected hole or slot. Measure back from closure on the outside surface in mm. Defaults to 5."),
+        a("finish_last", Ty::Num, "Last closing boundary in mm before closure. Defaults to 1. Keep below finish_begin."),
+        a("cap_run", Ty::Num, "Flat slot only. Include this much straight from each tangency with the adjoining cap, in mm. Zero for tangent joins. A change clears any fitted cap reading."),
+        a("join_along", Ty::Bool, "Join the two semicircles of a flat or projected hole along the bar. Defaults to across, except on small projected holes. Replaces arc_joins."),
+        a("arc_joins", Ty::Str, "Projected hole only. Two arc bearings from Along toward Across in degrees, e.g. 45,225. Each in [0,360). Replaces join_along."),
+        a("finish_stops", Ty::Str, "Flat hole, flat slot with separate caps or projected hole. One or two intermediate distances back from closure in mm, e.g. 4,3 between finish_begin and finish_last. Use none to clear."),
+        a("tabs", Ty::Int, "Number of micro-joints, from 1 to 32. Optional with tab_positions. Use 0 alone to remove"),
+        a("tab_width", Ty::Num, "Width of each uncut tab on the developed path in mm. Required when adding tabs"),
+        a("tab_at", Ty::Num, "Restore equal spacing. Centre of the first tab as a percentage of one spacing from the start. Default 50"),
+        a("tab_positions", Ty::Str, "Individual tab centres as percentages of the entire developed outline from the start, e.g. 15,41,76. Use increasing order and omit tab_at."),
+        a("optional_tabs", Ty::Bool, "Use optional LT8 joints. Preview keeps both standard and optional tabs in place"),
     ] },
-    Op { name: "tube-order", group: "Tube", kind: Kind::Write, help: "Change the order a tube part's features are cut in (TU13): move one feature to another place; the others keep their order and are numbered again, so a feature's number is its place in the cut order. The part's cutting run is the left end first (the start cut), the features in their order, the right end last (the separation cut, TU14); tube-info gives the run with each cut's times.", args: &[
-        TUBE, r("feature", Ty::Int, "The feature to move: its number on the part, from 1"), r("to", Ty::Int, "Its new place in the cut order, from 1 (1: first after the start cut)"),
+    Op { name: "tube-pattern", group: "Tube", kind: Kind::Write, help: "Repeat a feature on an angle, channel or tube. The original remains the first cut. Copies enter the cut order immediately after it and stay individually editable. A preceding scrap split follows its opening. Check the complete part before adding any copies (TU408–413).", args: &[
+        TUBE, r("feature", Ty::Int, "The feature to repeat, numbered from 1. Choose the opening when it has a scrap split."),
+        a("stations", Ty::Int, "Number of stations along the bar including the picked one. Default 1."),
+        a("pitch", Ty::Num, "Signed distance along between stations in mm. A negative value goes toward the left end."),
+        a("positions", Ty::Str, "Exact Along locations in mm instead of stations and pitch. Include the picked location first, e.g. 60,100,147.5."),
+        a("rows", Ty::Int, "Positions at each station including the first. Default 1."),
+        a("spacing", Ty::Num, "Signed row spacing in mm Across on a face or degrees around round tube. Use 360 divided by rows for a full ring."),
+        a("advance", Ty::Num, "Shift the first row at each new station in the same units as spacing. Default 0."),
+        a("alternate", Ty::Bool, "Apply advance only to even-numbered stations, returning to the original offset at 3, 5 and so on."),
+        a("alternate_rows", Ty::Int, "Number of positions on even stations only. Defaults to rows."),
+        a("snake", Ty::Bool, "Cut the rows in reverse order on even stations."),
+        a("starts", Ty::Str, "First row to cut at each station, numbered from 1. A negative pick reverses travel. Example 2,-3 starts at row 2 then at row 3 backwards. The picked feature anchors the first pick. Later stations follow snake when the list ends."),
+        a("opposite", Ty::Bool, "Cut a second aligned hole, slot or rectangle on the opposite wall at every position. Requires two parallel faces or round tube."),
+        a("preview", Ty::Bool, "Return the proposed part and cutting order without changing the job."),
     ] },
-    Op { name: "tube-end", group: "Tube", kind: Kind::Write, help: "Cut a tube part's end (TUB-7): square, a mitre and a bevel. A mitre is the end's plane turned seen from the Top (top=, degrees: + makes the Side the short side at that end) and/or seen from the Side (side=: + makes the Top the short side), each within ±60° (TU19); the part's length stays end to end at each end's long point, and the reply gives it at its shortest. A bevel (bevel=, 0–45°) leans the cut back from the end's plane for a weld, the outside shorter than the inside (TU20). The head cuts a mitre with its tool in the end's plane and tilts further by the bevel; tube-info's run and the 3D view show it. Each value given replaces the one the end had, the rest stay; square=true sets all three to 0. end=both gives both ends the same angles (+ side at both ends: the Top shorter than the Bottom, like a frame's side). Refused when the two ends would meet inside the part, or when a bevel and its mitre together reach 90° (the head would be inside the tube). Features are checked against the slanted ends (TU7) and any problem is in the reply.", args: &[
+    Op { name: "tube-order", group: "Tube", kind: Kind::Write, help: "Reorder features on one tube part. Move one feature with feature and to, or choose auto for a complete proposal. The start and separation stay in place. Automatic order preserves marks and keeps each scrap split with its opening. Check the new travel before use. Feature numbers follow the new order.", args: &[
+        TUBE, a("feature", Ty::Int, "Manual move only. Current feature number from 1"), a("to", Ty::Int, "Manual move only. New position from 1"),
+        Arg { name: "auto", ty: Ty::Str, required: false, choices: &["travel","rotation"], help: "Minimize nominal lifted travel in mm or stock turn in degrees. The other quantity breaks ties. Larger runs use a bounded search." },
+        a("fixed", Ty::Str, "With auto, hold feature numbers in place. Example 2,5-7. Cuts cannot cross them. Either member holds a split pair."),
+        LT8_PRESET, LT8_PRESET_REV,
+        a("settings", Ty::Path, "With auto, check steady-rest travel using LT8 .ini or .bpf settings. Requires grade. Rebuild and check the resulting single-part CAM, ends and moves. Omit for drawing only."),
+        a("machine", Ty::Int, "Machine slot for a multi-target BPF"),
+        a("grade", Ty::Str, "Material code from the selected LT8 settings."),
+        LT8_NOZZLE, LT8_EXTENSION, LT8_SETTINGS_CHECK, LT8_EXPECT_SETTINGS,
+        LT8_CONTROLLER_KERF, LT8_LEAD_LIMIT, LT8_SHORT, LT8_MEDIUM, LT8_RAPID_CUT, LT8_MARK_GAS,
+        a("preview", Ty::Bool, "Review the proposed sequence without writing the job. Automatic proposals include before and after travel, new positions and the original feature numbers."),
+    ] },
+    Op { name: "tube-end", group: "Tube", kind: Kind::Write, help: "Cut a square, mitred, bevelled, coped or measured end (TUB-7). On closed tube, profile= replaces the end with an ordered path on the surface. On angle or channel, set back a free leg with cope= and setback= on a square base. Use both for two channel flanges. Repeat for a different setback on each flange. A mitre is the end's plane turned seen from the Top (top=, degrees: + makes the Side the short side at that end) and/or seen from the Side (side=: + makes the Top the short side), each within ±60° (TU19); the part's length stays end to end at each end's long point, and the reply gives it at its shortest. A bevel (bevel=, 0–45°) leans the cut back from the end's plane for a weld, the outside shorter than the inside (TU20). The head cuts a mitre with its tool in the end's plane and tilts further by the bevel; tube-info's run and the 3D view show it. Each value given replaces the one the end had, the rest stay; square=true clears the entire end. end=both gives both ends the same angles (+ side at both ends: the Top shorter than the Bottom, like a frame's side). Refused when the two ends would meet inside the part, or when a bevel and its mitre together reach 90° (the head would be inside the tube). Features are checked against the slanted ends (TU7) and any problem is in the reply.", args: &[
         TUBE, Arg { name: "end", ty: Ty::Str, required: true, help: "Which end: left (the start cut), right (the separation cut) or both", choices: &["left", "right", "both"] },
         a("top", Ty::Num, "The mitre seen from the Top, degrees (−60 … 60; 0 square)"), a("side", Ty::Num, "The mitre seen from the Side, degrees (−60 … 60; 0 square)"),
-        a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "true: the end cut square again (top, side and bevel 0)"),
+        a("bevel", Ty::Num, "The bevel for a weld, degrees (0 … 45; 0 none)"), a("square", Ty::Bool, "Clear all shaping on the chosen end"),
+        a("clear_readings", Ty::Bool, "Discard measured positions and round shoulder guides on the selected end. Keep the end shape and ordinary dimensions."),
+        a("start_at", Ty::Num, "Start this closed end at a distance in mm around the outside from Top toward Side. A chosen left start needs its own cut."),
+        a("start_setback", Ty::Num, "On a measured end only, setback into the part in mm at start_at to identify an edge on a return. A new start_at clears the previous setback."),
+        a("auto_start", Ty::Bool, "Clear the chosen end start. A square left end with no corner run can use stock trim or a shared cut."),
+        a("corner_run", Ty::Num, "Divide each flat this many mm from both rounded corners of a square or stepped box end. Zero clears the divisions. A left corner run needs a separate start cut."),
+        a("profile", Ty::Str, "Distance around the outside from Top toward Side and setback into the part, in mm. Example 0,0 15,6 25,0 end,0. Start at 0 and close at end with the starting setback. Include a zero setback and at least one positive setback."),
+        a("radial", Ty::Bool, "Keep the head transverse on closed tube. Use Top or Side alone, with no bevel. False selects a tilted mitre."),
+        a("cope", Ty::Str, "Free leg to set back. Choose side, bottom, other-side, top or both channel flanges as applicable."),
+        a("setback", Ty::Num, "Shorten the selected leg by this many mm. Zero clears its cope."),
+        a("land", Ty::Num, "Distance in mm from the outside of the leg to the return cut. Defaults to the end of the root."),
+        a("chamfer", Ty::Num, "Size in mm of the 45 degree transition on the full-length side. Defaults to zero."),
     ] },
-    Op { name: "tube-nest", group: "Tube", kind: Kind::Write, help: "Place all ordered tube pieces on bars, grouped by section and material. Saves the layout in the job. Omitted settings keep their saved values. Stock sizes are unlimited and remnants are marked only.", args: &[
+    Op { name: "tube-end-step", group: "Tube", kind: Kind::Write, help: "Add, edit or remove a permanent projecting tongue or recessed notch on the flat of a box tube or around a round tube. End to end length includes the tongues. Use one type and up to four steps per end. Use tube-end square=true to clear an end.", args: &[
+        TUBE, Arg { name: "end", ty: Ty::Str, required: true, help: "Left, right or both ends", choices: &["left", "right", "both"] },
+        a("step", Ty::Int, "Number of an existing step on the end, from 1. Omit to add a new step."),
+        c("kind", &["tongue", "notch"], "Permanent projection or recess. Required for a new step."),
+        c("face", TUBE_FACES, "Box tube face. Give kind alone to use a centred default step on the next unused face."),
+        a("across", Ty::Num, "Centre of the step in mm from the face centreline, as for a hole (default 0)."),
+        a("around", Ty::Num, "On round tube, centre in degrees around the tube. Zero is top. Use instead of face and across."),
+        a("width", Ty::Num, "Width in mm across a flat or along the outside arc. Give depth and either face or around, or use kind alone for an initial size."),
+        a("depth", Ty::Num, "Extension from the shoulder or depth from the end in mm. Required with face for a new step."),
+        a("remove", Ty::Bool, "Remove the given step and close up the numbers."),
+    ] },
+    Op { name: "tube-stock", group: "Tube", kind: Kind::Global, help: "List full bars and measured drops currently on hand in this Library. Read the revision before a stocktake.", args: &[
+        a("history", Ty::Bool, "Include each receipt, stocktake and use with measured returns"),
+    ] },
+    Op { name: "tube-receive", group: "Tube", kind: Kind::Write, help: "Receive a new lot of bars or measured drops in the Library. Take the section and material from a part or a named size. For drops give the measured length. A job undo does not undo stock changes.", args: &[
+        SAVED_SIZE, SIZE_REVISION, a("material", Ty::Str, "With size, choose one of its materials"),
+        a("part", Ty::Str, "Part number or name for the exact section and material. Omit with size."), r("ref", Ty::Str, "New stock reference, up to 64 characters"),
+        a("length", Ty::Num, "Raw length of each bar in mm. Only full bars can take the length from a saved size."), r("qty", Ty::Int, "Number of bars on hand"), a("remnant", Ty::Bool, "These are measured drops, to try before full bars"),
+    ] },
+    Op { name: "tube-count", group: "Tube", kind: Kind::Global, help: "Record the current count of one existing bar lot in the Library. A count of zero removes the lot. Read tube-stock first.", args: &[
+        r("ref", Ty::Str, "Stock reference from tube-stock"), r("revision", Ty::Str, "Current stock revision from tube-stock"), r("qty", Ty::Int, "Actual count on hand, zero to remove"),
+    ] },
+    Op { name: "tube-issue", group: "Tube", kind: Kind::Write, help: "Record all bars used on a saved inventory layout. This deducts the stock now, independently of job undo. Omit returns to credit no drops. Only use for bars actually consumed.", args: &[
+        a("returns", Ty::Str, "Measured raw drops as bar number and length in mm, e.g. 1:850,3:1160. Each gets its own stock reference."),
+    ] },
+    Op { name: "tube-nest", group: "Tube", kind: Kind::Write, help: "Place all ordered tube pieces on bars, grouped by section and material. Saves the layout in the job. Omitted settings keep their saved values. Use inventory=true for counted Library bars or inventory=false for unlimited stock lengths. Nesting does not consume stock.", args: &[
+        a("inventory", Ty::Bool, "Load current Library stock and use only compatible bars and measured drops. Omit length and lengths in this mode."),
         a("length", Ty::Num, "Stock length in mm (6000)"), a("lengths", Ty::Str, "Additional lengths in mm, comma-separated. Empty clears them."),
         a("trim", Ty::Num, "Front trim in mm (10)"), a("tail", Ty::Num, "Reserved tail in mm (200)"), a("gap", Ty::Num, "Gap between pieces in mm (5)"),
+        a("reverse", Ty::Bool, "Allow turning eligible pieces end for end on matching stock. Off initially. Keep the original layout on ties. Check reversed and reverse_exclusions with tube-bars."),
+        a("mitres", Ty::Str, "off (default), gap for matching slopes, fit for matching or unequal planar slopes with two cuts, share for one coincident planar cut. Give gap and fit a positive part gap. Radial pairs must match and stay separate. Offline only."),
         a("common", Ty::Bool, "Share adjacent square ends (false)"), a("remnant", Ty::Num, "Minimum leftover worth keeping in mm (500)"),
     ] },
     Op { name: "tube-bars", group: "Tube", kind: Kind::Read, help: "List the saved bars with each part, start and end, shared cuts and reusable leftovers. Use tube-nest to refresh a stale layout.", args: &[] },
+    Op { name: "tube-print", group: "Tube", kind: Kind::Read, help: "Write an operator bar plan to a new PDF. Includes stock, part order, shared starts, nominal operations, free drop and reserved tail. Checks the saved layout and records its revision. Does not print directly or issue stock.", args: &[
+        r("out", Ty::Path, "New .pdf file"), a("bar", Ty::Str, "One numbered bar from tube-bars or all (default)"),
+        a("paper", Ty::Str, "a4 (default) or letter"),
+    ] },
+    Op { name: "program-status", group: "Tube", kind: Kind::Read, help: "Check saved sheet programs and offline tube reviews against this job. Count each matching bar once. A design alone credits no bar pieces. Select the same options as tube-lt8 to verify its target. Nothing is written or released.", args: &[
+        a("reviews", Ty::Str, "Saved tube-program and tube-lt8 .json files, separated by semicolons or given as a JSON list. Choose up to 1024 files."),
+        a("dir", Ty::Path, "Sheet export base above the job folder. Compares the active sheet post. Omit to leave sheets unchecked."),
+        LT8_PRESET, LT8_PRESET_REV,
+        a("settings", Ty::Path, "Select the LT8 .ini or .bpf and supply grade to check LT8 studies"),
+        a("machine", Ty::Int, "LT8 machine slot for a multi-target BPF"),
+        a("grade", Ty::Str, "LT8 material code to compare"),
+        LT8_EXPECT_SETTINGS, LT8_NOZZLE, LT8_EXTENSION, LT8_CONTROLLER_KERF,
+        LT8_LEAD_LIMIT, LT8_SHORT, LT8_MEDIUM, LT8_RAPID_CUT, LT8_MARK_GAS,
+        a("down_before", Ty::Str, "Same head-down requests as in tube-lt8, including estimate. Default none."),
+        c("require", &["sheets", "paths", "lt8", "packages", "mixed"], "Fail unless the sheet export matches, every bar has a path review, every bar has a matching LT8 study without outstanding notices or failed checks, all such studies cover package read-back, or both sheets and LT8 studies match. Offline status only."),
+    ] },
     Op { name: "tube-program", group: "Tube", kind: Kind::Read, help: "Create an offline review of the ordered 3D cuts for one design or nested bars. Choose part or bar, never both. No machine output. With out, save the full paths and return a summary.", args: &[
         a("part", Ty::Str, "One copy of this design, by name or number"), a("bar", Ty::Str, "A bar number from tube-bars, or all"), a("out", Ty::Path, "New .json review file"),
     ] },
-    Op { name: "tube-bpf", group: "Tube", kind: Kind::Global, help: "Regenerate the LT8 main program for review from a BPF file with its own CAM and machine settings. Does not build a loadable machine file.", args: &[
-        r("file", Ty::Path, "Source .bpf part"), a("out", Ty::Path, "New .json review file"),
+    Op { name: "tube-lt8", group: "Tube", kind: Kind::Read, help: "Generate an estimated offline LT8 study from a native design or one saved bar. Select part or bar, never both. A BPF supplies only the target identity and settings. An INI targets 02.01.00. Each distinct part and shared start gets its own program. No reference comparison or loadable machine file.", args: &[
+        a("paths", Ty::Bool, "Include main and straight trim path points, restart decisions, tool axes, normals, turns, switch requests and estimated uncut stock distances through the first wall and to a possible next wall, both from contact. Saved wall samples are separate. Default false keeps the face summaries and program line numbers."),
+        LT8_HEAD_CHECK, LT8_HEAD_MARGIN, LT8_HEAD_PROFILE, LT8_HEAD_APPROACH,
+        a("playback", Ty::Str, "Include point details and the prepared events for main, trim, or a program number starting at 1. For several start treatments select the program number. Conditions remain unresolved."),
+        a("part", Ty::Str, "One copy of this design, by name or number"), a("bar", Ty::Int, "One bar from tube-bars, starting at 1"),
+        LT8_PRESET, LT8_PRESET_REV,
+        a("settings", Ty::Path, "LT8 .ini settings or indexed .bpf file. Omit with preset."), a("machine", Ty::Int, "Machine slot for a multi-target BPF"),
+        a("grade", Ty::Str, "Material code in the LT8 settings for this stock. Required unless a preset supplies it."),
+        LT8_NOZZLE,
+        LT8_EXTENSION,
+        LT8_SETTINGS_CHECK,
+        LT8_EXPECT_SETTINGS,
+        a("setup_check", Ty::Bool, "Check each printed pre-cut command against the calculated values in every main program and the stock trim. Add paths=true for the fields, lift tests and approach stations."),
+        a("move_check", Ty::Bool, "Read back the coordinates, tool directions, conditional moves and cycles on every main program and shared trim. Use paths=true for point links."),
+        a("end_check", Ty::Bool, "Require the estimated part type, cut numbers, wall limits, signed tilt rows when present and packed end record to agree with the new cuts."),
+        c("package_check", &["report","require"], "Rebuild and inspect a single-target part package in memory for each start treatment. Includes cam_check. For a bar also check the restored layout, counters, program links and both contact surfaces. Compare placed savings with sampled shaped ends in bar_check.end_pairs. Estimates never rotate a part. Report results and limits or require every read-back to agree. No machine file is written."),
+        c("cam_check", &["report","require"], "Pack and read back the new forward CAM for every distinct part and start treatment. Compare points, travel, settings and all applicable post outputs. Choose report for the individual results or require to fail on any difference. No machine package is written."),
+        a("down_before", Ty::Str, "Lift by default. Give 2,4 in program 1 or 2:3 for program 2 cut 3. Or use estimate on its own to study earlier cuts, walls, turns and distance for every program. Check each trace for overrides. No clearance check."),
+        LT8_CONTROLLER_KERF,
+        LT8_LEAD_LIMIT,
+        LT8_SHORT,
+        LT8_MEDIUM,
+        LT8_RAPID_CUT,
+        LT8_MARK_GAS,
+        a("out", Ty::Path, "New .json study file"),
     ] },
-    Op { name: "tube-bench", group: "Tube", kind: Kind::Global, help: "Score the program our BLM LT8 post writes against the maker's (TUB-13, TUB-14): for each BLM part file (.bpf) in a folder and its sub-folders, take the part's cut paths, the machine settings file and the maker's LT8 main program kept in it, write our main program for the same part, and compare the two line by line, with the maker's date and time in the header. Gives each part's lines (the maker's, ours, the lines both share in order), whether it matches line for line, the first places where it differs (the maker's lines there and ours, with the line numbers) and how many places in all (none given when turning one into the other takes more than 1 500 lines added or removed), then the parts that match and the share of lines that do. Programs that take more than 20 000 lines added or removed are compared line against line in place, a lower bound marked shared_estimated. A part our post doesn't program yet gives the reason instead (e.g. micro-joints or labels). Reads the files only; writes nothing.", args: &[
-        r("folder", Ty::Path, "The folder of BLM part files (.bpf), searched with its sub-folders"),
+    Op { name: "tube-coverage", group: "Tube", kind: Kind::Global, help: "Review LT8 evidence by stock section, settings, software, operation and file. Count verified CAM inputs separately from repeated copies. Compare automatic and measured content separately from saved replay. No job or machine output.", args: &[
+        r("folder", Ty::Path, "Reference folder with .bpf files, including subfolders"),
+        a("machine", Ty::Int, "Selected BPF machine slot. Omit for single-target files."),
+        a("strict", Ty::Bool, "Require complete verified replay of every saved part, including outputs, coordinates and indexes"),
+        a("redraw", Ty::Bool, "Also require independent stock comparisons throughout the folder"),
+        a("setup_check", Ty::Bool, "Require verified original outputs and complete main and trim setup checks for each part in the folder."),
+        a("move_check", Ty::Bool, "Require verified saved outputs and complete printed movement checks for every file. Use tube-bench for detailed counts."),
+        a("require", Ty::Str, "Require verified cases. Join on the same part with + and separate groups with commas. For example angle+both-open-ends:2,channel requires two distinct angle CAM inputs and a channel."),
+        a("minimum_settings", Ty::Int, "Require this many distinct verified settings files, from 1 to 5000"),
+        a("expect", Ty::Str, "Require the coverage.set_sha256 from a prior folder check. Includes copies and slot choices."),
+        a("out", Ty::Path, "New .json file for the offline review"),
+    ] },
+    Op { name: "tube-presets", group: "Tube", kind: Kind::Global, help: "List saved LT8 presets and their current Library revision without opening any linked settings file. Inspect a selected file with tube-target preset=NAME.", args: &[] },
+    Op { name: "tube-preset-save", group: "Tube", kind: Kind::Global, help: "Save a named LT8 settings link, grade and process choices to the Library. Reopen and verify the chosen target. No part geometry, travel requests or machine programs are stored.", args: &[
+        r("preset", Ty::Str, "Name for the LT8 setup"),
+        r("settings", Ty::Path, "LT8 settings file (.ini) or part (.bpf) containing the target"),
+        a("machine", Ty::Int, "Machine slot when the source contains more than one"),
+        r("grade", Ty::Str, "Material code from tube-target"),
+        a("replace", Ty::Str, "For replacement only, the current revision returned by tube-presets. Without it only a new name can be saved."),
+        a("settings_check", Ty::Bool, "Require the target revision and both installed tool tables before saving."),
+        LT8_EXPECT_SETTINGS, LT8_NOZZLE, LT8_EXTENSION, LT8_CONTROLLER_KERF, LT8_LEAD_LIMIT, LT8_SHORT, LT8_MEDIUM, LT8_RAPID_CUT, LT8_MARK_GAS,
+    ] },
+    Op { name: "tube-preset-remove", group: "Tube", kind: Kind::Global, help: "Remove one named LT8 preset from the Library. Keeps the source and all jobs and reviews.", args: &[
+        r("preset", Ty::Str, "Saved name to remove"),
+        r("revision", Ty::Str, "Current Library revision from tube-presets"),
+    ] },
+    Op { name: "tube-target", group: "Tube", kind: Kind::Global, help: "Inspect LT8 settings before choosing stock. Show permitted orientations, grades, tool lengths, unloaders and enabled options. Lists do not verify the part or its clearances.", args: &[
+        LT8_PRESET, LT8_PRESET_REV, LT8_EXPECT_SETTINGS,
+        a("settings", Ty::Path, "LT8 .ini or .bpf carrying the target settings. Omit with preset."),
+        a("machine", Ty::Int, "Machine slot in the BPF. Omit for an INI or a single target."),
+        a("settings_check", Ty::Bool, "Require a hardware revision and complete nonempty length tables before part selection."),
+        a("out", Ty::Path, "New .json review file"),
+    ] },
+    Op { name: "tube-bpx", group: "Tube", kind: Kind::Global, help: "Check a completed BPX bar nest. Reconcile order quantities, stock, repeated layouts, gaps, saved gains, offsets and free lengths. Preserve rotations and reversals. No part paths are followed and no job or stock is changed.", args: &[
+        r("file", Ty::Path, "Saved .bpx bar nest"),
+        a("counters", Ty::Bool, "Require the saved distinct part count for every layout and every remaining placement counter before applying repeats. Use a completed single-instance order with active counters."),
+        a("out", Ty::Path, "New .json review file"),
+    ] },
+    Op { name: "tube-design", group: "Tube", kind: Kind::Global, help: "Inspect one ArTube 24.1 design. Check stock and length against the saved preview. List CAM projects and targets without following any stored paths. For a comparison use tube-bpf with design.", args: &[
+        r("file", Ty::Path, "Single-part .artube design"),
+        a("out", Ty::Path, "New .json report or .png preview"),
+        a("view", Ty::Str, "With .png output only. front (default), back or end"),
+    ] },
+    Op { name: "tube-step", group: "Tube", kind: Kind::Global, help: "Review a single STEP solid before adding it to a tube job. Returns the actual unit scale, stock section, bar axes in the model, both ends, every recognised through cut and source_sha256. Refuses unsupported work. Check the dimensions and face orientation.", args: &[
+        r("file", Ty::Path, "One .step or .stp solid with its units"),
+        Arg { name: "section", ty: Ty::Str, required: false, help: "Choose a compatible section orientation from the review. Omit for automatic round, square, rectangular, flat oval, angle or U channel", choices: TUBE_SECTIONS },
+        a("out", Ty::Path, "New .json file for the review"),
+    ] },
+    Op { name: "tube-import-step", group: "Tube", kind: Kind::Write, help: "Add one editable part from STEP with its ends and through cuts. Review with tube-step first. Use the same section and pass expect to require the reviewed source file. Choose job material separately.", args: &[
+        r("file", Ty::Path, "One .step or .stp part"),
+        r("material", Ty::Str, "Material from the job catalogue"),
+        Arg { name: "section", ty: Ty::Str, required: false, help: "The orientation reviewed with tube-step. Omit for automatic selection", choices: TUBE_SECTIONS },
+        a("name", Ty::Str, "New unique part name. Omit for the next available tube name"),
+        a("qty", Ty::Int, "Number of pieces, at least one (default 1)"),
+        a("expect", Ty::Str, "Require the source_sha256 returned by tube-step"),
+    ] },
+    Op { name: "tube-import-bpf", group: "Tube", kind: Kind::Write, help: "Add a new editable drawing from a BPF when all cuts are recognised. Check eligibility with tube-bpf first. Uses the full drawing length and checked square ends, leg copes, holes, slots and rectangles. Refuses partial copies. Assign the job material explicitly. Carry over straight lead dimensions only on request. No machine settings or programs are copied.", args: &[
+        a("design", Ty::Path, "Compare an .artube design with the selected BPF project, LT8 target, stock and drawing length. Differences block copying."),
+        a("expect", Ty::Str, "Require this BPF file fingerprint from verification.bpf_sha256"),
+        a("expect_design", Ty::Str, "Require this source_sha256 from tube-design. Also supply design."),
+        LT8_SETTINGS_CHECK,
+        LT8_EXPECT_SETTINGS,
+        a("fresh_check", Ty::Str, "Check complete output from a recovered drawing against the stored records. Use automatic, estimated (automatic with estimated lift requests) or measured, or name outputs like automatic/straight_trim,measured/main. Also requires a matching saved replay and geometry."),
+        a("allow_source_only", Ty::Bool, "With fresh_check accept only the exact original path and two design identifiers as a separate difference. Default false."),
+        a("setup_check", Ty::Bool, "Require complete saved and generated setup rows, outputs, frames and indexes before copying the drawing."),
+        a("move_check", Ty::Bool, "Require verified saved outputs, frames, indexes and motion checks on the source before copying."),
+        a("end_check", Ty::Bool, "Require the full part-end and nesting check before copying this design. Review the source in tube-bpf first."),
+        r("file", Ty::Path, "Source .bpf part with CAM, LT8 settings and part nesting"),
+        a("machine", Ty::Int, "Machine slot, required for a file with several targets"),
+        r("material", Ty::Str, "Material in the job catalogue for this drawing"),
+        a("repair", Ty::Bool, "Accept the separate round-end repair in tube-bpf, including every change. A posted join replaces the earlier endpoint with a verified move. Check its cut, prepared_point and program_line against the drawing. Omit for strict copying."),
+        a("end_readings", Ty::Bool, "Keep measured positions on round separations, stepped round ends, verified round chords, sharp box profiles and radial mitres. This also keeps any checked local CAM gauges listed under round_end_gauges on a repaired round end. Use an eligible angle or channel chamfer reading for its local front direction only. Include previous run breaks and closing stations on eligible stepped box corners. Default true. Choose false to use only the fitted end."),
+        a("mark_heights", Ty::Bool, "Copy checked chord starts, radial offsets and verified half CAM gauges on closed wrapped marks. Default false. Review mark_heights in tube-bpf first."),
+        a("finishes", Ty::Bool, "Copy measured closing distances on flat openings, entered windows ending on a straight flat, supported wrapped rectangles, projected holes and projected slots. Include short rectangular returns, arc joins and compatible measured spacing on circular holes. See drawing.finishes in tube-bpf. Listed skipped openings keep defaults. Fails if none can be measured."),
+        a("leads", Ty::Bool, "Measure straight lead lengths and bearings for all holes, slots and rectangles. Include a measured midpoint on eligible projected holes. Refuse partial transfer. Omit for automatic leads."),
+        a("name", Ty::Str, "New part name. Omit for the next available tube name"),
+        a("qty", Ty::Int, "Pieces to add to the order, at least one (default 1)"),
+    ] },
+    Op { name: "tube-bpf", group: "Tube", kind: Kind::Global, help: "Regenerate the LT8 main program, straight trim, support and scrap tables and eligible weld pre-clean from a BPF's CAM and settings. Includes reference checks, individual cut shifts, part nesting and eligibility for tube-import-bpf. Offline review only. No loadable file.", args: &[
+        a("paths", Ty::Bool, "Include main and straight trim path points, restart decisions, tool axes, normals, turns, switch requests and estimated uncut stock distances through the first wall and to a possible next wall, both from contact. Saved wall samples are separate. Default false keeps the face summaries and program line numbers."),
+        LT8_HEAD_CHECK, LT8_HEAD_MARGIN, LT8_HEAD_PROFILE, LT8_HEAD_APPROACH,
+        a("playback", Ty::Str, "Include point details and the ordered review events for main or trim. Add move_check=true to require agreement with saved output."),
+        a("design", Ty::Path, "Compare an .artube design with the selected BPF project, LT8 target, stock and drawing length. Differences block copying."),
+        a("expect", Ty::Str, "Require this BPF file fingerprint from verification.bpf_sha256"),
+        a("expect_design", Ty::Str, "Require this source_sha256 from tube-design. Also supply design."),
+        LT8_SETTINGS_CHECK,
+        LT8_EXPECT_SETTINGS,
+        a("fresh_check", Ty::Str, "Check complete output from a recovered drawing against the stored records. Use automatic, estimated (automatic with estimated lift requests) or measured, or name outputs like automatic/straight_trim,measured/main. Also requires a matching saved replay and geometry."),
+        a("allow_source_only", Ty::Bool, "With fresh_check accept only the exact original path and two design identifiers as a separate difference. Default false."),
+        a("setup_check", Ty::Bool, "Require verified outputs, frames and indexes, and read back all main and trim setup fields from the generated and saved programs. Use paths=true for the fields, lift tests and approach stations."),
+        a("move_check", Ty::Bool, "Require verified saved outputs, frames, indexes and complete movement checks for the main and trim. Use paths=true to see each point’s printed lines."),
+        a("end_check", Ty::Bool, "Require the original end index, cuts, common-cut settings, signed tilt and X rows when present, and available packed nesting data to agree before shifts."),
+        r("file", Ty::Path, "Source .bpf part"), a("machine", Ty::Int, "Machine slot, required if the BPF has several targets"), a("out", Ty::Path, "New .json review file"),
+    ] },
+    Op { name: "tube-bench", group: "Tube", kind: Kind::Global, help: "Compare regenerated LT8 programs with the reference outputs in each BPF under a folder. exact counts main programs matching line for line. verification checks every expected payload including line endings, the absence of inapplicable outputs, and selected part, machine and effective option fields. Header dates and the support calculation time are aligned. Inspect section, software and settings counts for coverage. No files are written.", args: &[
+        r("folder", Ty::Path, "Folder of BLM part files (.bpf), searched with its sub-folders"),
         a("part", Ty::Str, "Only this part: its file name without .bpf"),
-        a("diffs", Ty::Int, "How many places each part lists where it differs (default 3, 0–200)"),
+        a("designs", Ty::Str, "Include .artube designs in the same folder tree. report lists results. linked requires a unique BPF and target for each CAM project. match also requires agreement on stock, drawing length, preview size and available material hints. Unposted designs are counted separately. Omit part."),
+        a("expect_designs", Ty::Str, "Require a previous designs.set_sha256 alongside designs. Covers all design files, including ones without a CAM project."),
+        a("machine", Ty::Int, "Machine slot, required for a file with several targets"),
+        a("diffs", Ty::Int, "How many places each main program lists where it differs (default 3, 0–200)"),
+        a("strict", Ty::Bool, "Return an error for any unreadable file, missing, unexpected, unsupported or different output or checked index field (default false)"),
+        a("nesting", Ty::Bool, "Require strict checks plus agreement of each part's length, end references and complete shaped end profiles (default false)."),
+        a("profile", Ty::Bool, "Require strict checks plus a stock drawing matching CAM, all 360 native heights, borders, centre of mass and resting planes (default false)."),
+        LT8_SETTINGS_CHECK,
+        LT8_EXPECT_SETTINGS,
+        a("fresh_check", Ty::Str, "Check complete output from a recovered drawing against the stored records. Use automatic, estimated (automatic with estimated lift requests) or measured, or name outputs like automatic/straight_trim,measured/main. Also requires a matching saved replay and geometry."),
+        a("allow_source_only", Ty::Bool, "With fresh_check accept only the exact original path and two design identifiers as a separate difference. Default false."),
+        a("setup_check", Ty::Bool, "Require strict saved comparisons and check the count, order and fields of every main and stock trim setup."),
+        a("move_check", Ty::Bool, "Require strict saved checks and agreement on all main and trim movements, cycle fields and conditions."),
+        a("end_check", Ty::Bool, "Require strict saved checks plus agreement of the part type, both ends and original nesting data including packed bytes when present."),
+        a("restart_check", Ty::Bool, "Require strict saved checks and trace every main and separate trim restart to its source, side and row. Use preparation=restart-sides to compare new drawings."),
+        a("front_check", Ty::Bool, "Require strict saved checks and a recorded cutting-front angle on every point. Use preparation=front-angles or cut_check to compare with independently generated estimates."),
+        a("travel_check", Ty::Bool, "Require strict checks plus both travel lists with complete copied endpoints, switch, wall, radius, tool and cutting-front angles, requests and the selected target’s height samples. Confirm the observed reverse order with splits before openings."),
+        a("transfer_check", Ty::Str, "Require matching lift requests for all between-cut moves. Choose forward, reverse or drawn, or a comma-separated list. Forward and reverse use the saved geometry. Drawn uses estimated travel on new drawings in the selected study scope. No clearance check."),
+        a("stock_check", Ty::Bool, "Require strict checks plus the material outline, area, balance centre, support and transverse distances, both recorded radii, resting planes and both head-down flags on every cut. Use metric CAM with full stock records."),
+        a("rebuild", Ty::Bool, "Require a fresh in-memory rebuild and read-back of every package, including stored bytes, original lengths and layout. Implies package. Reuses source CAM, stock, settings, record order, provenance and validated clocks. Excludes owner and padding. Writes no machine files."),
+        a("package", Ty::Bool, "Require every compact single-target part, every expected block, stock redraw, profile, nesting and strict comparisons, with no unrecognized index fields or notices (default false)."),
+        c("study", &["eligible","all","with-repairs"], "Compare fresh LT8 paths with saved product paths. Use eligible for strict copies, all to require a strict copy for every file, or with-repairs to require every file while allowing separate round-end proposals. The scores stay separate. Also requires strict checks."),
+        a("cut_check", Ty::Str, "Require one test on every eligible cut of a shape. Give section/geometry/check or section/role/geometry/check, separated by commas. Use any for a section, role or geometry. Example angle/flat-hole/span-contacts,any/separation/radial-mitre/faces. Use setup, supplied-setup, process-setup or span-setup to check the preparation before the first move. Needs at least one match per request. See verification.cut_groups. Repair proposals only count with study=with-repairs."),
+        a("preparation", Ty::Str, "Require specific prepared cut comparisons on every eligible study. Use all or comma-separated operation, ordered, tool, approach, entry, finish, exit, kerf, rows, stages, changes, switches, events, sample, release, turn, points, blocks, lift, supplied-lift, supplied-blocks, process-approach, process-turn, process-lift, process-blocks, span-points, span-blocks. Use contacts for every indexed product position, tool and normal, faces for the exact division of these contacts into faces, front-angles for complete signed angles within 0.0001 degrees on those contacts and faces, depths for the saved and prepared CAM gauges within 0.0002 mm including paired explicit blank scrap splits, restarts for complete mark text or restart-sides for unchanged side steps at paired contacts. Use setup for all lines from the cut heading through cut start, including measurement and lift requests. All seven take optional supplied-, process- or span- prefixes. Supplied checks use saved lift requests. Process checks also use measured straight leads. Span checks add available finishing dimensions and include every cut. Applies to the chosen study scope (default eligible)."),
+        a("minimum_studies", Ty::Int, "Minimum number of matching strict drawing studies. Counts different original CAM inputs once each and always excludes repairs. Defaults to study=eligible."),
+        a("expect", Ty::Str, "Require strict checks and the set_sha256 from a previous report. Detect missing, changed or additional files, including duplicates. Ignores names."),
+        a("minimum_settings", Ty::Int, "Require strict checking and at least this many distinct settings fingerprints, 1 to 5000"),
+        a("require", Ty::Str, "Require verified examples and strict checking. Commas allow separate parts. End a group with :2 for two distinct matching CAM inputs. Use + for one part, e.g. angle+both-open-ends,channel+closed-cut+opposite-wall,c-channel. Use cut-roles for every saved correction role, axial-shift or turn-shift for a moved cut, internal-shift for an opening shifted between unchanged ends, intermediate-unload for a piece released before the final cut, cam-kerf for a reported CAM offset or controller-kerf for active controller correction. Use wall-samples for a through distance at every cut point or wall-match to also agree with every saved depth within 0.0002 mm. See verification.coverage.cases for all names."),
+        a("redraw", Ty::Bool, "Require the strict checks and independently rebuild stock from dimensions using native drawing defaults. Fail on a different trim, support or weld pre-clean program (default false)."),
     ] },
-    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity and material, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length, its times in seconds from the run's start (pierce, from, to) and where the chuck holds the tube while it is cut (fed: the part's x at the head, least and most; TU21: the head stays at one place along the machine and the chuck feeds the tube in and out under it), the run's total and the whole run's fed and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). With points=true, each feature's cut path as points on the outer skin [x, y, z] with the outward normal and the tool's direction (TU5).", args: &[
-        a("part", Ty::Str, "One tube part: its number (from 1) or its name (default all)"), a("points", Ty::Bool, "Also each feature's cut path, point by point (default false)"),
+    Op { name: "tube-clearance", group: "Tube", kind: Kind::Write, help: "Set opening spacing and the longitudinal weld position. On closed tube the saved weld orientation also governs bar sharing. This does not command a weld search. Keep the part editable and report short webs. A problem stops the offline program and LT8 study. See tube-info for the closest pair on the two surfaces.", args: &[
+        TUBE, a("min_web", Ty::Num, "Minimum nominal metal between openings, in mm. Zero clears the requirement. Excludes marks, scrap splits, end cuts, leads and kerf"),
+        c("weld", &["off", "auto", "round", "top", "side", "bottom", "other-side"], "Clear, find the clearest station, set an angle or choose a box face. Existing choices stay until changed."),
+        a("weld_around", Ty::Num, "Round weld angle in degrees from Top toward Side"),
+        a("weld_across", Ty::Num, "Distance from the face centre line in mm, signed like Across on a hole"),
+        a("weld_clearance", Ty::Num, "Required mm from the weld centre line. Zero records a position without blocking cuts"),
+    ] },
+    Op { name: "tube-section", group: "Tube", kind: Kind::Read, help: "Review uncut stock. Ordered outline edges, perimeter, area, balance, stock mass, outer and sampled radii, resting contacts and both reaches per degree. At the right end, 0° faces down. A 90° resting line faces right and support sample 90 faces left. Weight uses the selected material's density and excludes all cutting. Save a separate JSON review with out.", args: &[
+        TUBE, a("out", Ty::Path, "New .json review file"),
+    ] },
+    Op { name: "tube-info", group: "Tube", kind: Kind::Read, help: "Review the closest openings, inside and outside web, minimum web and conflicts. The job's tube parts: each one's section (with the corner radius in use and whether it was given), length, quantity, material, uncut blank properties and estimated weight, its end cuts (top, side and bevel angles, TU19, TU20) and its length at the shortest, its features (where each is, its cut path's length along the outer skin), the part's cut length, and the problems with where its features are (each naming the feature, the rule and what to do), and its cutting run (TU13–TU15): the cuts in the order they are made (start cut, the features, separation cut), each with its length, its times in seconds from the run's start (pierce, from, to) and where the chuck holds the tube while it is cut (fed: the part's x at the head, least and most; TU21: the head stays at one place along the machine and the chuck feeds the tube in and out under it), the run's total and the whole run's fed and the speeds it is timed at (one cut speed, move speed and pierce time for every part until the technology tables, TUB-12). The faces list gives usable across limits for each flat. With points=true, end and feature paths include positions, outward normals and tool directions. On flat openings finish_preview gives the closing boundaries relative to the opening centre. Automatic finishes include estimates on flat holes and axial slots in supported size ranges. Entered contours use the original path coordinates. Contours shorter than 5.001 mm use estimated thirds. With points=true, section_reference locates the drawing origin on the outside and shows the tool direction, with bearing_deg on a cylinder. Openings include entry_preview in the part frame from pierce to contact, using the default study or a lead on the feature. These samples are separate from nominal run timing. At cutting points stock.through_mm and next_wall_mm are distances from the contact through intact stock along the tool line. Open sections end at the opposite toe (closed=false).", args: &[
+        a("part", Ty::Str, "One tube part: its number (from 1) or its name (default all)"), a("points", Ty::Bool, "Include end and feature paths point by point (default false)"),
+        a("suggest_weld", Ty::Bool, "Show the clearest weld position on each closed part without changing its drawing"),
+        a("end_walls", Ty::Bool, "Require verified exits through the section at tilted drawing points within each end allowance. Omit to inspect all findings."),
     ] },
     // --- sheet and nesting ---
     Op { name: "set-sheet", group: "Nesting", kind: Kind::Write, help: "Change the sheet: size, margin, gap, material, thickness, gas, nesting level, machine. A size given (w or h) is picked for the job, as typing it in the window does: nest then nests only on that size, the stock's sheets of it first, then more of it (ST18; pick=stock goes back to any size in stock). A new material or thickness with nested sheets needs nestings=keep or nestings=remove. A new gas keeps the nested sheets and picks the machine file's section and the technology record again (leads, the micro-joint gaps and spacings Automatic took from the machine, speeds and times follow it; values set by hand stay); the reply says what changed.", args: &[
@@ -534,7 +915,8 @@ pub static OPS: &[Op] = &[
         a("sheet", Ty::Int, "Sheet number (default 1)"), a("part", Ty::Parts, "Draw this part instead of a sheet"), a("out", Ty::Path, "File to write (.png or .svg; default next to the job)"),
         a("size", Ty::Int, "Image width in pixels (default 1400)"), a("path", Ty::Bool, "Show the cut path, leads and order (default true)"),
         a("tube", Ty::Str, "Draw this tube part instead: its number (from 1, as tube-info lists them) or its name"),
-        c("view", &["front", "back", "unrolled"], "tube: front (default: Top, Side and the left end), back (Bottom, Other side and the right end) or unrolled (each face laid out flat)"),
+        a("feature", Ty::Int, "With tube=, look at this feature's wall and highlight the selected path in blue. Number from tube-info. Omit view= and run=."),
+        c("view", &["front", "back", "end", "unrolled"], "Tube view from the front (default), back or right end (Y right, Z up), or unrolled to show just the available faces"),
         a("run", Ty::Num, "tube: draw its cutting run this many seconds in (tube-info gives each cut's times): the cuts made open and in grey, the one being made traced as far as the head, the head over the point it cuts, the tube turned under it and fed by the chuck through the front chuck beside the head (TU15, TU16, TU21, TU22); with view front or unrolled"),
     ] },
     // --- reference ---
@@ -1880,10 +2262,116 @@ pub fn run_global(ctx: &Ctx, op: &Op, args: &Value, open: Option<&JobFile>) -> R
     let a = Args(args);
     match op.name {
         "catalog" => Ok(Outcome::read("Choices for the operations.", catalog())),
+        "tube-sizes" => sizes_info(&tubesizes::Book::load(&ctx.library_dir)?, &a),
+        "tube-size-save" => save_size(ctx, &a, None),
+        "tube-size-remove" => {
+            let name = a.need_str("size")?;
+            let book = tubesizes::Book::remove(&ctx.library_at(), &name, &a.need_str("revision")?)?;
+            Ok(Outcome::read(format!("Removed tube size {name}. Jobs and counted bars are unchanged."),
+                json!({"revision":book.revision, "saved":book.saved, "sizes":book.entries})))
+        }
+        "tube-stock" => {
+            let book = barstock::Book::load(&ctx.library_dir)?;
+            let n = book.stock.lots.len();
+            let total: u64 = book.stock.lots.iter().map(|l| u64::from(l.qty)).sum();
+            let mut data = json!({"revision":book.stock.revision, "lots":book.stock.lots, "on_hand":total, "changes":book.history.len()});
+            if a.bool("history")?.unwrap_or(false) { data["history"] = json!(book.history); }
+            Ok(Outcome::read(format!("{total} bars on hand in {n} lots."),data))
+        }
+        "tube-count" => stock_change(barstock::Book::count(&ctx.library_at(), &a.need_str("revision")?,
+            &a.need_str("ref")?, a.qty("qty")?.ok_or("Give the count on hand.")?)?),
+        "tube-coverage" => {
+            use super::tubebench;
+            let dir = a.need_str("folder")?;
+            let slot = lt8_slot(&a)?;
+            let strict = a.bool("strict")?.unwrap_or(false);
+            let redraw = a.bool("redraw")?.unwrap_or(false);
+            let require = a.str("require").as_deref().map(tubebench::Requirements::parse).transpose()?;
+            let min_settings = minimum_settings(&a)?;
+            let expect = a.str("expect");
+            if expect.as_ref().is_some_and(|s| s.len()!=64 || !s.bytes().all(|b|b.is_ascii_hexdigit())) {
+                return Err("Give all 64 hexadecimal digits from coverage.set_sha256.".into());
+            }
+            let report = tubebench::Inspection::read(Path::new(&dir), slot, |_,_| true)?;
+            let moves = a.bool("move_check")?.unwrap_or(false);
+            let setups = a.bool("setup_check")?.unwrap_or(false);
+            report.require(strict || moves || setups, redraw, require.as_ref(), min_settings, expect.as_deref())?;
+            if setups { report.require_setups()?; }
+            if moves { report.require_moves()?; }
+            tube_review_out(ctx, &a, &report, report.summary())
+        }
         "tube-bench" => tube_bench(&a),
+        "tube-presets" => {
+            let book = tubelt8::preset::Book::load(&ctx.library_dir)?;
+            Ok(Outcome::read(
+                format!("{} saved LT8 presets. Use tube-target to review one.", book.entries.len()),
+                json!({"revision":book.revision, "saved":book.saved, "presets":book.entries}),
+            ))
+        }
+        "tube-preset-save" => {
+            use tubelt8::preset::{Book, Preset};
+            let settings = a.need_str("settings")?;
+            let path = Path::new(&settings);
+            let mut profile = tubelt8::Profile::read(path, lt8_slot(&a)?)?;
+            profile.expect_settings(a.str("expect_settings").as_deref())?;
+            let report = profile.target_report()?;
+            if a.bool("settings_check")?.unwrap_or(false) {
+                report.require()?;
+            }
+            profile.choices = lt8_choices(&a, profile.choices)?;
+            let preset = Preset::from_review(&a.need_str("preset")?, path, &profile, &a.need_str("grade")?)?;
+            let book = Book::save(&ctx.library_at(), preset.clone(), a.str("replace").as_deref())?;
+            Ok(Outcome::read(
+                format!("Saved LT8 preset {}. {}", preset.name, report.summary()),
+                json!({"revision":book.revision, "saved":book.saved, "preset":preset, "target":report}),
+            ))
+        }
+        "tube-preset-remove" => {
+            let name = a.need_str("preset")?;
+            let book = tubelt8::preset::Book::remove(&ctx.library_at(), &name, &a.need_str("revision")?)?;
+            Ok(Outcome::read(
+                format!("Removed the LT8 preset {name}. The source file is unchanged."),
+                json!({"revision":book.revision, "saved":book.saved, "presets":book.entries}),
+            ))
+        }
+        "tube-target" => {
+            let review = if a.get("preset").is_some() || a.get("preset_revision").is_some() {
+                lt8_profile(ctx, &a)?.0.target_report()?
+            } else {
+                tubelt8::target::Report::read(Path::new(&a.need_str("settings")?), lt8_slot(&a)?)?
+            };
+            super::tubelt8::target::check_digest(&review.settings_sha256, a.str("expect_settings").as_deref())?;
+            if a.bool("settings_check")?.unwrap_or(false) {
+                review.require()?;
+            }
+            tube_review_out(ctx, &a, &review, review.summary())
+        }
+        "tube-bpx" => {
+            let review = super::tubebpx::Review::read(Path::new(&a.need_str("file")?))?;
+            if a.bool("counters")?.unwrap_or(false) {
+                review.accounting.require()?;
+            }
+            tube_review_out(ctx, &a, &review, review.summary())
+        }
+        "tube-step" => {
+            let review = step_review(&a)?;
+            tube_review_out(ctx, &a, &review, review.summary())
+        }
+        "tube-design" => tube_design(ctx, &a),
         "tube-bpf" => {
-            let review = tubeplan::lt8_review(Path::new(&a.need_str("file")?))?;
-            tube_review_out(ctx, &a, &review, format!("{} · {} lines. {}", review.source, review.main_program.lines().count(), review.warning))
+            let choice=a.str("playback");
+            let head = head_request(&a)?;
+            let mut review = checked_bpf(&a, a.bool("paths")?.unwrap_or(false) || choice.is_some() || head.is_some())?;
+            let mut message = review.summary();
+            if let Some(request) = head {
+                review.programs.check_head(&request)?;
+                if let Some(report) = &review.programs.head_check {
+                    message.push(' ');
+                    message.push_str(&report.summary());
+                }
+            }
+            let run=choice.as_deref().map(|t|super::tubeplay::Run::saved(&review.programs,t)).transpose()?;
+            tube_path_out(ctx, &a, &review, message, run, None)
         }
         "stock" => stock_op(ctx, &a),
         "material" => super::materialops::run(ctx, &a, open),
@@ -2501,8 +2989,150 @@ fn stock_op(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
 }
 
 
+fn head_request(a: &Args) -> Result<Option<tube::head::Request>, String> {
+    let mode = a.str("head_check");
+    let margin = a.num("head_margin")?;
+    let profile = a.str("head_profile");
+    let approaches = a.bool("head_approach")?.unwrap_or(false);
+    if mode.is_none() && margin.is_none() && profile.is_none() && !approaches {
+        return Ok(None);
+    }
+    let mut request = tube::head::Request::parse(mode.as_deref().unwrap_or("report"), margin.unwrap_or(0.), profile.as_deref())?;
+    request.approaches = approaches;
+    Ok(Some(request))
+}
+
+// TU910. Defaults come only from the explicitly selected preset. Options
+// on a study override the corresponding field without editing the Library.
+fn lt8_choices(a: &Args, base: tubelt8::Choices) -> Result<tubelt8::Choices, String> {
+    let (short_mm, medium_mm) = match (a.num("short")?, a.num("medium")?) {
+        (None, None) => (base.short_mm, base.medium_mm),
+        pair => pair,
+    };
+    Ok(tubelt8::Choices {
+        nozzle: int_in(a, "nozzle", 0..=i32::MAX as i64, "Choose a nonnegative nozzle code from tube-target.")?
+            .or(base.nozzle),
+        extension: int_in(
+            a,
+            "extension",
+            0..=i32::MAX as i64,
+            "Choose a nonnegative extension code from tube-target.",
+        )?
+        .or(base.extension),
+        controller_kerf: a.bool("controller_kerf")?.unwrap_or(base.controller_kerf),
+        lead_limit_mm: a.num("lead_limit")?.or(base.lead_limit_mm),
+        short_mm,
+        medium_mm,
+        rapid_cut: a
+            .str("rapid_cut")
+            .as_deref()
+            .map(crate::lt8::rapid::Mode::parse)
+            .transpose()?
+            .unwrap_or(base.rapid_cut),
+        mark_gas: a.str("mark_gas").as_deref().map(tubelt8::MarkGas::parse).transpose()?.unwrap_or(base.mark_gas),
+    })
+}
+
+fn lt8_profile(ctx: &Ctx, a: &Args) -> Result<(tubelt8::Profile, String), String> {
+    let (mut profile, grade) = if let Some(name) = a.str("preset") {
+        if a.get("settings").is_some() || a.get("machine").is_some() {
+            return Err("A preset selects a settings file and machine. Give preset on its own or choose settings and machine directly.".into());
+        }
+        let book = tubelt8::preset::Book::load(&ctx.library_dir)?;
+        book.expect(a.str("preset_revision").as_deref())?;
+        let saved = book.get(&name)?;
+        (saved.open()?, a.str("grade").unwrap_or_else(|| saved.grade.clone()))
+    } else {
+        if a.get("preset_revision").is_some() {
+            return Err("Give a saved preset name with preset_revision.".into());
+        }
+        (tubelt8::Profile::read(Path::new(&a.need_str("settings")?), lt8_slot(a)?)?, a.need_str("grade")?)
+    };
+    profile.expect_settings(a.str("expect_settings").as_deref())?;
+    profile.choices = lt8_choices(a, profile.choices)?;
+    Ok((profile, grade))
+}
+
+fn lt8_slot(a: &Args) -> Result<Option<u32>,String> {
+    Ok(int_in(a,"machine",1..=u32::MAX as i64,"Give the machine slot number starting at 1.")?.map(|n|n as u32))
+}
+
 /// `tube-bench`: our LT8 programs against the maker's (TUB-13, TUB-14).
+fn tube_design(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
+    let report = super::tubebench::design::Report::read(Path::new(&a.need_str("file")?))?;
+    let out = a.str("out").map(PathBuf::from);
+    if let Some(path) = out.as_ref().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))) {
+        let view = a.str("view").unwrap_or_else(|| "front".into());
+        let cam = report.camera(&view)?;
+        refuse_protected(ctx, path)?;
+        crate::shared::may_write_in(path, &ctx.versions(), "Tube design preview")?;
+        let size = if view == "end" { [800, 800] } else { [1440, 760] };
+        let bytes = report.preview.raster(cam, size)?;
+        let image = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, bytes).ok_or("Invalid preview size.")?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        tubeplan::save_new(path, png.get_ref())?;
+        return Ok(Outcome::read(
+            report.summary(),
+            json!({"view":view,"source_sha256":report.source_sha256,"pixels":size}),
+        )
+        .with_files(vec![path.clone()]));
+    }
+    if a.get("view").is_some() {
+        return Err("Give a new .png output file for a design view.".into());
+    }
+    tube_review_out(ctx, a, &report, report.summary())
+}
+
+fn checked_bpf(a: &Args, paths: bool) -> Result<tubeplan::Lt8Review, String> {
+    let mut review = tubeplan::lt8_review(Path::new(&a.need_str("file")?), lt8_slot(a)?, paths)?;
+    let v = &review.programs.verification;
+    if a.bool("setup_check")?.unwrap_or(false) {
+        v.require_setups()?;
+    }
+    if a.bool("move_check")?.unwrap_or(false) {
+        v.require_moves()?;
+    }
+    if let Some(required) = fresh_check(a)? {
+        required.check(v, a.bool("repair")?.unwrap_or(false))?;
+    }
+    tubelt8::target::check_digest(&v.settings_sha256, a.str("expect_settings").as_deref())?;
+    if a.bool("settings_check")?.unwrap_or(false) {
+        tubelt8::target::require_applied(v.calculated.as_ref())?;
+    }
+    if a.bool("end_check")?.unwrap_or(false) {
+        let ends=&review.programs.verification.end_check;
+        if !ends.complete() {
+            let reason=ends.issue.as_deref().unwrap_or("The end record is incomplete.");
+            return Err(format!("Check the original ends. {reason} Run tube-bpf without end_check to inspect the records."));
+        }
+    }
+    if a.str("expect").is_some_and(|s| !review.programs.verification.bpf_sha256.eq_ignore_ascii_case(&s)) {
+        return Err("The BPF fingerprint differs. Run tube-bpf again and check verification.bpf_sha256.".into());
+    }
+    if let Some(path) = a.str("design") {
+        review.check_design(Path::new(&path))?;
+    }
+    if let Some(expected) = a.str("expect_design") {
+        let d = review.design.as_ref().ok_or("Supply design with expect_design.")?;
+        if !d.source_sha256.eq_ignore_ascii_case(&expected) {
+            return Err("The design fingerprint differs. Run tube-design again and check source_sha256.".into());
+        }
+    }
+    Ok(review)
+}
+
+fn fresh_check(a: &Args) -> Result<Option<super::tubebench::fresh::Required>, String> {
+    super::tubebench::fresh::Required::from_args(
+        a.str("fresh_check").as_deref(), a.bool("allow_source_only")?.unwrap_or(false))
+}
+
+fn minimum_settings(a: &Args) -> Result<Option<usize>, String> {
+    Ok(int_in(a, "minimum_settings", 1..=5000, "Choose a minimum of 1 to 5000 distinct settings files.")?.map(|v|v as usize))
+}
+
 fn tube_bench(a: &Args) -> Result<Outcome, String> {
+    let min_settings = minimum_settings(a)?;
     use super::tubebench;
     let dir = a.need_str("folder")?;
     let n = match a.int("diffs")? {
@@ -2510,7 +3140,60 @@ fn tube_bench(a: &Args) -> Result<Outcome, String> {
         Some(n) => n as usize,
         None => 3,
     };
-    let scores = tubebench::score_folder(Path::new(&dir), a.str("part").as_deref(), n)?;
+    let redraw = a.bool("redraw")?.unwrap_or(false);
+    let require = a.str("require").as_deref().map(tubebench::Requirements::parse).transpose()?;
+    let nesting = a.bool("nesting")?.unwrap_or(false);
+    let profile = a.bool("profile")?.unwrap_or(false);
+    let stock_check = a.bool("stock_check")?.unwrap_or(false);
+    let travel_check = a.bool("travel_check")?.unwrap_or(false);
+    let mut transfers = [false; 3];
+    if let Some(s) = a.str("transfer_check") {
+        for key in s.split(',') {
+            let i = match key.trim().to_ascii_lowercase().as_str() {
+                "forward" => 0,
+                "reverse" => 1,
+                "drawn" => 2,
+                _ => return Err("Use transfer_check=forward, reverse or drawn, or a comma-separated list.".into()),
+            };
+            transfers[i] = true;
+        }
+    }
+    let front_check = a.bool("front_check")?.unwrap_or(false);
+    let fresh = fresh_check(a)?;
+    let settings_check = a.bool("settings_check")?.unwrap_or(false);
+    let expected_settings = a.str("expect_settings");
+    let end_check = a.bool("end_check")?.unwrap_or(false);
+    let restart_check = a.bool("restart_check")?.unwrap_or(false);
+    let setup_check = a.bool("setup_check")?.unwrap_or(false);
+    let move_check = a.bool("move_check")?.unwrap_or(false);
+    let rebuild = a.bool("rebuild")?.unwrap_or(false);
+    let package = a.bool("package")?.unwrap_or(false) || rebuild;
+    let minimum=int_in(a,"minimum_studies",1..=5000,"Give a minimum from 1 to 5000 different drawings.")?.map(|n|n as usize);
+    let cut_check=a.str("cut_check").as_deref().map(tubebench::CutChecks::parse).transpose()?;
+    let preparation=a.str("preparation").as_deref().map(tubebench::RequiredPreparation::parse).transpose()?;
+    let scope = a.str("study");
+    let with_repairs = scope.as_deref() == Some("with-repairs");
+    let studies=match scope.as_deref(){
+        None if !transfers[2] && fresh.is_none() && minimum.is_none() && preparation.is_none() && cut_check.is_none()=>None,
+        None|Some("eligible")=>Some(false),
+        Some("all"|"with-repairs")=>Some(true),
+        _=>return Err("Use study=eligible, study=all or study=with-repairs.".into()),
+    };
+    let expect = a.str("expect");
+    if expect.as_ref().is_some_and(|s|s.len()!=64 || !s.bytes().all(|b|b.is_ascii_hexdigit())) {
+        return Err("Use the 64 hexadecimal digits of verification.coverage.set_sha256 from a previous check.".into());
+    }
+    let strict = a.bool("strict")?.unwrap_or(false) || redraw || nesting || profile || stock_check || travel_check || transfers.contains(&true) || front_check || settings_check || expected_settings.is_some() || end_check || restart_check || move_check || setup_check || package || studies.is_some() || expect.is_some() || require.is_some() || min_settings.is_some();
+    let mode = a.str("designs");
+    let designs_hash = a.str("expect_designs");
+    if mode.is_none() && designs_hash.is_some() {
+        return Err("Choose designs=report, linked or match with expect_designs.".into());
+    }
+    if mode.is_some() && a.str("part").is_some() {
+        return Err("Omit part to compare all designs with the complete BPF folder.".into());
+    }
+    let scores = tubebench::score_folder(Path::new(&dir), a.str("part").as_deref(), lt8_slot(a)?, n)?;
+    let suite = tubebench::summary(&scores);
     let exact = scores.iter().filter(|s| s.exact()).count();
     let failed = scores.iter().filter(|s| s.error.is_some()).count();
     let (same, total) = scores.iter().fold((0usize, 0usize), |(x, y), s| (x + s.same, y + s.theirs.max(s.ours)));
@@ -2522,6 +3205,9 @@ fn tube_bench(a: &Args) -> Result<Outcome, String> {
             json!({
                 "part": s.name,
                 "exact": s.exact(),
+                "verified": s.verification.verified(),
+                "native_stock_matches": s.verification.native_stock_matches(),
+                "verification": s.verification,
                 "their_lines": s.theirs,
                 "our_lines": s.ours,
                 "shared_lines": s.same,
@@ -2542,7 +3228,300 @@ fn tube_bench(a: &Args) -> Result<Outcome, String> {
     if rough > 0 {
         m.push_str(&format!(" {rough} part(s) differ in too many lines to compare exactly: their shared lines are a lower bound (shared_estimated)."));
     }
-    Ok(Outcome::read(m, json!({"parts": rows, "exact": exact, "count": scores.len(), "shared_lines": same, "lines": total, "percent": (share * 100.0).round() / 100.0})))
+    m.push_str(&format!(" Outputs, index fields and path coordinates agree for {} of {} part(s). {} matching payloads across {} distinct settings file(s).",
+        suite.verified_parts,scores.len(),suite.matching_outputs,suite.settings_files));
+    m.push_str(&format!(" {} index fields checked and {} unchecked, including {} unrecognized.",
+        suite.index_fields_checked,suite.index_fields_unchecked,suite.index_fields_unrecognized));
+    m.push_str(&format!(" {} saved positions checked, including {} on reverse travel. {} coordinate discrepancies.",
+        suite.coordinate_records,suite.reverse_records,suite.coordinate_discrepancies));
+    m.push_str(&format!(" {} section reference angles and {} angle maxima checked, {} incomplete maxima.",
+        suite.reference_angles,suite.angle_peaks,suite.incomplete_peaks));
+    m.push_str(&format!(" Native stock matches the trim, supports and applicable weld program for {} of {} part(s).", suite.matching_native_stocks,scores.len()));
+    m.push_str(&format!(" {} distinct CAM input(s).",suite.coverage.distinct_cam_inputs));
+    m.push_str(&format!(" {} complete package(s) match. {} compact layout(s) with {} blocks.",suite.complete_packages,suite.matching_layouts,suite.package_blocks));
+    if suite.rebuild.compared > 0 {
+        let r = &suite.rebuild;
+        m.push_str(&format!(
+            " {} of {} rebuilt packages agree. {} of {} stored records and {} original sizes match. {} read back.",
+            r.matched, r.compared, r.matching_payloads, r.records, r.matching_sizes, r.read_back
+        ));
+    }
+    m.push_str(&format!(" Stock profiles agree on {} part(s) across {} heights, {} border elements and {} resting planes.",
+        suite.stock_profiles.get("match").copied().unwrap_or(0),suite.support_positions_checked,suite.border_elements_checked,suite.resting_planes_checked));
+    if settings_check {
+        let c = &suite.settings_inputs;
+        m.push_str(&format!(" Complete settings for {} of {} calculations. {} required inputs including {} tool codes, {} tool lengths, {} unload lengths and {} trim tolerances. {} substitute nozzles.",
+            c.complete, c.checked, c.required_inputs, c.tool_codes, c.tool_lengths, c.unload_lengths, c.tolerance_inputs, c.nozzle_fallbacks));
+    }
+    if end_check {
+        let e=&suite.ends;
+        m.push_str(&format!(" {} part records agree on both ends, {} common ends and {} of {} sparse rows. {} of {} packed records agree.",
+            e.complete, e.common_ends, e.equal_rows, e.recorded_rows, e.packed_matched, e.packed_compared));
+        m.push_str(&format!(" {} ends have tilt across {} positions. {} shaped ends store only limits.",
+            e.tilted_ends, e.tilted_degrees, e.limits_only_ends));
+    }
+    if setup_check {
+        let a = suite.main_setup;
+        let b = suite.trim_setup;
+        m.push_str(&format!(" Printed cut settings verified for {} part(s). {} main and {} trim cuts, {} rows and {} fields per comparison.",
+            suite.complete_setups, a.verified, b.verified, a.rows + b.rows, a.fields + b.fields));
+    }
+    if move_check {
+        let main = suite.main_motion;
+        let trim = suite.trim_motion;
+        m.push_str(&format!(" Printed movements verified for {} part(s). {} main and {} trim moves, {} cycles and {} numeric fields.",
+            suite.complete_moves, main.moves, trim.moves, main.cycles + trim.cycles, main.fields + trim.fields));
+    }
+    if restart_check {
+        let a = suite.restart_main;
+        let b = suite.restart_trim;
+        m.push_str(&format!(" Restart decisions agree on {} part(s). Traced {} of {} main and {} of {} separate trim contacts.",
+            suite.complete_restarts, a.verified, a.contacts, b.verified, b.contacts));
+    }
+    if front_check || suite.recorded_fronts > 0 {
+        m.push_str(&format!(" {} recorded cutting-front angles in total. {} part(s) have complete records.",suite.recorded_fronts,suite.complete_fronts));
+    }
+    if travel_check || suite.reverse_sequences > 0 {
+        m.push_str(&format!(" Complete travel agrees on {} part(s). Checked {} forward and {} reverse moves, {} paired height samples and {} split pairs.",suite.travel_matched,suite.forward_modes,suite.reverse_modes,suite.return_samples,suite.split_pairs));
+    }
+    if suite.estimated_forward.moves + suite.estimated_reverse.moves > 0 {
+        let (f, r) = (&suite.estimated_forward, &suite.estimated_reverse);
+        m.push_str(&format!(" Estimated lift requests agree on {}/{} forward and {}/{} reverse moves. {} forward and {} reverse estimates would stay down where the saved move lifts.",
+            f.matched, f.moves, r.matched, r.moves, f.unexpected_down, r.unexpected_down));
+    }
+    if stock_check || suite.stock_geometry.matched > 0 {
+        let g = &suite.stock_geometry;
+        m.push_str(&format!(" Redrawn stock geometry agrees on {} of {} part(s). Checked {} outside edges, {} inside edges, {} transverse reaches, {} resting planes and {} head position flags.",
+            g.matched, g.checked, g.outside_edges, g.inside_edges, g.across_positions, g.planes, suite.head_flags));
+    }
+    m.push_str(&format!(" Nested lengths agree on {} part(s), including inner end limits on {}.",suite.nesting_lengths_matched, suite.nesting.get("match").copied().unwrap_or(0)));
+    if suite.shaped_ends > 0 {
+        m.push_str(&format!(" {} of {} shaped ends match across {} angular positions.",suite.matching_end_profiles,suite.shaped_ends,suite.end_positions_checked));
+    }
+    m.push_str(&format!(" {} individual product paths fit, {} refused, {} unassessed.",suite.matched_paths,suite.refused_paths,suite.unassessed_paths));
+    m.push_str(&format!(" Editable copies available for {} part(s) with {} feature(s).",suite.editable_parts,suite.editable_features));
+    if suite.repair_parts > 0 {
+        m.push_str(&format!(" Separate round-end repair proposals for {} part(s), {} changes. Fresh geometry matches {} proposal(s) across {} paths. Check any missing spans independently.",
+            suite.repair_parts, suite.repair_changes, suite.matching_repair_studies, suite.repair_distances.paths));
+    }
+    m.push_str(&format!(" {} cuts use controller kerf. {} report CAM compensation.",suite.controller_kerf_cuts,suite.cam_kerf_cuts));
+    if suite.intermediate_unloads>0 {
+        m.push_str(&format!(" {} intermediate unloads. Check the order and clearances on the target. Active unloads have synthetic coverage only.",suite.intermediate_unloads));
+    }
+    let distinct=suite.distinct_verified_studies;
+    let f = &suite.fresh_outputs;
+    if f.automatic.attempts > 0 {
+        m.push_str(&format!(" Whole fresh sets for {} editable parts. {} automatic and {} measured match after clock alignment. {} automatic and {} measured match when the three original source records are also set aside.",
+            f.automatic.attempts, f.automatic.complete, f.measured.complete,
+            f.automatic.content_complete, f.measured.content_complete));
+        m.push_str(&format!(" With estimated lift requests on new drawings, {} sets match with source records set aside and {}/{} cut blocks match. Lift requests agree on {}/{} moves.",
+            f.estimated.content_complete, f.estimated_blocks, f.estimated_cuts, f.transfers.matched, f.transfers.moves));
+    }
+    let distances=&suite.study_distances;
+    m.push_str(&format!(" Fresh LT8 product paths match {} of {} complete drawings across {} paths ({} distinct verified inputs).",
+        suite.matching_studies,suite.editable_parts,distances.paths,distinct));
+    if distances.paths>0 {
+        m.push_str(&format!(" Maximum point gaps {:.5} mm to the study and {:.5} mm in reverse.",distances.source_to_prepared_mm,distances.prepared_to_source_mm));
+    }
+    let prep=&suite.preparation;
+    if prep.cuts>0 {
+        m.push_str(&format!(" Of {} freshly prepared cuts, {} match in order of travel, {} at entry, {} by row sequence and {} in complete cut text.",
+            prep.cuts,prep.count("ordered"),prep.count("entry"),prep.count("rows"),prep.count("blocks")));
+        m.push_str(&format!(" With saved lift requests {} complete blocks match. Including {} measured straight leads, {} turns and {} complete blocks match.",
+            prep.count("supplied-blocks"), prep.measured_leads, prep.count("process-turn"), prep.count("process-blocks")));
+        m.push_str(&format!(" Product contacts match by index on {} cuts by default, {} with the available inputs. Face divisions agree on {} and {} cuts respectively.",
+            prep.count("contacts"),prep.count("span-contacts"),prep.count("faces"),prep.count("span-faces")));
+        m.push_str(&format!(" Drawing restarts match on {} cuts. {}.",prep.count("restarts"),prep.restarts.summary()));
+        if prep.span_restarts.original_marks>0 || prep.span_restarts.invalid_cuts>0 {
+            m.push_str(&format!(" Including {} measured finishes and {} marks with height readings, {} complete blocks match. Restarts match on {} cuts. {}.",
+                prep.measured_finishes,prep.measured_marks,prep.count("span-blocks"),prep.count("span-restarts"),prep.span_restarts.summary()));
+        }
+    }
+    if suite.incomplete_preparations>0 {
+        m.push_str(&format!(" Prepared trace comparison incomplete for {} part(s).",suite.incomplete_preparations));
+    }
+    if strict && let Some(bad) = scores.iter().find(|p| !p.verification.verified() || (redraw && !p.verification.native_stock_matches())) {
+        let reason = bad.error.clone().or_else(||bad.verification.frames.error.clone()).or_else(||bad.verification.outputs.iter()
+            .find(|o|!matches!(o.status,"match"|"not_applicable"))
+            .map(|o|format!("{} {}{}{}",o.output,o.status,
+                o.first_different_line.map_or(String::new(), |n|format!(" on line {n}")),
+                o.error.as_ref().map_or(String::new(),|e|format!(" ({e})")))))
+            .or_else(||bad.verification.indexes.iter().find(|i|!matches!(i.status,"match"|"not_applicable")).map(|i|i.reason()))
+            .or_else(||bad.verification.native_stock.iter().find(|o|!matches!(o.status,"match"|"not_applicable"))
+                .map(|o|format!("Native stock {} {}. {}",o.output,o.status,o.error.as_deref().unwrap_or("Check the dimensions and drawing tolerances"))))
+            .unwrap_or_default();
+        return Err(format!("{m} First failure in {}. {reason}. Run tube-bench with just the folder for the full report.",bad.name));
+    }
+    if settings_check || expected_settings.is_some() {
+        for score in &scores {
+            let v = &score.verification;
+            let explain = |e: String| format!("{m} Check the target of {}. {e}", score.name);
+            tubelt8::target::check_digest(&v.settings_sha256, expected_settings.as_deref()).map_err(&explain)?;
+            if settings_check {
+                tubelt8::target::require_applied(v.calculated.as_ref()).map_err(explain)?;
+            }
+        }
+    }
+    if end_check && let Some(bad)=scores.iter().find(|p| !p.verification.end_check.complete()) {
+        let reason=bad.verification.end_check.issue.as_deref().unwrap_or("The end record is incomplete.");
+        return Err(format!("{m} Check the ends of {}. {reason} Run tube-bpf without end_check to inspect the original ends.",bad.name));
+    }
+    if setup_check {
+        for p in &scores {
+            p.verification.require_setups().map_err(|e| format!("{m} Check {}. {e}", p.name))?;
+        }
+    }
+    if move_check {
+        for p in &scores {
+            p.verification.require_moves().map_err(|e| format!("{m} Check {}. {e}", p.name))?;
+        }
+    }
+    if restart_check && let Some(bad) = scores.iter().find(|p| !p.verification.restarts_complete()) {
+        let v = &bad.verification;
+        let reason = v.restart_error.as_deref().unwrap_or("A main or trim cut is missing a complete restart trace.");
+        return Err(format!("{m} Check the restarts in {}. {reason} Run tube-bpf with paths=true to see each choice.",bad.name));
+    }
+    if front_check && let Some(bad) = scores.iter().find(|p| p.verification.frames.front_angles != p.verification.frames.points) {
+        let f = &bad.verification.frames;
+        return Err(format!("{m} {} has {} cutting-front angles for {} records. Supply a complete recording, or omit front_check.",bad.name, f.front_angles, f.points));
+    }
+    if transfers.contains(&true) {
+        let mut checked = [0usize; 3];
+        for score in &scores {
+            let v = &score.verification;
+            let estimate = &v.transfer_estimates;
+            let fresh = &v.study_for_check(with_repairs).fresh;
+            for (i, (key, comparison)) in
+                [("forward", &estimate.forward), ("reverse", &estimate.reverse), ("drawn", &fresh.transfers)]
+                    .into_iter()
+                    .enumerate()
+            {
+                if !transfers[i] || (i == 2 && !with_repairs && !v.editable_copy.available) {
+                    continue;
+                }
+                let check = comparison.as_ref().ok_or_else(|| {
+                    format!(
+                        "Missing {key} transfer comparison for {}. Check the complete travel list or editable drawing.",
+                        score.name
+                    )
+                })?;
+                if let Some(first) = &check.first_difference {
+                    let action = if first.request_down { "stay down" } else { "lift" };
+                    return Err(format!(
+                        "{m} For {} the {key} estimate would {action} from cut {} to cut {}. {}. Inspect the saved travel before choosing lift requests.",
+                        score.name,
+                        first.from,
+                        first.to,
+                        first.reason()
+                    ));
+                }
+                checked[i] += check.counts.moves;
+                if check.counts.limited > 0 || check.counts.moves != check.counts.matched {
+                    return Err(format!(
+                        "No complete {key} transfer comparison for {}. Check the cut count and review limits.",
+                        score.name
+                    ));
+                }
+            }
+        }
+        for (i, key) in ["forward", "reverse", "drawn"].into_iter().enumerate() {
+            if transfers[i] && checked[i] == 0 {
+                return Err(format!("No {key} transfer to compare. Include a part with at least two cuts."));
+            }
+        }
+    }
+    if travel_check {
+        for bad in &scores {
+            let v = &bad.verification;
+            if let Err(reason) = v.frames.travel.require_recorded_travel(v.contours,v.height_samples) {
+                return Err(format!("{m} Check both travel lists for {}. {reason} Run without travel_check for details.",bad.name));
+            }
+        }
+    }
+    if stock_check {
+        for bad in &scores {
+            let v = &bad.verification;
+            if v.stock_geometry.status != "match" {
+                let reason = v.stock_geometry.error.as_deref().unwrap_or("Missing stock geometry.");
+                return Err(format!("{m} Check the uncut stock for {}. {reason} Run without stock_check for details.",bad.name));
+            }
+            if v.frames.travel.head_flags != 2 * v.contours || v.contours == 0 {
+                return Err(format!("{m} Check both incoming and outgoing head flags for each cut of {}.",bad.name));
+            }
+        }
+    }
+    if profile && let Some(bad) = scores.iter().find(|p| p.verification.stock_profile.status!="match") {
+        let reason = bad.verification.stock_profile.error.as_deref().unwrap_or("Missing stock profile.");
+        return Err(format!("{m} Check the stock profile for {}. {reason} Run with just the folder for the full report.",bad.name));
+    }
+    if nesting && let Some(bad) = scores.iter().find(|p| p.verification.nesting.status!="match") {
+        let reason = bad.verification.nesting.error.as_deref().unwrap_or("Missing nesting record.");
+        return Err(format!("{m} Check the nesting record for {}. {reason} Run without nesting to see the separate comparisons.",bad.name));
+    }
+    if package && let Some(bad) = scores.iter().find(|p|p.verification.package.status!="match") {
+        let reason=bad.verification.package.error.as_deref().unwrap_or("Missing package comparison.");
+        return Err(format!("{m} Check the part package for {}. {reason} Run with just the folder for the full report.",bad.name));
+    }
+    if rebuild && let Some(bad) = scores.iter().find(|p| p.verification.rebuild.as_ref().is_none_or(|r| r.status != "match")) {
+        let reason = bad.verification.rebuild.as_ref().and_then(|r| r.error.as_deref()).unwrap_or("Missing storage check.");
+        return Err(format!("{m} Check stored records for {}. {reason} Run with just the folder for the block comparisons.", bad.name));
+    }
+    if let Some(all)=studies{
+        if let Some(bad)=scores.iter().find(|s| (all || s.verification.editable_copy.available) && s.verification.study_for_check(with_repairs).status!="match"){
+            let v=&bad.verification;
+            let study=v.study_for_check(with_repairs);
+            let reason=study.error.as_deref().or(v.editable_copy.reason.as_deref()).unwrap_or("No complete drawing.");
+            let cut=study.cut.map_or(String::new(),|n|format!(" cut {n}"));
+            return Err(format!("{m} Check the fresh study for {}{cut}. {reason} Use the folder alone for the path report.",bad.name));
+        }
+        if distinct < minimum.unwrap_or(usize::from(!with_repairs || suite.matching_repair_studies == 0)) {
+            return Err(format!("{m} Need at least {} distinct verified inputs with a fresh study. Include complete editable parts.",minimum.unwrap_or(1)));
+        }
+    }
+    if let Some(required) = fresh {
+        for score in scores.iter().filter(|s| with_repairs || s.verification.editable_copy.available) {
+            if let Err(e) = required.check(&score.verification, with_repairs) {
+                return Err(format!("{m} Check the fresh output for {}. {e}", score.name));
+            }
+        }
+    }
+    if let Some(required)=cut_check {
+        required.check(&suite,with_repairs)?;
+        m.push_str(" All requested cut groups pass.");
+    }
+    if let Some(required)=preparation {
+        for score in scores.iter().filter(|s|with_repairs || s.verification.editable_copy.available) {
+            if let Err(reason)=required.check(&score.verification.study_for_check(with_repairs).preparation) {
+                return Err(format!("{m} Check preparation for {}. {reason} Run with just the folder for the full comparison.",score.name));
+            }
+        }
+    }
+    if let Some(expected)=expect {
+        if !suite.coverage.set_sha256.as_ref().is_some_and(|v|v.eq_ignore_ascii_case(&expected)) {
+            return Err(format!("{m} The selected reference set changed. Check for missing, extra or modified files and the selected machine. Run with just the folder to compare file hashes."));
+        }
+        m.push_str(" Reference set unchanged.");
+    }
+    if let Some(n) = min_settings {
+        suite.coverage.require_settings(n)?;
+    }
+    if let Some(required) = require {
+        required.check(&scores, redraw)?;
+        m.push_str(" All requested cases are covered.");
+    }
+    let mut data=json!({"parts": rows, "exact": exact, "count": scores.len(), "shared_lines": same, "lines": total, "percent": (share * 100.0).round() / 100.0, "verification": suite});
+    if let Some(mode)=mode {
+        let batch=tubebench::design::Batch::read(Path::new(&dir), &scores)?;
+        batch.require(&mode)?;
+        if let Some(digest)=designs_hash
+            && !batch.set_sha256.as_ref().is_some_and(|v|v.eq_ignore_ascii_case(&digest)) {
+            return Err("The design set changed or is incomplete. Check missing, added or modified designs with designs=report.".into());
+        }
+        m.push(' ');
+        m.push_str(&batch.summary());
+        data["designs"]=serde_json::to_value(batch).map_err(|e|e.to_string())?;
+    }
+    Ok(Outcome::read(m, data))
 }
 
 /// Run an operation on a job. The caller saves the job when `changed`.
@@ -4379,19 +5358,70 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             }
             Ok(Outcome::read(msg, Value::Null).with_files(ex.files))
         }
+        "tube-size-from-part" => {
+            let part = &job.tube_parts[tube::find_part(&job.tube_parts, &a.need_str("part")?)?];
+            save_size(ctx, &a, Some(part))
+        }
+        "tube-receive" => {
+            let reference = a.need_str("ref")?;
+            let qty = a.qty("qty")?.ok_or("Give the number of bars.")?;
+            let remnant = a.bool("remnant")?.unwrap_or(false);
+            let length = a.num("length")?;
+            let lot = if let Some(choice) = requested_size(ctx, &a)? {
+                if a.get("part").is_some() {
+                    return Err("Choose one source for this receipt, either part or size.".into());
+                }
+                choice.receipt(&reference, length, qty, remnant)?
+            } else {
+                if a.get("material").is_some() {
+                    return Err("A part supplies its own material. To select a different grade, use a saved size.".into());
+                }
+                let part = &job.tube_parts[tube::find_part(&job.tube_parts, &a.need_str("part")?)?];
+                bars::Lot::receive(part, &reference, length.ok_or("Give each bar length in mm.")?, qty, remnant)?
+            };
+            stock_change(barstock::Book::receive(&ctx.library_at(), lot)?)
+        }
+        "tube-issue" => {
+            let plan = job.bar_plan.as_deref().ok_or(tubeplan::NO_PLAN)?;
+            let mut measured = Vec::new();
+            if let Some(v) = a.str("returns") {
+                let why = "Enter measured drops by bar number and length in mm, e.g. 1:850,3:1160. Omit returns for none.";
+                for pair in v.split(',') {
+                    let (i, length) = pair.split_once(':').ok_or(why)?;
+                    measured.push((i.trim().parse::<usize>().map_err(|_| why)?, finite(length).ok_or(why)?));
+                }
+            }
+            stock_change(barstock::Book::issue(&ctx.library_at(), &job.name, &job.tube_parts, plan, &measured)?)
+        }
         "tube-nest" => {
             let mut s = job.bar_plan.as_ref().map(|p| p.settings.clone()).unwrap_or_default();
+            if a.bool("inventory")?.unwrap_or(s.inventory.is_some()) {
+                refuse_if!(a.get("length").is_some() || a.get("lengths").is_some(), "Use the lengths on hand, or set inventory=false to offer unlimited bar lengths.");
+                s.inventory = Some(barstock::Book::load(&ctx.library_dir)?.stock.for_order(&job.tube_parts));
+            } else {
+                s.inventory = None;
+            }
             for (key, value) in [("length", &mut s.length), ("trim", &mut s.trim), ("tail", &mut s.tail), ("gap", &mut s.gap), ("remnant", &mut s.remnant)] {
                 if let Some(v) = a.num(key)? { *value = v; }
             }
             if let Some(v) = a.bool("common")? { s.common = v; }
+            if let Some(v)=a.bool("reverse")?{s.reverse=v;}
+            if let Some(v) = a.str("mitres") {
+                s.mitres = match v.trim().to_ascii_lowercase().as_str() {
+                    "off" => bars::Mitres::Off,
+                    "gap" => bars::Mitres::Gap,
+                    "fit" => bars::Mitres::Fit,
+                    "share" => bars::Mitres::Share,
+                    _ => return Err("Choose mitres=off, gap, fit or share. Use fit for unequal planar ends.".into()),
+                };
+            }
             if let Some(lengths) = a.str("lengths") {
                 s.lengths = if lengths.trim().is_empty() { vec![] } else {
                     lengths.split(',').map(|v| v.trim().parse::<f64>().map_err(|_| "Give additional bar lengths as 3000,4500 in mm.")).collect::<Result<_,_>>()?
                 };
             }
             let plan = tubeplan::Plan::new(&job.tube_parts, s)?;
-            let mut out = bars_report(&job.tube_parts, &plan);
+            let mut out = bars_report(&job.name, &job.tube_parts, &plan)?;
             out.changed = job.bar_plan.as_ref() != Some(&plan);
             job.bar_plan = Some(plan);
             Ok(out)
@@ -4399,8 +5429,83 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
         "tube-bars" => {
             let plan = job.bar_plan.as_deref().ok_or(tubeplan::NO_PLAN)?;
             plan.check(&job.tube_parts)?;
-            Ok(bars_report(&job.tube_parts, plan))
+            bars_report(&job.name, &job.tube_parts, plan)
         }
+        "tube-lt8" => {
+            use super::tubelt8;
+            let target = match (a.str("part"), int_in(&a, "bar", 1..=i32::MAX as i64, "Choose a bar number from tube-bars.")?) {
+                (Some(p), None) => tubeplan::Target::Part(tube::find_part(&job.tube_parts, &p)?),
+                (None, Some(b)) => tubeplan::Target::Bar(b as usize - 1),
+                _ => return Err("Choose exactly one of part=1 or bar=1 for an LT8 study.".into()),
+            };
+            let (mut profile, grade) = lt8_profile(ctx, &a)?;
+            profile.down_before = a.str("down_before").unwrap_or_default();
+            let package = a.str("package_check");
+            profile.check_package = match package.as_deref() {
+                None => false,
+                Some("report" | "require") => true,
+                _ => return Err("Choose package_check=report or package_check=require.".into()),
+            };
+            let check = a.str("cam_check");
+            profile.check_cam = match check.as_deref() {
+                None => false,
+                Some("report" | "require") => true,
+                _ => return Err("Choose cam_check=report or cam_check=require.".into()),
+            };
+            let choice=a.str("playback");
+            let head = head_request(&a)?;
+            let mut study = tubelt8::Review::with_paths(
+                &job.name, &job.tube_parts, job.bar_plan.as_deref(), target, &profile, &grade,
+                a.bool("paths")?.unwrap_or(false) || choice.is_some() || head.is_some(),
+            )?;
+            if a.bool("settings_check")?.unwrap_or(false) {
+                for p in &study.programs {
+                    tubelt8::target::require_applied(Some(&p.calculated))?;
+                }
+            }
+            if a.bool("end_check")?.unwrap_or(false) {
+                study.require_end_check()?;
+            }
+            if a.bool("setup_check")?.unwrap_or(false) {
+                study.setup.require()?;
+            }
+            if a.bool("move_check")?.unwrap_or(false) {
+                study.motion.require()?;
+            }
+            if check.as_deref() == Some("require") {
+                study.require_cam_check()?;
+            }
+            if package.as_deref() == Some("require") {
+                study.require_package_check()?;
+            }
+            let mut message = study.summary();
+            if let Some(request) = head {
+                study.check_head(&request)?;
+                if let Some(report) = &study.head_check {
+                    message.push(' ');
+                    message.push_str(&report.summary());
+                }
+            }
+            let run=choice.as_deref().map(|t|super::tubeplay::Run::study(&study,t)).transpose()?;
+            let receipt = a.get("out").is_some().then(|| study.saved_receipt());
+            tube_path_out(ctx, &a, &study, message, run, receipt.as_ref())
+        }
+        "tube-print" => {
+            let out = PathBuf::from(a.need_str("out")?);
+            let selection = match a.str("bar").as_deref() {
+                None | Some("all") => None,
+                Some(value) => Some(value.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).ok_or("Choose bar=1 or bar=all.")?),
+            };
+            let paper = barpaper::Paper::parse(a.str("paper").as_deref().unwrap_or("a4"))?;
+            if out.exists() {
+                return Err(format!("{} already exists. Choose a new PDF filename.", out.display()));
+            }
+            refuse_protected(ctx, &out)?;
+            crate::shared::may_write_in(&out, &ctx.versions(), "Bar plan")?;
+            let report = barpaper::save(&out, &job.name, &job.tube_parts, job.bar_plan.as_deref(), selection, paper)?;
+            Ok(Outcome::read(report.summary(), json!(report)).with_files(vec![out]))
+        }
+        "program-status" => check_program_status(ctx, job, &a),
         "tube-program" => {
             use tubeplan::Target;
             let target = match (a.str("part"), a.str("bar")) {
@@ -4410,16 +5515,90 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 _ => return Err("Choose exactly one of part=1, bar=1 or bar=all.".into()),
             };
             let review = tubeplan::Review::make(&job.name, &job.tube_parts, job.bar_plan.as_deref(), target)?;
-            tube_review_out(ctx, &a, &review, review.summary())
+            review_out(ctx, &a, &review, review.summary(), Some(&review.receipt))
+        }
+        "tube-import-step" => {
+            let grade = material_from(&a.need_str("material")?, &ctx.cfg)?;
+            let name = a.str("name").unwrap_or_else(|| tube::next_name(&job.tube_parts));
+            let qty = a.qty("qty")?.unwrap_or(1);
+            let review = step_review(&a)?;
+            let part = review.editable_part(&name, grade, qty, a.str("expect").as_deref())?;
+            let i = tube::add_part(&mut job.tube_parts, part)?;
+            let part = &job.tube_parts[i];
+            let mut data = tube_json(part, i, false);
+            data["source_sha256"] = json!(review.source_sha256);
+            data["frame"] = json!(review.frame);
+            data["mm_per_source_unit"] = json!(review.mm_per_source_unit);
+            let message = format!("Added {qty} × {}. {}", part.name, review.summary());
+            Ok(Outcome { message, data, changed: true, files: vec![] })
+        }
+        "tube-import-bpf" => {
+            let grade = material_from(&a.need_str("material")?, &ctx.cfg)?;
+            let name = a.str("name").unwrap_or_else(|| tube::next_name(&job.tube_parts));
+            let qty = a.qty("qty")?.unwrap_or(1);
+            let review = checked_bpf(&a, false)?;
+            let finishes = a.bool("finishes")?.unwrap_or(false);
+            let keep = a.bool("end_readings")?.unwrap_or(true);
+            let repair = a.bool("repair")?.unwrap_or(false);
+            let source = if repair { &review.programs.repair_drawing } else { &review.programs.drawing };
+            if !keep && a.str("fresh_check").is_some() && source.as_ref().is_some_and(|d| !tube::readings::empty(&d.end_readings)) {
+                return Err("The fresh comparison uses the measured end positions. Keep end_readings=true for this check or omit fresh_check to copy just the fitted ends.".into());
+            }
+            let options = tubeplan::CopySettings {
+                leads: a.bool("leads")?.unwrap_or(false),
+                finishes,
+                repair,
+                mark_heights: a.bool("mark_heights")?.unwrap_or(false),
+                end_readings: keep,
+            };
+            let p = review.editable_part(&name, grade, qty, options)?;
+            let i = tube::add_part(&mut job.tube_parts, p)?;
+            let part = &job.tube_parts[i];
+            let repair = if part.import_repairs.is_empty() { String::new() } else {
+                format!(" Accepted {} change(s) to the round ends. Review import_repairs.",part.import_repairs.len())
+            };
+            let finish = if finishes {
+                let count = part.features.iter().filter(|f| f.finish.is_some()).count();
+                format!(" Copied finishing spans for {count} opening(s). Others keep automatic settings.")
+            } else { String::new() };
+            let strokes = part.features.iter().filter(|f|matches!(&f.kind, tube::Kind::Mark{heights,..} if !heights.is_empty())).count();
+            let marks = if strokes == 0 { String::new() } else { format!(" Kept measured heights on {strokes} mark(s).") };
+            let n = part.end_reading_counts().iter().sum::<usize>();
+            let edges = if n == 0 { String::new() } else { format!(" Kept {n} measured end positions.") };
+            let message = format!("Added {} × {} with {} feature(s).{repair}{finish}{marks}{edges} Estimated drawing only. Check material and dimensions before nesting. Machine settings and programs stay in the source.",part.qty,part.name,part.features.len());
+            Ok(Outcome { message, data: tube_json(part, i, false), changed: true, files: vec![] })
         }
         "tube-add" => {
             let (i, msg) = tube_add(job, ctx, &a)?;
             Ok(Outcome { message: msg, data: tube_json(&job.tube_parts[i], i, false), changed: true, files: vec![] })
         }
+        "tube-change" => tube_change(job, ctx, &a),
+        "tube-clearance" => tube_clearance(job, &a),
         "tube-remove" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
             let p = job.tube_parts.remove(i);
             Ok(Outcome::msg(format!("Removed tube part '{}' and its {} feature(s).", p.name, p.features.len())))
+        }
+        "tube-dxf" | "tube-import-dxf" => tube_dxf(job, &a, op.name == "tube-import-dxf"),
+        "tube-label" => {
+            let i=tube::find_part(&job.tube_parts,&a.need_str("part")?)?;
+            let p=&mut job.tube_parts[i];
+            let on=on_arg(&a)?.ok_or("Give a face for the label, or Around in degrees on a round tube.")?;
+            let height=a.num("height")?.ok_or("Give the capital height in mm.")?;
+            let minimum=crate::settings::mark_text_min_from(ctx.cfg.mark_text_min);
+            if height<minimum {
+                return Err(format!("Increase label height to at least {} mm in line with marking settings.",tube::fmt(minimum)));
+            }
+            let range=p.add_label(&tube::Label{
+                text:a.need_str("text")?,
+                height,angle:a.num("angle")?.unwrap_or(0.),
+                on:feature_direction(on,a.bool("projected")?.unwrap_or(false)),
+                along:a.num("along")?.ok_or("Give the label centre along the tube.")?,
+                across:a.num("across")?.unwrap_or(0.),
+            })?;
+            let mut data=tube_json(p,i,false);
+            data["strokes"]=json!({"first":range.start+1,"last":range.end,"count":range.len()});
+            Ok(Outcome{message:format!("Added {} surface strokes on '{}', features {} to {}.",range.len(),p.name,range.start+1,range.end),data,changed:true,files:vec![]})
         }
         "tube-feature" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
@@ -4427,10 +5606,21 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let k = job.tube_parts[i].add_feature(f)?;
             Ok(feature_said(&job.tube_parts[i], i, k, ":"))
         }
+        "tube-split" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let p = &mut job.tube_parts[i];
+            let k = tube_feature_no(&a)?;
+            let opening = p.features.get(k).ok_or("Choose an opening listed in tube-info.")?;
+            let tube::On::Face(anchor) = opening.on else { return Err("Choose a flat face to split its waste.".into()) };
+            let face = a.str("face").map(|v| tube::Face::parse(&v)).transpose()?.unwrap_or(anchor);
+            let across = a.num("across")?.unwrap_or(if face == anchor {opening.across} else {0.});
+            let gap = a.num("gap")?.unwrap_or(tube::contour::DEFAULT_GAP);
+            p.split_scrap(k,face,across,gap)?;
+            Ok(feature_said(p,i,k," is now"))
+        }
         "tube-feature-remove" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
-            let k = a.need_int("feature")?;
-            let k = usize::try_from(k - 1).map_err(|_| "features are numbered from 1".to_string())?;
+            let k = tube_feature_no(&a)?;
             let f = tube::remove_feature(&mut job.tube_parts[i], k)?;
             Ok(Outcome::msg(format!("Took feature {} ({}) off '{}'; {} left.", k + 1, f.kind.label(), job.tube_parts[i].name, job.tube_parts[i].features.len())))
         }
@@ -4442,17 +5632,103 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             job.tube_parts[i].change_feature(k, f)?;
             Ok(feature_said(&job.tube_parts[i], i, k, " is now"))
         }
-        "tube-order" => {
+        "tube-pattern" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
             let k = tube_feature_no(&a)?;
-            let to = usize::try_from(a.need_int("to")? - 1).map_err(|_| "Places in the cut order are numbered from 1.".to_string())?;
-            tube::move_feature(&mut job.tube_parts[i], k, to)?;
-            let p = &job.tube_parts[i];
-            let order: Vec<String> = p.features.iter().enumerate().map(|(n, f)| format!("{} {}", n + 1, f.kind.label())).collect();
-            let m = format!("'{}' is cut in this order now: start cut, {}, separation cut.", p.name, order.join(", "));
-            Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
+            let count = |key: &str| -> Result<Option<usize>, String> {
+                a.int(key)?.map(|v| usize::try_from(v).ok().filter(|n| *n > 0)
+                    .ok_or_else(|| format!("Give {key} as a positive whole number, including the first position."))).transpose()
+            };
+            let preview = a.bool("preview")?.unwrap_or(false);
+            let proposed = tube::pattern::Pattern {
+                stations: count("stations")?.unwrap_or(1),
+                pitch: a.num("pitch")?.unwrap_or(0.),
+                positions: a.str("positions").unwrap_or_default(),
+                rows: count("rows")?.unwrap_or(1),
+                spacing: a.num("spacing")?.unwrap_or(0.),
+                advance: a.num("advance")?.unwrap_or(0.),
+                alternate: a.bool("alternate")?.unwrap_or(false),
+                alternate_rows: count("alternate_rows")?,
+                snake: a.bool("snake")?.unwrap_or(false),
+                starts: a.str("starts").unwrap_or_default(),
+                opposite: a.bool("opposite")?.unwrap_or(false),
+            }.propose(&job.tube_parts[i], k)?;
+            let mut data = tube_json(&proposed.part, i, false);
+            data["pattern"] = json!({
+                "preview":preview,"stations":proposed.stations,"placements":proposed.copies,
+                "added":proposed.last-proposed.first,"with_split":proposed.with_split,
+                "features":proposed.placements().map(|(n,_)|n+1).collect::<Vec<_>>(),
+                "spacing_unit":if proposed.part.section.shape==tube::Shape::Round {"degrees"}else{"mm"},
+            });
+            let mut message = proposed.message();
+            if preview {
+                message = format!("Preview only · {message} · job unchanged");
+            } else {
+                job.tube_parts[i] = proposed.part;
+            }
+            Ok(Outcome { message, data, changed: !preview, files: vec![] })
         }
-        "tube-end" => {
+        "tube-order" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let preview = a.bool("preview")?.unwrap_or(false);
+            let using_lt8 = a.get("settings").is_some() || a.get("preset").is_some() || a.get("preset_revision").is_some();
+            if (!using_lt8 || a.get("auto").is_none()) && (using_lt8 ||
+                ["machine", "grade", "nozzle", "extension", "settings_check", "expect_settings", "controller_kerf", "lead_limit", "short", "medium", "rapid_cut", "mark_gas"].iter().any(|key| a.get(key).is_some())) {
+                return Err("Give LT8 options only with auto=travel or auto=rotation, settings and grade. Omit all target options to compare drawing moves only.".into());
+            }
+            if let Some(mode) = a.str("auto") {
+                use tube::order::Goal;
+                if a.get("feature").is_some() || a.get("to").is_some() {
+                    return Err("Use auto by itself, or give feature and to for a manual move. Use fixed to hold features during automatic ordering.".into());
+                }
+                let goal = match mode.trim().to_lowercase().as_str() {
+                    "travel" => Goal::Travel,
+                    "rotation" => Goal::Rotation,
+                    _ => return Err("Choose auto=travel or auto=rotation.".into()),
+                };
+                let setup = using_lt8.then(|| -> Result<_,String> {
+                    lt8_profile(ctx, &a)
+                }).transpose()?;
+                let plan = super::tubelt8::ordering::propose(&job.tube_parts[i], goal, &a.str("fixed").unwrap_or_default(),
+                    setup.as_ref().map(|(profile,grade)| (profile,grade.as_str())))?;
+                if a.bool("settings_check")?.unwrap_or(false)
+                    && let Some(issue) = plan.check.as_ref().and_then(|c|c.settings_issue.as_deref()) {
+                    return Err(issue.to_owned());
+                }
+                let mut message = plan.message();
+                let proposal = plan.order;
+                let changed = !preview && proposal.changed > 0;
+                let mut data = tube_json(&proposal.part, i, false);
+                data["order"] = json!(proposal);
+                data["order"]["preview"] = json!(preview);
+                data["order"]["target"] = json!(plan.check);
+                if preview {
+                    message = format!("Preview only · {message} · job unchanged");
+                } else if changed {
+                    job.tube_parts[i] = proposal.part;
+                }
+                Ok(Outcome { message, data, changed, files: vec![] })
+            } else {
+                if a.get("fixed").is_some() {
+                    return Err("Give fixed with auto=travel or auto=rotation.".into());
+                }
+                let k = tube_feature_no(&a)?;
+                let to = usize::try_from(a.need_int("to")?).ok().and_then(|n| n.checked_sub(1)).ok_or("Places in the cut order are numbered from 1.")?;
+                let mut p = job.tube_parts[i].clone();
+                tube::move_feature(&mut p, k, to)?;
+                let order: Vec<String> = p.features.iter().enumerate().map(|(n, f)| format!("{} {}", n + 1, f.kind.label())).collect();
+                let message = if preview {
+                    format!("Preview only · job unchanged · '{}' · start cut, {}, separation cut.", p.name, order.join(", "))
+                } else {
+                    format!("'{}' is cut in this order now: start cut, {}, separation cut.", p.name, order.join(", "))
+                };
+                let data = tube_json(&p, i, false);
+                let changed = !preview && k != to;
+                if changed { job.tube_parts[i] = p; }
+                Ok(Outcome { message, data, changed, files: vec![] })
+            }
+        }
+        "tube-end" | "tube-end-step" => {
             let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
             let which = a.need_str("end")?;
             let sides: &[bool] = match which.as_str() {
@@ -4461,24 +5737,76 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 "both" => &[false, true],
                 o => return Err(format!("end= is left (the start cut), right (the separation cut) or both; '{o}' isn't one of them.")),
             };
+            if op.name=="tube-end-step" {
+                let p=&mut job.tube_parts[i];
+                tube_end_step(p,&a,sides)?;
+                let mut msg=format!("'{}' · Left end {} · Right end {}",p.name,p.ends[0].label_on(&p.section),p.ends[1].label_on(&p.section));
+                for error in tube::problems(p).into_iter().filter(|v|v.rule=="TU7"){
+                    msg.push_str(&format!(" {}",error.text));
+                }
+                return Ok(Outcome{message:msg,data:tube_json(p,i,false),changed:true,files:vec![]});
+            }
             let square = a.bool("square")?.unwrap_or(false);
             let (top, side, bevel) = (a.num("top")?, a.num("side")?, a.num("bevel")?);
-            refuse_if!(square && (top.is_some() || side.is_some() || bevel.is_some()), "square=true sets top, side and bevel to 0: give square=true alone, or the angles without it.");
-            refuse_if!(!square && top.is_none() && side.is_none() && bevel.is_none(), "Say how to cut the end: top=, side= and/or bevel= in degrees, or square=true.");
+            let radial=a.bool("radial")?;
+            let start_at=a.num("start_at")?;
+            let start_setback=a.num("start_setback")?;
+            let corner_run=a.num("corner_run")?;
+            let auto=a.bool("auto_start")?.unwrap_or(false);
+            refuse_if!(auto && (start_at.is_some() || start_setback.is_some()),"Set start_at in mm or clear it with auto_start=true.");
+            let selected = a.str("cope");
+            let profile = a.str("profile");
+            let (setback,land,chamfer) = (a.num("setback")?, a.num("land")?, a.num("chamfer")?);
+            let dims = setback.is_some() || land.is_some() || chamfer.is_some();
+            let angles = top.is_some() || side.is_some() || bevel.is_some() || radial.is_some();
+            if a.bool("clear_readings")?.unwrap_or(false) {
+                refuse_if!(angles || square || dims || selected.is_some() || profile.is_some() || auto || start_at.is_some()
+                    || start_setback.is_some() || corner_run.is_some(),
+                    "Use clear_readings=true alone. Changing an end already drops its readings.");
+                let part = &mut job.tube_parts[i];
+                let n = part.clear_end_readings(sides);
+                refuse_if!(n == 0, "No readings on the selected end. Check end_reading_counts in tube-info.");
+                let message = format!("Cleared {n} measured end positions. The end shape is unchanged.");
+                return Ok(Outcome { message, data:tube_json(part,i,false), changed:true, files:vec![] });
+            }
+            refuse_if!(profile.is_some() && (angles || dims || selected.is_some() || square), "Give profile= alone to replace the end. Use square=true alone to clear it.");
+            refuse_if!(square && (angles || dims || selected.is_some()), "Give square=true alone to clear the end, or give angles or a cope without it.");
+            refuse_if!(!square && !angles && selected.is_none() && !dims && profile.is_none() && start_at.is_none() && start_setback.is_none() && corner_run.is_none() && !auto, "Say how to cut the end. Give angles, a leg cope and setback, a measured profile, a start distance, a corner run or square=true.");
+            refuse_if!(dims && selected.is_none(), "Choose the free leg with cope= and give its setback in mm.");
+            refuse_if!(!dims && selected.is_some(), "Give a setback, land or chamfer in mm for the selected cope.");
             let p = &mut job.tube_parts[i];
-            let mut ends = p.ends;
+            let profile = profile.map(|path| tube::profile::EndProfile::parse(&p.section, &path)).transpose()?;
+            let mut ends = p.ends.clone();
             for &right in sides {
                 let e = &mut ends[usize::from(right)];
+                if let Some(profile) = &profile {
+                    *e = tube::EndCut { start_at_mm: e.start_at_mm, start_setback_mm: e.start_setback_mm, ..profile.clone() };
+                }
                 if square {
                     *e = tube::EndCut::default();
                 }
+                if auto || start_at.is_some() || start_setback.is_some() {
+                    e.start_setback_mm=start_setback;
+                }
+                e.start_at_mm = if auto { None } else { start_at.or(e.start_at_mm) };
+                if let Some(d)=corner_run {e.corner_run_mm=(d!=0.).then_some(d);}
                 e.top = top.unwrap_or(e.top);
                 e.side = side.unwrap_or(e.side);
                 e.bevel = bevel.unwrap_or(e.bevel);
+                e.radial = radial.unwrap_or(e.radial);
+                match selected.as_deref() {
+                    Some("both") => {
+                        let legs = p.section.free_legs().filter(|_| p.section.shape.faces().len()==3)
+                            .ok_or("Choose a U or C channel for two flange copes. On an angle, choose one free leg.")?;
+                        for leg in legs { e.set_cope(&p.section,leg,setback,land,chamfer)?; }
+                    }
+                    Some(leg) => e.set_cope(&p.section,tube::Face::parse(leg)?,setback,land,chamfer)?,
+                    None => {}
+                }
             }
             p.set_ends(ends)?;
             let p = &job.tube_parts[i];
-            let said: Vec<String> = sides.iter().map(|&r| format!("the {} end is {}", if r { "right" } else { "left" }, p.ends[usize::from(r)].label().to_lowercase())).collect();
+            let said: Vec<String> = sides.iter().map(|&r| format!("the {} end is {}", if r { "right" } else { "left" }, p.ends[usize::from(r)].label_on(&p.section).to_lowercase())).collect();
             let mut m = format!("'{}': {}; {} mm long at the long points, {} mm at its shortest.", p.name, said.join(", "), tube::fmt(p.length), tube::fmt(r1(tube::shortest(p))));
             let probs: Vec<String> = tube::problems(p).into_iter().filter(|x| x.rule == "TU7").map(|x| x.text).collect();
             if !probs.is_empty() {
@@ -4486,91 +5814,536 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             }
             Ok(Outcome { message: m, data: tube_json(p, i, false), changed: true, files: vec![] })
         }
+        "tube-section" => {
+            let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+            let review = tube::stock::Review::new(&job.tube_parts[i]);
+            tube_review_out(ctx, &a, &review, review.summary())
+        }
         "tube-info" => {
             let points = a.bool("points")?.unwrap_or(false);
             let only = match a.str("part") {
                 Some(k) => Some(tube::find_part(&job.tube_parts, &k)?),
                 None => None,
             };
-            let list: Vec<Value> = job.tube_parts.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)).map(|(i, p)| tube_json(p, i, points)).collect();
-            let problems: usize = list.iter().map(|v| v["problems"].as_array().map_or(0, Vec::len)).sum();
+            let suggest = a.bool("suggest_weld")?.unwrap_or(false);
+            let require_walls = a.bool("end_walls")?.unwrap_or(false);
+            let list: Vec<Value> = job.tube_parts.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)).map(|(i, p)| {
+                let mut data = tube_json(p, i, points);
+                if suggest {
+                    match p.suggest_weld(0.) {
+                        Ok(report) => data["suggested_weld"] = json!(report),
+                        Err(reason) => data["weld_suggestion_error"] = json!(reason),
+                    }
+                }
+                data
+            }).collect();
+            let mut wall_problems = 0;
+            for part in &list {
+                for end in part["ends"].as_array().into_iter().flatten() {
+                    if let Some(issue) = end["tilted_wall"]["issue"].as_str() {
+                        if require_walls {
+                            return Err(format!("Part {}. {issue} Run tube-info with points=true and omit end_walls for details.", part["number"]));
+                        }
+                        wall_problems += 1;
+                    }
+                }
+            }
+            let problems: usize = list.iter().map(|v| v["problems"].as_array().map_or(0, Vec::len)).sum::<usize>() + wall_problems;
             let m = match only {
                 Some(i) => {
                     let p = &job.tube_parts[i];
-                    format!("Tube part {} '{}': {} {}, {} mm long × {}, {} feature(s), {} problem(s).", i + 1, p.name, p.section.shape.name().to_lowercase(), p.section.label(), tube::fmt(p.length), p.qty, p.features.len(), problems)
+                    format!("Tube part {} '{}': {} {}, {} mm long × {}, {} feature(s), {} problem(s).", i + 1, p.name, p.section.shape.name().to_lowercase(), p.section.dimensions(), tube::fmt(p.length), p.qty, p.features.len(), problems)
                 }
                 None => format!("{} tube part(s), {} problem(s).", job.tube_parts.len(), problems),
             };
-            Ok(Outcome::read(m, json!({ "tube_parts": list })))
+            Ok(Outcome::read(m, json!({ "tube_parts": list, "end_wall_issues": wall_problems })))
         }
         n => Err(format!("{n} is not built into the engine")),
     }
 }
 
+fn check_program_status(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String> {
+    use super::programstatus;
+    let files = match a.get("reviews") {
+        None => vec![],
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|v| v.as_str().map(PathBuf::from).ok_or("Choose review filenames in a list."))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(Value::String(s)) => s.split(';').map(|v| PathBuf::from(v.trim())).collect(),
+        _ => return Err("Choose review files. Separate the filenames with semicolons.".into()),
+    };
+    if files.iter().any(|p| p.as_os_str().is_empty()) {
+        return Err("An empty review filename was given. Choose the saved JSON files.".into());
+    }
+    let target = if a.get("settings").is_some() || a.get("preset").is_some() || a.get("preset_revision").is_some() {
+        let (mut profile, grade) = lt8_profile(ctx, a)?;
+        profile.down_before = a.str("down_before").unwrap_or_default();
+        profile.check_travel()?;
+        Some(profile.review_target(&grade)?)
+    } else {
+        if [
+            "machine",
+            "grade",
+            "expect_settings",
+            "nozzle",
+            "extension",
+            "controller_kerf",
+            "lead_limit",
+            "short",
+            "medium",
+            "rapid_cut",
+            "mark_gas",
+            "down_before",
+        ]
+        .iter()
+        .any(|k| a.get(k).is_some())
+        {
+            return Err("Choose settings and grade to check the LT8 target and process choices.".into());
+        }
+        None
+    };
+    let dir = a.str("dir").map(PathBuf::from);
+    if dir.as_ref().is_some_and(|d| d.as_os_str().is_empty()) {
+        return Err("Choose the base directory used by export.".into());
+    }
+    let setup = dir.as_deref().map(|base| programstatus::SheetSetup {
+        base,
+        library: &ctx.library_dir,
+        post: &ctx.post,
+        blm: &ctx.blm,
+        stock: &ctx.cfg.stock,
+    });
+    let report = programstatus::inspect(job, &files, target, setup)?;
+    if let Some(require) = a.str("require") {
+        report.require(&require)?
+    }
+    Ok(Outcome::read(report.summary(), json!(report)))
+}
+
+// TU429. The same ordered events are available in the saved JSON.
+fn tube_path_out(
+    ctx: &Ctx,
+    a: &Args,
+    review: &impl serde::Serialize,
+    mut message: String,
+    run: Option<super::tubeplay::Run>,
+    receipt: Option<&super::programstatus::Receipt>,
+) -> Result<Outcome, String> {
+    let Some(playback) = run else { return review_out(ctx, a, review, message, receipt) };
+    #[derive(serde::Serialize)]
+    struct Played<'a, T> {
+        #[serde(flatten)]
+        review: &'a T,
+        playback: super::tubeplay::Run,
+    }
+    message.push(' ');
+    message.push_str(&playback.summary());
+    review_out(ctx, a, &Played { review, playback }, message, receipt)
+}
+
 fn tube_review_out(ctx: &Ctx, a: &Args, review: &impl serde::Serialize, message: String) -> Result<Outcome, String> {
+    review_out(ctx, a, review, message, None)
+}
+
+fn review_out(ctx: &Ctx, a: &Args, review: &impl serde::Serialize, message: String, receipt: Option<&super::programstatus::Receipt>) -> Result<Outcome, String> {
     if let Some(out) = a.str("out").map(PathBuf::from) {
+        // A previous review may itself have a Nestpro format stamp.
+        // Report the actual conflict before the general Library check.
+        if out.exists() {
+            return Err(format!("{} already exists. Choose a new review filename.", out.display()));
+        }
         refuse_protected(ctx, &out)?;
         crate::shared::may_write_in(&out, &ctx.versions(), "Tube review")?;
-        tubeplan::save(&out, review)?;
+        tubeplan::save_with(&out, review, receipt)?;
         Ok(Outcome::read(message, Value::Null).with_files(vec![out]))
     } else {
         Ok(Outcome::read(message, serde_json::to_value(review).map_err(|e| e.to_string())?))
     }
 }
 
-fn bars_report(parts: &[tube::TubePart], plan: &tubeplan::Plan) -> Outcome {
-    let bars: Vec<_> = plan.bars.iter().enumerate().map(|(i, b)| {
+// Stock writes have their own signed history. Keep the job and its undo stack intact.
+fn stock_change(book: barstock::Book) -> Result<Outcome,String> {
+    let record = book.history.last().ok_or("Missing the stock change. Refresh with tube-stock.")?;
+    Ok(Outcome::read(record.summary(), json!({"revision":book.stock.revision, "record":record, "number":book.history.len()})))
+}
+
+fn bars_report(job: &str, parts: &[tube::TubePart], plan: &tubeplan::Plan) -> Result<Outcome, String> {
+    let revision = plan.revision(job, parts)?;
+    let bars: Vec<_> = plan.bars.iter().enumerate().map(|(i, b)| -> Result<Value, String> {
         let pieces: Vec<_> = b.pieces.iter().map(|p| json!({
-            "part": p.part + 1, "name": parts[p.part].name, "start": p.start, "end": p.end, "shared": p.shared
+            "part": p.part + 1, "name": parts[p.part].name, "start": p.start, "end": p.end, "shared": p.shared, "gain": p.gain, "reversed":p.reversed
         })).collect();
         let first = &parts[b.pieces[0].part];
-        json!({"bar": i+1, "length": b.length, "used": b.used, "leftover": b.leftover, "keep": b.keep, "pieces": pieces,
-            "section": first.section, "material": material::name_or(first.material, &first.material_name)})
-    }).collect();
+        Ok(json!({"bar": i+1, "program_name":tubeplan::bar_name(job, i+1), "stock_ref":b.stock_ref, "length": b.length, "used": b.used, "gain": b.gain(), "occupied": b.occupied(), "leftover": b.leftover, "keep": b.keep, "pieces": pieces,
+            "weld_position": b.weld_position(parts)?,
+            "section": first.section, "material": material::name_or(first.material, &first.material_name)}))
+    }).collect::<Result<_, _>>()?;
     let pieces = plan.bars.iter().map(|b| b.pieces.len()).sum::<usize>();
     let keep = plan.bars.iter().filter(|b| b.keep).count();
-    Outcome::read(format!("{pieces} tube pieces on {} bar(s). {keep} remnant(s) worth keeping.", bars.len()), json!({"settings": plan.settings, "bars": bars}))
+    let note = if plan.settings.inventory.is_some() {
+        " Planned from a stock snapshot. Check tube-stock for current counts."
+    } else {
+        ""
+    };
+    let gain = plan.bars.iter().map(bars::Bar::gain).sum::<f64>();
+    let reversed = plan.bars.iter().flat_map(|b| &b.pieces).filter(|p| p.reversed).count();
+    let mut excluded = Vec::new();
+    if plan.settings.reverse {
+        for (i, part) in parts.iter().enumerate().filter(|(_, p)| p.qty > 0) {
+            if let Some(why) = bars::reverse_restriction(part) {
+                excluded.push(json!({"part":i+1,"name":part.name,"reason":why}));
+            }
+        }
+    }
+    let mut saved =
+        if gain > 0. { format!(" {} mm saved at nested mitres.", tube::fmt(gain)) } else { String::new() };
+    if reversed > 0 {
+        saved.push_str(&format!(" {reversed} turned end for end."));
+    }
+    if !excluded.is_empty() {
+        saved.push_str(&format!(" {} design(s) fixed. See reverse_exclusions.", excluded.len()));
+    }
+    Ok(Outcome::read(
+        format!("{pieces} tube pieces on {} bar(s). {keep} remnant(s) worth keeping.{saved}{note}", bars.len()),
+        json!({"plan_sha256": revision, "settings": plan.settings, "bars": bars, "gain": gain, "reversed":reversed, "reverse_exclusions":excluded}),
+    ))
+}
+
+fn step_review(a: &Args) -> Result<super::tubestep::Review, String> {
+    let shape = a.str("section").map(|s| tube::Shape::parse(&s)).transpose()?;
+    super::tubestep::Source::read(Path::new(&a.need_str("file")?))?.review(shape)
+}
+
+fn tube_clearance(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
+    let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+    let part = &mut job.tube_parts[i];
+    let mut draft = part.clone();
+    let mut messages = Vec::new();
+    if let Some(limit) = a.num("min_web")? {
+        draft.set_min_web(limit)?;
+        messages.push(match draft.min_web {
+            Some(v) => format!("Minimum web on '{}' is {v} mm.", part.name),
+            None => format!("Cleared the minimum web on '{}'.", part.name),
+        });
+    }
+    let mode = a.str("weld").map(|s| s.trim().to_ascii_lowercase());
+    let angle = a.num("weld_around")?;
+    let across = a.num("weld_across")?;
+    let distance = a.num("weld_clearance")?;
+    if mode.is_some() || angle.is_some() || across.is_some() || distance.is_some() {
+        let gap = distance.or(part.weld.map(|w|w.clearance_mm)).unwrap_or(0.);
+        draft.weld = match mode.as_deref() {
+            Some("off") => {
+                if angle.is_some() || across.is_some() || distance.is_some() {
+                    return Err("To clear the weld, give weld=off without a location or clearance.".into());
+                }
+                None
+            }
+            Some("auto") => {
+                if angle.is_some() || across.is_some() {
+                    return Err("Leave weld_around and weld_across out to find the clearest position.".into());
+                }
+                Some(part.suggest_weld(gap)?.position)
+            }
+            requested => {
+                let on = match requested {
+                    Some("round") => tube::On::Around(angle.ok_or("Give weld_around in degrees with weld=round.")?),
+                    Some(face) => tube::On::Face(tube::Face::parse(face)?),
+                    None => part.weld.map(|w|w.on).ok_or("Choose weld=auto, round or a box face first.")?,
+                };
+                let (on,offset) = match on {
+                    tube::On::Around(a) if across.is_none() => (tube::On::Around(angle.unwrap_or(a)),0.),
+                    tube::On::Face(_) if angle.is_none() => {
+                        let old = part.weld.filter(|w|w.on==on).map(|w|w.across);
+                        (on,across.or(old).unwrap_or(0.))
+                    }
+                    _ => return Err("Use weld_around only on round tube and weld_across only on a box face.".into()),
+                };
+                Some(tube::Weld::new(&part.section,on,offset,gap)?)
+            }
+        };
+        messages.push(match draft.weld {
+            Some(w) => format!("Weld on '{}' at {}. Verify the stock orientation at setup.", part.name,w.label()),
+            None => format!("Cleared the weld position on '{}'.", part.name),
+        });
+    }
+    if messages.is_empty() {
+        return Err("Give min_web in mm or choose a weld position. Use tube-info to measure without editing.".into());
+    }
+    let data = tube_json(&draft,i,false);
+    if let Some(v) = data["web_error"].as_str() {
+        messages.push(v.into());
+    } else if let Some(count) = data["web"]["below_minimum"].as_u64() && count > 0 {
+        messages.push(format!("Review {count} short web(s) before programming."));
+    }
+    if let Some(v) = data["weld_error"].as_str() {
+        messages.push(v.into());
+    } else if let Some(hits) = data["weld_check"]["conflicts"].as_array() && !hits.is_empty() {
+        messages.push(format!("Review {} feature(s) near the weld.", hits.len()));
+    }
+    let changed = draft != *part;
+    *part = draft;
+    Ok(Outcome { message: messages.join(" "), data, changed, files: vec![] })
+}
+
+// TU931–933. All size selections pass through the same catalogue check.
+fn requested_size(ctx: &Ctx, a: &Args) -> Result<Option<tubesizes::Choice>, String> {
+    let Some(name) = a.str("size") else {
+        if a.get("size_revision").is_some() {
+            return Err("Give size with size_revision.".into());
+        }
+        return Ok(None);
+    };
+    if let Some(k) =
+        ["section", "diameter", "side", "width", "height", "wall", "corner", "root", "toe", "default_radii"]
+            .into_iter()
+            .find(|k| a.get(k).is_some())
+    {
+        return Err(format!("Size {name} already sets {k}. Choose size alone or enter the section explicitly."));
+    }
+    let grade = a.str("material").map(|v| material_from(&v, &ctx.cfg)).transpose()?;
+    tubesizes::Size::lookup(&ctx.library_dir, &name, a.str("size_revision").as_deref(), grade).map(Some)
+}
+
+fn sizes_info(book: &tubesizes::Book, a: &Args) -> Result<Outcome, String> {
+    let rows =
+        if let Some(name) = a.str("size") { vec![book.get(&name)?] } else { book.entries.iter().collect::<Vec<_>>() };
+    let mut data = Vec::new();
+    for row in rows {
+        let mut value = json!(row);
+        value["label"] = json!(row.section.label());
+        match row.available() {
+            Err(e) => value["error"] = json!(e),
+            Ok(ids) => {
+                value["available"] =
+                    json!(ids.into_iter().map(|id| json!({"id":id,"name":material::name(id)})).collect::<Vec<_>>())
+            }
+        }
+        data.push(value);
+    }
+    Ok(Outcome::read(
+        format!("{} saved tube sizes. The first material is the default for a new part.", data.len()),
+        json!({"revision":book.revision,"saved":book.saved,"sizes":data}),
+    ))
+}
+
+fn save_size(ctx: &Ctx, a: &Args, part: Option<&tube::TubePart>) -> Result<Outcome, String> {
+    let (section, grade, weld) = if let Some(p) = part {
+        (p.section.clone(), p.material, p.weld)
+    } else {
+        let section = tube_section(a, None)?;
+        let around = a.num("weld_around")?;
+        let across = a.num("weld_across")?;
+        let distance = a.num("weld_clearance")?;
+        let weld = match a.str("weld").as_deref() {
+            None if around.is_none() && across.is_none() && distance.is_none() => None,
+            None => return Err("Give a weld face or weld=round with the weld position.".into()),
+            Some("round") if across.is_none() => Some(tube::Weld::new(
+                &section,
+                tube::On::Around(around.ok_or("Give weld_around in degrees for round tube.")?),
+                0.,
+                distance.unwrap_or(0.),
+            )?),
+            Some(face) if face != "round" && around.is_none() => Some(tube::Weld::new(
+                &section,
+                tube::On::Face(tube::Face::parse(face)?),
+                across.unwrap_or(0.),
+                distance.unwrap_or(0.),
+            )?),
+            _ => return Err("Use weld_across on a flat or weld_around on round tube.".into()),
+        };
+        (section, material_from(&a.need_str("material")?, &ctx.cfg)?, weld)
+    };
+    let mut materials = vec![grade];
+    if let Some(more) = a.str("also_materials") {
+        for value in more.split(';') {
+            if value.trim().is_empty() {
+                return Err("Give another material after each separator or omit also_materials.".into());
+            }
+            materials.push(material_from(value.trim(), &ctx.cfg)?);
+        }
+    }
+    let size = tubesizes::Size::new(&a.need_str("size")?, section, &materials, weld, a.num("bar_length")?)?;
+    let book = tubesizes::Book::save(&ctx.library_at(), size.clone(), a.str("replace").as_deref())?;
+    Ok(Outcome::read(
+        format!("Saved {} · {}. Use size with tube-add, tube-change or tube-receive.", size.name, size.section.label()),
+        json!({"revision":book.revision,"saved":book.saved,"size":size}),
+    ))
+}
+
+fn tube_section(a: &Args, base: Option<&tube::Section>) -> Result<tube::Section, String> {
+    let shape = match a.str("section") {
+        Some(text) => tube::Shape::parse(&text)?,
+        None => base.ok_or("Give the section shape.")?.shape,
+    };
+    let (d, side, w, h) = (a.num("diameter")?, a.num("side")?, a.num("width")?, a.num("height")?);
+    let w = w.or_else(|| base.map(|s| s.width));
+    let width = match shape {
+        tube::Shape::Round => d.or(w).ok_or("A round tube needs its outside diameter (diameter=…).")?,
+        tube::Shape::Square => side.or(w).ok_or("A square tube needs its outside side (side=…).")?,
+        _ => w.ok_or_else(|| format!("{} needs outside width and height (width=… height=…).", shape.name()))?,
+    };
+    // A size that disagrees with the one used is refused, not dropped.
+    let given = [("diameter", d), ("side", side), ("width", a.num("width")?), ("height", h)];
+    match shape {
+        _ if !matches!(shape, tube::Shape::Round | tube::Shape::Square) && (d.is_some() || side.is_some()) => {
+            return Err(format!("{} takes width= and height=. Leave diameter and side out.", shape.name()));
+        }
+        tube::Shape::Round | tube::Shape::Square => {
+            // The argument the size was taken from.
+            let used = match (shape, d.is_some(), side.is_some()) {
+                (tube::Shape::Round, true, _) | (tube::Shape::Square, _, true) => {
+                    if shape == tube::Shape::Round {
+                        "diameter"
+                    } else {
+                        "side"
+                    }
+                }
+                _ => "width",
+            };
+            if let Some((k, v)) =
+                given.iter().filter_map(|(k, v)| v.map(|v| (*k, v))).find(|(_, v)| (v - width).abs() > 1e-9)
+            {
+                return Err(format!(
+                    "A {} has one size: {used}={width} and {k}={v} differ. Give {used}= alone, or section=rectangular for two sizes.",
+                    shape.name().to_lowercase()
+                ));
+            }
+        }
+        _ => {}
+    }
+    let h = h.or_else(|| base.map(|s| s.height));
+    let wall = a.num("wall")?.or_else(|| base.map(|s| s.wall)).ok_or("'wall' is needed")?;
+    let reset = a.bool("default_radii")?.unwrap_or(false);
+    let radii = base.filter(|s| !reset && shape.shares_radii_with(s.shape));
+    tube::Section::with_radii(
+        shape,
+        width,
+        h,
+        wall,
+        a.num("corner")?.or_else(|| radii.and_then(|s| s.corner)),
+        a.num("root")?.or_else(|| radii.and_then(|s| s.root)),
+        a.num("toe")?.or_else(|| radii.and_then(|s| s.toe)),
+    )
+}
+
+fn tube_change(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
+    let parts = &mut job.tube_parts;
+    let i = tube::find_part(parts, &a.need_str("part")?)?;
+    let old = &parts[i];
+    let copy = a.bool("copy")?.unwrap_or(false);
+    let size = requested_size(ctx, a)?;
+    let turn = if a.bool("roll")?.unwrap_or(false) {
+        let shape = match &size {
+            Some(v) => v.size.section.shape,
+            None => tube::Shape::parse(&a.need_str("section")?)?,
+        };
+        Some(tube::Roll::new(old.section.shape, shape)?)
+    } else {
+        None
+    };
+    let reverse = a.bool("reverse")?.unwrap_or(false);
+    let base = if reverse { old.section.reversed() } else { old.section.clone() };
+    let turned = if let Some(r) = turn { r.section(&base)? } else { base };
+    let draft = tube::Revision {
+        name: a.str("name").unwrap_or_else(|| if copy { tube::copy_name(parts, &old.name) } else { old.name.clone() }),
+        material: match a.str("material") {
+            Some(m) => {
+                let id = material_from(&m, &ctx.cfg)?;
+                Some((id, material::stored_name(id, "")))
+            }
+            None => None,
+        },
+        section: match &size {
+            Some(v) => v.size.section.clone(),
+            None => tube_section(a, Some(&turned))?,
+        },
+        reverse,
+        roll: turn.is_some(),
+        length: a.num("length")?.unwrap_or(old.length),
+        qty: a.qty("qty")?.unwrap_or(old.qty),
+        copy,
+        from_right: a.bool("from_right")?.unwrap_or(false),
+    };
+    let before = old.clone();
+    let j = match size {
+        Some(choice) => choice.revise(parts, i, draft)?,
+        None => tube::revise_part(parts, i, draft)?,
+    };
+    let p = &parts[j];
+    let changed = copy || before != *p;
+    let verb = if copy {
+        "Copied"
+    } else if changed {
+        "Changed"
+    } else {
+        "Kept"
+    };
+    let reason = job.bar_plan.as_ref().and_then(|plan| plan.check(parts).err());
+    let mut message = format!(
+        "{verb} tube part {} '{}'. {} mm × {}. Kept {} feature(s) in order.",
+        j + 1,
+        p.name,
+        tube::fmt(p.length),
+        p.qty,
+        p.features.len()
+    );
+    if let Some(note) = &reason {
+        message.push_str(&format!(" Nest bars again. {note}"));
+    }
+    let mut data = tube_json(p, j, false);
+    if turn.is_some() {
+        message.push_str(&format!(
+            " Turned {} with its cuts to {}.",
+            before.section.shape.name(),
+            p.section.shape.name()
+        ));
+    }
+    if reverse {
+        message.push_str(" Turned end for end.");
+        data["reversed"] = json!(true);
+    }
+    if (turn.is_some() || reverse) && before.section.shape != tube::Shape::Round {
+        let shape = before.section.shape;
+        let faces = shape
+            .faces()
+            .iter()
+            .copied()
+            .map(|from| {
+                let f = if reverse { shape.reverse_face(from) } else { from };
+                let to = turn.and_then(|r| r.faces().find(|(q, _)| *q == f)).map_or(f, |(_, t)| t);
+                (from.key(), to.key())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        data["turned_faces"] = json!(faces);
+    }
+    data["layout_needs_nesting"] = json!(reason.is_some());
+    data["layout_issue"] = json!(reason);
+    Ok(Outcome { message, data, changed, files: vec![] })
 }
 
 /// `tube-add`: the part made from the arguments and added to the job (its
 /// place, from 0, and what to say).
 fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), String> {
-    let shape = tube::Shape::parse(&a.need_str("section")?)?;
-    let (d, side, w, h) = (a.num("diameter")?, a.num("side")?, a.num("width")?, a.num("height")?);
-    let width = match shape {
-        tube::Shape::Round => d.or(w).ok_or("A round tube needs its outside diameter (diameter=…).")?,
-        tube::Shape::Square => side.or(w).ok_or("A square tube needs its outside side (side=…).")?,
-        tube::Shape::Rectangular => w.ok_or("A rectangular tube needs its outside width and height (width=… height=…).")?,
-    };
-    // A size that disagrees with the one used is refused, not dropped.
-    let given = [("diameter", d), ("side", side), ("width", w), ("height", h)];
-    match shape {
-        tube::Shape::Rectangular if d.is_some() || side.is_some() => return Err("A rectangular tube takes width= and height=, not diameter= or side=.".into()),
-        tube::Shape::Round | tube::Shape::Square => {
-            // The argument the size was taken from.
-            let used = match (shape, d.is_some(), side.is_some()) {
-                (tube::Shape::Round, true, _) | (tube::Shape::Square, _, true) => if shape == tube::Shape::Round { "diameter" } else { "side" },
-                _ => "width",
-            };
-            if let Some((k, v)) = given.iter().filter_map(|(k, v)| v.map(|v| (*k, v))).find(|(_, v)| (v - width).abs() > 1e-9) {
-                return Err(format!("A {} has one size: {used}={width} and {k}={v} differ. Give {used}= alone, or section=rectangular for two sizes.", shape.name().to_lowercase()));
-            }
-        }
-        _ => {}
-    }
-    let wall = a.num("wall")?.ok_or("'wall' is needed")?;
-    let section = tube::Section::new(shape, width, h, wall, a.num("corner")?)?;
-    let material = match a.str("material") {
-        Some(m) => material_from(&m, &ctx.cfg)?,
-        None => job.spec.material,
-    };
     let name = a.str("name").unwrap_or_else(|| tube::next_name(&job.tube_parts));
     let qty = a.qty("qty")?.unwrap_or(1);
-    let part = tube::TubePart::new(&name, material, &super::material::stored_name(material, ""), section, a.num("length")?.ok_or("'length' is needed")?, qty)?;
+    let length = a.num("length")?.ok_or("'length' is needed")?;
+    let part = if let Some(choice) = requested_size(ctx, a)? {
+        choice.part(&name, length, qty)?
+    } else {
+        let section = tube_section(a, None)?;
+        let material = match a.str("material") {
+            Some(m) => material_from(&m, &ctx.cfg)?,
+            None => job.spec.material,
+        };
+        tube::TubePart::new(&name, material, &super::material::stored_name(material, ""), section, length, qty)?
+    };
     let i = tube::add_part(&mut job.tube_parts, part)?;
     let p = &job.tube_parts[i];
     let corner = match (p.section.shape, p.section.corner) {
         (tube::Shape::Round, _) => String::new(),
+        (shape, _) if shape.is_open() => String::new(),
         (_, Some(_)) => String::new(),
         (_, None) => format!(", corners R{} (2 × the wall)", tube::fmt(p.section.corner_radius())),
     };
@@ -4581,7 +6354,7 @@ fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), S
             i + 1,
             p.name,
             p.section.shape.name().to_lowercase(),
-            p.section.label(),
+            p.section.dimensions(),
             tube::fmt(p.length),
             p.qty,
             super::material::name_or(p.material, "?")
@@ -4591,6 +6364,193 @@ fn tube_add(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<(usize, String), S
 
 /// `tube-feature`'s feature from its arguments, placed the way the part's
 /// section takes (the face or the angle round it).
+fn tube_end_step(p: &mut tube::TubePart, a: &Args, sides: &[bool]) -> Result<(), String> {
+    use tube::{EndStep, MAX_STEPS, StepKind};
+    let index =
+        int_in(a, "step", 1..=MAX_STEPS as i64, "Choose a step from 1 to 4 in tube-info.")?.map(|v| v as usize - 1);
+    let remove = a.bool("remove")?.unwrap_or(false);
+    let face = a.str("face").map(|v| tube::Face::parse(&v)).transpose()?;
+    let kind = match a.str("kind").as_deref() {
+        None => None,
+        Some("tongue") => Some(StepKind::Tongue),
+        Some("notch") => Some(StepKind::Notch),
+        _ => return Err("Choose kind=tongue or kind=notch.".into()),
+    };
+    let (across, width, depth) = (a.num("across")?, a.num("width")?, a.num("depth")?);
+    let round = p.section.shape == tube::Shape::Round;
+    let around = a.num("around")?;
+    if round && (face.is_some() || across.is_some()) {
+        return Err("For a round step use around in degrees. Leave face and across out.".into());
+    }
+    if !round && around.is_some() {
+        return Err("Use face and across for a step on a box tube. Around is for round tube.".into());
+    }
+    let edits =
+        around.is_some() || face.is_some() || kind.is_some() || across.is_some() || width.is_some() || depth.is_some();
+    if remove && (index.is_none() || edits) {
+        return Err("To remove a step give its step number and remove=true without edits.".into());
+    }
+    if !remove && !edits {
+        return Err("Give kind, face, width and depth to add a step, or choose an existing step to change.".into());
+    }
+    let mut ends = p.ends.clone();
+    for &right in sides {
+        let e = &mut ends[usize::from(right)];
+        let k = index.unwrap_or(e.step_count());
+        if index.is_some() && k >= e.step_count() {
+            return Err(format!(
+                "No step {} at the {} end. Omit step to add a new one.",
+                k + 1,
+                if right { "right" } else { "left" }
+            ));
+        }
+        let old = e.steps.get(k).copied().flatten();
+        let value = if remove {
+            None
+        } else if index.is_none()
+            && around.is_none()
+            && face.is_none()
+            && across.is_none()
+            && width.is_none()
+            && depth.is_none()
+        {
+            let kind = kind.ok_or("Choose tongue or notch.")?;
+            Some(e.next_step(&p.section,p.length,kind).ok_or("No room for this step at a default position. Start on a square end of a closed tube. Give a position, width and depth.")?)
+        } else {
+            let mut value = EndStep {
+                face: if round {
+                    if old.is_none() && around.is_none() {
+                        return Err("Use around in degrees for the centre of the round step.".into());
+                    }
+                    old.map_or(tube::Face::Top, |s| s.face)
+                } else {
+                    face.or(old.map(|s| s.face)).ok_or("Choose a face for the step.")?
+                },
+                kind: kind.or(old.map(|s| s.kind)).ok_or("Choose kind=tongue or kind=notch.")?,
+                across: across.or(old.map(|s| s.across)).unwrap_or(0.),
+                width: width.or(old.map(|s| s.width)).ok_or("Give the step width across the wall in mm.")?,
+                depth: depth.or(old.map(|s| s.depth)).ok_or("Give the step depth along the part in mm.")?,
+            };
+            if let Some(a) = around {
+                value.set_around(&p.section, a);
+            }
+            Some(value)
+        };
+        e.set_step(&p.section, k, value)?;
+    }
+    p.set_ends(ends)
+}
+
+fn tube_tabs(a: &Args, old: Option<tube::Tabs>) -> Result<Option<tube::Tabs>, String> {
+    let count = a.int("tabs")?;
+    let width = a.num("tab_width")?;
+    let position = a.num("tab_at")?;
+    let optional = a.bool("optional_tabs")?;
+    let list = a.str("tab_positions");
+    if count.is_none() && width.is_none() && position.is_none() && optional.is_none() && list.is_none() {
+        return Ok(old);
+    }
+    if count == Some(0) {
+        refuse_if!(
+            width.is_some() || position.is_some() || optional.is_some() || list.is_some(),
+            "To remove the tabs, give tabs=0 without tab settings."
+        );
+        return Ok(None);
+    }
+    refuse_if!(
+        list.is_some() && position.is_some(),
+        "Use tab_positions for individual tabs or tab_at for equal spacing."
+    );
+    let previous = old.as_ref();
+    let positions = list.as_deref().map(tube::Tabs::centres).transpose()?;
+    let n = count
+        .or_else(|| positions.as_ref().map(|v| v.len() as i64))
+        .or_else(|| previous.map(|v| i64::from(v.count)))
+        .ok_or("Give tabs=… or individual tab_positions=…")?;
+    let count = u8::try_from(n).map_err(|_| format!("Give tabs from 0 to {}.", tube::MAX_TABS))?;
+    let width = width.or_else(|| previous.map(|v| v.width)).ok_or("Give tab_width in mm when adding tabs.")?;
+    let optional = optional.or_else(|| previous.map(|v| v.optional)).unwrap_or(false);
+    let first = position.or_else(|| previous.map(|v| v.position)).unwrap_or(50.0);
+    let positions = if position.is_some() {
+        vec![]
+    } else {
+        positions.unwrap_or_else(|| old.map(|t| t.positions).unwrap_or_default())
+    };
+    refuse_if!(
+        !positions.is_empty() && usize::from(count) != positions.len(),
+        "Supply one tab_positions percentage per tab, omit tabs to use the entire list or restore equal spacing with tab_at=50."
+    );
+    Ok(Some(tube::Tabs { count, width, position: first, optional, positions }))
+}
+
+// TU869–880. The inventory, preview and placement use the same reader.
+// Check optional review fingerprints before changing the part or its bar plan.
+fn tube_dxf(job: &mut JobFile, a: &Args, apply: bool) -> Result<Outcome, String> {
+    use super::tubedxf::{Placement, Source};
+    let i = tube::find_part(&job.tube_parts, &a.need_str("part")?)?;
+    let file = a.need_str("file")?;
+    let path = Path::new(&file);
+    let unit = match a.str("units").as_deref() {
+        Some("inch") => 25.4,
+        Some("mm") | None => 1.,
+        _ => return Err("Choose mm or inch for the drawing fallback.".into()),
+    };
+    let src = Source::open(path, unit)?;
+    if a.str("expect").is_some_and(|v| !v.eq_ignore_ascii_case(&src.sha256)) {
+        return Err("The DXF changed. Check the current drawing with tube-dxf.".into());
+    }
+    let mut roles = src.defaults.clone();
+    if let Some(spec) = a.str("layers") {
+        let mut seen = std::collections::BTreeSet::new();
+        for pair in spec.split(',') {
+            let name = pair.split_once('=').ok_or("Give DXF layer choices as LAYER=cut,ETCH=mark.")?.0.trim();
+            if !seen.insert(name.to_ascii_lowercase())
+                || roles.keys().filter(|k| k.eq_ignore_ascii_case(name)).count() > 1
+            {
+                return Err(format!("Use one unambiguous choice for DXF layer '{name}'."));
+            }
+        }
+        set_layer_roles(&mut roles, &spec)?;
+    }
+    if !apply
+        && ["along", "across", "face", "around", "projected", "angle", "mirror", "origin", "expect_review"]
+            .iter()
+            .all(|k| a.get(k).is_none())
+    {
+        let view = src.inventory(&roles);
+        let message = format!(
+            "{} DXF layers · {} mm per drawing unit · {} paper space objects omitted. Supply along and face or around to preview.",
+            view.layers.len(),
+            view.mm_per_unit,
+            view.paper_space_omitted
+        );
+        return Ok(Outcome { message, data: json!(view), changed: false, files: vec![] });
+    }
+    let on = on_arg(a)?.ok_or("Give a face for the pattern, or around in degrees on a round tube.")?;
+    let placement = Placement {
+        on: feature_direction(on, a.bool("projected")?.unwrap_or(false)),
+        along: a.num("along")?.ok_or("Give along in mm to position the DXF pattern reference.")?,
+        across: a.num("across")?.unwrap_or(0.),
+        angle: a.num("angle")?.unwrap_or(0.),
+        drawing_zero: match a.str("origin").as_deref() {
+            Some("drawing") => true,
+            Some("center") | None => false,
+            _ => return Err("Choose center or drawing for the DXF origin.".into()),
+        },
+        mirror: a.bool("mirror")?.unwrap_or(false),
+    };
+    let proposal = src.propose(&job.tube_parts[i], &roles, placement)?;
+    if a.str("expect_review").is_some_and(|v| !v.eq_ignore_ascii_case(&proposal.report.review_sha256)) {
+        return Err("The part, drawing or placement changed. Check the current placement with tube-dxf.".into());
+    }
+    let message = proposal.report.message();
+    if apply {
+        src.unchanged(path)?;
+        job.tube_parts[i] = proposal.part;
+    }
+    Ok(Outcome { data: json!(proposal.report), message, changed: apply, files: vec![] })
+}
+
 fn tube_feature_from(part: &tube::TubePart, a: &Args) -> Result<tube::Feature, String> {
     let kind = a.need_str("kind")?;
     let need = |k: &str, what: &str| -> Result<f64, String> { a.num(k)?.ok_or_else(|| format!("A {what} needs {k}=… (mm).")) };
@@ -4598,20 +6558,156 @@ fn tube_feature_from(part: &tube::TubePart, a: &Args) -> Result<tube::Feature, S
         "hole" => tube::Kind::Hole { diameter: need("diameter", "hole")? },
         "slot" => tube::Kind::Slot { length: need("length", "slot")?, width: need("width", "slot")?, angle: a.num("angle")?.unwrap_or(0.0) },
         "rectangle" => tube::Kind::Rectangle { width: need("width", "rectangle")?, height: need("height", "rectangle")?, corner: a.num("corner")?.unwrap_or(0.0) },
-        o => return Err(format!("kind: '{o}' isn't one of hole, slot, rectangle")),
+        "mark" => tube::Kind::Mark {
+            points: tube::parse_mark(&a.need_str("path")?)?,
+            joins: a.str("joins").as_deref().map(tube::MarkJoins::parse).transpose()?.unwrap_or_default(),
+            heights: tube::MarkHeights { chord_start: a.bool("mark_chord")?.unwrap_or(false), half_gauge: a.bool("mark_half_gauge")?.unwrap_or(false), ..Default::default() },
+        },
+        "contour"=>tube::Kind::Contour{points:tube::contour::parse(&a.need_str("path")?)?},
+        o => return Err(format!("Choose hole, slot, rectangle, mark or contour in place of '{o}'.")),
     };
     wrong_args(&k, a)?;
     let on = match on_arg(a)? {
         Some(on) => on,
         None if part.section.shape == tube::Shape::Round => return Err("Say where round the tube: around=… degrees (0 top, 90 side, 180 bottom, 270 other side).".into()),
-        None => return Err("Say which face: face=top, side, bottom or other-side.".into()),
+        None => return Err(format!("Say which face. Choose face={} or another of {}.", part.section.shape.faces()[0].key(), part.section.shape.face_choices())),
     };
-    Ok(tube::Feature { kind: k, on, along: a.num("along")?.ok_or("'along' is needed")?, across: a.num("across")?.unwrap_or(0.0) })
+    let on=feature_direction(on,a.bool("projected")?.unwrap_or(false));
+    let mut f = tube::Feature { finish: None, lead: None, entry_angle: a.num("entry_angle")?, tabs: tube_tabs(a, None)?, kind: k, on, along: a.num("along")?.ok_or("'along' is needed")?, across: a.num("across")?.unwrap_or(0.0) };
+    tube_lead(&mut f, a)?;
+    tube_finish(&mut f, a)?;
+    Ok(f)
+}
+
+fn tube_finish(f: &mut tube::Feature, a: &Args) -> Result<bool, String> {
+    let begin = a.num("finish_begin")?;
+    let last = a.num("finish_last")?;
+    let along = a.bool("join_along")?;
+    let joins = a.str("arc_joins");
+    let stops = a.str("finish_stops");
+    let cap_run = a.num("cap_run")?;
+    let clear = a.bool("clear_cap_reading")?.unwrap_or(false);
+    let clear_returns = a.bool("clear_rectangle_reading")?.unwrap_or(false);
+    let clear_wrap = a.bool("clear_wrapped_reading")?.unwrap_or(false);
+    let clear_pitch = a.bool("clear_arc_spacing")?.unwrap_or(false);
+    let clear_projection = a.bool("clear_projection_reading")?.unwrap_or(false);
+    let provided = begin.is_some() || last.is_some() || along.is_some() || joins.is_some() || stops.is_some() || cap_run.is_some() || clear || clear_projection || clear_pitch || clear_returns || clear_wrap;
+    if a.bool("auto_finish")?.unwrap_or(false) {
+        refuse_if!(provided, "Give closing distances and the arc join or auto_finish=true.");
+        f.finish = None;
+        return Ok(true);
+    }
+    if !provided { return Ok(false); }
+    let mut spans = tube::ClosingSpans::selected(f);
+    if clear {
+        refuse_if!(spans.cap_reading.is_none(), "This slot has no fitted cap reading. Set cap_run=0 for tangent joins or auto_finish=true to clear all finishing choices.");
+        spans.cap_reading = None;
+    }
+    if clear_wrap {
+        refuse_if!(spans.wrapped_reading.take().is_none(),"No measured wrapped sides on this opening. Use auto_finish=true to clear the finish choices.");
+    }
+    if clear_returns {
+        refuse_if!(spans.rectangle_reading.take().is_none(), "No measured returns on this opening. Use auto_finish=true to clear the whole finish.");
+    }
+    if clear_pitch {
+        refuse_if!(spans.arc_spacing.take().is_none(), "No measured arc spacing on this hole. Check finish_preview or use auto_finish=true to clear all finish choices.");
+    }
+    if clear_projection {
+        refuse_if!(spans.projection_reading.take().is_none(), "This opening has no measured projection. Use auto_finish=true to clear all finishing choices.");
+    }
+    if let Some(run) = cap_run {
+        tube::slot::Slot::new(f, run)?;
+        if run != spans.cap_run_mm { spans.cap_reading = None; }
+        spans.cap_run_mm = run;
+    }
+    if let Some(n) = begin { spans.begin_mm = n; }
+    if let Some(n) = last { spans.last_mm = n; }
+    if let Some(v) = along {
+        refuse_if!(joins.is_some(), "Choose join_along or arc_joins.");
+        spans.join_along = v;
+        spans.arc_joins_deg = None;
+    }
+    if let Some(text) = joins {
+        let mut angles = text.split(',').map(finite);
+        let (Some(Some(a)), Some(Some(b)), None) = (angles.next(), angles.next(), angles.next()) else {
+            return Err("Give two arc_joins in degrees, for example 45,225. Use join_along=false to join across the hole.".into());
+        };
+        spans.join_along = false;
+        spans.arc_joins_deg = Some([a, b]);
+    }
+    if let Some(text) = stops {
+        spans.intermediate_mm = [None; 2];
+        if !text.trim().eq_ignore_ascii_case("none") {
+            for (i, value) in text.split(',').enumerate() {
+                let Some(dest) = spans.intermediate_mm.get_mut(i) else {
+                    return Err("Give one or two finish_stops, or none.".into());
+                };
+                *dest = Some(finite(value).ok_or("Give one or two finish_stops in mm, for example 4,3.")?);
+            }
+        }
+    }
+    f.finish = Some(spans);
+    Ok(true)
+}
+
+fn tube_lead(f: &mut tube::Feature, a: &Args) -> Result<bool, String> {
+    let length = a.num("lead_length")?;
+    let angle = a.num("lead_angle")?;
+    let radius = a.num("lead_radius")?;
+    let sweep = a.num("lead_sweep")?;
+    let arc = radius.is_some() || sweep.is_some();
+    let line = length.is_some() || angle.is_some();
+    refuse_if!(line && arc, "Choose an arc (lead_radius, lead_sweep) or a straight entry (lead_length, lead_angle).");
+    if a.bool("clear_lead_midpoint")?.unwrap_or(false) {
+        refuse_if!(
+            line || arc || a.bool("auto_lead")?.unwrap_or(false),
+            "Clear the midpoint by itself, or give the new lead dimensions."
+        );
+        refuse_if!(
+            f.straight_lead_mut().and_then(|l| l.midpoint.take()).is_none(),
+            "This lead has no measured midpoint. Check tube-info for a lead reading."
+        );
+        return Ok(true);
+    }
+    if a.bool("auto_lead")?.unwrap_or(false) {
+        refuse_if!(line || arc, "Give lead dimensions or auto_lead=true.");
+        f.lead = None;
+        return Ok(true);
+    }
+    if arc {
+        let old = f.arc_lead();
+        let radius_mm =
+            radius.or_else(|| old.map(|v| v.radius_mm)).ok_or("Give lead_radius in mm to add an arc lead.")?;
+        let sweep_deg = sweep.or_else(|| old.map(|v| v.sweep_deg)).unwrap_or(90.);
+        f.lead = Some(tube::Lead::Arc(tube::ArcLead { radius_mm, sweep_deg }));
+        return Ok(true);
+    }
+    if !line {
+        return Ok(false);
+    }
+    let length_mm = length
+        .or_else(|| f.straight_lead().map(|l| l.length_mm))
+        .ok_or("Give lead_length in mm when adding a straight lead.")?;
+    let angle = match angle.or_else(|| f.straight_lead().map(|l| l.angle)) {
+        Some(value) => value,
+        None => f.automatic_lead(length_mm)?.angle,
+    };
+    f.lead = Some(tube::Lead::Straight(tube::StraightLead { length_mm, angle, midpoint: None }));
+    Ok(true)
 }
 
 /// Arguments that belong to another kind of feature are refused, not dropped.
 fn wrong_args(k: &tube::Kind, a: &Args) -> Result<(), String> {
+    if !k.marking() && (a.get("mark_chord").is_some() || a.get("mark_half_gauge").is_some() || a.get("clear_mark_heights").is_some()) {
+        return Err("Use mark_chord, mark_half_gauge or clear_mark_heights only on a wrapped mark.".into());
+    }
+    if !k.marking() && a.get("joins").is_some() {
+        return Err("Use joins only on a continuous mark.".into());
+    }
+    if !k.marking() && !k.contour() && a.get("path").is_some(){return Err("Use path only on a surface mark or contour.".into())}
     let wrong: &[&str] = match k {
+        tube::Kind::ScrapSplit{..}=>&["diameter","width","height","corner","angle"],
+        tube::Kind::Mark{..} | tube::Kind::Contour{..}=>&["diameter","length","width","height","corner","angle"],
         tube::Kind::Hole { .. } => &["length", "width", "height", "corner", "angle"],
         tube::Kind::Slot { .. } => &["diameter", "height", "corner"],
         tube::Kind::Rectangle { .. } => &["diameter", "length", "angle"],
@@ -4620,6 +6716,16 @@ fn wrong_args(k: &tube::Kind, a: &Args) -> Result<(), String> {
         return Err(format!("A {} doesn't take {w}: a hole takes diameter; a slot length, width and angle; a rectangle width, height and corner.", k.key()));
     }
     Ok(())
+}
+
+fn feature_direction(on: tube::On, projected: bool) -> tube::On {
+    use tube::On;
+    match on {
+        On::Face(f) if projected => On::Projected(f.angle()),
+        On::Around(a) if projected => On::Projected(a),
+        On::Projected(a) if !projected => On::Around(a),
+        other => other,
+    }
 }
 
 /// Where a feature goes, if the call says: a face (face=) or an angle
@@ -4637,9 +6743,10 @@ fn on_arg(a: &Args) -> Result<Option<tube::On>, String> {
 /// of tube part `p` (number `i` from 0): "Feature n on 'name'", `is`, then
 /// the feature, its length of cut and its problems.
 fn feature_said(p: &tube::TubePart, i: usize, k: usize, is: &str) -> Outcome {
-    let len = tube::path_length(&tube::cut_path(p, k));
+    let len = tube::feature_path(&p.section, &p.features[k]).cut_length();
     let mine: Vec<String> = tube::problems(p).into_iter().filter(|x| x.feature == k).map(|x| x.text).collect();
-    let mut m = format!("Feature {} on '{}'{is} {} ({} mm of cut).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
+    let process=if p.features[k].kind.marking(){"marking"}else{"cut"};
+    let mut m = format!("Feature {} on '{}'{is} {} ({} mm of {process}).", k + 1, p.name, p.features[k].label(), tube::fmt(r1(len)));
     if !mine.is_empty() {
         m += &format!(" Problem: {}", mine.join(" "));
     }
@@ -4648,7 +6755,7 @@ fn feature_said(p: &tube::TubePart, i: usize, k: usize, is: &str) -> Outcome {
 
 /// A feature's number given as `feature=` (from 1), as its place from 0.
 fn tube_feature_no(a: &Args) -> Result<usize, String> {
-    usize::try_from(a.need_int("feature")? - 1).map_err(|_| "Features are numbered from 1.".to_string())
+    usize::try_from(a.need_int("feature")?).ok().and_then(|n| n.checked_sub(1)).ok_or_else(|| "Features are numbered from 1.".to_string())
 }
 
 /// `tube-feature-change` (TU17): the feature with each value given put in.
@@ -4666,6 +6773,37 @@ fn tube_feature_changed(old: &tube::Feature, a: &Args) -> Result<tube::Feature, 
     };
     let mut any = false;
     match &mut f.kind {
+        tube::Kind::ScrapSplit{length}=>any |= set(length,"length")?,
+        tube::Kind::Contour{points}=>{
+            if let Some(s)=a.str("path"){*points=tube::contour::parse(&s)?;any=true;}
+        }
+        tube::Kind::Mark { points, joins, heights } => {
+            if a.bool("clear_mark_heights")?.unwrap_or(false) {
+                refuse_if!(heights.is_empty(), "This mark already follows the nominal surface.");
+                refuse_if!(a.bool("mark_chord")?.unwrap_or(false) || a.bool("mark_half_gauge")?.unwrap_or(false),
+                    "Clear mark readings separately from enabling mark_chord or mark_half_gauge.");
+                *heights = Default::default();
+                any = true;
+            }
+            if let Some(s) = a.str("path") {
+                *heights = Default::default();
+                *points = tube::parse_mark(&s)?;
+                *joins = tube::MarkJoins::default();
+                any = true;
+            }
+            if let Some(s) = a.str("joins") {
+                *joins = tube::MarkJoins::parse(&s)?;
+                any = true;
+            }
+            if let Some(on) = a.bool("mark_chord")? {
+                heights.set_chord(on);
+                any = true;
+            }
+            if let Some(on) = a.bool("mark_half_gauge")? {
+                heights.half_gauge = on;
+                any = true;
+            }
+        }
         tube::Kind::Hole { diameter } => any |= set(diameter, "diameter")?,
         tube::Kind::Slot { length, width, angle } => {
             any |= set(length, "length")?;
@@ -4679,12 +6817,27 @@ fn tube_feature_changed(old: &tube::Feature, a: &Args) -> Result<tube::Feature, 
         }
     }
     wrong_args(&f.kind, a)?;
-    if let Some(on) = on_arg(a)? {
-        f.on = on;
-        any = true;
+    let selected=on_arg(a)?;
+    let fixed=a.bool("projected")?;
+    if selected.is_some() || fixed.is_some(){
+        let projected=fixed.unwrap_or(matches!(old.on,tube::On::Projected(_)));
+        f.on=feature_direction(selected.unwrap_or(old.on),projected);
+        any=true;
     }
     any |= set(&mut f.along, "along")?;
     any |= set(&mut f.across, "across")?;
+    if a.bool("auto_entry")?.unwrap_or(false) {
+        refuse_if!(a.get("entry_angle").is_some(), "Choose entry_angle or auto_entry=true for an opening.");
+        f.entry_angle = None;
+        any = true;
+    } else if let Some(angle) = a.num("entry_angle")? {
+        f.entry_angle = Some(angle);
+        any = true;
+    }
+    f.tabs = tube_tabs(a, f.tabs.take())?;
+    any |= tube_lead(&mut f, a)?;
+    any |= tube_finish(&mut f, a)?;
+    any |= ["tabs", "tab_width", "tab_at", "tab_positions", "optional_tabs"].iter().any(|key| a.get(key).is_some());
     refuse_if!(!any, "Say what to change: face or around, along, across, or its sizes (a hole's diameter; a slot's length, width, angle; a rectangle's width, height, corner).");
     Ok(f)
 }
@@ -4703,48 +6856,154 @@ fn tube_run_json(p: &tube::TubePart) -> Value {
             // TU21: where the chuck holds the tube while it is cut: the
             // part's x at the head, least and most.
             let (lo, hi) = c.path.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| (lo.min(q.p[0]), hi.max(q.p[0])));
-            json!({ "cut": c.cut.name(p), "feature": feature, "length": r1(c.length), "pierce": c.pierce, "from": c.start, "to": c.end, "fed": [r1(lo), r1(hi)] })
+            let closed=match c.cut{
+                tube::Cut::Feature(k)=>p.features[k].kind.closed(),
+                _=>!p.section.shape.is_open(),
+            };
+            json!({ "cut": c.cut.name(p), "feature": feature,"marking":c.marking, "tabs": c.tabs, "closed": closed, "length": r1(c.length), "pierce": (!c.marking).then_some(c.pierce), "arrival": c.pierce, "from": c.start, "to": c.end, "fed": [r1(lo), r1(hi)] })
         })
         .collect();
     let (lo, hi) = tube::slides(p, &run);
-    json!({ "cuts": cuts, "total": run.total, "fed": [r1(lo), r1(hi)], "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
+    json!({ "cuts": cuts, "pierces": run.pierces(), "cut_length": r1(run.cut_length()), "mark_length":r1(run.mark_length()), "total": run.total, "fed": [r1(lo), r1(hi)], "speeds": { "cut_mm_s": tube::RUN_CUT, "move_mm_s": tube::RUN_MOVE, "pierce_s": tube::RUN_PIERCE } })
 }
 
 /// A tube part as `tube-info` gives it (number `i` from 0).
 fn tube_json(p: &tube::TubePart, i: usize, points: bool) -> Value {
     let s = &p.section;
+    let mut section = json!({ "shape": s.shape.key(), "label": s.label(), "width": s.width, "height": s.height,
+        "wall": s.wall, "corner": r3(s.corner_radius()), "corner_given": s.corner.is_some(), "perimeter": s.perimeter() });
+    if s.shape != tube::Shape::Round {
+        section["faces"] = json!(s.shape.faces().iter().map(|&face| {
+            let (lo, hi) = s.flat_limits(face, true);
+            let mut row = json!({"face": face.key(), "min_across": lo, "max_across": hi});
+            if let Some(bounds) = s.window_across(face) {
+                row["window_across_mm"] = json!(bounds);
+            }
+            row
+        }).collect::<Vec<_>>());
+    }
+    if s.shape.is_open() {
+        section["orientations"] = json!(s.shape.presentations());
+        section["heel_pitch_mm"] = json!(s.heel_pitch());
+        section["root"] = json!(s.inner_corner());
+        section["toe"] = json!(s.toe_radius());
+        section["root_given"] = json!(s.root.is_some());
+        section["toe_given"] = json!(s.toe.is_some());
+    }
+    let inside = points.then(|| s.inside());
+    let path_json = |path: &[tube::CutPoint], through: bool, end: bool| {
+        let r = |x: V3| x.map(r3);
+        json!(path.iter().map(|c| {
+            let mut item = json!({ "p": r(c.p), "normal": r(c.normal), "tool": r(c.tool) });
+            if through && let Some(section) = inside.as_ref() {
+                let stock = if end && c.tool[0].abs() > 1e-9 {
+                    s.end_wall(section, c.p, c.tool)
+                } else {
+                    section.travel(c.p, c.tool).map(|w| (w, false))
+                };
+                if let Some((wall, toe)) = stock {
+                    item["stock"] = json!(wall);
+                    if toe {
+                        item["toe_exit"] = json!(true);
+                    }
+                }
+            }
+            item
+        }).collect::<Vec<_>>())
+    };
     let ends: Vec<Value> = [false, true]
         .iter()
         .map(|&right| {
-            let e = p.ends[usize::from(right)];
-            json!({ "end": if right { "right" } else { "left" }, "top": e.top, "side": e.side, "bevel": e.bevel, "label": e.label() })
+            let e = &p.ends[usize::from(right)];
+            let mut end = json!({ "end": if right { "right" } else { "left" }, "top": e.top, "side": e.side,
+                "bevel": e.bevel, "radial": e.radial, "label": e.label_on(s), "closed": !s.shape.is_open(), "copes": e.copes.iter().flatten().collect::<Vec<_>>(),
+                "profile": e.profile, "start_at_mm": e.start_at_mm, "start_setback_mm":e.start_setback_mm, "corner_run_mm":e.corner_run_mm,
+                "steps": e.steps.iter().flatten().map(|v| {
+                    if s.shape==tube::Shape::Round {
+                        json!({"kind":v.kind,"around":v.around(s),"width":v.width,"depth":v.depth})
+                    }else{json!(v)}
+                }).collect::<Vec<_>>() });
+            if let Some(report) = tube::EndWalls::inspect(p, right) {
+                end["tilted_wall"] = json!(report);
+            }
+            if points {
+                end["path"] = path_json(&tube::end_path(p, right), true, true);
+            }
+            end
         })
         .collect();
-    let problems = tube::problems(p);
+    let (problems, web) = tube::inspect_openings(p);
+    let weld = p.weld_check();
     let feats: Vec<Value> = p
         .features
         .iter()
         .enumerate()
         .map(|(k, f)| {
-            let path = tube::cut_path(p, k);
+            let path = tube::feature_path(&p.section, f);
             let mut v = serde_json::to_value(f).unwrap_or(Value::Null);
             v["number"] = json!(k + 1);
             v["label"] = json!(f.label());
-            v["cut_length"] = json!(r1(tube::path_length(&path)));
+            v["cut_length"] = json!(if f.kind.marking(){0.}else{r1(path.cut_length())});
+            v["mark_length"] = json!(if f.kind.marking(){r1(path.cut_length())}else{0.});
+            v["tab_spans"] = json!(path.tabs);
+            if f.kind.contour() && s.shape.is_open() {
+                v["crosses_heel"] = json!(tube::contour::crosses_corner(s,f));
+            }
             v["problems"] = json!(problems.iter().filter(|x| x.feature == k).map(|x| x.rule).collect::<Vec<_>>());
             if points {
-                let r = |x: V3| x.map(r3);
-                v["path"] = json!(path.iter().map(|c| json!({ "p": r(c.p), "normal": r(c.normal), "tool": r(c.tool) })).collect::<Vec<_>>());
+                v["path"] = path_json(&path.points, !f.kind.marking(), false);
+                v["section_reference"] = json!(f.section_reference(s));
+                if !f.kind.marking() && !f.kind.scrap_split() {
+                    let tube::FinishPlan { basis, spans } = tube::ClosingSpans::plan(f);
+                    if let Ok(stops) = spans.contact_points(f,s) {
+                        v["finish_preview"] = json!({
+                            "begin_uv": stops.first(), "last_uv": stops.last(), "automatic": f.finish.is_none(), "basis": basis,
+                            "join_along": spans.join_along, "arc_joins_uv": spans.joins(f),
+                            "cap_joins_uv": spans.cap_joins(f), "measured_caps": spans.cap_reading.is_some(),
+                            "rectangle_reading": spans.rectangle_reading,
+                            "wrapped_reading": spans.wrapped_reading,
+                            "projection_reading": spans.projection_reading,
+                            "arc_spacing": spans.arc_spacing.as_ref().map(|r| json!({
+                                "stations": r.knot_count(), "max_shift_mm": r.max_shift_mm(), "max_error_mm": r.max_error_mm,
+                                "pitch_change": r.pitch_change(), "first_interval_mm": r.first_interval_mm,
+                            })),
+                            "stations_mm": spans.stations().collect::<Vec<_>>(), "stations_uv": stops,
+                        });
+                    }
+                    v["entry_preview"] = match super::tubelt8::entry_preview(s, f) {
+                        Ok(e) => {
+                            let mut preview=json!({"pierce_uv":e.pierce,"contact_uv":e.contact,"path":path_json(&e.surface,true,false)});
+                            if let Some(a)=f.arc_lead() {
+                                preview["arc_uv"]=json!(e.drawing);
+                                preview["arc_length_mm"]=json!(a.length());
+                                preview["fixed_axis"]=json!(matches!(f.on,tube::On::Projected(_)));
+                            }
+                            preview
+                        },
+                        Err(error) => json!({"error": error}),
+                    };
+                }
             }
             v
         })
         .collect();
     json!({
         "number": i + 1, "name": p.name, "material": super::material::name_or(p.material, if p.material_name.is_empty() { "?" } else { &p.material_name }),
-        "section": { "shape": s.shape.key(), "label": s.label(), "width": s.width, "height": s.height, "wall": s.wall, "corner": r3(s.corner_radius()), "corner_given": s.corner.is_some() },
+        "section": section,
+        "lt8_orientation_problem": super::tubelt8::drawing_section(s).err(),
+        "blank": p.blank(),
         "length": p.length, "qty": p.qty, "shortest": r1(tube::shortest(p)), "end_web": tube::end_web(s),
-        "ends": ends,
-        "features": feats, "cut_length": r1(p.cut_length()), "run": tube_run_json(p),
+        "min_web": p.min_web, "web": web.as_ref().ok(), "web_error": web.as_ref().err(),
+        "weld":p.weld, "weld_check":weld.as_ref().ok().and_then(Option::as_ref), "weld_error":weld.as_ref().err(),
+        "weld_lines": points.then(|| p.weld_lines()),
+        "ends": ends, "import_repairs": p.import_repairs,
+        "drawing_unit": if p.cad_inch { "in" } else { "mm" },
+        "flat_readings": p.flat_readings, "end_reading_counts": p.end_reading_counts(),
+        "end_corner_stations_mm": tube::readings::corner_stations(&p.section,&p.ends,&p.end_readings),
+        "round_end_returns": tubelt8::shoulder_returns(&p.section,p.length,&p.ends,&p.end_readings),
+        "round_end_chords": tube::readings::chords::summaries(&p.section,p.length,&p.ends,&p.end_readings),
+        "round_end_gauges": tube::readings::gauge::summaries(&p.end_readings),
+        "features": feats, "cut_length": r1(p.cut_length()), "mark_length": r1(p.mark_length()), "run": tube_run_json(p),
         "problems": problems.iter().map(|x| json!({ "feature": x.feature + 1, "rule": x.rule, "text": x.text })).collect::<Vec<_>>(),
     })
 }
@@ -4879,20 +7138,219 @@ fn export_machines(ctx: &Ctx, job: &JobFile, a: &Args) -> Result<Outcome, String
 pub const GUI_MAP: &[(&str, &str)] = &[
     ("Programming/Create part\nprogram", "tube-program"),
     ("Programming/Open\nbars", "tube-bars"),
+    ("Tube parts/Import\nSTEP", "tube-step"),
+    ("Bar layout/Import\nSTEP", "tube-step"),
+    ("Programming/Import\nSTEP", "tube-step"),
+    ("step.rs/Orientation", "tube-step"),
+    ("step.rs/Part name", "tube-import-step"),
+    ("step.rs/Quantity", "tube-import-step"),
+    ("step.rs/Material", "tube-import-step"),
+    ("step.rs/Turn to opening", "view: turn the preview to an opening in tube-step drawing.features"),
+    ("step.rs/Add STEP part", "tube-import-step"),
     ("Programming/LT8 from\nBPF", "tube-bpf"),
+    ("Programming/Check\ndesign", "tube-design"),
+    ("drawing.rs/Choose design…", "tube-bpf"),
+    ("drawing.rs/Remove comparison", "tube-bpf"),
+    ("tubeoutput.rs/Compare design", "tube-bpf"),
+    ("tubeoutput.rs/Stored records", "tube-bpf"),
+    ("tubeoutput.rs/Cut shifts", "tube-bpf"),
+    ("Programming/LT8\ntarget", "tube-target"),
+    ("Programming/LT8\ncoverage", "tube-coverage"),
+    ("tubeoutput.rs/Study settings", "tube-lt8"),
+    ("tubeoutput.rs/Saved settings", "tube-bpf"),
+    ("tubeoutput.rs/Fresh outputs", "tube-bpf"),
+    ("matrix.rs/Stock sections", "tube-coverage"),
+    ("matrix.rs/Targets", "tube-coverage"),
+    ("matrix.rs/Cases", "tube-coverage"),
+    ("matrix.rs/Files", "tube-coverage"),
+    ("matrix.rs/Target breakdown", "view: tube-coverage includes the stock sections for each target"),
+    ("matrix.rs/Show all targets", "view: tube-coverage includes overall section totals"),
+    ("matrix.rs/Missing examples only", "view: filter tube-coverage cases with no verified example"),
+    ("matrix.rs/Find a case, section or file", "view: filter cases and files returned by tube-coverage"),
+    ("matrix.rs/Open checked BPF", "tube-bpf"),
+    ("tubeoutput.rs/Study ends", "tube-lt8"),
+    ("tubeoutput.rs/Saved ends", "tube-bpf"),
+    ("ends.rs/View end cut", "view: inspect the start or separation in tube-bpf or tube-lt8 with paths=true"),
+    ("offsets.rs/View corrected cut", "view: select the corrected cut in tube-bpf paths=true"),
+    ("tubeoutput.rs/Check CAM read-back", "tube-lt8"),
+    ("tubeoutput.rs/Check package", "tube-lt8"),
+    ("tubeoutput.rs/Package read-back", "tube-lt8"),
+    ("prepared.rs/Show missing exit", "view: inspect first_unresolved_path in tube-lt8 with package_check=report and paths=true"),
+    ("tubeoutput.rs/Bar read-back", "tube-lt8"),
+    ("barcheck.rs/Show part package", "view: tube-lt8 package_check returns the linked program for each bar placement"),
+    ("tubeoutput.rs/CAM read-back", "tube-lt8"),
+    ("exchange.rs/Show reverse travel", "view: frames.travel in tube-bpf and tube-lt8 with cam_check=report"),
+    ("Programming/Check bar\nnest", "tube-bpx"),
+    ("tubeoutput.rs/Previous layout", "tube-bpx"),
+    ("tubeoutput.rs/Next layout", "tube-bpx"),
     ("Bar layout/Nest\nbars", "tube-nest"),
     ("Bar layout/New tube\npart", "tube-add"),
     ("Tube programs/Selected\nbar", "tube-program"),
     ("Tube programs/All\nbars", "tube-program"),
+    ("Tube programs/Bar plan\nPDF", "tube-print"),
+    ("print.rs/Selected bar", "tube-print"),
+    ("print.rs/All bars", "tube-print"),
+    ("print.rs/A4", "tube-print"),
+    ("print.rs/US Letter", "tube-print"),
+    ("print.rs/Save PDF…", "tube-print"),
     ("barsui.rs/Nest bars", "tube-nest"),
+    ("barsui.rs/Use Library stock", "tube-nest"),
+    ("barsui.rs/Bar stock", "tube-stock"),
+    ("barsui.rs/Review bars used", "tube-bars"),
+    ("inventory.rs/On hand", "tube-stock"),
+    ("inventory.rs/Refresh stock", "tube-stock"),
+    ("inventory.rs/Receive bars", "tube-receive"),
+    ("inventory.rs/Record use", "tube-issue"),
+    ("inventory.rs/History", "tube-stock"),
+    ("inventory.rs/Update count", "tube-count"),
+    ("inventory.rs/Find a tube part", "tube-receive"),
+    ("inventory.rs/Measured drops", "tube-receive"),
+    ("inventory.rs/Add to stock", "tube-receive"),
+    ("inventory.rs/Return", "tube-issue"),
+    ("inventory.rs/All listed bars have been used", "tube-issue"),
+    ("inventory.rs/Record bars used", "tube-issue"),
     ("barsui.rs/Use saved settings", "tube-bars"),
     ("barsui.rs/Add stock length", "tube-nest"),
     ("barsui.rs/Remove", "tube-nest"),
     ("barsui.rs/Share square ends", "tube-nest"),
+    ("barsui.rs/Keep full lengths", "tube-nest"),
+    ("barsui.rs/Nest matching mitres", "tube-nest"),
+    ("barsui.rs/Fit unequal mitres", "tube-nest"),
+    ("barsui.rs/Allow end-for-end reversal", "tube-nest"),
+    ("barsui.rs/Share planar mitres", "tube-nest"),
     ("barsui.rs/New tube part", "tube-add"),
     ("barsui.rs/Part 3D", "tube-info"),
     ("barsui.rs/Create part program", "tube-program"),
     ("barsui.rs/Create bar program", "tube-program"),
+    ("tubeoutput.rs/LT8 presets…", "tube-presets"),
+    ("settings_ui.rs/LT8 presets…", "tube-presets"),
+    ("settings_ui.rs/Back to machines", "view: close the LT8 presets list"),
+    ("presets.rs/LT8 presets", "tube-presets"),
+    ("presets.rs/Use LT8 preset", "view: select preset for tube-order or program-status"),
+    ("presets.rs/New preset", "view: clear the preset form for tube-preset-save"),
+    ("presets.rs/Refresh presets", "tube-presets"),
+    ("revision.rs/Turn cuts with size", "tube-change"),
+    ("inventory.rs/Use job part", "tube-receive"),
+    ("sizes.rs/Saved sizes", "tube-sizes"),
+    ("sizes.rs/Use size", "view: choose a size for tube-add, tube-change or tube-receive"),
+    ("sizes.rs/Size material", "view: select an allowed material for the size"),
+    ("sizes.rs/Size name", "tube-size-save"),
+    ("sizes.rs/Full bar", "tube-size-save"),
+    ("sizes.rs/Remove grade", "tube-size-save"),
+    ("sizes.rs/Add grade", "tube-size-save"),
+    ("sizes.rs/Omit weld from size", "tube-size-save"),
+    ("sizes.rs/Save size…", "tube-size-from-part"),
+    ("sizes.rs/Edit saved size…", "tube-sizes"),
+    ("sizes.rs/Enter dimensions", "view: enter dimensions directly instead of using a saved size"),
+    ("sizes.rs/Replace size", "tube-size-save"),
+    ("sizes.rs/Save new size", "tube-size-save"),
+    ("sizes.rs/Cancel size edit", "view: discard the size edit"),
+    ("sizes.rs/Remove size…", "tube-size-remove"),
+    ("sizes.rs/Confirm size removal", "tube-size-remove"),
+    ("sizes.rs/Keep size", "view: cancel the removal"),
+    ("sizes.rs/Part name", "tube-add"),
+    ("sizes.rs/Cut length", "tube-add"),
+    ("sizes.rs/Quantity", "tube-add"),
+    ("presets.rs/Open LT8 preset", "tube-target"),
+    ("presets.rs/Choose LT8 settings…", "tube-target"),
+    ("presets.rs/Review current file", "tube-target"),
+    ("presets.rs/Preset machine", "tube-target"),
+    ("presets.rs/Preset name", "tube-preset-save"),
+    ("presets.rs/Preset material", "tube-preset-save"),
+    ("presets.rs/Replace preset", "tube-preset-save"),
+    ("presets.rs/Save new preset", "tube-preset-save"),
+    ("presets.rs/Remove preset…", "tube-preset-remove"),
+    ("presets.rs/Confirm removal", "tube-preset-remove"),
+    ("presets.rs/Keep preset", "view: cancel removal"),
+    ("presets.rs/Preview wall", "view: preview automatic distances for a part wall"),
+    ("presets.rs/Study on LT8", "tube-lt8"),
+    ("tubeoutput.rs/Study on LT8…", "tube-lt8"),
+    ("tubeoutput.rs/Previous program", "tube-lt8"),
+    ("tubeoutput.rs/Next program", "tube-lt8"),
+    ("tubeoutput.rs/LT8 material", "tube-lt8"),
+    ("tubeoutput.rs/Set lead limit", "tube-lt8"),
+    ("tubeoutput.rs/Head down before", "tube-lt8"),
+    ("tubeoutput.rs/Estimate lifts", "tube-lt8"),
+    ("tubeoutput.rs/Lead limit", "tube-lt8"),
+    ("tubeoutput.rs/Set speed limits", "tube-lt8"),
+    ("tubeoutput.rs/Short limit", "tube-lt8"),
+    ("tubeoutput.rs/Medium limit", "tube-lt8"),
+    ("target.rs/Nozzle", "tube-lt8"),
+    ("target.rs/Extension", "tube-lt8"),
+    ("tubeoutput.rs/Marking gas", "tube-lt8"),
+    ("tubeoutput.rs/Rapid cutting", "tube-lt8"),
+    ("tubeoutput.rs/LT8 study view", "tube-lt8"),
+    ("tubeoutput.rs/LT8 checks", "tube-bpf"),
+    ("tubeoutput.rs/Copy to job", "tube-import-bpf"),
+    ("tubeoutput.rs/Copy name", "tube-import-bpf"),
+    ("tubeoutput.rs/Copy straight lead dimensions", "tube-import-bpf"),
+    ("tubeoutput.rs/Keep measured end positions", "tube-import-bpf"),
+    ("tubeoutput.rs/Copy mark heights", "tube-import-bpf"),
+    ("tubeui.rs/Clear readings", "tube-end"),
+    ("tubeoutput.rs/Copy measured finishing spans", "tube-import-bpf"),
+    ("tubeoutput.rs/Review repair", "tube-bpf"),
+    ("tubeoutput.rs/Use repaired ends", "tube-import-bpf"),
+    ("tubeoutput.rs/Show posted join", "view: tube-bpf with paths=true shows the prepared point and main line for each posted-join repair"),
+    ("tubeui.rs/Imported end changes", "tube-info"),
+    ("tubeoutput.rs/Copy quantity", "tube-import-bpf"),
+    ("tubeoutput.rs/Job material", "tube-import-bpf"),
+    ("tubeoutput.rs/Add editable copy", "tube-import-bpf"),
+    ("tubeoutput.rs/Head clearance", "view: tube-bpf or tube-lt8 with head_check=report"),
+    ("head.rs/Head profile", "view: head_profile in tube-bpf and tube-lt8"),
+    ("head.rs/Head margin", "view: head_margin in tube-bpf and tube-lt8"),
+    ("head.rs/Check head", "view: head_check=report in tube-bpf and tube-lt8"),
+    ("head.rs/Include approaches", "view: head_approach=true in tube-bpf and tube-lt8"),
+    ("head.rs/Approaches", "view: head_check.approaches in tube-bpf and tube-lt8"),
+    ("head.rs/Cuts", "view: head_check.cuts in tube-bpf and tube-lt8"),
+    ("head.rs/Head approach", "view: head_check.approaches.items"),
+    ("head.rs/Closest approach", "view: head_check.approaches.closest_approach"),
+    ("head.rs/Next approach warning", "view: approach with first_within"),
+    ("head.rs/First approach warning", "view: first_within on the selected approach"),
+    ("head.rs/Show approach setup", "view: setup.travel for the destination cut"),
+    ("head.rs/Head cut", "view: a cut in head_check.cuts"),
+    ("head.rs/Closest gap", "view: head_check.closest_cut_index"),
+    ("head.rs/Next warning", "view: next cut with first_within in head_check.cuts"),
+    ("head.rs/First warning", "view: first_within or closest in head_check.cuts"),
+    ("head.rs/Open on path", "view: point_in_cut in the indicated main or straight trim path"),
+    ("tubeoutput.rs/Trim path", "view: tube-bpf and tube-lt8 include trim_trace with paths=true"),
+    ("tubeoutput.rs/Show in trim", "view: jump to the straight_trim program_lines range"),
+    ("tubeoutput.rs/Cut trace", "view: tube-bpf and tube-lt8 include cut traces with paths=true"),
+    ("tubeoutput.rs/Request controller kerf for untabbed openings","tube-lt8"),
+    ("tubeoutput.rs/Drawing comparison","view: compare the editable_copy paths and native_study in tube-bpf"),
+    ("tubeoutput.rs/Inspect cut","view: select the cut and original_point in tube-bpf paths=true"),
+    ("tubeoutput.rs/Previous cut", "view: select a cut in the LT8 trace"),
+    ("tubeoutput.rs/Next cut", "view: select a cut in the LT8 trace"),
+    ("tubeoutput.rs/Show in main", "view: jump to the trace's program_lines range"),
+    ("tubeoutput.rs/Cut setup", "view: tube-bpf and tube-lt8 with paths=true include setup rows and values"),
+    ("setup.rs/Approach travel", "view: setup.travel from tube-bpf or tube-lt8 with paths=true shows lift tests and stations"),
+    ("setup.rs/Setup line", "view: setup.rows.line in tube-bpf and tube-lt8 locates the field in the program"),
+    ("tubeoutput.rs/Play path", "view: tube-bpf and tube-lt8 with playback=main, trim or a program number"),
+    ("playback.rs/Pause", "view: hold the selected playback event"),
+    ("playback.rs/Play", "view: advance through playback.events"),
+    ("playback.rs/Rewind", "view: select the first playback event"),
+    ("playback.rs/Previous event", "view: inspect the preceding entry in playback.events"),
+    ("playback.rs/Next event", "view: inspect the following entry in playback.events"),
+    ("playback.rs/Previous cut", "view: select the first event of the preceding cut"),
+    ("playback.rs/Next cut", "view: select the first event of the following cut"),
+    ("playback.rs/Event", "view: select a one-based event in playback.events"),
+    ("playback.rs/5/s", "view: five events per second of review"),
+    ("playback.rs/20/s", "view: twenty events per second of review"),
+    ("playback.rs/80/s", "view: eighty events per second of review"),
+    ("playback.rs/Turn stock", "view: rotate the section to the tool direction"),
+    ("playback.rs/Focus cut", "view: fit only the selected cut in the projection"),
+    ("playback.rs/Open line", "view: inspect the corresponding program_lines in the same study"),
+    ("playback.rs/Point details", "view: return to the prepared point on the selected face"),
+    ("tubeoutput.rs/Previous move", "view: preceding point with output.spans in the prepared trace"),
+    ("tubeoutput.rs/Next move", "view: following point with output.spans in the prepared trace"),
+    ("tubeoutput.rs/Move lines", "view: inspect the selected output.spans program_lines with paths=true"),
+    ("tubeoutput.rs/Boundary lines", "view: inspect another printed cycle on the same prepared point"),
+    ("tubeoutput.rs/Previous point", "view: inspect the preceding prepared point"),
+    ("tubeoutput.rs/Next point", "view: inspect the next prepared point"),
+    ("tubeoutput.rs/Previous restart", "view: preceding restart in trace[].restarts.decisions with paths=true"),
+    ("tubeoutput.rs/Next restart", "view: following restart in trace[].restarts.decisions with paths=true"),
+    ("tubeoutput.rs/Restart line", "view: inspect the source program at trace[].restarts.decisions[].line"),
+    ("tubeoutput.rs/LT8 machine", "tube-bpf"),
+    ("tubeoutput.rs/LT8 output", "tube-bpf"),
     ("tubeoutput.rs/Previous bar", "tube-program"),
     ("tubeoutput.rs/Next bar", "tube-program"),
     ("tubeoutput.rs/Save review…", "tube-program"),
@@ -4908,6 +7366,17 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("jobs.rs/Part 3D", "tube-info"),
     ("Nest/Nest\nsheets", "nest"),
     ("Output/Export\nsheets", "export"),
+    ("Jobs/Program\nstatus", "program-status"),
+    ("status.rs/Tube reviews…", "program-status"),
+    ("status.rs/Sheet export…", "program-status"),
+    ("status.rs/LT8 settings…", "program-status"),
+    ("status.rs/Status machine", "program-status"),
+    ("status.rs/Status grade", "program-status"),
+    ("status.rs/Process choices", "program-status"),
+    ("status.rs/Check programs", "program-status"),
+    ("status.rs/Check again", "program-status"),
+    ("status.rs/Change selection", "view: return to the selected files"),
+    ("status.rs/Clear selection", "view: clear the selected files"),
     ("Jobs/New\njob", "new"),
     ("Jobs/Copy\njob", "gui: copy the .snjob file, then rename"),
     ("Jobs/Save\njob", "gui: every change is saved to the job file"),
@@ -5132,6 +7601,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Settings → Shop/Make this PC the admin PC", "gui: a person changes the admin PC, after a warning (SH7); shop mode=admin refuses agents with the reason"),
     // --- Settings → Agents (AG5–AG8): connecting an agent is a person's
     // choice on this PC; an agent that is connected already has every operation.
+    ("agentsui.rs/Add it by hand", "view: show the settings block for manual setup"),
     ("agentsui.rs/Copy", "view: copies a command or settings block to paste into an agent"),
     ("Settings → Agents/Test the connection", "gui: starts `nestpro mcp` as an agent would; an agent connected to it is the same test"),
     ("Settings → Agents/Add to Claude Desktop", "gui: changes Claude Desktop's settings on this PC, a person's choice (AG6)"),
@@ -5160,20 +7630,193 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("ui_parts.rs/2D cutting", "view: agents work on sheet parts with the sheet operations in any session"),
     ("ui_parts.rs/Tube cutting", "view: agents work on tube parts with tube-add, tube-feature, tube-info in any session"),
     // Tube cutting's Part 3D tab (TUB-4, TUB-6, TUB-19).
+    ("tubeui.rs/Edit part", "tube-change"),
+    ("spacing.rs/Minimum web", "tube-clearance"),
+    ("weld.rs/Weld position", "tube-clearance"),
+    ("weld.rs/Weld angle", "tube-clearance"),
+    ("weld.rs/Weld across", "tube-clearance"),
+    ("weld.rs/Keep clear", "tube-clearance"),
+    ("weld.rs/Find position", "tube-clearance"),
+    ("spacing.rs/First opening", "view: select web.closest.first in tube-info"),
+    ("spacing.rs/Second opening", "view: select web.closest.second in tube-info"),
+    ("tubeui.rs/Copy part", "tube-change"),
+    ("revision.rs/Turn with cuts", "tube-change"),
+    ("revision.rs/Keep faces", "tube-change"),
+    ("revision.rs/Reverse ends", "tube-change"),
+    ("revision.rs/Measure from the right end", "tube-change"),
+    ("revision.rs/Create copy", "tube-change"),
+    ("revision.rs/Apply changes", "tube-change"),
     ("tubeui.rs/Remove tube part", "tube-remove"),
     ("tubeui.rs/Add tube part", "tube-add"),
+    ("tubeui.rs/Section", "tube-add"),
+    ("tubeui.rs/Name", "tube-add"),
+    ("tubeui.rs/Diameter", "tube-add"),
+    ("tubeui.rs/Side", "tube-add"),
+    ("tubeui.rs/Width", "tube-add"),
+    ("tubeui.rs/Height", "tube-add"),
+    ("tubeui.rs/Wall", "tube-add"),
+    ("tubeui.rs/Corner radius", "tube-add"),
+    ("tubeui.rs/Side radius", "tube-info"),
+    ("tubeui.rs/Length", "tube-add"),
+    ("tubeui.rs/Quantity", "tube-add"),
+    ("tubeui.rs/Root radius", "tube-add"),
+    ("tubeui.rs/Toe radius", "tube-add"),
+    ("tubeui.rs/Face", "tube-feature"),
+    ("tubeui.rs/Kind", "tube-feature"),
+    ("tubeui.rs/Angle", "tube-feature"),
+    ("tubeui.rs/Around", "tube-feature"),
+    ("tubeui.rs/Fixed head", "tube-feature"),
+    ("tubeui.rs/Along", "tube-feature"),
+    ("tubeui.rs/Across", "tube-feature"),
+    ("tubeui.rs/Setback", "tube-end"),
+    ("tubeui.rs/End start positions", "view: expand start_at_mm in tube-info"),
+    ("tubeui.rs/Set left start", "tube-end"),
+    ("tubeui.rs/Set right start", "tube-end"),
+    ("tubeui.rs/Start distance", "tube-end"),
+    ("tubeui.rs/Choose by setback", "tube-end"),
+    ("tubeui.rs/Start setback", "tube-end"),
+    ("tubeui.rs/Corner runs", "view: inspect each corner_run_mm in tube-info"),
+    ("tubeui.rs/Left corner run", "tube-end"),
+    ("tubeui.rs/Right corner run", "tube-end"),
+    ("tubeui.rs/Corner distance", "tube-end"),
+    ("tubeui.rs/Left radial", "tube-end"),
+    ("tubeui.rs/Right radial", "tube-end"),
+    ("tubeui.rs/End profiles", "view: expand developed end coordinates in tube-info"),
+    ("tubeui.rs/Apply profile", "tube-end"),
+    ("tubeui.rs/Square end", "tube-end"),
+    ("tubeui.rs/Tongues and notches", "view: expand the editable step list in tube-info"),
+    ("tubeui.rs/Add tongue", "tube-end-step"),
+    ("tubeui.rs/Add notch", "tube-end-step"),
+    ("tubeui.rs/Step face", "tube-end-step"),
+    ("tubeui.rs/Step type", "tube-end-step"),
+    ("tubeui.rs/Step width", "tube-end-step"),
+    ("tubeui.rs/Step depth", "tube-end-step"),
+    ("tubeui.rs/Step across", "tube-end-step"),
+    ("tubeui.rs/Step around", "tube-end-step"),
+    ("tubeui.rs/Remove step", "tube-end-step"),
+    ("tubeui.rs/Land", "tube-end"),
+    ("tubeui.rs/Chamfer", "tube-end"),
     ("tubeui.rs/Add feature", "tube-feature"),
+    ("tubeui.rs/Set entry", "tube-feature-change"),
+    ("tubeui.rs/Entry angle", "tube-feature-change"),
+    ("tubeui.rs/Lead type", "tube-feature-change"),
+    ("tubeui.rs/Lead radius", "tube-feature-change"),
+    ("tubeui.rs/Lead sweep", "tube-feature-change"),
+    ("tubeui.rs/Lead length", "tube-feature-change"),
+    ("tubeui.rs/Lead angle", "tube-feature-change"),
+    ("tubeui.rs/Lead midpoint", "tube-feature-change"),
+    ("tubeui.rs/Clear lead reading", "tube-feature-change"),
+    ("tubeui.rs/Set finish", "tube-feature-change"),
+    ("tubeui.rs/Begin finish", "tube-feature-change"),
+    ("tubeui.rs/Last span", "tube-feature-change"),
+    ("tubeui.rs/Cap run", "tube-feature-change"),
+    ("tubeui.rs/Nominal caps", "tube-feature-change"),
+    ("tubeui.rs/Arc spacing", "tube-feature-change"),
+    ("tubeui.rs/Nominal wall", "tube-feature-change"),
+    ("tubeui.rs/Short returns", "tube-feature-change"),
+    ("tubeui.rs/Clear returns", "tube-feature-change"),
+    ("tubeui.rs/Clear wrap", "tube-feature-change"),
+    ("tubeui.rs/Wrapped sides", "tube-feature-change"),
+    ("tubeui.rs/Clear spacing", "tube-feature-change"),
+    ("tubeui.rs/Clear guide", "tube-feature-change"),
+    ("tubeui.rs/Clear reading", "tube-feature-change"),
+    ("tubeui.rs/Join along bar", "tube-feature-change"),
+    ("tubeui.rs/Arc angles", "tube-feature-change"),
+    ("tubeui.rs/First join", "tube-feature-change"),
+    ("tubeui.rs/Second join", "tube-feature-change"),
+    ("tubeui.rs/Extra stops", "tube-feature-change"),
+    ("tubeui.rs/First stop", "tube-feature-change"),
+    ("tubeui.rs/Second stop", "tube-feature-change"),
+    ("tubeui.rs/Tabs", "tube-feature-change"),
+    ("tubeui.rs/Tab width", "tube-feature-change"),
+    ("tubeui.rs/First tab", "tube-feature-change"),
+    ("tubeui.rs/Individual tabs", "tube-feature-change"),
+    ("tubeui.rs/Tab centre", "tube-feature-change"),
+    ("tubeui.rs/Optional tabs", "tube-feature-change"),
     ("tubeui.rs/Remove", "tube-feature-remove"),
     ("tubeui.rs/Fit", "view: fit the tube in the 3D view"),
     // The tube workbench (TUB-5, TUB-9, TUB-16, TUB-27).
+    ("Feature/Face DXF", "tube-dxf"),
+    ("tubeui.rs/View face", "render"),
+    ("tubeui.rs/Face DXF…", "tube-dxf"),
+    ("tubeface.rs/Fallback units", "tube-dxf"),
+    ("tubeface.rs/Face", "tube-dxf"),
+    ("tubeface.rs/Around", "tube-dxf"),
+    ("tubeface.rs/Fixed head", "tube-dxf"),
+    ("tubeface.rs/Along", "tube-dxf"),
+    ("tubeface.rs/Across", "tube-dxf"),
+    ("tubeface.rs/Rotate", "tube-dxf"),
+    ("tubeface.rs/Reference", "tube-dxf"),
+    ("tubeface.rs/Mirror across length", "tube-dxf"),
+    ("tubeface.rs/Cut", "tube-dxf"),
+    ("tubeface.rs/Mark", "tube-dxf"),
+    ("tubeface.rs/Leave out", "tube-dxf"),
+    ("tubeface.rs/Read again", "tube-dxf"),
+    ("tubeface.rs/Add to part", "tube-import-dxf"),
+    ("Feature/Mark", "tube-label"),
+    ("tubeui.rs/Mark text","tube-label"),
+    ("tubeui.rs/Text height","tube-label"),
+    ("tubeui.rs/Text angle","tube-label"),
+    ("tubeui.rs/Add label","tube-label"),
+    ("tubeui.rs/Point number","view: select a vertex from a mark or contour in tube-info"),
+    ("tubeui.rs/Contour points","view: expand the vertex list from tube-info"),
+    ("tubeui.rs/Use points","tube-feature-change"),
+    ("tubeui.rs/Split length","tube-feature-change"),
+    ("tubeui.rs/Split scrap","view: show the tube-split controls for this opening"),
+    ("tubeui.rs/Split across","tube-split"),
+    ("tubeui.rs/Split face","tube-split"),
+    ("tubeui.rs/End gap","tube-split"),
+    ("tubeui.rs/Add scrap split","tube-split"),
+    ("tubeui.rs/Point along","tube-feature-change"),
+    ("tubeui.rs/Point across","tube-feature-change"),
+    ("tubeui.rs/Join spans here","tube-feature-change"),
+    ("tubeui.rs/Chord start","tube-feature-change"),
+    ("tubeui.rs/Half CAM gauge","tube-feature-change"),
+    ("tubeui.rs/Clear heights","tube-feature-change"),
+    ("tubeui.rs/Close stroke","tube-feature-change"),
+    ("tubeui.rs/Add point","tube-feature-change"),
+    ("tubeui.rs/Drop point","tube-feature-change"),
+    ("Feature/Pattern", "tube-pattern"),
+    ("pattern.rs/Exact positions", "tube-pattern"),
+    ("pattern.rs/Along (mm)", "tube-pattern"),
+    ("pattern.rs/Stations", "tube-pattern"),
+    ("pattern.rs/Pitch along", "tube-pattern"),
+    ("pattern.rs/Rows", "tube-pattern"),
+    ("pattern.rs/Spacing", "tube-pattern"),
+    ("pattern.rs/Full ring", "tube-pattern"),
+    ("pattern.rs/Advance", "tube-pattern"),
+    ("pattern.rs/Shift even stations only", "tube-pattern"),
+    ("pattern.rs/Reverse even stations", "tube-pattern"),
+    ("pattern.rs/Change even row count", "tube-pattern"),
+    ("pattern.rs/Even rows", "tube-pattern"),
+    ("pattern.rs/First picks", "tube-pattern"),
+    ("pattern.rs/Pair on opposite wall", "tube-pattern"),
+    ("pattern.rs/Apply pattern", "tube-pattern"),
+    ("pattern.rs/Show pick", "view: highlight a placement on the pattern preview"),
     ("Feature/Hole", "tube-feature"),
     ("Feature/Slot", "tube-feature"),
     ("Feature/Rectangle", "tube-feature"),
     ("Feature/Remove feature", "tube-feature-remove"),
+    ("Cut order/Auto order", "tube-order"),
+    ("order.rs/Shorter travel", "tube-order"),
+    ("order.rs/Less rotation", "tube-order"),
+    ("order.rs/Hold features", "tube-order"),
+    ("order.rs/Drawing only", "tube-order"),
+    ("order.rs/LT8 settings…", "tube-order"),
+    ("order.rs/Order material", "tube-order"),
+    ("order.rs/Order machine", "tube-order"),
+    ("order.rs/Tools and process choices", "view: tube-order accepts the same process and tool choices as tube-lt8"),
+    ("order.rs/Apply order", "tube-order"),
     ("Cut order/Cut earlier", "tube-order"),
     ("Cut order/Cut later", "tube-order"),
     ("tubeui.rs/Cut earlier", "tube-order"),
     ("tubeui.rs/Cut later", "tube-order"),
+    ("Tube view/Stock\nproperties", "tube-section"),
+    ("tubeui.rs/Stock properties", "tube-section"),
+    ("stock.rs/Balance and weight", "view: tube-section includes the balance centre and gross weight"),
+    ("stock.rs/Outline edges", "view: tube-section includes the material outline"),
+    ("stock.rs/Section edge", "view: tube-section lists every edge, length and arc"),
+    ("stock.rs/Resting line", "view: tube-section lists every resting line and both contact points"),
     ("Tube view/Full view", "view: expand the model and hide the side panels"),
     ("Tube view/Unrolled", "view: agents draw the faces laid out flat with render tube=… view=unrolled"),
     ("tubeui.rs/Hide", "view: agents draw the faces laid out flat with render tube=… view=unrolled"),
@@ -5181,7 +7824,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("tubeui.rs/Iso", "view: show the tube in isometric view"),
     ("tubeui.rs/Front", "view: agents draw the part from the front with render tube=…"),
     ("tubeui.rs/Top", "view: look down on the tube from above"),
-    ("tubeui.rs/End", "view: look along the tube from its left end"),
+    ("tubeui.rs/End", "view: inspect the cross-section with render tube=… view=end"),
     ("tubeui.rs/1×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
     ("tubeui.rs/4×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
     ("tubeui.rs/10×", "view: agents draw a moment of the cutting run with render tube=… run=<seconds>; tube-info gives each cut's times"),
@@ -5467,6 +8110,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/Program unit source", "view: show the program unit that determines B001"),
     ("settings_ui.rs/Technology table", "view: show technology columns for all cut qualities"),
     ("settings_ui.rs/View active machine", "view: inspect the current machine’s output without changing machines"),
+    ("settings_ui.rs/Compression notices", "view: read the compression library notices"),
     ("settings_ui.rs/Preview file", "view: inspect one program file in the active machine’s package"),
     ("settings_ui.rs/Find a file by name or extension", "view: filter the active program’s file list"),
     ("settings_ui.rs/Find table switch", "view: show the operation mode or pierce switch without changing it"),
@@ -5724,6 +8368,9 @@ mod parity {
     pub fn panel_controls() -> Vec<(String, String)> {
         // The set-up's own buttons and cards (setupui.rs) count too.
         const CALLS: &[(&str, bool)] = &[
+            ("CollapsingHeader::new(", false),
+            ("event_picker(ui, ", false), ("choose_tool(ui, ", false), ("lt8_choice(ui, ", false), ("lt8_size(ui, ", false), ("copy_field(ui, ", false), ("cope_size(ui, ", false),
+            ("stock_field(ui, ", false), ("feature_field(ui, ", false),
             ("theme_choice(ui, ", false), ("theme_switch(ui, ", false),
             ("SaveChoice::new(", false), ("design::named_action(ui, ", false), ("design::named_primary(ui, ", false),
             ("design::named_button(ui, ", false), ("design::named_button_sized(ui, ", false),
@@ -5745,6 +8392,10 @@ mod parity {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out: Vec<(String, String)> = vec![];
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+        for sub in ["barsui", "tubeoutput", "tubeui"] {
+            files.extend(std::fs::read_dir(dir.join(sub)).unwrap().flatten().map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "rs")));
+        }
         files.sort();
         for f in files {
             let file = f.file_name().unwrap().to_string_lossy().to_string();

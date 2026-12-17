@@ -13,6 +13,8 @@ const EPS: f64 = 1e-6;
 pub struct Program {
     pub format: &'static str,
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_name: Option<String>,
     pub warning: &'static str,
     pub units: &'static str,
     pub frame: &'static str,
@@ -22,8 +24,14 @@ pub struct Program {
     /// The length of the single part or of the whole stock bar.
     pub length: f64,
     pub cut_length: f64,
+    pub mark_length: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leftover: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_ref: Option<String>,
+    /// TU343. Orientation for the operator to check on the stock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weld_position: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep: Option<bool>,
     pub pieces: Vec<Placement>,
@@ -33,6 +41,7 @@ pub struct Program {
 #[derive(Clone, Debug, Serialize)]
 pub struct Placement {
     pub name: String,
+    pub reversed: bool,
     /// Order quantity, independent of how many are on this particular bar.
     pub ordered: u32,
     pub start: f64,
@@ -40,6 +49,8 @@ pub struct Placement {
     pub ends: [tube::EndCut; 2],
     /// The previous separation also makes this start.
     pub shared: bool,
+    /// Shorter advance for a pair of nested mitres, in mm.
+    pub gain: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,6 +58,10 @@ pub struct Cut {
     /// One-based index into the pieces in this program.
     pub piece: usize,
     pub kind: &'static str,
+    /// TU37. A toe-to-toe cut has two distinct endpoints.
+    pub closed: bool,
+    /// TU52. Retained spans, indexed from 1 in points.
+    pub tabs: Vec<tube::TabSpan>,
     pub label: String,
     pub length: f64,
     pub points: Vec<Point>,
@@ -55,6 +70,9 @@ pub struct Cut {
 #[derive(Clone, Debug, Serialize)]
 pub struct Point {
     pub position: tube::V3,
+    /// Laser state from this point to the next one.
+    pub cut_to_next: bool,
+    pub mark_to_next:bool,
     pub tool: tube::V3,
     pub normal: tube::V3,
 }
@@ -62,11 +80,16 @@ pub struct Point {
 impl Program {
     fn new(p: &TubePart, stock: Option<&bars::Bar>) -> Self {
         let mut section = p.section.clone();
-        if section.shape != tube::Shape::Round {
+        if !section.shape.fixed_radius() {
             section.corner = Some(section.corner_radius());
+        }
+        if section.shape.is_open() {
+            section.root = Some(section.inner_corner());
+            section.toe = Some(section.toe_radius());
         }
         Self {
             format: "nestpro-tube-review-v1",
+            program_name: None,
             kind: if stock.is_some() { "bar" } else { "part" },
             warning: "Offline review only. These nominal paths do not include leads, compensation, machine settings or collision checks. Do not load on a machine.",
             units: "mm",
@@ -76,7 +99,10 @@ impl Program {
             material: super::material::name_or(p.material, if p.material_name.is_empty() { "Unknown" } else { &p.material_name }),
             length: stock.map_or(p.length, |b| b.length),
             cut_length: 0.0,
+            mark_length:0.,
             leftover: stock.map(|b| b.leftover),
+            stock_ref: stock.and_then(|b| b.stock_ref.clone()),
+            weld_position: p.weld.map(tube::Weld::label),
             keep: stock.map(|b| b.keep),
             pieces: vec![],
             cuts: vec![],
@@ -86,7 +112,10 @@ impl Program {
     pub fn summary(&self) -> String {
         let n = self.pieces.len();
         let what = if self.kind == "bar" { "Bar" } else { "Part" };
-        format!("{what} · {n} {} · {} cuts · {} mm of cut", if n == 1 { "piece" } else { "pieces" }, self.cuts.len(), tube::fmt(self.cut_length))
+        let marks=self.cuts.iter().filter(|c|c.kind=="mark").count();
+        let mut message=format!("{what} · {n} {} · {} cuts · {} mm of cut", if n == 1 { "piece" } else { "pieces" }, self.cuts.len()-marks, tube::fmt(self.cut_length));
+        if marks>0 {message.push_str(&format!(" · {marks} marks · {} mm of marking",tube::fmt(self.mark_length)))}
+        message
     }
 
     pub fn point_count(&self) -> usize {
@@ -95,8 +124,17 @@ impl Program {
 
     /// TU30. Use the editor's cut order, long-point origin and both
     /// vectors at each sample. Only the position changes on a bar.
-    fn append(&mut self, p: &TubePart, start: f64, shared: bool, budget: &mut usize) -> Result<(), String> {
-        self.pieces.push(Placement { name: p.name.clone(), ordered: p.qty, start, end: start + p.length, ends: p.ends, shared });
+    fn append(&mut self, p: &TubePart, start: f64, shared: bool, gain: f64, reversed:bool, budget: &mut usize) -> Result<(), String> {
+        self.pieces.push(Placement {
+            name: p.name.clone(),
+            ordered: p.qty,
+            reversed,
+            start,
+            end: start + p.length,
+            ends: p.ends.clone(),
+            shared,
+            gain,
+        });
         let run = tube::run(p);
         if run.cuts.len() != p.features.len() + 2 {
             return Err(format!("{} has an incomplete cut. Check the part in Part 3D.", p.name));
@@ -105,6 +143,8 @@ impl Program {
             let kind = match c.cut {
                 tube::Cut::Start if shared => continue,
                 tube::Cut::Start => "start",
+                tube::Cut::Feature(k) if p.features[k].kind.scrap_split()=>"scrap-split",
+                tube::Cut::Feature(_) if c.marking=>"mark",
                 tube::Cut::Feature(_) => "feature",
                 tube::Cut::Separation => "separation",
             };
@@ -114,22 +154,34 @@ impl Program {
             let closed = c.path.first().zip(c.path.last()).is_some_and(|(a, b)| {
                 a.p.iter().zip(b.p).all(|(x, y)| (x - y).abs() < 1e-9)
             });
-            if !c.length.is_finite() || c.length <= 0.0 || c.path.len() < 3 || !closed {
+            let expect_closed=match c.cut{
+                tube::Cut::Feature(k)=>p.features[k].kind.closed(),
+                _=>!p.section.shape.is_open(),
+            };
+            if !c.length.is_finite() || c.length <= 0.0 || c.path.len() < (if !expect_closed || c.marking {2}else{3}) || closed != expect_closed {
                 return Err(format!("{} has an invalid {} path. Check it in Part 3D.", p.name, c.cut.name(p)));
             }
-            let last = c.path.len() - 1;
-            c.path[last] = c.path[0];
+            if closed {
+                let last = c.path.len() - 1;
+                c.path[last] = c.path[0];
+            }
             let mut points = Vec::with_capacity(c.path.len());
-            for q in c.path {
+            let last = c.path.len() - 1;
+            let mut tab = 0;
+            for (i, q) in c.path.into_iter().enumerate() {
                 let mut position = q.p;
                 position[0] += start;
                 if position.into_iter().chain(q.tool).chain(q.normal).any(|v| !v.is_finite()) || q.p[0] < -EPS || q.p[0] > p.length + EPS {
                     return Err(format!("{} has a point outside its cut range. Check it in Part 3D.", p.name));
                 }
-                points.push(Point { position, tool: q.tool, normal: q.normal });
+                while c.tabs.get(tab).is_some_and(|t| i + 1 >= t.last_point) {
+                    tab += 1;
+                }
+                let cut_to_next = i < last && c.tabs.get(tab).is_none_or(|t| i + 1 < t.first_point);
+                points.push(Point { position, cut_to_next:cut_to_next && !c.marking,mark_to_next:cut_to_next && c.marking, tool: q.tool, normal: q.normal });
             }
-            self.cut_length += c.length;
-            self.cuts.push(Cut { piece: self.pieces.len(), kind, label: c.cut.name(p), length: c.length, points });
+            if c.marking {self.mark_length+=c.length}else{self.cut_length+=c.length}
+            self.cuts.push(Cut { piece: self.pieces.len(), kind, closed, tabs: c.tabs, label: c.cut.name(p), length: c.length, points });
         }
         Ok(())
     }
@@ -139,11 +191,18 @@ fn too_many() -> String {
     format!("This review program exceeds {MAX_POINTS} path points. Reduce the feature count or program fewer pieces at once.")
 }
 
+/// TU31, TU413. Shared by review and pattern expansion.
+pub const MAX_FEATURES: usize = 512;
+
 /// TU31. Saved geometry can bypass the editor. Bound dimensions before
 /// sampling curves, especially a long feature wrapped on a small tube.
-fn check(p: &TubePart) -> Result<(), String> {
+pub(super) fn check(p: &TubePart) -> Result<(), String> {
+    if let Some(readings) = p.flat_readings {
+        readings.check(&p.section)?;
+    }
+    p.check_end_readings()?;
     let s = &p.section;
-    if p.features.len() > 512 || p.length > 100_000.0 || s.width.max(s.height) > 10_000.0 {
+    if p.features.len() > MAX_FEATURES || p.length > 100_000.0 || s.width.max(s.height) > 10_000.0 {
         return Err("Review supports up to 512 features, 100000 mm length and 10000 mm section sizes per part.".into());
     }
     let mut checked = bars::check_part(p)?;
@@ -178,29 +237,73 @@ pub fn part(p: &TubePart) -> Result<Program, String> {
     check(p).map_err(|e| format!("{} — {e}", p.name))?;
     let mut program = Program::new(p, None);
     let mut budget = MAX_POINTS;
-    program.append(p, 0.0, false, &mut budget)?;
+    program.append(p, 0.0, false, 0., false, &mut budget)?;
     Ok(program)
 }
 
 /// TU30. Plan::check has verified every position, quantity and profile.
 /// Inspect the geometry of only the designs used on this bar.
 pub(super) fn bar(parts: &[TubePart], b: &bars::Bar) -> Result<Program, String> {
-    let mut program = Program::new(&parts[b.pieces[0].part], Some(b));
+    let drawings = check_spacing(parts, b)?;
+    let mut program = Program::new(drawings.get(b.pieces.first().ok_or("Nest this empty bar again.")?), Some(b));
+    program.weld_position = b.weld_position(parts)?;
     let mut checked = std::collections::HashSet::new();
     let mut budget = MAX_POINTS;
-    let mut square_end: Option<f64> = None;
     for piece in &b.pieces {
-        let p = &parts[piece.part];
-        if checked.insert(piece.part) {
+        let p = drawings.get(piece);
+        if checked.insert((piece.part, piece.reversed)) {
             check(p).map_err(|e| format!("{} — {e}", p.name))?;
         }
+        program.append(p, piece.start, piece.shared, piece.gain, piece.reversed, &mut budget)?;
+    }
+    Ok(program)
+}
+
+/// TU30, TU229. The plan and the nominal review must refuse the same duplicate cut.
+pub(super) fn check_spacing<'a>(parts: &'a [TubePart], b: &bars::Bar) -> Result<bars::Drawings<'a>, String> {
+    let drawings = bars::Drawings::new(parts, &b.pieces)?;
+    let mut square_end: Option<f64> = None;
+    let mut previous: Option<&bars::Piece> = None;
+    for piece in &b.pieces {
+        let p = drawings.get(piece);
+        // TU646. An overlapping axial range needs a matching pair
+        // across the material. Only a single plane can supply a start.
+        if !piece.gain.is_finite() || piece.gain < 0. || (piece.end - piece.start - p.length).abs() > EPS {
+            return Err("Check part lengths and mitre savings. Nest bars again.".into());
+        }
+        if piece.gain > 0. || piece.shared || previous.is_some_and(|prev| piece.start < prev.end - EPS) {
+            let prev = previous.ok_or("The first piece needs its own start. Nest bars again.")?;
+            if piece.gain == 0. {
+                if !piece.shared
+                    || !drawings.get(prev).ends[1].is_square()
+                    || !p.ends[0].can_share_start()
+                    || (piece.start - prev.end).abs() > EPS
+                {
+                    return Err("Check the preceding separation and start. Nest bars again.".into());
+                }
+            } else {
+                let gap = piece.start - prev.end + piece.gain;
+                let s = bars::Settings {
+                    mitres: if piece.shared { bars::Mitres::Share } else { bars::Mitres::Fit },
+                    gap: gap.max(0.),
+                    ..Default::default()
+                };
+                let joint = bars::mitres::pair(drawings.get(prev), p, &s);
+                if joint.is_none_or(|v| v.shared != piece.shared || (v.gain - piece.gain).abs() > EPS)
+                    || !gap.is_finite()
+                    || if piece.shared { gap.abs() > EPS } else { gap <= EPS }
+                {
+                    return Err("Check the mitres, start positions and the part gap. Nest bars again.".into());
+                }
+            }
+        }
+        previous = Some(piece);
         if !piece.shared && p.ends[0].is_square() && square_end.is_some_and(|x| (piece.start - x).abs() <= EPS) {
             return Err("Two square ends would be cut twice at the same position. Enable Share square ends or increase the part gap, then nest again.".into());
         }
-        program.append(p, piece.start, piece.shared, &mut budget)?;
         square_end = p.ends[1].is_square().then_some(piece.end);
     }
-    Ok(program)
+    Ok(drawings)
 }
 
 #[cfg(test)]
@@ -211,7 +314,8 @@ mod tests {
     fn design(shape: Shape) -> TubePart {
         let s = Section::new(shape, 50.0, Some(30.0), 2.0, None).unwrap();
         let mut p = TubePart::new("DEMO-RAIL", 0, "Steel", s, 200.0, 2).unwrap();
-        p.add_feature(Feature { kind: Kind::Hole { diameter: 10.0 }, on: On::Face(Face::Side), along: 70.0, across: 0.0 }).unwrap();
+        let face = if shape.faces().contains(&Face::Side) { Face::Side } else { shape.faces()[0] };
+        p.add_feature(Feature { finish: None, lead: None, entry_angle: None, tabs: None, kind: Kind::Hole { diameter: 10.0 }, on: On::Face(face), along: 70.0, across: 0.0 }).unwrap();
         p
     }
 
@@ -219,7 +323,7 @@ mod tests {
     fn one_piece_follows_part_3d_for_both_ends_and_the_feature() {
         for shape in Shape::ALL {
             let mut p = design(shape);
-            p.set_end(true, EndCut { top: 12.0, side: 8.0, bevel: 20.0 }).unwrap();
+            p.set_end(true, EndCut { top: 12.0, side: 8.0, bevel: 20.0, ..Default::default() }).unwrap();
             let program = part(&p).unwrap();
             assert_eq!(program.pieces.len(), 1);
             assert_eq!(program.pieces[0].ordered, 2);
@@ -229,7 +333,8 @@ mod tests {
             for (cut, original) in program.cuts.iter().zip(run.cuts) {
                 assert_eq!(cut.label, original.cut.name(&p));
                 assert_eq!(cut.length, original.length);
-                assert_eq!(cut.points.first().unwrap().position, cut.points.last().unwrap().position);
+                assert_eq!(cut.closed, !shape.is_open() || cut.kind == "feature");
+                assert_eq!(cut.points.first().unwrap().position == cut.points.last().unwrap().position, cut.closed);
                 for (point, q) in cut.points.iter().zip(original.path) {
                     for (v, expected) in point.position.into_iter().chain(point.normal).chain(point.tool).zip(q.p.into_iter().chain(q.normal).chain(q.tool)) {
                         assert!((v - expected).abs() < 1e-9);

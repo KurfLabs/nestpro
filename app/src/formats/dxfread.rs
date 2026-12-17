@@ -426,7 +426,7 @@ fn header_units(pairs: &[(i32, &str)]) -> Option<f64> {
     crate::integrations::insunits_mm(v)
 }
 
-pub fn read(pairs: &[(i32, &str)], opts: &Options) -> Result<Drawing, String> {
+fn database(pairs: &[(i32, &str)]) -> Result<Db, String> {
     let start = section(pairs, "ENTITIES").ok_or("This file has no drawing (ENTITIES section) — is it an ASCII DXF?")?;
     let mut b = Builder { db: Db::default(), next: 0, layer_ids: HashMap::new(), block_ids: HashMap::new() };
     if let Some(ts) = section(pairs, "TABLES") {
@@ -437,7 +437,192 @@ pub fn read(pairs: &[(i32, &str)], opts: &Options) -> Result<Drawing, String> {
     }
     b.entities(&records(pairs, start), None, false);
 
-    let db = b.db;
+    Ok(b.db)
+}
+
+/// TU869–871. Use the same object reader for a group of features.
+/// Work in one plane in model space. Preserve provenance until placement.
+pub(crate) struct FaceDrawing {
+    pub drawing: Drawing,
+    pub details: Vec<super::dwg::geom::FlatDetail>,
+    pub mm_per_unit: f64,
+    pub declared_units: bool,
+    pub paper: usize,
+}
+
+// TU871. The general drawing reader can recover incomplete drafting data.
+// A face pattern must never borrow a vertex from the next outline or
+// silently choose the first of two definitions of the same block.
+fn face_records(pairs: &[(i32, &str)], section_name: &str) -> Result<(), String> {
+    let Some(start) = section(pairs, section_name) else { return Ok(()) };
+    if pairs.get(start).is_none_or(|p| p.0 != 0) {
+        return Err(format!("Check the first record in the DXF {section_name} section."));
+    }
+    let blocks = section_name == "BLOCKS";
+    let mut names = std::collections::BTreeSet::new();
+    let mut inside = false;
+    let mut polyline = false;
+    for r in records(pairs, start) {
+        let bad = || format!("Check the {} record in DXF {section_name}. Export a complete outline.", r.name);
+        if r.name.is_empty() || (polyline && !matches!(r.name, "VERTEX" | "SEQEND")) {
+            return Err(bad());
+        }
+        for &(c, v) in r.data {
+            if matches!(c, 60 | 62 | 66 | 67 | 70..=74 | 90) && v.parse::<i32>().is_err() {
+                return Err(bad());
+            }
+            if section_name != "TABLES" && matches!(c, 60 | 67) && !matches!(v.parse::<i32>(), Ok(0 | 1)) {
+                return Err(bad());
+            }
+        }
+        if section_name == "TABLES" {
+            continue;
+        }
+        if r.s(8).is_some_and(|v| v.is_empty() || v.len() > 1024) {
+            return Err(bad());
+        }
+        match r.name {
+            "BLOCK" => {
+                let name = r.s(2).or_else(|| r.s(3)).filter(|v| !v.is_empty()).ok_or_else(bad)?;
+                if !blocks || inside || r.has_bad_number() || !names.insert(name.to_uppercase()) {
+                    return Err(bad());
+                }
+                inside = true;
+            }
+            "ENDBLK" if inside => inside = false,
+            "ENDBLK" => return Err(bad()),
+            _ if blocks && !inside => return Err(bad()),
+            "VERTEX" if !polyline => return Err(bad()),
+            "SEQEND" => polyline = false,
+            "POLYLINE" => {
+                if r.i(70) & 6 != 0 {
+                    return Err("Explode fitted polylines into plain outlines before placing a DXF pattern.".into());
+                }
+                polyline = true;
+            }
+            "INSERT"
+                if r.s(2).is_none_or(str::is_empty)
+                    || [70, 71].iter().any(|&c| r.s(c).is_some() && !(1..=10000).contains(&r.i(c)))
+                    || [41, 42, 43].iter().any(|&c| r.f(c) == Some(0.)) =>
+            {
+                return Err(bad());
+            }
+            _ => {}
+        }
+        if matches!(
+            r.name,
+            "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "INSERT" | "LWPOLYLINE" | "POLYLINE" | "SPLINE" | "VERTEX"
+        ) {
+            let mut seen = std::collections::BTreeSet::new();
+            for &(c, _) in r.data {
+                let repeated = match r.name {
+                    "LWPOLYLINE" => matches!(c, 10 | 20 | 40..=42),
+                    "SPLINE" => matches!(c, 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41),
+                    _ => false,
+                };
+                if !repeated
+                    && matches!(c,8|10..=13|20..=23|30..=33|38..=45|50|51|60|67|70..=74|90|210|220|230)
+                    && !seen.insert(c)
+                {
+                    return Err(bad());
+                }
+            }
+            // A polyline width is an area. A thickness extrudes a path.
+            // The pattern accepts unambiguous planar curves and centrelines.
+            if r.n(39, 0.) != 0.
+                || (matches!(r.name, "POLYLINE" | "LWPOLYLINE" | "VERTEX")
+                    && r.data.iter().any(|&(c, v)| matches!(c, 40 | 41 | 43) && v.parse::<f64>() != Ok(0.)))
+            {
+                return Err("Export the outlines as planar curves without thickness or polyline width.".into());
+            }
+            if r.ext().iter().all(|v| v.abs() < 1e-12) {
+                return Err(bad());
+            }
+        }
+    }
+    if inside || polyline {
+        return Err("Finish each DXF block and polyline before importing.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn face_drawing(text: &str, fallback: f64) -> Result<FaceDrawing, String> {
+    if text.contains('\0') {
+        return Err("Export the face drawing as an ASCII DXF.".into());
+    }
+    let mut lines = crate::dxf::text_lines(text);
+    let mut pairs = Vec::new();
+    let mut section_name = None;
+    let mut sections = std::collections::BTreeSet::new();
+    let mut line_number = 0;
+    let mut unit = None;
+    let mut end = false;
+    while let Some(line) = lines.next() {
+        if line.trim().is_empty() && end {
+            continue;
+        }
+        line_number += 2;
+        let malformed = || format!("Check the DXF code and value at line {}.", line_number - 1);
+        let code = line.trim().parse::<i32>().map_err(|_| malformed())?;
+        let value = lines.next().ok_or_else(malformed)?.trim();
+        if code == 999 {
+            continue;
+        }
+        if end || pairs.len() >= 500_000 {
+            return Err("Export one complete DXF with at most 500000 group pairs.".into());
+        }
+        if !(0..=1071).contains(&code)
+            || (section_name.is_none()
+                && !matches!((code, value), (0, "SECTION" | "EOF"))
+                && pairs.last() != Some(&(0, "SECTION")))
+        {
+            return Err(malformed());
+        }
+        if pairs.last() == Some(&(0, "SECTION")) {
+            if code != 2 || section_name.is_some() {
+                return Err("Check the DXF section headings.".into());
+            }
+            section_name = Some(value);
+            if value.is_empty() || !sections.insert(value) {
+                return Err("Give each DXF section a unique name.".into());
+            }
+        }
+        if section_name == Some("HEADER") && pairs.last() == Some(&(9, "$INSUNITS")) {
+            if code != 70 || unit.is_some() {
+                return Err("Give the face drawing one valid drawing unit.".into());
+            }
+            unit = Some(value.parse::<i32>().map_err(|_| "Check the DXF drawing unit.")?);
+        }
+        if code == 0 && value == "ENDSEC" && section_name.take().is_none() {
+            return Err("Check the DXF section endings.".into());
+        }
+        end = code == 0 && value == "EOF";
+        pairs.push((code, value));
+    }
+    if section_name.is_some() || !sections.contains("ENTITIES") || !end {
+        return Err("Export a complete ASCII DXF with one ENTITIES section and a final EOF.".into());
+    }
+    let declared_units = unit.is_some_and(|v| v != 0);
+    let mm_per_unit = if let Some(v) = unit.filter(|v| *v != 0) {
+        crate::integrations::insunits_mm(v)
+            .ok_or("Export in mm, cm, metres, feet or inches. The stated DXF unit is unsupported.")?
+    } else {
+        fallback
+    };
+    for name in ["TABLES", "BLOCKS", "ENTITIES"] {
+        face_records(&pairs, name)?;
+    }
+    let db = database(&pairs)?;
+    let paper = db.order.iter().filter(|h| db.objs[h].entmode == 1).count();
+    let (drawing, details) = super::dwg::geom::flat_drawing(&db, mm_per_unit)?;
+    if drawing.pieces.is_empty() || drawing.pieces.len() != details.len() {
+        return Err("No usable paths in DXF model space. Export the outlines or mark strokes.".into());
+    }
+    Ok(FaceDrawing { drawing, details, mm_per_unit, declared_units, paper })
+}
+
+pub fn read(pairs: &[(i32, &str)], opts: &Options) -> Result<Drawing, String> {
+    let db = database(pairs)?;
     // The drawing's own unit ($INSUNITS), else the caller's: everything is
     // placed in mm, so arcs are split within ARC_CHORD_ERR mm and an inch
     // drawing comes in at size with round holes (IU1).

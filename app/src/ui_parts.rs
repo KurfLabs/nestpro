@@ -65,6 +65,7 @@ pub enum Icon {
     MirrorTb,
     Times,
     Program,
+    BarPrint,
     CutPath,
     Fit,
     Numbers,
@@ -706,6 +707,13 @@ fn icon_paths(p: &egui::Painter, c: Pos2, icon: Icon, ink: Color32, accent: Colo
             p.circle_stroke(c, 9.0, s);
             p.line_segment([c, v(0.0, -5.5)], a);
             p.line_segment([c, v(4.0, 2.0)], a);
+        }
+        Icon::BarPrint => {
+            poly(vec![v(-6., -4.), v(-6., -10.), v(6., -10.), v(6., -4.)], s);
+            poly(vec![v(-6., 5.), v(-10., 5.), v(-10., -4.), v(10., -4.), v(10., 5.), v(6., 5.)], s);
+            rr(Rect::from_min_max(v(-6., 2.), v(6., 10.)), s);
+            p.line_segment([v(-3., 6.), v(3., 6.)], a);
+            p.circle_filled(v(6., -1.), 1., accent);
         }
         Icon::Program => {
             poly(vec![v(-5.0, -6.0), v(-10.0, 0.0), v(-5.0, 6.0)], s);

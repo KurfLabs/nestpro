@@ -12,19 +12,62 @@
 //! from the previous cut. Numbers are printed the post's way (`lt8::num`).
 
 use crate::engine::tubecam::{face, geo, CamContour, CamPoint, TubeCam};
-use crate::lt8::{focal_extension, nozzle_length, num, num3, round_to, Machine};
+use crate::lt8::{num, num3, round_to, Machine, Target};
+
+mod support;
+pub(crate) mod rest;
+pub(crate) mod declarations;
+pub(crate) mod jump;
+mod reduction;
+pub use reduction::Reduction;
+pub use support::support_table;
+
+/// TL128. Both programs depend on the same rest positions. Keep the
+/// unrounded values until we've built both sets of lines.
+pub struct Setup {
+    pub lines: Vec<Vec<String>>,
+    pub(crate) cut_settings: Vec<CutSettings>,
+    pub(crate) rest: Vec<rest::Position>,
+    pub(crate) declarations: Vec<declarations::Plan>,
+    pub scrap: String,
+    pub bounds: Bounds,
+    pub reduction: Reduction,
+    /// TL60, TL146 and TL151. The writer must see the exact same tools,
+    /// joins and extensions as the head range and the steady rest.
+    pub(crate) paths: Vec<Vec<Face>>,
+}
+
+/// TL143, TL221–222. Report the actual side and travel decision from
+/// the same calculation that supplies the program lines.
+#[derive(Clone, Copy)]
+pub(crate) struct CutSettings {
+    pub rapid_cut: bool,
+    pub kerf_side: u8,
+    pub requested_head_down: bool,
+    pub head_down: bool,
+    pub sample_turn: Option<[f64;3]>,
+}
+
+/// TL138. Part-wide tail allowances in the machine index. These are
+/// independent of the individual boundaries written in the scrap table.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Bounds {
+    pub spindle_shift: f64,
+    pub tilt_bound: f64,
+    pub scrap_min_geometry: f64,
+    pub scrap_min_shift: f64,
+}
 
 /// For each cut, in order, its setup lines from `GEO_FACES_BITMASK` to
 /// `OPT_MEAS_POS` (machine software 02.01), without line ends.
+#[cfg(test)]
 pub fn setup_lines(cam: &TubeCam, m: &Machine) -> Result<Vec<Vec<String>>, String> {
-    let ver = version(&cam.machine_version);
-    if ver < (2, 1, 0) || ver >= (2, 2, 0) {
-        return Err(format!("the part is set for LT8 software {}; the setup lines are written for 02.01 only (FEATURES TUB-32)", cam.machine_version.trim()));
-    }
-    if m.flag("Parameters", "bGeoX1CoupleEnable", false) {
-        return Err("the machine couples the steady rest to the cut (bGeoX1CoupleEnable), which the LT8 post doesn't write yet (FEATURES TUB-32)".into());
-    }
-    let mut set = Settings::read(cam, m);
+    Ok(calculate(cam, m, &mut m.target(cam)?)?.lines)
+}
+
+fn prepare(cam: &TubeCam, m: &Machine, target: &mut Target) -> Result<(Settings, Envelope, Section, Part), String> {
+    // TL158. Coupled rest motion only becomes an option after 02.03.
+    let mut set = Settings::read(m, target);
     if set.rest_dist == 0.0 {
         return Err("the machine settings give no head-to-steady-rest distance (dDist_testa_lunetta)".into());
     }
@@ -36,14 +79,37 @@ pub fn setup_lines(cam: &TubeCam, m: &Machine) -> Result<Vec<Vec<String>>, Strin
     }
     let section = Section::of(cam)?;
     let mut part = Part::load(cam, &set, &section)?;
+    part.check_travel(cam, &set, m, target)?;
     part.add_over_travel(&set);
-    let x1 = part.steady_rest(&set, &section)?;
+    Ok((set, env, section, part))
+}
+
+pub(crate) fn calculate(cam: &TubeCam, m: &Machine, target: &mut Target) -> Result<Setup, String> {
+    let (set, env, section, part) = prepare(cam, m, target)?;
+    let rest = rest::Table::new(&part, &set, &section).checked()?;
+    let x1: Vec<_> = rest.iter().map(|p| p.shift_mm).collect();
     let meas = part.measuring_positions(&set, &section, &env);
     let mut out = Vec::with_capacity(part.cuts.len());
-    for (i, cut) in part.cuts.iter().enumerate() {
-        out.push(part.lines(i, cut, &set, &section, &env, &x1, &meas)?);
+    let mut cut_settings = Vec::with_capacity(part.cuts.len());
+    let mut declarations = Vec::with_capacity(part.cuts.len());
+    for (i, position) in rest.iter().enumerate() {
+        let plan = part.declarations(i, &set, &section, &env, position.commanded_mm, meas[i]);
+        out.push(plan.lines());
+        let kerf_side = plan.kerf_side;
+        declarations.push(plan);
+        cut_settings.push(CutSettings {
+            rapid_cut: target.rapid.adjusted(i),
+            kerf_side,
+            requested_head_down: cam.rapids.get(i).is_some_and(|r| r.kind == 10),
+            head_down: part.travel[i].head_down,
+            sample_turn: part.cuts[i].sampling.get(1).map(|p|p.v),
+        });
     }
-    Ok(out)
+    let scrap = part.scrap(&set, &x1, m.point_dec());
+    let reduction = part.reduction(cam,&set,m,target)?;
+    let bounds = part.bounds(cam, &set, &x1,reduction.tail_difference);
+    let paths = part.cuts.into_iter().map(|cut| cut.faces).collect();
+    Ok(Setup { lines: out, cut_settings, rest, declarations, scrap, paths, bounds, reduction })
 }
 
 // ---------------------------------------------------------------- numbers
@@ -146,20 +212,6 @@ fn lean_of(v: [f64; 3]) -> f64 {
 
 // ---------------------------------------------------------------- settings
 
-/// Machine software versions compare field by field (TL158).
-fn version(s: &str) -> (i64, i64, i64) {
-    let t: String = s.trim().trim_start_matches(['V', 'v']).to_string();
-    let mut it = t.split('.').map(|p| p.trim().parse::<i64>().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
-}
-
-/// An option number from the settings file's list (`Opt_23` → 23).
-fn option_id(t: &str) -> u32 {
-    let lower = t.trim().to_ascii_lowercase().replace("opt_", "");
-    let digits: String = lower.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().unwrap_or(0)
-}
-
 /// An option's on/off value as the CAD writes it (`1`, `0`, `True`).
 fn option_on(v: Option<&str>) -> bool {
     match v.map(str::trim) {
@@ -186,55 +238,44 @@ struct Settings {
     shoulder_nodes: Vec<(f64, f64)>,
     rest_nodes: Vec<(f64, f64)>,
     /// Contour and part options the machine accepts; `None` = all.
-    geo_opts: Option<Vec<u32>>,
-    part_opts: Option<Vec<u32>>,
+    geo_opts: crate::lt8::Enabled,
+    part_opts: crate::lt8::Enabled,
     trc_on: bool,
 }
 
+/// TL385. Use one set of dimensions for the rest and the optional
+/// review of the head against uncut stock.
+pub(crate) fn head_nodes(m: &Machine, nozzle: f64, extension: f64) -> Vec<(f64, f64)> {
+    // Head outline: node 0 runs straight down to the nozzle tip, the
+    // others mark the head's body; the nozzle and focal extension are
+    // the ones the header names (TL168).
+    let n_nodes = m.int("hardware", "iNumNodi", 1).max(1);
+    let mut head_nodes = vec![(0.0, m.num("hardware", "dLunghezza", 250.0))];
+    for i in 1..n_nodes.min(100) {
+        head_nodes.push((m.num("hardware", &format!("d_Xnodo({i})"), 79.0), m.num("hardware", &format!("d_Znodo({i})"), 100.0)));
+    }
+    // Every head node above the tube gets the focal extension (the
+    // attach height the settings file names is not used), node 0 also
+    // the nozzle; node 0 is the head's whole length (TL129, TL132).
+    head_nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| (x, if z > 0.0 { z + extension } else { z } + if i == 0 { nozzle } else { 0.0 }))
+        .collect()
+}
+
 impl Settings {
-    fn read(cam: &TubeCam, m: &Machine) -> Settings {
-        let hw = m.text("Parameters", "sHWCam").map(version).unwrap_or((0, 0, 0));
+    fn read(m: &Machine, target: &Target) -> Settings {
+        let hw = m.hardware();
         let mut x1_limit = m.num("hardware", "dFinecorsaSwPositivoX1", 300.0);
         if hw > (0, 0, 0) {
             x1_limit += m.num("hardware", "dOffsetTestaLunetta", 56.0);
         }
-        // Head outline: node 0 runs straight down to the nozzle tip, the
-        // others mark the head's body; the nozzle and focal extension are
-        // the ones the header names (TL168).
-        let n_nodes = m.int("hardware", "iNumNodi", 1).max(1);
-        let mut head_nodes = vec![(0.0, m.num("hardware", "dLunghezza", 250.0))];
-        for i in 1..n_nodes.min(100) {
-            head_nodes.push((m.num("hardware", &format!("d_Xnodo({i})"), 79.0), m.num("hardware", &format!("d_Znodo({i})"), 100.0)));
-        }
-        let nozzle = nozzle_length(cam, m);
-        let extension = focal_extension(cam, m).1;
-        // Every head node above the tube gets the focal extension (the
-        // attach height the settings file names is not used), node 0 also
-        // the nozzle; node 0 is the head's whole length (TL129, TL132).
-        let head_nodes: Vec<(f64, f64)> = head_nodes
-            .iter()
-            .enumerate()
-            .map(|(i, &(x, z))| (x, if z > 0.0 { z + extension } else { z } + if i == 0 { nozzle } else { 0.0 }))
-            .collect();
+        let head_nodes = head_nodes(m, target.nozzle, target.extension);
         let head_len = head_nodes[0].1;
         let list = |count: &str, xk: &str, zk: &str| -> Vec<(f64, f64)> {
             (0..m.int("hardware", count, 0).clamp(0, 100)).map(|i| (m.num("hardware", &format!("{xk}({i})"), -999.0), m.num("hardware", &format!("{zk}({i})"), -999.0))).collect()
         };
-        // Which options the machine accepts: a list per kind once the
-        // settings file is newer than 01.00.00; every option before that, or
-        // when the count is -999 (TL165).
-        let enabled = |section: &str| -> Option<Vec<u32>> {
-            if hw <= (1, 0, 0) {
-                return None;
-            }
-            let n = m.int(section, "iOptNumber", 10);
-            if n == -999 {
-                return None;
-            }
-            Some((0..n.clamp(0, 1000)).map(|i| option_id(m.text(section, &format!("Opt({i})")).unwrap_or("10"))).collect())
-        };
-        let geo_opts = enabled("CAMGeoOptions");
-        let part_opts = enabled("CAMPartOptions");
         Settings {
             rest_dist: m.num("hardware", "dDist_testa_lunetta", 83.1),
             rest_offset: m.num("hardware", "dOffsetSpostLunetta", 5.0).max(2.0),
@@ -250,19 +291,18 @@ impl Settings {
             head_nodes,
             shoulder_nodes: list("iNumNodiSpalla", "dXNodoSpalla", "dZNodoSpalla"),
             rest_nodes: list("iNumNodiLunetta", "dXNodoLunetta", "dZNodoLunetta"),
-            geo_opts,
-            part_opts,
-            // On unless the settings file says 0 (TL144).
-            trc_on: m.text("Parameters", "bTrcOn").map(|t| !(t.trim() == "0" || t.trim().eq_ignore_ascii_case("false") || t.trim().parse::<f64>() == Ok(0.0))).unwrap_or(true),
+            geo_opts: target.geo.clone(),
+            part_opts: target.part.clone(),
+            trc_on: m.compensation_enabled(),
         }
     }
 
     fn part_opt_enabled(&self, id: u32) -> bool {
-        self.part_opts.as_ref().map(|l| l.contains(&id)).unwrap_or(true)
+        self.part_opts.has(id)
     }
 
     fn geo_opt_enabled(&self, id: u32) -> bool {
-        self.geo_opts.as_ref().map(|l| l.contains(&id)).unwrap_or(true)
+        self.geo_opts.has(id)
     }
 }
 
@@ -347,6 +387,9 @@ impl Section {
         if dmax == dmin && matches!(kind, Kind::FlatOval | Kind::Elliptic) {
             kind = Kind::Round;
         }
+        if raw != kind {
+            return Err(format!("The declared {raw:?} section has the dimensions of {kind:?}. Correct the section before posting."));
+        }
         Ok(Section { raw, kind, dmax, dmin, r })
     }
 
@@ -421,7 +464,7 @@ impl Section {
 // ---------------------------------------------------------------- envelope
 
 /// The section's outline height per whole degree of turn, with the post's
-/// tiny per-degree tilt that makes every peak unique (TL148).
+/// tiny per-degree bias for breaking ties (TL124, TL208).
 struct Envelope {
     /// Height with the tube turned by `i` degrees.
     z: Vec<f64>,
@@ -431,29 +474,9 @@ struct Envelope {
 
 impl Envelope {
     fn new(w: &[f64]) -> Result<Envelope, String> {
-        if w.len() != 360 || w.iter().any(|v| !v.is_finite()) {
-            return Err(format!("the section outline must come in 360 one-degree steps; the file has {}", w.len()));
-        }
-        let stored: Vec<f64> = w.iter().enumerate().map(|(k, v)| v - k as f64 * 1e-14).collect();
+        let stored = support::heights(w)?;
         let z: Vec<f64> = (0..360).map(|i| stored[(i + 180) % 360]).collect();
-        let mut next_peak = vec![0i64; 720];
-        let peak = |a: usize| z[a] > z[(a + 359) % 360] && z[a] > z[(a + 1) % 360];
-        let mut last = 0i64;
-        for i in 0..720 {
-            let a = i % 360;
-            if peak(a) {
-                last = a as i64;
-            }
-            next_peak[a + 360] = last;
-        }
-        last = 0;
-        for i in (0..720).rev() {
-            let a = i % 360;
-            if peak(a) {
-                last = a as i64;
-            }
-            next_peak[a] = last;
-        }
+        let next_peak = support::turns(&z, true, 0);
         Ok(Envelope { z, next_peak })
     }
 
@@ -502,21 +525,27 @@ impl Envelope {
 /// A path point as the post sees it: the tool direction gives the turn (A)
 /// and lean (B); Y and Z are in the turned section.
 #[derive(Clone, Debug, Default)]
-struct Pt {
-    p: [f64; 3],
-    v: [f64; 3],
-    n: [f64; 3],
-    a: f64,
+pub(crate) struct Pt {
+    /// TL229. Input for the review only. Never drives the setup.
+    pub(crate) wall: f64,
+    pub(crate) front: Option<f64>,
+    pub(crate) before_join: Option<Box<crate::lt8::trace::BeforeJoin>>,
+    pub(crate) laser: u8,
+    pub(crate) join: bool,
+    pub(crate) p: [f64; 3],
+    pub(crate) v: [f64; 3],
+    pub(crate) n: [f64; 3],
+    pub(crate) a: f64,
     b: f64,
-    y: f64,
-    z: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
     /// Angle between the tool and the surface normal.
     tilt: f64,
 }
 
 impl Pt {
     fn from_cam(c: &CamPoint) -> Pt {
-        Pt { p: c.p, v: c.v, n: c.n, a: turn_of(c.v), b: lean_of(c.v), y: c.y2d, z: c.z2d, tilt: angle_between(c.v, c.n) }
+        Pt { wall: c.wall, front: c.front, before_join: None, laser: c.laser, join: false, p: c.p, v: c.v, n: c.n, a: turn_of(c.v), b: lean_of(c.v), y: c.y2d, z: c.z2d, tilt: angle_between(c.v, c.n) }
     }
 
     /// Turn the 3D point into the section seen along `v`.
@@ -543,8 +572,9 @@ fn from_turned(x: f64, y: f64, z: f64, a: f64) -> [f64; 3] {
 }
 
 #[derive(Clone, Debug)]
-struct Face {
-    kind: u16,
+pub(crate) struct Face {
+    pub(crate) source: usize,
+    pub(crate) kind: u16,
     len: f64,
     xmin: f64,
     xmax: f64,
@@ -556,7 +586,7 @@ impl Face {
     fn end(&self) -> &Pt {
         self.pts.last().unwrap_or(&self.start)
     }
-    fn all(&self) -> impl Iterator<Item = &Pt> {
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Pt> {
         std::iter::once(&self.start).chain(self.pts.iter())
     }
 }
@@ -623,9 +653,16 @@ impl Cut {
     fn marked(&self) -> bool {
         matches!(self.kind, geo::MARK | 10 | 11)
     }
+    fn crop(&self, set: &Settings) -> bool {
+        set.geo_opt_enabled(23) && self.opt_on(23)
+    }
     fn trims_pipe(&self) -> bool {
         (self.trim != Trim::None && self.trim_count == 0) || self.kind == geo::TRIM
     }
+    fn zero_trim(&self) -> bool {
+        (self.kind == geo::TRIM || self.trim != Trim::None) && self.delta_x.abs() <= 0.05 && self.xmin.abs() <= 0.05
+    }
+
     /// The cut frees a slug or an end (TL134).
     fn detaches(&self) -> bool {
         !matches!(self.kind, geo::OPEN | geo::MARK | 6 | 10 | 11) || self.trims_pipe()
@@ -680,7 +717,7 @@ impl Box3 {
 struct Part {
     cuts: Vec<Cut>,
     /// Rapid kind before each cut (10 head down), after the post's checks.
-    rapid_kind: Vec<i64>,
+    travel: Vec<jump::Decision>,
     /// Where the approach to each cut starts.
     rapid_from: Vec<Pt>,
     x_min_iso: f64,
@@ -691,6 +728,45 @@ struct Part {
 }
 
 impl Part {
+    // TL129, TL155. The tilt allowance affects the travel checks only.
+    // Keep it out of the centre range printed for each contour.
+    fn check_travel(&self, cam: &TubeCam, set: &Settings, m: &Machine, target: &mut Target) -> Result<(), String> {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        let offset = if target.tilt {
+            m.num("hardware", "dLaserHeadJointOffset", 250.0)
+        } else {
+            set.head_len - target.nozzle
+        };
+        let max_tilt = m.num("Parameters", "dAng_B3_max", 45.0);
+        for (i, (c, geo)) in self.cuts.iter().zip(&cam.contours).enumerate() {
+            let tilted = geo.xz_max.abs().max(geo.xz_min.abs()) > set.tilt_tol;
+            for point in c.points().chain(&c.sampling) {
+                // TU40. Do not flatten an undeclared tilted point even
+                // when the CAM header says the part is two-dimensional.
+                // TU226. Rapid cutting has already checked the original
+                // directions. Generated lean is independent of the bevel.
+                let declared = tilted && cam.xz_min.abs().max(cam.xz_max.abs()) > set.tilt_tol;
+                if round_to(point.b.abs(), 1) > max_tilt || (point.b.abs() > set.tilt_tol && (!target.cuts_3d || (!declared && !target.rapid.adjusted(i)))) {
+                    return Err(format!("Cut {} has a tool direction outside the declared tilt or machine range. Check the 3D CAM export.",i+1));
+                }
+                let z = point.head_centre(set.head_len).1 - offset;
+                let margin = if tilted { 8.0 * rad(point.b).cos() } else { 0.0 };
+                low = low.min(z - margin);
+                high = high.max(z + margin);
+            }
+        }
+        let min = m.num("hardware", "dMKSminZ", -80.0);
+        let max = m.num("hardware", "dMKSmaxZ", 200.0);
+        if low <= min {
+            target.notices.push(format!("Minimum head Z {} mm reaches the lower travel limit of {} mm.", num3(low), num3(min)));
+        }
+        if high >= max {
+            target.notices.push(format!("Maximum head Z {} mm reaches the upper travel limit of {} mm.", num3(high), num3(max)));
+        }
+        Ok(())
+    }
+
     fn load(cam: &TubeCam, set: &Settings, sec: &Section) -> Result<Part, String> {
         if cam.contours.is_empty() {
             return Err("the part has no cuts".into());
@@ -774,36 +850,16 @@ impl Part {
         // 180°, or across a sideways jump of more than 5 mm on a flat-sided
         // tube, lifts the head instead (TL146, TL147).
         let n = cuts.len();
-        let mut rapid_kind = Vec::with_capacity(n);
+        let mut travel = Vec::with_capacity(n);
         for i in 0..n {
-            let mut kind = cam.rapids.get(i).map(|r| r.kind).unwrap_or(20);
-            if i > 0 && kind == 10 {
-                let (s, e) = (cuts[i - 1].end(), cuts[i].start());
-                let dy = (e.p[1] - s.p[1]).abs();
-                for (ea, sa) in [(turn_of(e.v), turn_of(s.v)), (e.a, s.a)] {
-                    if kind != 10 {
-                        break;
-                    }
-                    let d = (ea - sa).abs() % 360.0;
-                    if round_to(d, 3) == 180.0 {
-                        kind = 20;
-                        break;
-                    }
-                    let mut d = ((ea - sa).abs() + 360.0) % 360.0;
-                    if d > 180.0 {
-                        d = 360.0 - d;
-                    }
-                    if round_to(d, 3) > 1.0 && sec.kind != Kind::Round && rad(d).sin() * dy > 5.0 {
-                        kind = 20;
-                    }
-                }
-            }
-            rapid_kind.push(kind);
+            let requested = cam.rapids.get(i).map(|r| r.kind).unwrap_or(20);
+            let previous = i.checked_sub(1).map(|k| cuts[k].end());
+            travel.push(jump::Decision::determine(requested, sec.kind, previous, cuts[i].start()));
         }
         let opt_on = |id: u32| option_on(cam.option(id));
         let mut part = Part {
             rapid_from: Vec::new(),
-            rapid_kind,
+            travel,
             x_min_iso: cam.x_min_iso,
             x_max_iso: cam.x_max_iso,
             head_trim_prog: opt_on(11),
@@ -874,59 +930,65 @@ impl Part {
         ((c.kind == geo::TRIM && i == 0) || c.trim == Trim::Right) && ((!self.head_trim_prog && !self.special_part) || c.delta_x > 0.1)
     }
 
-    /// How far back the steady rest must stand for each cut, as written
-    /// (`OPT_X1_POS`), or None when it can stay at its natural distance
-    /// (TL131–TL138).
-    fn steady_rest(&self, set: &Settings, sec: &Section) -> Result<Vec<Option<f64>>, String> {
-        let n = self.cuts.len();
-        let mut lowest_hole = 1e6f64;
-        for i in 0..n {
-            if self.is_front_trim(i) {
-                let hole = self.slug_shift(i, set, sec);
-                lowest_hole = lowest_hole.min(self.cuts[i].head_range(set.head_len).1 - hole);
+    fn bounds(&self, cam: &TubeCam, set: &Settings, x1: &[f64], tail_difference:f64) -> Bounds {
+        let mut b = Bounds { spindle_shift: 0.0, tilt_bound: 0.0, scrap_min_geometry: 1e6, scrap_min_shift: 1e6 };
+        let mut forced_min = 1e6f64;
+        let mut trailing = -1e6f64;
+        for ((cut, geo), &distance) in self.cuts.iter().zip(&cam.contours).zip(x1) {
+            let tilted = geo.xz_min.abs().max(geo.xz_max.abs()) > set.tilt_tol;
+            let low = if tilted {
+                cut.points().chain(&cut.sampling).map(|p| {
+                    p.head_centre(set.head_len).0 - (8.0 * rad(p.b).sin()).abs()
+                }).fold(cut.xmin, f64::min)
+            } else {
+                cut.head_range(set.head_len).0
+            };
+            let shifted = low - (distance + set.rest_offset) + set.rest_dist;
+            // TL138. Convert through the rest frame even for the
+            // geometry-only bound. The order matters at decimal ties.
+            let geometry = (low - set.rest_dist) + set.rest_dist;
+            b.spindle_shift = b.spindle_shift.max(-shifted);
+            b.tilt_bound = b.tilt_bound.max(-geometry);
+            if !cut.zero_trim() {
+                b.scrap_min_geometry = b.scrap_min_geometry.min(geometry);
+                b.scrap_min_shift = b.scrap_min_shift.min(shifted);
+            }
+            // TL139, TL268. Take a snapshot at a tilt or unload. Do not add the
+            // tail difference again at the next one.
+            trailing=trailing.max(-geometry).max(-shifted);
+            if tilted || cut.crop(set) {
+                b.tilt_bound=b.tilt_bound.max(trailing+tail_difference);
+                forced_min=forced_min.min(b.scrap_min_geometry.min(b.scrap_min_shift)-tail_difference);
             }
         }
-        let mut out = Vec::with_capacity(n);
-        let mut over: Vec<usize> = Vec::new();
-        for (i, c) in self.cuts.iter().enumerate() {
-            let max_x = c.head_range(set.head_len).1;
-            let hole = self.slug_shift(i, set, sec);
-            let mut clear = 0.0f64;
-            let mut jet = 0.0f64;
-            for p in c.points() {
-                clear = clear.max(head_clearance(p, set));
-                jet = jet.max(jet_reach(p, set, sec));
+        b.scrap_min_geometry=b.scrap_min_geometry.min(forced_min);
+        for n in [&mut b.spindle_shift, &mut b.tilt_bound, &mut b.scrap_min_geometry, &mut b.scrap_min_shift] {
+            *n = round_to(*n, 3);
+        }
+        b
+    }
+
+    /// TL128. Protect each new lower X boundary. A square separation at
+    /// zero can lower the boundary without reducing the usable shift.
+    fn scrap(&self, set: &Settings, x1: &[f64], decimals: i32) -> String {
+        let mut table = String::from("AppId;MinX;MaxX;MinShfX;\r\n");
+        let mut previous = 20000.0;
+        let mut shift = None::<f64>;
+        for (i, (cut, distance)) in self.cuts.iter().zip(x1).enumerate() {
+            let rest = distance + set.rest_offset;
+            let low = cut.head_range(set.head_len).0;
+            let bound = round_to(low - (rest - set.rest_dist).max(0.0), decimals);
+            if !cut.zero_trim() {
+                let candidate = low - rest.max(set.rest_dist) + set.rest_dist;
+                shift = Some(shift.unwrap_or(100000.0).min(candidate));
             }
-            for p in &c.sampling {
-                clear = clear.max(head_clearance(p, set));
-            }
-            let mut d = clear.max(hole);
-            if jet > d {
-                d = jet;
-            }
-            let rest = d + set.rest_offset;
-            if max_x - rest > lowest_hole {
-                d += max_x - rest - lowest_hole;
-            }
-            if d + set.rest_offset > set.x1_limit {
-                over.push(i + 1);
-                d = set.x1_limit - 0.1 - set.rest_offset;
-            }
-            let written = (d * 10.0).ceil() / 10.0 + set.rest_offset;
-            out.push(if written > set.rest_dist + 0.1 { Some(written) } else { None });
-            if hole > 0.0 {
-                lowest_hole = lowest_hole.min(max_x - hole);
+            if bound < previous {
+                let last = shift.map(|v| format!("{};", num3(v))).unwrap_or_else(|| "20000".into());
+                table.push_str(&format!("{};{};{};{last}\r\n", i + 1, num(bound, decimals), num(previous, decimals)));
+                previous = bound;
             }
         }
-        if !over.is_empty() {
-            let list: Vec<String> = over.iter().map(|k| k.to_string()).collect();
-            return Err(format!(
-                "cut {} needs the steady rest further back than its travel ({} mm): change the cut order or hold earlier slugs with micro-joints (TL138)",
-                list.join(", "),
-                num3(set.x1_limit)
-            ));
-        }
-        Ok(out)
+        table
     }
 
     /// The steady-rest shift a cut's own slug asks for (TL134, TL135).
@@ -1059,85 +1121,6 @@ impl Part {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lines(&self, i: usize, c: &Cut, set: &Settings, sec: &Section, env: &Envelope, x1: &[Option<f64>], meas: &[[f64; 4]]) -> Result<Vec<String>, String> {
-        let mut l = Vec::new();
-        // Flat faces touched (TL84).
-        let f = if sec.kind == Kind::Round { "0001".to_string() } else { [c.flat[3], c.flat[2], c.flat[1], c.flat[0]].iter().map(|&b| if b { '1' } else { '0' }).collect() };
-        l.push(format!("pSetNum(GEO_FACES_BITMASK,'B{f}')"));
-        if c.drawn_exit > 0.0 {
-            l.push(format!("pSetNum(GEO_EXT,{})", num3(c.drawn_exit)));
-        }
-        if set.geo_opt_enabled(55) && c.has_opt(55) && round_int(c.opt(55)) != 1.0 {
-            l.push(format!("pSetNum(OPT_PIERCE_TYPE,{})", round_int(c.opt(55)) as i64));
-        }
-        // Head-centre X range (TL85).
-        let (lo, hi) = c.head_range(set.head_len);
-        l.push(format!("pSetNums(GEO_MCS_X_RNG,2,{},{})", num3(lo), num3(hi)));
-        // Tilt and turn span, only when either is beyond the tolerance (TL86).
-        if c.sr_max > set.tilt_tol || c.a_span > set.tilt_tol {
-            l.push(format!("pSetNums(GEO_ANGLES,2,{},{})", num3(c.sr_max), num3(c.a_span)));
-        }
-        if let Some(v) = x1[i] {
-            l.push(format!("pSetNums(OPT_X1_POS,1,{})", num3(v)));
-        }
-        // Approach (TL87, TL148).
-        let to = c.sampling.first().unwrap_or(c.start());
-        let from = &self.rapid_from[i];
-        let length = if i == 0 { -999.0 } else { round_int(jump_length(from, to, env)) };
-        let head_down = self.rapid_kind[i] == 10;
-        l.push(format!(
-            "pSetNums(OPT_APP_PROP,4,{},{},{},{})",
-            head_down as i32,
-            num(length, 0),
-            num(round_int(from.p[0].min(to.p[0])), 0),
-            num3(c.start().tilt)
-        ));
-        // Technology (TL88, TL143).
-        let lead = if c.faces[0].kind == face::LEAD_OUTSIDE {
-            2
-        } else if c.marked() {
-            1
-        } else {
-            0
-        };
-        let mut side = round_int(c.opt(10)) as i64;
-        if c.marked() || self.cut_kerf_forced_off || !set.geo_opt_enabled(10) || round_int(c.opt(15)) == 1.0 || !set.trc_on {
-            side = 0;
-        }
-        let side = match side {
-            2 => 1,
-            1 => 2,
-            _ => 0,
-        };
-        let slow = set.geo_opt_enabled(4) && c.opt_on(4);
-        let turn = c.faces.get(c.first_cut).map(|f| f.start.tilt).unwrap_or(0.0) - c.start().tilt;
-        l.push(format!("pSetNums(OPT_TECH,4,{lead},{side},{},{})", slow as i32, num(turn, 0)));
-        // Scrap (TL90).
-        let mid_unload = set.geo_opt_enabled(23) && c.opt_on(23);
-        let last = i + 1 == self.cuts.len();
-        if c.detaches() || c.trim != Trim::None || (mid_unload && !last) {
-            l.push(format!("pSetNums(GEO_SCRAP,3,{},{},{})", c.detaches() as i32, (c.trim != Trim::None) as i32, mid_unload as i32));
-        }
-        if set.geo_opt_enabled(53) && c.opt_on(53) {
-            let name = c.options.iter().find(|(k, _)| *k == 54).map(|(_, v)| v.as_str()).unwrap_or("");
-            l.push(format!("pSetStr(OPT_USER_PROG_NAME,\"{name}\")"));
-        }
-        // Measuring positions (TL91, TL149).
-        let mp = meas[i];
-        l.push(format!("pSetNums(OPT_MEAS_POS,4,{},{},{},{})", num3(mp[0]), num3(mp[1]), num3(mp[2]), num3(mp[3])));
-        // Measuring modes when not the defaults.
-        let gate = |id: u32, def: f64| if set.geo_opt_enabled(id) && c.has_opt(id) { round_int(c.opt(id)) } else { def };
-        let (m36, m37, m39) = (gate(36, 1.0), gate(37, 1.0), gate(39, 1.0));
-        if m36 != 1.0 || m37 != 1.0 || m39 != 1.0 {
-            l.push(format!("pSetNums(OPT_MEAS_MODE,5,{},{},{},{},{})", num(m36, 0), num(m39, 0), num(c.opt(40), 0), num(m37, 0), num(c.opt(38), 0)));
-        }
-        let on = |id: u32| (set.geo_opt_enabled(id) && c.opt_on(id)) as i32;
-        if on(30) == 1 {
-            l.push(format!("pSetNums(OPT_FW,6,{},{},{},{},{},{})", on(30), on(32), on(34), on(30), on(31), on(33)));
-        }
-        Ok(l)
-    }
 }
 
 /// The slug's box takes a whole jaw of the steady rest, or spans a flat
@@ -1317,7 +1300,7 @@ fn load_cut(c: &CamContour, sec: &Section) -> Result<Cut, String> {
         if cf.kind == 12 {
             half_face = i;
         }
-        let f = Face { kind: cf.kind, len: cf.len, xmin: cf.xmin, xmax: cf.xmax, start, pts };
+        let f = Face { source: i, kind: cf.kind, len: cf.len, xmin: cf.xmin, xmax: cf.xmax, start, pts };
         // Close the gap to the piece before: a near miss moves its last
         // point here, a real gap adds this start to it.
         if let Some(prev) = faces.last_mut() {
@@ -1327,10 +1310,27 @@ fn load_cut(c: &CamContour, sec: &Section) -> Result<Cut, String> {
             if d > 1e-4 || a > 0.001 {
                 if d < 0.1 && a < 5.0 {
                     if let Some(last) = prev.pts.last_mut() {
-                        *last = f.start.clone();
+                        // TU318. The corrected path retains its input
+                        // contact for review, including its own tangent.
+                        let before = crate::lt8::trace::BeforeJoin {
+                            position_mm: pe.p, tool: pe.v, normal: pe.n, gap_mm: d, tool_gap_deg: a,
+                        };
+                        *last = Pt { laser: pe.laser, front: pe.front, wall: pe.wall,
+                            before_join: Some(Box::new(before)), ..f.start.clone() };
                     }
                 } else if !(lead && prev.kind == face::JOINT) {
-                    prev.pts.push(f.start.clone());
+                    prev.pts.push(Pt { laser: pe.laser, join: true, ..f.start.clone() });
+                }
+            }
+        }
+        // TL188. Retrace the restart lead from the end of the tab.
+        if !lead && !exit && faces.last().is_some_and(|p| matches!(p.kind, 5..=7)) {
+            let joint = faces.iter().rposition(|p| p.kind == face::JOINT)
+                .ok_or("a restart lead has no preceding micro-joint")?;
+            let (before, leads) = faces.split_at_mut(joint + 1);
+            for lead in leads.iter().rev() {
+                for q in lead.pts.iter().rev().chain(std::iter::once(&lead.start)) {
+                    before[joint].pts.push(Pt { laser: 2, join: true, ..q.clone() });
                 }
             }
         }
@@ -1470,6 +1470,10 @@ fn stretch_exit(c: &mut Cut, mut len: f64) -> bool {
         let src = c.faces[i].clone();
         let mut f = src.clone();
         f.kind = face::EXIT_ALONG;
+        f.start.laser = 0;
+        for p in &mut f.pts {
+            p.laser = 0;
+        }
         for j in 0..src.pts.len() {
             let prev = if j == 0 { &src.start } else { &src.pts[j - 1] };
             let d = dist(prev.p, src.pts[j].p);
@@ -1496,93 +1500,6 @@ fn stretch_exit(c: &mut Cut, mut len: f64) -> bool {
         i += 1;
     }
     true
-}
-
-/// Length of the head-down jump from one cut to the next: the nozzle
-/// follows the tube's outline while the tube turns, never dipping into
-/// hollows, in 10° steps (at least 6) (TL148).
-fn jump_length(from: &Pt, to: &Pt, env: &Envelope) -> f64 {
-    let (sx, sy, sz, sa) = (from.p[0], from.y, from.z, from.a);
-    let (ex, ey, ez) = (to.p[0], to.y, to.z);
-    let mut da = to.a - sa;
-    if da > 180.0 {
-        da -= 360.0;
-    } else if da < -180.0 {
-        da += 360.0;
-    }
-    let ea = sa + da;
-    let (dx, dy) = (ex - sx, ey - sy);
-    let sv = from.v[0].clamp(-1.0, 1.0).asin();
-    let ev = to.v[0].clamp(-1.0, 1.0).asin();
-    let dir = if da < 0.0 { -1.0 } else { 1.0 };
-    let steps = ((da / 10.0).abs().ceil() as i64).max(6);
-    let nf = steps as f64;
-    let mut peak = env.highest(sa, sa + da);
-    let mut clear = env.at(peak);
-    let lift = (ez.max(sz) - clear).max(0.0);
-    clear += lift;
-    let up = round_to(clear - env.at(sa), 3);
-    let down = round_to(clear - (env.at(ea) + lift), 3);
-    let step = (da / nf).abs();
-    let bulge = 1f64.to_radians().tan() * up.abs().max(down.abs());
-    let bx = if dx != 0.0 { bulge.abs() * dx.signum() } else { bulge };
-    let by = if dy != 0.0 { bulge.abs() * dy.signum() } else { bulge };
-    let (mut last_z, mut last_out) = (sz, sz);
-    let mut frac = 0.0f64;
-    let mut pts: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::with_capacity(steps as usize + 2);
-    for i in 0..=steps {
-        let k = i as f64 / nf;
-        let a = sa + da * i as f64 / nf;
-        let mut z = env.at(a) + lift * i as f64 / nf;
-        if z < last_z {
-            if a * dir > peak * dir {
-                peak = env.highest(a, ea);
-            }
-            let rise = env.at(peak) - last_z;
-            let n = if step == 0.0 { 1.0 } else { round_int((round_int(peak - a)).abs() / step) };
-            z = if n < 1.0 { last_z + rise } else { last_z + rise / n };
-        }
-        let out = z;
-        if i > 0 {
-            if up != 0.0 {
-                if out > last_out {
-                    let dz = out - env.at(sa);
-                    if dz >= 0.0 {
-                        frac = (dz / up).abs();
-                    }
-                }
-            } else {
-                frac = 1.0;
-            }
-            if out < last_out && down != 0.0 {
-                let dz = out - (env.at(ea) + lift);
-                if dz >= 0.0 {
-                    frac = (dz / down).abs();
-                }
-            }
-        }
-        if i == steps && frac != 0.0 {
-            frac = 0.0;
-        }
-        last_z = z;
-        last_out = out;
-        let y = sy + dy * i as f64 / nf + by * frac;
-        let x = sx + dx * i as f64 / nf + bx * frac;
-        let p = from_turned(x, y, out, a);
-        let b = sv + (ev - sv) * k;
-        let ar = rad(modp(a, 360.0));
-        let v = [b.sin(), ar.sin() * b.cos(), ar.cos() * b.cos()];
-        pts.push((p, v, y, out));
-    }
-    let (lp, lv, ly, lz) = pts[pts.len() - 1];
-    let miss = (to.p[0] - lp[0]).powi(2) + (to.y - ly).powi(2) > 0.01f64.powi(2) || (to.z - lz).abs() > 0.2 || angle_between(lv, to.v) > 1.0;
-    if miss {
-        pts.push((to.p, to.v, to.y, to.z));
-    } else {
-        let n = pts.len() - 1;
-        pts[n].0 = to.p;
-    }
-    pts.windows(2).map(|w| dist(w[0].0, w[1].0)).sum()
 }
 
 // ---------------------------------------------------------------- spans
@@ -1705,6 +1622,8 @@ mod tests {
             name: "DEMO-001".into(),
             length: 500.0,
             x_max_iso: 500.0,
+            material: "Fe".into(),
+            machine_family: "LT8".into(),
             machine_version: "V02.01.00".into(),
             contours: cuts,
             rapids,
@@ -1766,6 +1685,61 @@ mod tests {
         h.faces[0].cone_sr_max = 30.0;
         let lines = setup_lines(&square_tube(vec![h]), &Machine::default()).unwrap();
         assert_eq!(lines[0][2], "pSetNums(GEO_ANGLES,2,30,0)");
+    }
+
+    fn test_path(pieces:&[(u16,&[(f64,f64)])]) -> Cut {
+        let cam = square_tube(vec![]);
+        let faces = pieces.iter().map(|&(kind, path)| {
+            let points: Vec<_> = path.iter().map(|&(x,y)| CamPoint {
+                p: [x,y,20.0], v:[0.0,0.0,1.0], n:[0.0,0.0,1.0], laser:2,
+                y2d:y, z2d:20.0, front:Some(y), ..Default::default()
+            }).collect();
+            CamFace {kind,start:CamPoint {laser:1,..points[0].clone()},points,..Default::default()}
+        }).collect();
+        load_cut(&CamContour {kind:geo::CLOSED,faces,..Default::default()}, &Section::of(&cam).unwrap()).unwrap()
+    }
+
+    /// TL60. Small gaps close onto the next start, keeping the previous
+    /// laser action. A separate joining point must never trigger a restart.
+    #[test]
+    fn faces_are_joined_end_to_start() {
+        let cut=test_path(&[
+            (face::LEAD_LINE,&[(0.0,0.0),(5.0,0.0)]),
+            (face::CUT,&[(5.0,0.0004),(10.0,0.0)]),
+            (face::CUT,&[(10.5,0.0),(20.0,0.0)]),
+        ]);
+        let e=cut.faces[0].end();
+        assert_eq!((e.p[1],e.laser),(0.0004,2));
+        assert_eq!(e.front, Some(0.));
+        assert_eq!(cut.faces[1].start.front, Some(0.0004));
+        let before = e.before_join.as_ref().unwrap();
+        assert_eq!((before.position_mm, before.gap_mm),([5.,0.,20.],0.0004));
+        assert_eq!(cut.faces[0].pts.len(),2);
+        assert_eq!(cut.faces[1].pts.len(),3);
+        let e=cut.faces[1].end();
+        assert!(e.join && e.p[0]==10.5 && e.laser==2);
+    }
+
+    /// TL151. A closed cut can run over its own start. A longer indicated
+    /// exit stays intact, a shorter one is replaced and open cuts stay open.
+    #[test]
+    fn closed_cuts_run_on_over_their_start() {
+        let mut cut=test_path(&[
+            (face::LEAD_LINE,&[(0.0,0.0),(0.0,5.0)]),
+            (face::CUT,&[(0.0,5.0),(10.0,5.0),(10.0,15.0),(0.0,15.0),(0.0,5.0)]),
+        ]);
+        assert!(stretch_exit(&mut cut,2.0));
+        let f=cut.faces.last().unwrap();
+        assert_eq!((f.kind,f.source),(face::EXIT_ALONG,1));
+        assert_eq!(f.end().p,[2.0,5.0,20.0]);
+        assert!(f.all().all(|p|p.laser==0));
+        cut.faces.last_mut().unwrap().len=2.0;
+        assert!(!stretch_exit(&mut cut,1.0));
+        assert!(stretch_exit(&mut cut,3.0));
+        assert_eq!(cut.end().p[0],3.0);
+        let mut open=test_path(&[(face::CUT,&[(0.0,0.0),(10.0,0.0)])]);
+        assert!(!stretch_exit(&mut open,2.0));
+        assert_eq!(open.faces.len(),1);
     }
 
     #[test]

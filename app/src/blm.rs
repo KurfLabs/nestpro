@@ -1728,7 +1728,11 @@ fn dos_time() -> (u16, u16) {
 
 /// A zip of the files, deflated, no folders (what the post's zip tool makes).
 pub fn zip<T: AsRef<[u8]>>(files: &[(String, T)]) -> Vec<u8> {
-    let (time, date) = dos_time();
+    zip_dated(files, dos_time())
+}
+
+/// TU808. A comparison can repeat the file's original ZIP timestamp.
+pub(crate) fn zip_dated<T: AsRef<[u8]>>(files: &[(String, T)], (time, date): (u16, u16)) -> Vec<u8> {
     let mut out = vec![];
     let mut central = vec![];
     for (name, text) in files {
