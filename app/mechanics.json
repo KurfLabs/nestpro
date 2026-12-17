@@ -3771,7 +3771,7 @@
  {
   "name": "feature joint targets",
   "group": "automatic micro-joints",
-  "value": "Estimated. Up to 32 closed cuts per part with count 1–999 or spacing 0.1–5000 mm. Type, width and fit checks stay shared.",
+  "value": "Estimated. Up to 32 closed cuts per part with count 1–999 or spacing 0.1–5000 mm. Type, width and fit checks stay shared. With no other settings or only Smooth joins, the gap starts at 0.5 mm.",
   "source": "AM7"
  },
  {
