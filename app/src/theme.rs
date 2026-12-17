@@ -3,24 +3,29 @@
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Stroke, Vec2};
-#[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The dark title bar anchors both themes. It never changes drawing colours.
-pub const TITLE: Color32 = Color32::from_rgb(20, 34, 55);
-pub const TITLE_HOVER: Color32 = Color32::from_rgb(46, 65, 92);
-pub const TITLE_MUTED: Color32 = Color32::from_rgb(194, 209, 229);
-pub const TITLE_ACCENT: Color32 = Color32::from_rgb(116, 189, 255);
+/// UX11: both title bands need light icons, including in Light mode.
+pub const TITLE_HOVER: Color32 = Color32::from_rgb(53, 53, 53);
+pub const TITLE_EDGE: Color32 = Color32::from_rgb(140, 140, 140);
+pub const TITLE_MUTED: Color32 = Color32::from_rgb(208, 208, 208);
+const TITLE_ACCENT: Color32 = Color32::from_rgb(116, 189, 255);
+/// Drawing selections keep their own colour, independent of the controls.
+pub const DIAGRAM_ACCENT: Color32 = Color32::from_rgb(145, 191, 255);
+const SUN: Color32 = Color32::from_rgb(169, 84, 0);
 
+#[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
     /// Window background behind everything.
     pub bg: Color32,
     /// Panes (explorer, parts view, program).
     pub panel: Color32,
-    /// Title row, tabs, ribbon and status bar.
+    /// Top band with workspaces, job name and quick access.
+    pub title: Color32,
+    title_detail: Color32,
+    /// Ribbon and status bar.
     pub chrome: Color32,
-    /// Pane title bars.
+    /// Screen tabs and pane title bars.
     pub pane_header: Color32,
     pub border: Color32,
     /// UX12: keep at least 3:1 against the field, card and hover fills.
@@ -51,20 +56,44 @@ pub struct Theme {
     pub overlay: Color32,
     pub canvas_a: Color32,
     pub canvas_b: Color32,
+    /// CAD selections, including tube features and handles on a lead.
+    pub selected_path: Color32,
     pub sheet: Color32,
     pub sheet_edge: Color32,
     pub part_edge: Color32,
     pub shadow: u8,
 }
 
+impl Theme {
+    /// Keep idle tool icons neutral on the black desktop.
+    pub fn icon_detail(&self) -> Color32 {
+        if self.dark { self.text_dim } else { self.accent_fg }
+    }
+
+    pub fn title_accent(&self) -> Color32 {
+        self.title_detail
+    }
+
+    /// Fill and ink for the active workspace on the dark title band.
+    pub fn workspace_colors(&self) -> (Color32, Color32) {
+        if self.dark { (self.accent_fg, self.title) } else { (self.accent, Color32::WHITE) }
+    }
+
+    pub fn switch_colors(&self) -> (Color32, Color32) {
+        if self.dark { (self.accent_fg, self.title) } else { (Color32::WHITE, SUN) }
+    }
+}
+
 pub const LIGHT: Theme = Theme {
     dark: false,
-    bg: Color32::from_rgb(237, 241, 246),
+    bg: Color32::from_rgb(228, 234, 242),
     panel: Color32::from_rgb(255, 255, 255),
+    title: Color32::from_rgb(10, 23, 42),
+    title_detail: TITLE_ACCENT,
     chrome: Color32::from_rgb(255, 255, 255),
-    pane_header: Color32::from_rgb(241, 245, 250),
-    border: Color32::from_rgb(213, 222, 234),
-    control_edge: Color32::from_rgb(123, 138, 158),
+    pane_header: Color32::from_rgb(231, 238, 248),
+    border: Color32::from_rgb(201, 213, 229),
+    control_edge: Color32::from_rgb(117, 132, 152),
     text: Color32::from_rgb(34, 50, 71),
     text_strong: Color32::from_rgb(17, 33, 55),
     text_dim: Color32::from_rgb(81, 101, 125),
@@ -84,6 +113,7 @@ pub const LIGHT: Theme = Theme {
     field: Color32::from_rgb(247, 249, 252),
     canvas_a: Color32::from_rgb(16, 24, 36),
     canvas_b: Color32::from_rgb(32, 46, 65),
+    selected_path: Color32::from_rgb(20, 94, 208),
     sheet: Color32::from_rgb(41, 56, 79),
     sheet_edge: Color32::from_rgb(117, 137, 162),
     overlay: Color32::from_rgba_premultiplied(15, 25, 41, 229),
@@ -91,57 +121,101 @@ pub const LIGHT: Theme = Theme {
     shadow: 30,
 };
 
+// Keep the drawing background and the desktop neutral behind part colours.
+const INK: Color32 = Color32::from_rgb(3, 3, 3);
+const DARK_ACCENT: Color32 = Color32::from_rgb(255, 174, 111);
+const GRAPHITE: Color32 = Color32::from_rgb(14, 14, 14);
+
 pub const DARK: Theme = Theme {
     dark: true,
-    bg: Color32::from_rgb(16, 23, 34),
-    panel: Color32::from_rgb(24, 33, 47),
-    chrome: Color32::from_rgb(22, 31, 45),
-    pane_header: Color32::from_rgb(32, 44, 61),
-    border: Color32::from_rgb(52, 67, 87),
-    control_edge: Color32::from_rgb(105, 126, 151),
-    text: Color32::from_rgb(220, 229, 241),
-    text_strong: Color32::from_rgb(244, 248, 255),
-    text_dim: Color32::from_rgb(169, 186, 208),
-    hover: Color32::from_rgb(37, 51, 71),
-    pressed: Color32::from_rgb(53, 72, 97),
-    accent: Color32::from_rgb(35, 101, 211),
-    accent_fg: Color32::from_rgb(145, 191, 255),
-    accent_soft: Color32::from_rgb(25, 54, 95),
-    accent_border: Color32::from_rgb(69, 118, 182),
+    bg: GRAPHITE,
+    panel: GRAPHITE,
+    title: INK,
+    title_detail: DARK_ACCENT,
+    chrome: Color32::from_rgb(23, 23, 23),
+    pane_header: Color32::from_rgb(38, 38, 38),
+    border: Color32::from_rgb(68, 68, 68),
+    control_edge: Color32::from_rgb(130, 135, 142),
+    text: Color32::from_rgb(237, 238, 240),
+    text_strong: Color32::WHITE,
+    text_dim: Color32::from_rgb(190, 195, 202),
+    hover: Color32::from_rgb(51, 53, 56),
+    pressed: Color32::from_rgb(62, 66, 72),
+    accent: Color32::from_rgb(173, 70, 16),
+    accent_fg: DARK_ACCENT,
+    accent_soft: Color32::from_rgb(65, 38, 22),
+    accent_border: Color32::from_rgb(193, 118, 68),
     ok_bg: Color32::from_rgb(16, 62, 54),
     ok_fg: Color32::from_rgb(105, 228, 189),
-    warn_bg: Color32::from_rgb(72, 53, 25),
-    warn_fg: Color32::from_rgb(255, 197, 116),
+    warn_bg: Color32::from_rgb(62, 52, 13),
+    warn_fg: Color32::from_rgb(255, 220, 94),
     danger_bg: Color32::from_rgb(76, 36, 48),
     danger_fg: Color32::from_rgb(255, 158, 168),
-    card: Color32::from_rgb(29, 41, 58),
-    field: Color32::from_rgb(17, 27, 41),
-    canvas_a: Color32::from_rgb(9, 15, 25),
-    canvas_b: Color32::from_rgb(18, 30, 48),
-    sheet: Color32::from_rgb(32, 47, 69),
-    sheet_edge: Color32::from_rgb(86, 109, 137),
-    overlay: Color32::from_rgba_premultiplied(15, 25, 41, 238),
+    card: Color32::from_rgb(28, 28, 28),
+    field: INK,
+    canvas_a: INK,
+    canvas_b: GRAPHITE,
+    selected_path: Color32::from_rgb(35, 101, 211),
+    sheet: Color32::from_rgb(39, 41, 44),
+    sheet_edge: Color32::from_rgb(107, 115, 126),
+    overlay: Color32::from_rgba_premultiplied(13, 13, 13, 238),
     part_edge: Color32::from_rgba_premultiplied(130, 130, 130, 130),
     shadow: 90,
 };
 
-// Independent test desktops can render both themes concurrently.
-#[cfg(test)]
-thread_local! { static TEST_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+// One desktop per UI thread. Replacing a custom palette drops the old one.
+thread_local! { static CURRENT: std::cell::Cell<Theme> = const { std::cell::Cell::new(LIGHT) }; }
 
-#[cfg(not(test))]
-static IS_DARK: AtomicBool = AtomicBool::new(false);
+#[inline]
+pub fn th() -> Theme { CURRENT.get() }
 
-/// The colour scheme in use right now.
-pub fn th() -> &'static Theme {
-    if is_dark() { &DARK } else { &LIGHT }
+pub fn is_dark() -> bool { th().dark }
+
+pub const ACCENTS: [(&str, [u8; 3]); 8] = [
+    ("Copper", [255, 174, 111]), ("Gold", [232, 174, 37]),
+    ("Leaf", [95, 179, 88]), ("Teal", [18, 178, 156]),
+    ("Blue", [20, 94, 208]), ("Violet", [153, 112, 235]),
+    ("Rose", [225, 86, 140]), ("Silver", [166, 166, 166]),
+];
+
+pub fn default_accent(dark: bool) -> [u8; 3] {
+    let c = if dark { DARK.accent_fg } else { LIGHT.accent };
+    [c.r(), c.g(), c.b()]
 }
 
-pub fn is_dark() -> bool {
-    #[cfg(test)]
-    { TEST_DARK.get() }
-    #[cfg(not(test))]
-    { IS_DARK.load(Ordering::Relaxed) }
+// UX12–UX13: mix towards black or white in linear light. This keeps arbitrary
+// user colours legible even for a near-white or near-black hex entry.
+fn luminance(c: egui::Rgba) -> f32 {
+    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+}
+
+pub fn swatch_ink(c: Color32) -> Color32 {
+    if luminance(c.into()) > 0.18 { Color32::BLACK } else { Color32::WHITE }
+}
+
+fn tone(c: egui::Rgba, target: f32) -> Color32 {
+    let y = luminance(c);
+    let end = if y > target { egui::Rgba::BLACK } else { egui::Rgba::WHITE };
+    egui::lerp(c..=end, (target - y) / (luminance(end) - y)).into()
+}
+
+pub fn palette(dark: bool, choice: Option<[u8; 3]>) -> Theme {
+    let mut t = if dark { DARK } else { LIGHT };
+    let Some(rgb) = choice.filter(|c| *c != default_accent(dark)) else { return t };
+    let [r, g, b] = rgb;
+    let raw = Color32::from_rgb(r, g, b);
+    let c = egui::Rgba::from(raw);
+    let y = luminance(c);
+    // White button labels, including on hover. Text and focus rings use
+    // their own shade on the panel, selected row and recessed fields.
+    t.accent = tone(c, 0.132);
+    t.accent_fg = if dark && y < 0.48 { tone(c, 0.48) }
+        else if !dark && y > 0.092 { tone(c, 0.092) } else { raw };
+    t.title_detail = if dark { t.accent_fg } else { tone(c, 0.48) };
+    t.accent_soft = if dark { crate::ui_parts::lerp_color(t.panel, t.accent_fg, 0.18) }
+        else { crate::ui_parts::lerp_color(t.panel, t.accent, 0.10) };
+    t.accent_border = crate::ui_parts::lerp_color(t.panel, t.accent_fg, 0.75);
+    t
 }
 
 /// Bundle both faces so headings have a distinct weight on every PC.
@@ -163,12 +237,14 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 /// Switch scheme and restyle egui's own widgets to match.
+#[cfg(test)]
 pub fn set_dark(ctx: &egui::Context, dark: bool) {
-    #[cfg(test)]
-    TEST_DARK.set(dark);
-    #[cfg(not(test))]
-    IS_DARK.store(dark, Ordering::Relaxed);
-    let t = th();
+    apply(ctx, dark, None);
+}
+
+pub fn apply(ctx: &egui::Context, dark: bool, choice: Option<[u8; 3]>) {
+    let t = palette(dark, choice);
+    CURRENT.set(t);
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = t.panel;
     v.window_fill = t.panel;

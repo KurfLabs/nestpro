@@ -416,7 +416,7 @@ impl App {
             p.circle(at(x, 45.5), 3.3, t.canvas_b, Stroke::new(1.0, crate::theme::DARK.text_dim));
         }
         let origin = at(10.0, 61.0);
-        let col = crate::theme::DARK.accent_fg;
+        let col = crate::theme::DIAGRAM_ACCENT;
         p.add(egui::Shape::line(vec![at(10.0, 49.0), origin, at(22.0, 61.0)], Stroke::new(1.0, col)));
         if self.lead_pos == 5 {
             p.line_segment([origin, plate.left_bottom()], Stroke::new(1.5, col));
@@ -1094,7 +1094,7 @@ pub(crate) fn edge_example(ui: &mut egui::Ui, icon: Icon) {
     let p = ui.painter();
     let at = |x, y| r.center() + Vec2::new(x, y);
     let ink = crate::theme::DARK.text_strong;
-    let accent = crate::theme::DARK.accent_fg;
+    let accent = crate::theme::DIAGRAM_ACCENT;
     p.rect_filled(r, 5, crate::theme::DARK.canvas_b);
     p.rect_filled(Rect::from_min_max(at(-100.0, 4.0), at(100.0, 24.0)), 2, Color32::from_rgb(50, 62, 84));
     for d in [-1.0, 1.0] {

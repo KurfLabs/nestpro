@@ -227,6 +227,15 @@ impl Session {
     /// Run an operation. `job` names the job file (needed for `new`, and when
     /// no job is open yet).
     pub fn call(&mut self, name: &str, job: Option<&str>, args: &Value) -> Result<Reply, String> {
+        if let Some(why) = ops::find(name).and_then(|op| tubelt8::conversion_hold(op.name)) {
+            return Err(why.into());
+        }
+        self.dispatch(name, job, args)
+    }
+
+    // Keep raw dispatch inside the engine. The offline comparison fixtures
+    // exercise the two held conversions independently of client access.
+    pub(super) fn dispatch(&mut self, name: &str, job: Option<&str>, args: &Value) -> Result<Reply, String> {
         // S10: first, the Library this PC works in now. A call that would
         // have gone to the job it closed changes nothing, and says so.
         let followed = self.follow_library();
@@ -421,7 +430,7 @@ impl Session {
         let listing = op.name == "library" && ops::Args(&args).str("mode").as_deref() == Some("list");
         let early = match op.kind {
             Kind::Write if listing => None,
-            Kind::Write if matches!(op.name, "library" | "stock-book") => {
+            Kind::Write if matches!(op.name, "library" | "stock-book" | "tube-receive" | "tube-issue") => {
                 let lock = self.lock_job_file()?;
                 // A booked job's change is booked after the call (below): a
                 // stock a newer version changed is refused now, under the
@@ -604,21 +613,31 @@ impl Session {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
         let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
-        refuse_if!(!given("tube") && (given("view") || given("run")), "view= and run= are for a tube part: name it with tube=… (its number or name).");
+        refuse_if!(!given("tube") && (given("view") || given("run") || given("feature")), "Name the tube with tube=… when using view=, feature= or run=.");
         let (scene, what, default_out) = if given("tube") {
             refuse_if!(given("part") || given("sheet"), "Give tube (a tube part) or part / sheet (the sheet work), not both.");
             let i = super::tube::find_part(&job.tube_parts, &a.str("tube").unwrap_or_default())?;
-            let view = render::TubeView::parse(a.str("view").as_deref())?;
             let p = &job.tube_parts[i];
+            let view = if let Some(number) = a.int("feature")? {
+                refuse_if!(given("view") || given("run"), "Use feature= alone for the wall view. Omit view= and run=.");
+                refuse_if!(number < 1 || number > p.features.len() as i64, "Choose an opening or mark by number from tube-info.");
+                render::TubeView::Feature(number as usize - 1)
+            } else {
+                render::TubeView::parse(a.str("view").as_deref())?
+            };
             let run_at = a.num("run")?;
-            let mut what = format!("tube part {} '{}' ({})", i + 1, p.name, view.says());
+            let mut what = format!("tube part {} '{}' ({})", i + 1, p.name, view.says(p.section.shape.is_open()));
+            if let render::TubeView::Feature(k) = view {
+                what += &format!(" · feature {} · {}", k + 1, p.features[k].on.label());
+            }
             if let Some(t) = run_at {
-                refuse_if!(view == render::TubeView::Back, "run= draws the head above the tube: use view=front (the default) or view=unrolled.");
+                refuse_if!(matches!(view, render::TubeView::Back | render::TubeView::End), "run= draws the head above the tube: use view=front (the default) or view=unrolled.");
                 let run = super::tube::run(p);
                 refuse_if!(!t.is_finite() || t < 0.0, format!("run= is seconds into the cutting run: 0 to {:.2} for this part.", run.total));
                 let doing = match run.at(&p.section, t) {
                     Some(s) => match s.doing {
                         super::tube::Doing::Done => "every cut made".to_string(),
+                        super::tube::Doing::Tab => format!("crossing a tab with the laser off on {}", run.cuts[s.cut].cut.name(p)),
                         super::tube::Doing::Moving => format!("moving to {}", run.cuts[s.cut].cut.name(p)),
                         super::tube::Doing::Piercing => format!("piercing for {}", run.cuts[s.cut].cut.name(p)),
                         super::tube::Doing::Cutting => format!("cutting {}, {:.0}% round", run.cuts[s.cut].cut.name(p), s.along * 100.0),
@@ -627,7 +646,8 @@ impl Session {
                 };
                 what += &format!(" at {:.2} s of its {:.2} s cutting run: {doing}, {} of {} cuts made", t.min(run.total), run.total, run.done(t), run.cuts.len());
             }
-            (render::tube_scene(p, view, width, run_at), what, dir.join(format!("{stem}-tube{}.png", i + 1)))
+            let suffix = if let render::TubeView::Feature(k) = view { format!("-feature{}", k + 1) } else { String::new() };
+            (render::tube_scene(p, view, width, run_at), what, dir.join(format!("{stem}-tube{}{suffix}.png", i + 1)))
         } else if given("part") {
             let v = ops::parts_sel(&job.parts, args.get("part"), false)?;
             let i = *v.first().ok_or("name one part")?;
@@ -652,9 +672,9 @@ impl Session {
         };
         let colours = if given("tube") {
             if given("run") {
-                "Colours: the tube in grey, turned so the head is above the point it cuts; dark = a cut-out already cut; grey line = a cut made; orange = the cut being made, as far as the head has gone; red = a cut still to make; the head in silver with a blue band and a copper nozzle (TU18), its beam orange while it pierces or cuts. Unrolled: each face's flat, cut features filled, the rest outlined, the head an orange dot."
+                "The grey tube turns under the head. Dark areas are cut-outs, grey lines are completed cuts, red lines are cuts to come and teal lines are surface marks. Orange shows progress. In the unrolled view the orange dot tracks the head."
             } else {
-                "Colours: the tube in grey, lit from the upper left; dark = a cut-out; red = a feature's cut path; face names on their faces (a round tube's angles). Unrolled: each face's flat, its features numbered as tube-info lists them."
+                "The tube is grey. Dark areas are openings, red lines are cut paths and teal lines are surface marks. The unrolled view numbers openings as listed in tube-info."
             }
         } else {
             "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."

@@ -457,6 +457,10 @@ impl Desktop {
         let mut tube =
             tube::TubePart::new("DEMO-TUBE", self.app.spec.material, "", section, 600.0, 12)?;
         let slot = tube::Feature {
+            entry_angle: None,
+            lead: None,
+            finish: None,
+            tabs: None,
             kind: tube::Kind::Slot {
                 length: 30.0,
                 width: 10.0,

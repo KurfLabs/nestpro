@@ -197,6 +197,13 @@ shot tube pending --workspace=tube --tube-screen=pending
 shot tube profile-material --workspace=tube --tube-new --material-open=tube_new
 if [[ "$size" == desktop ]]; then
   # Wide displays show Parts, Details and the flat faces side by side.
+  shot tube bar-stock --workspace=tube --tube-screen=bar-stock
+  shot tube bar-print --workspace=tube --tube-screen=bar-print
+  shot tube order --workspace=tube --tube-screen=order
+  shot tube pattern --workspace=tube --tube-screen=pattern
+  shot tube copy-part --workspace=tube --tube-screen=copy-part
+  shot tube presets --workspace=tube --tube-screen=presets
+  shot tube program-status --workspace=tube --tube-screen=program-status
   shot tube solid --workspace=tube --tube-feature=2 --tube-panel=solid
 else
   shot tube details --workspace=tube --tube-feature=2 --tube-panel=details

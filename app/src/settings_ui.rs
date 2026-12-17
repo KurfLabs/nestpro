@@ -19,6 +19,8 @@ use eframe::egui;
 use egui::{CornerRadius, RichText, Stroke};
 use std::sync::mpsc::Receiver;
 
+pub(crate) const ACCENT_FIELD: &str = "Accent hex";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Section {
     /// SH5: the shop this PC's Library belongs to, at the top of the list.
@@ -91,6 +93,7 @@ impl Section {
             ],
             Self::Appearance => &[
                 ("Theme", "light dark follow system desktop windows"),
+                ("Accent color", "accent color colour hex swatch copper gold leaf teal blue violet rose silver"),
                 ("Scrolling", "wheel scroll"),
                 ("Interface size", "zoom scale larger text"),
             ],
@@ -125,7 +128,8 @@ impl Section {
                 ("Claude Desktop", "desktop"),
                 ("Claude Code", "terminal"),
                 ("Codex", "openai"),
-                ("Other agents", "cursor vs code windsurf"),
+                ("VS Code", "vscode visual studio code"),
+                ("Other agents", "cursor windsurf"),
                 ("Scripts", "script command line"),
             ],
             _ => return None,
@@ -276,6 +280,7 @@ pub struct SettingsUi {
     /// the top. Mark the destination until the next jump or manual scroll.
     destination: Option<String>,
     shortcuts_filter: String,
+    accent_text: [Option<String>; 2],
     /// Local filters only. Editing the filter must never edit a post or material.
     pub switch_filter: String,
     pub switches_changed: bool,
@@ -288,6 +293,7 @@ pub struct SettingsUi {
     /// Connection / machine being edited.
     pub sel_conn: usize,
     pub sel_machine: usize,
+    tube_presets: Option<Box<crate::tubeoutput::presets::Manager>>,
     /// Password typed for the selected connection (never saved as text).
     pub pw_input: String,
     pub note: String,
@@ -786,6 +792,7 @@ impl App {
 
     pub fn open_settings(&mut self, s: Section) {
         self.setui.raise = self.setui.open;
+        self.setui.tube_presets = None;
         self.setui.open = true;
         self.setui.filter.clear();
         self.setui.removal = None;
@@ -1218,7 +1225,9 @@ impl App {
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui) {
         use egui::ThemePreference::{Dark, Light, System};
-        card(ui, "Theme", "Use the sun and moon in the title bar to switch between Light and Dark.", |ui| {
+        let compact = ui.clip_rect().height() < 520.0;
+        let help = if compact { "" } else { "Use the sun and moon in the title bar to switch between Light and Dark." };
+        card(ui, "Theme", help, |ui| {
             ui.horizontal_wrapped(|ui| {
                 // Leave room for rounding each card to physical pixels at fractional zoom.
                 let space = ui.available_width() - 2.0 * ui.spacing().item_spacing.x;
@@ -1230,7 +1239,9 @@ impl App {
             });
         });
         ui.add_space(10.0);
-        self.settings_ui_size(ui);
+        self.accent_choice(ui, compact);
+        ui.add_space(10.0);
+        self.settings_ui_size(ui, compact);
     }
 
     fn theme_choice(&mut self, ui: &mut egui::Ui, name: &str, sub: &str, mode: egui::ThemePreference, width: f32) {
@@ -1240,22 +1251,26 @@ impl App {
         let t = th();
         let (r, resp) = ui.allocate_exact_size(egui::vec2(width, 84.0), egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, name));
-        let edge = if sel || resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
+        let edge = if sel || resp.has_focus() { Stroke::new(1.5, t.accent_fg) } else { Stroke::new(1.0, t.control_edge) };
         ui.painter().rect(r, 10, if sel { t.accent_soft } else if resp.hovered() { t.hover } else { t.card }, edge, egui::StrokeKind::Inside);
         // Show both palettes for a setting that can switch during the day.
         let preview = egui::Rect::from_min_size(r.min + egui::vec2(14.0, 10.0), egui::vec2(68.0, 26.0));
-        for theme in [crate::theme::LIGHT, crate::theme::DARK] {
+        for theme in [false, true].map(|mode| crate::theme::palette(mode, self.cfg.accents[mode as usize])) {
             if !system && theme.dark != dark { continue; }
             let mut clip = preview;
             if system {
                 if !theme.dark { clip.max.x = preview.center().x; } else { clip.min.x = preview.center().x; }
             }
             let p = ui.painter_at(clip);
-            p.rect(preview, 4, theme.panel, Stroke::new(1.0, theme.control_edge), egui::StrokeKind::Inside);
             let at = |x, y| preview.min + egui::vec2(x, y);
-            p.rect_filled(egui::Rect::from_min_max(at(5.0, 5.0), at(22.0, 10.0)), 2, theme.accent);
-            p.rect_filled(egui::Rect::from_min_max(at(25.0, 5.0), at(41.0, 10.0)), 2, theme.border);
-            p.rect_filled(egui::Rect::from_min_max(at(5.0, 14.0), at(63.0, 22.0)), 2, theme.canvas_b);
+            let (active, _) = theme.workspace_colors();
+            p.rect_filled(preview, 4, theme.chrome);
+            p.rect_filled(egui::Rect::from_min_max(preview.min, at(68.0, 8.0)), CornerRadius { sw: 0, se: 0, ..CornerRadius::same(4) }, theme.title);
+            p.rect_filled(egui::Rect::from_min_max(at(4.0, 2.0), at(18.0, 6.0)), 1, active);
+            p.rect_filled(egui::Rect::from_min_max(at(0.0, 8.0), at(68.0, 11.0)), 0, theme.pane_header);
+            p.rect_filled(egui::Rect::from_min_max(at(4.0, 15.0), at(18.0, 19.0)), 1, theme.accent_soft);
+            p.rect_filled(egui::Rect::from_min_max(at(21.0, 14.0), at(65.0, 23.0)), 2, theme.canvas_b);
+            p.rect_stroke(preview, 4, Stroke::new(1.0, theme.control_edge), egui::StrokeKind::Inside);
         }
         if sel {
             let c = r.right_top() + egui::vec2(-19.0, 19.0);
@@ -1266,14 +1281,96 @@ impl App {
         ui.painter().text(r.left_top() + egui::vec2(14.0, 61.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(12.0), t.text_dim);
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.follow_system = system;
-            if !system { crate::theme::set_dark(ui.ctx(), dark); }
+            if !system { crate::theme::apply(ui.ctx(), dark, self.cfg.accents[dark as usize]); }
         }
     }
 
-    fn settings_ui_size(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Scrolling", "How far one turn of the mouse wheel scrolls lists and panels.", |ui| {
-            ui.add(egui::Slider::new(&mut self.cfg.scroll_speed, 1.0..=5.0).step_by(0.5).suffix("×")).accessible_name("Scroll speed");
+    /// UX13: each desktop mode remembers its own choice, even on Follow system.
+    // ui-check settings-appearance accent_and_agent_shortcuts_work_on_the_desktop
+    fn accent_choice(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use crate::settings::{accent_hex, parse_accent};
+        use crate::theme::{ACCENTS, default_accent};
+        let t = th();
+        let i = t.dark as usize;
+        let default = default_accent(t.dark);
+        let current = self.cfg.accents[i].unwrap_or(default);
+        let mut chosen = None;
+        let sub = if compact { "" } else if t.dark {
+            "Dark mode · Choose a swatch or enter a hex color. Light keeps its own choice."
+        } else {
+            "Light mode · Choose a swatch or enter a hex color. Dark keeps its own choice."
+        };
+        card(ui, "Accent color", sub, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (name, rgb) in ACCENTS {
+                    let on = current == rgb;
+                    let (r, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
+                    let [r8, g, b] = rgb;
+                    let fill = egui::Color32::from_rgb(r8, g, b);
+                    let ink = crate::theme::swatch_ink(fill);
+                    let p = ui.painter();
+                    if on || response.hovered() || response.has_focus() {
+                        let focus = response.has_focus();
+                        p.rect_stroke(r, 8, Stroke::new(if focus { 2.0 } else { 1.0 },
+                            if focus || on { t.text_strong } else { t.control_edge }), egui::StrokeKind::Inside);
+                    }
+                    p.rect_filled(r.shrink(3.0), 5, fill);
+                    if on {
+                        crate::controls::Mark::Check.paint(p, r.shrink(6.0), ink, ink);
+                    }
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{name} · {}", accent_hex(rgb))).clicked() {
+                        chosen = Some(rgb);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let draft = self.setui.accent_text[i].get_or_insert_with(|| accent_hex(current));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if !compact { "Hex" } else if t.dark { "Dark hex" } else { "Light hex" });
+                let edit = ui.add(egui::TextEdit::singleline(draft).id_salt(("accent_hex", i))
+                    .desired_width(82.0).font(egui::TextStyle::Monospace)).accessible_name(ACCENT_FIELD);
+                let parsed = parse_accent(draft);
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if page_button(ui, "Appearance", "Apply color", parsed.is_some() && parsed != Some(current)).clicked() || enter {
+                    chosen = parsed;
+                }
+                if page_button(ui, "Appearance", "Reset color", current != default || parsed != Some(current)).clicked() {
+                    chosen = Some(default);
+                }
+                if parsed.is_none() {
+                    ui.colored_label(t.warn_fg, "Use six hex digits, e.g. #D97757.");
+                }
+            });
+            if !compact {
+                ui.label(design::secondary("Button and text shades adjust for contrast. Drawing and cut colors stay the same."));
+            }
         });
+        if let Some(rgb) = chosen {
+            self.cfg.accents[i] = (rgb != default).then_some(rgb);
+            self.setui.accent_text[i] = None;
+            crate::theme::apply(ui.ctx(), t.dark, self.cfg.accents[i]);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn settings_ui_size(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let help = "How far one turn of the mouse wheel scrolls lists and panels.";
+        let mut speed = |ui: &mut egui::Ui| {
+            ui.add(egui::Slider::new(&mut self.cfg.scroll_speed, 1.0..=5.0).step_by(0.5).suffix("×"))
+                .accessible_name("Scroll speed").on_hover_text(help);
+        };
+        if compact {
+            anchor(ui, "Scrolling");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::heading(ui, "Scrolling", 15.0));
+                speed(ui);
+            });
+        } else {
+            card(ui, "Scrolling", help, speed);
+        }
         ui.add_space(10.0);
         card(ui, "Interface size", "Bigger text and buttons for shop-floor screens (Expert's ribbon font sizes).", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1406,6 +1503,9 @@ impl App {
             });
             row(ui, "Database in use", |ui| {
                 ui.label(self.cfg.conn().map_or("none".to_string(), |c| c.name.clone()));
+            });
+            egui::CollapsingHeader::new("Compression notices").show(ui, |ui| {
+                ui.label(RichText::new(include_str!("../assets/zlib-bitexact-LICENSE.txt")).size(11.5));
             });
         });
         ui.add_space(10.0);
@@ -1608,8 +1708,21 @@ impl App {
         }
     }
 
+    // ui-check settings-machines inspect_machine_presets_and_return_without_changing_the_machine
     fn settings_machines(&mut self, ui: &mut egui::Ui) {
+        if let Some(mut panel) = self.setui.tube_presets.take() {
+            if ui.button("Back to machines").clicked() {
+                return;
+            }
+            ui.label(design::heading(ui, "LT8 presets", 19.));
+            panel.show(ui, &self.library_at(), None);
+            self.setui.tube_presets = Some(panel);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
+            if ui.button("LT8 presets…").clicked() {
+                self.setui.tube_presets = Some(crate::tubeoutput::presets::Manager::new(&self.library_dir(), None));
+            }
             if ui.button("+ New machine").clicked() {
                 // PO3: on the first post that is on.
                 self.cfg.machines.push(Machine { name: format!("Machine {}", self.cfg.machines.len() + 1), output: crate::engine::posts::first_on(&self.cfg), ..Default::default() });
@@ -2310,7 +2423,7 @@ impl App {
         self.store_job();
         // MA35: with the name each was read with and whether the list has
         // it, so an unknown one is found again against the list as stored.
-        self.jobs.iter().map(|j| crate::materials::Open::new(&j.name, j.spec.material, &crate::engine::material::read_name(j.spec.material, &j.material_names), j.lib_id)).collect()
+        self.jobs.iter().map(|j| crate::materials::Open::new(&j.name, j.spec.material, &crate::engine::material::read_name(j.spec.material, &j.material_names), &j.tube_parts, j.lib_id)).collect()
     }
 
     /// Settings → Materials: the material list (MA21). The page edits a copy
@@ -2740,6 +2853,21 @@ mod settings_ui_tests {
         assert!(!a.confirm_config_removal(&ctx, Section::Machines, 0, true));
     }
 
+    /// MA20: Settings → Materials counts the open jobs' tube parts too.
+    #[test]
+    fn the_materials_page_sees_an_open_jobs_tube_material() {
+        let dir = crate::libui::libui_tests::new_library("materials_tube");
+        let mut a = crate::libui::libui_tests::window(&dir, "demo", "DEMO-PC", &crate::shared::Clock::pc());
+        a.jobs.truncate(1);
+        a.job_name = "DEMO-11".into();
+        let section = crate::engine::tube::Section::new(crate::engine::tube::Shape::Square, 50.0, None, 3.0, None).unwrap();
+        a.add_tube_part(crate::engine::tube::TubePart::new("DEMO-TUBE-1", 2, "", section, 600.0, 1).unwrap()).unwrap();
+        assert_ne!(a.spec.material, 2);
+        let open = a.open_material_jobs();
+        let lib = crate::library::Library::at(&a.library_dir(), &a.who, &a.clock);
+        assert_eq!(crate::materials::uses(&lib, 2, &open).unwrap().open, ["DEMO-11"]);
+    }
+
     #[test]
     fn settings_preview_preserves_file_order_empty_rows_and_xml() {
         let set = crate::blm::BlmSet {
@@ -2860,6 +2988,55 @@ mod settings_ui_tests {
     }
 
     #[test]
+    fn accent_and_agent_shortcuts_work_on_the_desktop() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(Some("demo.png".into()));
+        crate::theme::set_dark(&ctx, true);
+        app.cfg.accents = [None; 2];
+        app.follow_system = false;
+        app.open_settings(Section::Appearance);
+        let frame = |app: &mut App, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 880.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_pass(input, |ctx| app.settings_window(ctx));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+        let click = |app: &mut App, label: &str| {
+            for _ in 0..3 { frame(app, vec![]); }
+            let nodes = frame(app, vec![]);
+            let r = nodes.iter().find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {label}"));
+            let pos = egui::pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+            frame(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        };
+        click(&mut app, "Violet");
+        let violet = Some([153, 112, 235]);
+        assert_eq!(app.cfg.accents, [None, violet]);
+        click(&mut app, "Light");
+        assert!(!th().dark);
+        app.setui.accent_text[0] = Some("#aBcDeF".into());
+        click(&mut app, "Apply color");
+        assert_eq!(app.cfg.accents, [Some([171, 205, 239]), violet]);
+        click(&mut app, "Reset color");
+        assert_eq!(app.cfg.accents, [None, violet]);
+        click(&mut app, "Dark");
+        assert_eq!(th().accent, crate::theme::palette(true, violet).accent);
+        app.open_settings(Section::Agents);
+        click(&mut app, "VS Code");
+        frame(&mut app, vec![]);
+        assert_eq!(app.setui.destination.as_deref(), Some("VS Code"));
+    }
+
+    #[test]
     fn theme_previews_stay_together_on_short_and_enlarged_displays() {
         for (w, h) in [(692.0, 462.0), (900.0, 600.0), (1440.0, 880.0)] {
             let ctx = egui::Context::default();
@@ -2901,6 +3078,8 @@ mod settings_ui_tests {
             ("materials", Section::Materials),
             ("dxf", Section::General),
             ("scrolling", Section::Appearance),
+            ("accent color", Section::Appearance),
+            ("windsurf", Section::Agents),
             ("follow system", Section::Appearance),
             ("Windows theme", Section::Appearance),
             ("quality by size", Section::Machines),

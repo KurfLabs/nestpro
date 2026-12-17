@@ -208,6 +208,8 @@ pub struct AppSettings {
     pub starter_materials: bool,
     /// Appearance: "system" (follow Windows), "light" or "dark".
     pub theme: String,
+    /// UX13: this PC's Light and Dark accent choices, independent of job files.
+    pub accents: [Option<[u8; 3]>; 2],
     /// Ask before changing a part that has its own technology.
     pub warn_tech: bool,
     /// Concurrency management (CU1), kept on this PC only: warn when a job
@@ -390,6 +392,7 @@ impl Default for AppSettings {
             material_refs: crate::engine::material::default_pc_machine_refs(),
             starter_materials: false,
             theme: "system".into(),
+            accents: [None; 2],
             warn_tech: true,
             in_use_warn: true,
             in_use_allow: true,
@@ -450,6 +453,18 @@ fn unesc(s: &str) -> String {
 /// The settings file's name, in this PC's settings folder.
 pub const FILE_NAME: &str = "settings.ini";
 
+pub fn parse_accent(value: &str) -> Option<[u8; 3]> {
+    let s = value.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
+pub fn accent_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 impl AppSettings {
     pub fn file() -> PathBuf {
         // Tests never touch this PC's own settings: what they save goes to a
@@ -503,6 +518,11 @@ impl AppSettings {
         }
         s += &format!("import_preview = {}\n", self.import_preview);
         s += &format!("theme = {}\nwarn_tech = {}\nshow_unbuilt = {}\nauto_db = {}\n", self.theme, self.warn_tech, self.show_unbuilt, self.auto_db);
+        for (key, color) in ["accent_light", "accent_dark"].into_iter().zip(self.accents) {
+            if let Some(rgb) = color {
+                s += &format!("{key} = {}\n", accent_hex(rgb));
+            }
+        }
         s += &format!("in_use_warn = {}\nin_use_allow = {}\n", self.in_use_warn, self.in_use_allow);
         s += &format!("ui_size = {}\nscroll_speed = {}\n", self.ui_size, self.scroll_speed);
         s += &format!("refresh_minutes = {}\n", self.refresh_minutes);
@@ -625,6 +645,8 @@ impl AppSettings {
                     "active_conn" => st.active_conn = v.parse().unwrap_or(0),
                     "active_machine" => st.active_machine = v.parse().unwrap_or(0),
                     "theme" => st.theme = if ["light", "dark", "system"].contains(&v.as_str()) { v } else { "system".into() },
+                    "accent_light" => st.accents[0] = parse_accent(&v),
+                    "accent_dark" => st.accents[1] = parse_accent(&v),
                     "warn_tech" => st.warn_tech = v != "false",
                     "in_use_warn" => st.in_use_warn = v != "false",
                     "in_use_allow" => st.in_use_allow = v != "false",
@@ -971,6 +993,18 @@ fn read_once(enc: &str, read: impl FnOnce(&str) -> Result<String, String>) -> Re
 mod settings_tests {
     use super::*;
 
+    #[test]
+    fn accent_settings_accept_six_digits_and_ignore_corrupt_or_missing_entries() {
+        for invalid in ["", "FFF", "##FFEEDD", "gghhii", "1234567", "#é0000", "-12345"] {
+            assert_eq!(parse_accent(invalid), None);
+        }
+        assert_eq!(parse_accent(" #0e0e0E "), Some([14, 14, 14]));
+        assert_eq!(AppSettings::parse("[general]\ntheme = dark").accents, [None; 2]);
+        let cfg = AppSettings::parse("[general]\naccent_light = invalid\naccent_dark = 03ee0A");
+        assert_eq!(cfg.accents, [None, Some([3, 238, 10])]);
+        assert_eq!(AppSettings::parse(&cfg.to_text()).accents, cfg.accents);
+    }
+
     /// PO2, PO5: the posts turned on or off, and a machine's post this
     /// version doesn't have, are saved as they were read.
     #[test]
@@ -1222,6 +1256,7 @@ mod settings_tests {
             starter_materials: true,
             mark_text_min: 1.5,
             theme: "dark".into(),
+            accents: [Some([18, 102, 201]), Some([255, 151, 25])],
             warn_tech: false,
             in_use_warn: false,
             in_use_allow: false,

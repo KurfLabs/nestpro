@@ -496,6 +496,7 @@ pub struct LayerInfo {
 }
 
 pub struct Ctx<'a> {
+    flat: Option<Vec<FlatDetail>>,
     pub db: &'a Db,
     pub d: Drawing,
     pub explode: bool,
@@ -540,7 +541,7 @@ fn short_name(n: &str) -> String {
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a Db, explode: bool, skip_invisible: bool) -> Ctx<'a> {
-        Ctx { db, d: Drawing::default(), explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false, in_colour: Colour::default(), in_path: String::new(), cur: Default::default(), drop_index: HashMap::new(), id_bytes: 0 }
+        Ctx { db, d: Drawing::default(), flat: None, explode, skip_invisible, points: 0, visits: 0, depth_hit: false, over: false, skip_seen: Default::default(), text_bytes: 0, in_ltype: None, in_frozen: false, in_invisible: false, in_colour: Colour::default(), in_path: String::new(), cur: Default::default(), drop_index: HashMap::new(), id_bytes: 0 }
     }
 
     /// Why the drawing can't be imported whole, if it can't.
@@ -559,8 +560,78 @@ impl<'a> Ctx<'a> {
 /// Draw the drawing's top-level objects at `u` mm per unit: model space, and
 /// paper space when asked (DW6, DX1); blocks only through their inserts. Gives
 /// the drawing and whether blocks were nested too deep.
-pub fn draw(db: &Db, u: f64, paper_space: bool, explode: bool, skip_invisible: bool) -> Result<(Drawing, bool), String> {
+pub fn draw(
+    db: &Db,
+    u: f64,
+    paper_space: bool,
+    explode: bool,
+    skip_invisible: bool,
+) -> Result<(Drawing, bool), String> {
+    let ctx = draw_space(db, u, paper_space, explode, skip_invisible, false)?;
+    Ok((ctx.d, ctx.depth_hit))
+}
+/// TU869. The surface importer needs the plane before flattening and
+/// a distinction between genuine circles and many-sided polygons.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlatDetail {
+    pub low_z: f64,
+    pub high_z: f64,
+    pub circle: Option<(P, f64)>,
+    pub arc: Option<(P, f64)>,
+}
+
+impl FlatDetail {
+    fn from_points(pts: &[V3], m: &Mat) -> Self {
+        let (mut low_z, mut high_z) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in pts {
+            let z = m.apply(p)[2];
+            if !z.is_finite() {
+                low_z = f64::NAN;
+                high_z = f64::NAN;
+                break;
+            }
+            low_z = low_z.min(z);
+            high_z = high_z.max(z);
+        }
+        Self { low_z, high_z, circle: None, arc: None }
+    }
+
+    // TU870. Inserts can stretch or shear a circle. Only a similarity
+    // in the final XY plane preserves its analytic centre and radius.
+    fn circular(m: &Mat, ext: V3, c: V3, r: f64) -> Option<(P, f64)> {
+        let t = m.then(&Mat::ocs(ext));
+        let a = t.x[0].hypot(t.x[1]);
+        let b = t.y[0].hypot(t.y[1]);
+        let dot = t.x[0] * t.y[0] + t.x[1] * t.y[1];
+        (a > 0.
+            && b > 0.
+            && (a - b).abs() <= 1e-10 * a
+            && dot.abs() <= 1e-10 * a * b
+            && t.x[2].abs() <= 1e-10 * a
+            && t.y[2].abs() <= 1e-10 * b)
+            .then(|| (xy(t.apply(c)), a * r))
+    }
+}
+
+const FLAT_MAX_POINTS: usize = 64_000;
+const FLAT_MAX_PATHS: usize = 4096;
+pub(crate) fn flat_drawing(db: &Db, u: f64) -> Result<(Drawing, Vec<FlatDetail>), String> {
+    let ctx = draw_space(db, u, false, true, false, true)?;
+    Ok((ctx.d, ctx.flat.unwrap_or_default()))
+}
+
+fn draw_space(
+    db: &Db,
+    u: f64,
+    paper_space: bool,
+    explode: bool,
+    skip_invisible: bool,
+    record: bool,
+) -> Result<Ctx<'_>, String> {
     let mut ctx = Ctx::new(db, explode, skip_invisible);
+    if record {
+        ctx.flat = Some(Vec::new());
+    }
     let unit = Mat { x: [u, 0.0, 0.0], y: [0.0, u, 0.0], z: [0.0, 0.0, u], o: [0.0; 3] };
     for h in &db.order {
         if ctx.over {
@@ -572,10 +643,13 @@ pub fn draw(db: &Db, u: f64, paper_space: bool, explode: bool, skip_invisible: b
         }
     }
     // Over a limit, part of the drawing is missing: refuse it whole.
+    if record && ctx.over {
+        return Err(format!("Export a simpler DXF with at most {FLAT_MAX_PATHS} paths and {FLAT_MAX_POINTS} points. Check block depth and array sizes."));
+    }
     if let Some(e) = ctx.refusal() {
         return Err(e);
     }
-    Ok((ctx.d, ctx.depth_hit))
+    Ok(ctx)
 }
 
 const MAX_DEPTH: u32 = 16;
@@ -689,11 +763,11 @@ impl<'a> Ctx<'a> {
 
     /// How many more points the drawing may have.
     fn room(&self) -> usize {
-        MAX_POINTS.saturating_sub(self.points)
+        (if self.flat.is_some() { FLAT_MAX_POINTS } else { MAX_POINTS }).saturating_sub(self.points)
     }
 
     fn push(&mut self, layer: String, pts: Vec<V3>, closed: bool, m: &Mat) {
-        if self.points.saturating_add(pts.len()) > MAX_POINTS {
+        if pts.len() > self.room() || self.flat.as_ref().is_some_and(|v|v.len() >= FLAT_MAX_PATHS) {
             self.over = true;
             return;
         }
@@ -702,10 +776,14 @@ impl<'a> Ctx<'a> {
             return;
         }
         self.points += pts.len();
+        let detail = self.flat.as_ref().map(|_| FlatDetail::from_points(&pts, m));
         let pts: Vec<P> = pts.into_iter().map(|p| xy(m.apply(p))).collect();
         if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
             self.dropped("objects with a point that isn't a number");
             return;
+        }
+        if let (Some(list), Some(detail)) = (&mut self.flat, detail) {
+            list.push(detail);
         }
         let (colour, id) = (self.cur.1, self.cur.2.clone());
         self.d.pieces.push(Piece { layer, pts, closed, colour, id });
@@ -784,6 +862,9 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn entity(&mut self, o: &Obj, m: &Mat, inherit: Option<&str>, depth: u32) {
+        if self.flat.is_some() && (self.visits >= 96_000 || self.id_bytes >= 8*1024*1024 || self.text_bytes >= 8*1024*1024) {
+            self.over=true;
+        }
         // A drawing whose blocks insert each other many times over stops here.
         if self.over {
             return;
@@ -805,14 +886,28 @@ impl<'a> Ctx<'a> {
         let id = if self.id_bytes < MAX_ID_BYTES { format!("{}{own}", self.in_path) } else { own };
         self.id_bytes = self.id_bytes.saturating_add(id.len());
         self.cur = (layer.clone(), colour, id);
-        let sc = m.scale();
+        // TU870. Increase the sampling density for surface contours. The
+        // extra square root of two bounds stretch under nested transforms.
+        let sc = if self.flat.is_some() { m.scale() * std::f64::consts::SQRT_2 * ARC_CHORD_ERR / 0.01 } else { m.scale() };
+        let first = self.d.pieces.len();
         let mut counted = true;
         match &o.kind {
             Kind::Line { a, b } => self.push(layer, vec![*a, *b], false, m),
             Kind::Circle { c, r, ext } => {
                 if *r > 0.0 && r.is_finite() {
-                    let mut p = arc_pts(*c, *r, 0.0, TAU, sc);
-                    p.pop();
+                    let p = if self.flat.is_some() {
+                        // TU870. Include opposed samples so even a stretched
+                        // or rotated insert preserves the centre of the hole.
+                        let n = arc_segments(r * sc, TAU).next_multiple_of(4);
+                        (0..n).map(|i| {
+                            let (sn, cs) = (TAU * i as f64 / n as f64).sin_cos();
+                            [c[0] + r * cs, c[1] + r * sn, c[2]]
+                        }).collect()
+                    } else {
+                        let mut p = arc_pts(*c, *r, 0.0, TAU, sc);
+                        p.pop();
+                        p
+                    };
                     self.push(layer, p, true, &m.then(&Mat::ocs(*ext)));
                 } else {
                     // DW5: a circle with no radius is damaged: named, not drawn.
@@ -967,6 +1062,13 @@ impl<'a> Ctx<'a> {
                 }
             }
             Kind::Vertex { .. } | Kind::Layer { .. } | Kind::BlockHeader { .. } | Kind::Other => counted = false,
+        }
+        if let Some(detail) = self.flat.as_mut().and_then(|v| v.get_mut(first)) {
+            match &o.kind {
+                Kind::Circle { c, r, ext } => detail.circle = FlatDetail::circular(m, *ext, *c, *r),
+                Kind::Arc { c, r, ext, .. } => detail.arc = FlatDetail::circular(m, *ext, *c, *r),
+                _ => {}
+            }
         }
         if counted {
             self.d.report.entities += 1;

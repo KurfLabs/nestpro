@@ -9,6 +9,7 @@
 
 use crate::engine::material::{Id, List, Uses};
 use crate::engine::materialedit::{Change, Done};
+use crate::engine::tube::TubePart;
 use crate::shared::{Saved, WriteLock};
 use std::path::{Path, PathBuf};
 
@@ -276,35 +277,35 @@ pub fn update<T>(home: &Home, pc_dir: &Path, cfg: &crate::settings::AppSettings,
 #[derive(Clone, Debug)]
 pub struct Open {
     pub name: String,
-    pub material: Id,
-    /// The name its material was read with (MA17).
-    pub material_name: String,
-    /// Whether the list it was read against had `material` (MA34).
-    pub known: bool,
+    /// Each material it uses (its sheets', its tube parts'): the number,
+    /// the name it was read with (MA17), and whether the list it was read
+    /// against had it (MA34).
+    pub materials: Vec<(Id, String, bool)>,
     /// Its record in the Library, when it is a saved job.
     pub record: Option<u64>,
 }
 
 impl Open {
-    /// Job `name` open in `material`, read with `material_name`, against
-    /// the list in use now.
-    pub fn new(name: &str, material: Id, material_name: &str, record: Option<u64>) -> Open {
-        Open { name: name.to_string(), material, material_name: material_name.to_string(), known: crate::engine::material::exists(material), record }
+    /// Job `name` open with sheets in `material`, read with `material_name`,
+    /// and the tube parts `tubes` (TU12), against the list in use now.
+    pub fn new(name: &str, material: Id, material_name: &str, tubes: &[TubePart], record: Option<u64>) -> Open {
+        let all = std::iter::once((material, material_name)).chain(tubes.iter().map(|t| (t.material, t.material_name.as_str())));
+        Open { name: name.to_string(), materials: all.map(|(m, n)| (m, n.to_string(), crate::engine::material::exists(m))).collect(), record }
     }
 
-    /// MA34, MA35: its material against the list answering now (the one
-    /// read under the write lock): one the list it was read against had
-    /// keeps its number; an unknown one is found again by its name, never
-    /// by its number alone (another PC may have given the name to a
-    /// material since).
-    fn material_now(&self) -> Id {
-        if self.known { self.material } else { crate::engine::material::find_again(self.material, &self.material_name) }
+    /// MA34, MA35: whether a material of its is `id`, each against the list
+    /// answering now (the one read under the write lock): one the list it
+    /// was read against had keeps its number; an unknown one is found again
+    /// by its name, never by its number alone (another PC may have given
+    /// the name to a material since).
+    fn uses(&self, id: Id) -> bool {
+        self.materials.iter().any(|(m, name, known)| id == if *known { *m } else { crate::engine::material::find_again(*m, name) })
     }
 }
 
 impl From<&crate::jobfile::JobFile> for Open {
     fn from(j: &crate::jobfile::JobFile) -> Open {
-        Open::new(&j.name, j.spec.material, &j.material_name, j.library.map(|r| r.id))
+        Open::new(&j.name, j.spec.material, &j.material_name, &j.tube_parts, j.library.map(|r| r.id))
     }
 }
 
@@ -315,9 +316,17 @@ impl From<&crate::jobfile::JobFile> for Open {
 fn uses_in(lib: &crate::library::Library, scan: &crate::library::RecordScan, id: Id, open: &[Open]) -> Result<Uses, String> {
     let (jobs, parts) = scan.using_material(id);
     let stock = crate::stock::Stock::load(&lib.dir).map_err(|e| format!("The sheet stock can't be read ({e}), so it can't be told whether a stock sheet uses the material: it wasn't deleted."))?;
+    let bars = crate::engine::barstock::Book::load(&lib.dir).map_err(|e| format!("Cannot check the bar stock ({e}). The material was kept."))?;
+    let bar_refs = bars.stock.lots.iter().filter(|item| item.grade() == id).map(|item| format!("bar {}",item.reference));
+    // TU930. A saved size can require this material before the first bar arrives.
+    let sizes = crate::engine::tubesizes::Book::load(&lib.dir)
+        .map_err(|e| format!("Cannot check the tube sizes ({e}). The material was kept."))?;
+    let size_refs = sizes.entries.iter().filter(|size| {
+        size.materials.iter().any(|g| g.resolve().ok() == Some(id))
+    }).map(|s| format!("tube size {}", s.name));
     Ok(Uses {
-        stock: stock.items.iter().filter(|i| i.material == id).map(|i| i.reference.clone()).collect(),
-        open: open.iter().filter(|j| j.material_now() == id && !j.record.is_some_and(|r| jobs.iter().any(|x| x.0 == r))).map(|j| j.name.clone()).collect(),
+        stock: stock.items.iter().filter(|i| i.material == id).map(|i| i.reference.clone()).chain(bar_refs).chain(size_refs).collect(),
+        open: open.iter().filter(|j| j.uses(id) && !j.record.is_some_and(|r| jobs.iter().any(|x| x.0 == r))).map(|j| j.name.clone()).collect(),
         jobs: jobs.into_iter().map(|x| x.1).collect(),
         parts: parts.into_iter().map(|x| x.1).collect(),
     })

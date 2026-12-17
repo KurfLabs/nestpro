@@ -168,7 +168,7 @@ fn example_path(ui: &mut egui::Ui, title: &str, cells: &[[f64; 4]], holes: bool)
         p.circle(center, radius, fill, Stroke::new(1.3, t.accent_fg));
         p.text(center, egui::Align2::CENTER_CENTER, (i + 1).to_string(), crate::design::weight(ui, 12.0), ink);
     }
-    response.on_hover_text("Numbers show the sequence. The blue circle is first. Dashed lines connect consecutive steps.");
+    response.on_hover_text("Start at circle 1. Dashed lines connect consecutive steps.");
 }
 
 /// CZ1–CZ6: even when a machine file calls for hundreds of rows, draw

@@ -27,7 +27,7 @@ Rules:\n\
 - Nothing is sent to a machine. Settings are changed by a person, in the window.\n\
 A sheet job: `new`, `import_drawing` or `add_shape`, `nest`, `info` and `render`, `leads`, `joints`, `contour_tech`, `text`, `verify`, `ready`, `export`, `stock_book`. Answers carry `next`: what is left.\n\
 A work order: `work_orders`, `work_order_open`, program each job, `mark_check`, `ready`; stop at ready for review: a programmer releases it.\n\
-Tube parts: `tube_add`, `tube_feature`, `tube_info`, `tube_nest`.\n\
+For tube, angle and channel use `tube_add`, `tube_feature`, `tube_info`, `tube_nest` and `tube_bars`. Tube programs are for offline review only. See `help` topic=tube.\n\
 Tool descriptions are short. `help` gives the steps (topic=rules, sheet-job, work-order, marks, tube, set-up) and a tool's whole text (operation=<name>): read it before a tool you haven't used.";
 
 pub fn tools() -> Vec<Value> {
@@ -35,8 +35,15 @@ pub fn tools() -> Vec<Value> {
         .iter()
         .map(|o| {
             let mut schema = o.schema();
+            // AG21. Keep all names, types, choices and required descriptions.
+            // Detailed optional drawing instructions live in operation help.
+            if o.group == "Tube" {
+                for a in o.args.iter().filter(|a| !a.required && a.help.len() > 90) {
+                    schema["properties"][a.name].as_object_mut().unwrap().remove("description");
+                }
+            }
             if o.kind != Kind::Global {
-                let what = if o.job_optional() { "The job file (.snjob) to check; left out: the open job, or this PC alone." } else { "The job file (.snjob). Needed for `new` and the first call; later calls use the open job." };
+                let what = if o.job_optional() { "The job file (.snjob) to check; left out: the open job, or this PC alone." } else { "Job file (.snjob). Omit to use the open job." };
                 schema["properties"]["job"] = json!({"type": "string", "description": what});
                 if o.kind == Kind::Create {
                     schema["required"].as_array_mut().map(|r| r.push(json!("job")));
@@ -179,7 +186,7 @@ mod tests {
     /// The guidance names tools as the tool list names them, the rules first.
     #[test]
     fn the_guidance_names_only_tools_that_exist() {
-        let names: Vec<String> = ops::OPS.iter().map(|o| o.tool_name()).collect();
+        let names: Vec<String> = tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         let quoted: Vec<&str> = INSTRUCTIONS.split('`').skip(1).step_by(2).collect();
         assert!(quoted.len() > 20, "{quoted:?}");
         for q in quoted {
@@ -187,6 +194,13 @@ mod tests {
         }
         let at = |w: &str| INSTRUCTIONS.find(w).unwrap_or_else(|| panic!("the guidance doesn't say: {w}"));
         assert!(at("Numbers are from 1") < at("A sheet job:") && at("only a person can fix it") < at("A sheet job:") && at("Nothing is sent to a machine") < at("A sheet job:"));
+        // Both spellings go through the same refusal, even with no open job.
+        for name in ["tube_lt8", "tube_import_bpf"] {
+            let mut session = Session::new(Ctx::builtin());
+            let reply = handle(&mut session, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name}})).unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("mirror"));
+        }
         // The server sends it at initialize, with its tools' short descriptions.
         let mut s = Session::new(Ctx::builtin());
         let init = handle(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();

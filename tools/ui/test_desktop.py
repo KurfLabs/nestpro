@@ -1,7 +1,7 @@
-"""Fail closed on empty evidence, silent skips, missing coverage and stale approvals."""
+"""Fail closed on empty evidence, silent skips, missing coverage and stale reports."""
 from collections import Counter
 from contextlib import redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -425,84 +425,76 @@ class Host(unittest.TestCase):
                 host.measure(name, [], verify.CONTROLS, {})
 
 
-class Approval(unittest.TestCase):
-    def test_only_changed_pull_requests_ask_for_an_approval_and_explain_how_to_rerun(self):
-        pr = {"number": 8, "user": {"id": 9}, "base": {"sha": "target"}, "head": {"sha": "branch"}}
-        good = dict(state="APPROVED", user=dict(type="User", id=42),
-                    commit_id="branch", author_association="MEMBER")
+class DesktopVerification(unittest.TestCase):
+    def reports(self, folder, *, full):
+        plan = dict(revision="target", candidate="merge", errors=[], jobs={}, interactions={})
+        for profile, count in review.PROFILES.items():
+            path = folder / ("desktop-status-" + profile) / "status.json"
+            path.parent.mkdir()
+            smoke = profile == "windows"
+            plan["jobs"][profile] = sorted(f"scene-{i}" for i in range(count))
+            tasks = {} if smoke else {"scene-1": ["stock", "last"]}
+            plan["interactions"][profile] = tasks
+            value = dict(profile=profile, revision="target", candidate="merge", full=full, failed=0,
+                         headless=False, scenes=count, frames=count, flows=2 if tasks else 0,
+                         interactions=tasks, tradeoffs=0, completed=plan["jobs"][profile],
+                         comparisons=0 if full or smoke else count, revealed=1,
+                         ribbon=1, form=1, review=[], changed=0)
+            path.write_text(json.dumps(value))
+        (folder / "desktop-plan").mkdir()
+        (folder / "desktop-plan/plan.json").write_text(json.dumps(plan))
+
+    def test_changed_screens_pass_without_credentials_only_after_all_checks(self):
         with tempfile.TemporaryDirectory() as temp:
-            event, note = Path(temp) / "event", Path(temp) / "note"
-            event.write_text(json.dumps({"pull_request": pr}))
-            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_SHA="merge",
-                            GITHUB_STEP_SUMMARY=str(note)), redirect_stdout(StringIO()), \
-                 patch("review.sys.argv", ["review.py", temp]), patch("review.reviews") as fetch, \
-                 patch("review.validate", return_value=[]) as validate:
+            folder = Path(temp)
+            self.reports(folder, full=False)
+            path = folder / "desktop-status-desktop/status.json"
+            row = json.loads(path.read_text())
+            row.update(review=["scene-1", "scene-2"], changed=1, tradeoffs=1)
+            path.write_text(json.dumps(row))
+            note = folder / "summary"
+            with patch.dict(os.environ, clear=True, GITHUB_EVENT_NAME="pull_request",
+                            REFERENCE="target", GITHUB_SHA="merge", GITHUB_STEP_SUMMARY=str(note)), \
+                 patch("review.sys.argv", ["review.py", temp]), redirect_stdout(StringIO()):
                 self.assertEqual(review.main(), 0)
-                validate.assert_called_with(Path(temp), "target", full=False, candidate="merge")
-                fetch.assert_not_called()
-                validate.return_value = ["xl/stock-list"]
-                fetch.return_value = []
-                self.assertEqual(review.main(), 1)
-                self.assertIn("re-run", note.read_text())
-                fetch.return_value = [good]
-                self.assertEqual(review.main(), 0)
-                fetch.assert_called_with(8)
-                # A tag, schedule or manual run has no PR to approve.
-                fetch.reset_mock()
-                event.write_text("{}")
-                self.assertEqual(review.main(), 0)
-                validate.assert_called_with(Path(temp), "merge", full=True, candidate="merge")
-                fetch.assert_not_called()
+                self.assertIn(f"| desktop | {row['frames']} | 2 | 2 | 1 | 1 |", note.read_text())
+                self.assertIn("| windows |", note.read_text())
+                note.unlink()
+                for invalid in (dict(comparisons=0), dict(failed=1), dict(frames=0),
+                                dict(flows=0), dict(candidate="old"), dict(changed=-1),
+                                dict(revealed=-1), dict(tradeoffs=None)):
+                    path.write_text(json.dumps({**row, **invalid}))
+                    with self.assertRaises(ValueError):
+                        review.main()
+                    self.assertFalse(note.exists())
 
-    def test_review_history_includes_later_objections_on_another_page(self):
-        vote = dict(state="APPROVED", user=dict(type="User", id=42),
-                    commit_id="branch", author_association="MEMBER")
-        first = [vote] + [dict(vote, state="COMMENTED")] * 99
-        last = [dict(vote, state="CHANGES_REQUESTED")]
-        replies = [BytesIO(json.dumps(data).encode()) for data in (first, last)]
-        with patch.dict(os.environ, GITHUB_API_URL="https://example.com", GITHUB_TOKEN="demo",
-                        GITHUB_REPOSITORY="example/repo"), patch("review.urlopen", side_effect=replies) as api:
-            self.assertFalse(review.approved(review.reviews(8), 9, "branch"))
-            self.assertEqual(api.call_count, 2)
-            self.assertTrue(api.call_args.args[0].full_url.endswith("/pulls/8/reviews?per_page=100&page=2"))
-
-    def test_latest_verdict_must_be_a_trusted_non_author_on_the_current_head(self):
-        good = dict(state="APPROVED", user=dict(type="User", id=42),
-                    commit_id="current", author_association="COLLABORATOR")
-        self.assertTrue(review.approved([good], 1, "current"))
-        self.assertFalse(review.approved([good], 42, "current"))
-        self.assertFalse(review.approved([good], 1, "next"))
-        for state in ("DISMISSED", "CHANGES_REQUESTED"):
-            self.assertFalse(review.approved([good, {**good, "state": state}], 1, "current"))
-        for invalid in (dict(user=None), dict(user=dict(id=2, type="Bot")),
-                        dict(author_association="CONTRIBUTOR"), dict(state="COMMENTED")):
-            self.assertFalse(review.approved([{**good, **invalid}], 1, "current"))
+    def test_full_runs_still_require_every_scene(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.reports(folder, full=True)
+            with patch.dict(os.environ, clear=True, GITHUB_EVENT_NAME="workflow_dispatch",
+                            REFERENCE="target", GITHUB_SHA="merge"), \
+                 patch("review.sys.argv", ["review.py", temp]), redirect_stdout(StringIO()):
+                self.assertEqual(review.main(), 0)
+                path = folder / "desktop-plan/plan.json"
+                plan = json.loads(path.read_text())
+                plan["jobs"]["desktop"].pop()
+                path.write_text(json.dumps(plan))
+                with self.assertRaisesRegex(ValueError, "desktop"):
+                    review.main()
 
     def test_aggregate_rejects_skips_missing_images_and_stale_revisions(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
-            plan = dict(revision="target", candidate="", errors=[], jobs={}, interactions={})
-            for profile, count in review.PROFILES.items():
-                path = folder / ("desktop-status-" + profile) / "status.json"
-                path.parent.mkdir()
-                plan["jobs"][profile] = sorted(f"scene-{i}" for i in range(count))
-                tasks = {} if profile == "windows" else {"scene-1": ["stock", "last"]}
-                plan["interactions"][profile] = tasks
-                value = dict(profile=profile, revision="target", candidate="", full=True, failed=0,
-                             headless=False, scenes=count, frames=count, flows=2 if tasks else 0,
-                             interactions=tasks, tradeoffs=0,
-                             completed=plan["jobs"][profile], comparisons=0,
-                             revealed=1, ribbon=1, form=1, review=[], changed=0)
-                path.write_text(json.dumps(value))
-            (folder / "desktop-plan").mkdir()
-            (folder / "desktop-plan/plan.json").write_text(json.dumps(plan))
-            self.assertFalse(review.validate(folder, "target", full=True))
+            self.reports(folder, full=True)
+            path = folder / "desktop-status-windows/status.json"
+            value = json.loads(path.read_text())
             desktop_path = folder / "desktop-status-desktop/status.json"
             desktop_result = json.loads(desktop_path.read_text())
             wrong = {**desktop_result, "interactions": {"scene-1": ["stock", "different"]}}
             desktop_path.write_text(json.dumps(wrong))
             with self.assertRaisesRegex(ValueError, "desktop"):
-                review.validate(folder, "target", full=True)
+                review.validate(folder, "target", full=True, candidate="merge")
             desktop_path.write_text(json.dumps(desktop_result))
             with self.assertRaisesRegex(ValueError, "plan"):
                 review.validate(folder, "target", full=True, candidate="other")
@@ -511,19 +503,19 @@ class Approval(unittest.TestCase):
                                ("flows", 42), ("interactions", {"scene-1": ["last"]}), ("tradeoffs", 1),
                                ("review", ["scene-1", "scene-1"]),
                                ("frames", 1), ("failed", 1), ("completed", []),
-                               ("completed", ["wrong"] * count)]:
+                               ("completed", ["wrong"] * value["scenes"])]:
                 path.write_text(json.dumps({**value, field: bad}))
                 with self.assertRaises(ValueError):
-                    review.validate(folder, "target", full=True)
+                    review.validate(folder, "target", full=True, candidate="merge")
             path.unlink()
             with self.assertRaises(FileNotFoundError):
-                review.validate(folder, "target", full=True)
+                review.validate(folder, "target", full=True, candidate="merge")
 
-    def test_lost_drawing_area_needs_review_even_for_an_identical_image(self):
+    def test_lost_drawing_area_is_reported_even_for_an_identical_image(self):
         row = {"difference": {"pixels": 0}, "metrics": [{"name": "Drawing area", "review": True}]}
         self.assertFalse(report.changed(row))
         self.assertTrue(report.review(row))
-        self.assertIn("Review", report.change_label(row))
+        self.assertIn("measurements", report.change_label(row))
 
     def test_offline_report_escapes_labels_and_keeps_exact_differences(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -537,4 +529,5 @@ class Approval(unittest.TestCase):
                 status = report.publish(opt, {"tube-part": row}, Counter(), False)
             self.assertEqual(status["review"], ["tube-part"])
             self.assertNotIn("</script><script>bad", (root / "index.html").read_text())
+            self.assertIn(">Changes</option>", (root / "index.html").read_text())
             self.assertIn("1 × 1", (root / "summary.md").read_text())

@@ -1,8 +1,12 @@
 //! One-dimensional tube nests. Keep the settings being edited separate
 //! from the saved layout so a program always describes the bars on screen.
 
+mod inventory;
+pub(crate) mod band;
+mod print;
+
 use crate::App;
-use crate::engine::{bars::{Bar, Settings}, material, tube::{fmt, TubePart}};
+use crate::engine::{bars::{Bar, Mitres, Settings}, material, tube::{fmt, TubePart}};
 use crate::theme::th;
 use crate::design::{self, Tone};
 use crate::ui_parts::{Icon, ribbon_button, ribbon_button_ex, ribbon_group};
@@ -16,6 +20,9 @@ pub struct BarsUi {
     show_positions: bool,
     source: Option<Settings>,
     draft: Settings,
+    finite: bool,
+    stock: Option<inventory::Dialog>,
+    print: Option<print::Dialog>,
 }
 
 #[cfg(feature = "ui-checks")]
@@ -29,7 +36,8 @@ impl App {
     fn sync_bar_settings(&mut self) {
         if self.bars_ui.source.as_ref() != self.bar_settings() {
             let saved = self.bar_settings().cloned();
-            self.bars_ui = BarsUi { draft: saved.clone().unwrap_or_default(), source: saved, ..Default::default() };
+            let finite = saved.as_ref().is_some_and(|s| s.inventory.is_some());
+            self.bars_ui = BarsUi { draft: saved.clone().unwrap_or_default(), finite, source: saved, ..Default::default() };
         }
     }
 
@@ -40,19 +48,31 @@ impl App {
     }
 
     pub fn bars_draft_changed(&self) -> bool {
-        self.bar_settings().is_some_and(|s| self.bars_ui.source.as_ref() == Some(s) && s != &self.bars_ui.draft)
+        self.bar_settings().is_some_and(|s| self.bars_ui.source.as_ref() == Some(s) && (s != &self.bars_ui.draft || self.bars_ui.finite != s.inventory.is_some()))
     }
 
     pub fn apply_bar_settings(&mut self) {
         self.sync_bar_settings();
-        self.nest_bars(self.bars_ui.draft.clone());
+        if self.bars_ui.stock.is_some() { return; }
+        let mut draft = self.bars_ui.draft.clone();
+        draft.inventory = if self.bars_ui.finite {
+            match crate::engine::barstock::Book::load(&self.library_dir()) {
+                Ok(book) => Some(book.stock.for_order(self.tube_parts())),
+                Err(e) => { self.status = e; return; }
+            }
+        } else { None };
+        self.nest_bars(draft);
         self.sync_bar_settings();
     }
 
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub fn ribbon_bars(&mut self, ui: &mut egui::Ui) {
         self.ribbon_job_group(ui, |_| "Save the job with its tube parts and nested bars (Ctrl + S)".into());
         self.sync_bar_settings();
         ribbon_group(ui, "Bar layout", |ui| {
+            if ribbon_button(ui, Icon::Import, "Import\nSTEP", false, true, "Review a solid as an editable tube, angle or channel").clicked() {
+                self.choose_step_part(ui.ctx());
+            }
             if ribbon_button(ui, Icon::AddTube, "New tube\npart", false, true, "Choose a section, material, length and quantity in Part 3D.").clicked() {
                 self.open_tube(None);
             }
@@ -74,11 +94,19 @@ impl App {
             {
                 self.create_tube_program(None, None);
             }
+            if ribbon_button(ui, Icon::BarPrint, "Bar plan\nPDF", false, active,
+                if active { "Save an operator plan for one bar or the whole order" } else { "Nest the bars with the current settings first" }).clicked()
+            {
+                self.open_bar_print();
+            }
         });
     }
 
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub fn bars_workspace(&mut self, ui: &mut egui::Ui) {
         self.sync_bar_settings();
+        self.bar_stock_window(ui.ctx());
+        self.bar_print_window(ui.ctx());
         let panel = egui::Frame::new().fill(th().panel);
         if self.tube_parts().is_empty() {
             egui::CentralPanel::default().frame(panel).show(ui, |ui| {
@@ -114,13 +142,30 @@ impl App {
                         design::badge(ui, Tone::Warning, "Edited");
                         if ui.add_enabled_ui(editable, |ui| ui.button("Use saved settings").clicked()).inner {
                             self.bars_ui.draft = self.bar_settings().cloned().unwrap_or_default();
+                            self.bars_ui.finite = self.bars_ui.draft.inventory.is_some();
                         }
                     });
                 }
                 let out = egui::ScrollArea::vertical().id_salt("bar_setup_fields").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_enabled_ui(editable, |ui| settings_editor(ui, &mut self.bars_ui.draft));
-                    ui.add_space(5.0);
-                    ui.label(design::secondary("Stock lengths apply to each section and material. Check the available stock before cutting."));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(editable, |ui| ui.checkbox(&mut self.bars_ui.finite, "Use Library stock"))
+                            .inner.on_hover_text("Nest from counted bars and measured drops of each matching section and material.");
+                        if ui.button("Bar stock").clicked() { self.open_bar_stock(false); }
+                    });
+                    if self.bars_ui.finite {
+                        ui.label(design::secondary("Nesting checks current counts without deducting stock."));
+                        if let Some(stock) = self.bar_settings().and_then(|s| s.inventory.as_ref()) {
+                            ui.label(format!("Planned from {}", design::count(stock.lots.len(), "lot")));
+                            if ui.button("Review bars used").clicked() { self.open_bar_stock(true); }
+                        }
+                        ui.add_space(6.);
+                    }
+                    let unlimited = !self.bars_ui.finite;
+                    ui.add_enabled_ui(editable, |ui| settings_editor(ui, &mut self.bars_ui.draft, unlimited));
+                    if unlimited {
+                        ui.add_space(5.0);
+                        ui.label(design::secondary("Unlimited lengths apply to each section and material. Check the available stock before cutting."));
+                    }
                 });
                 crate::ui_parts::fade_if_more(ui, &out);
             });
@@ -171,6 +216,13 @@ impl App {
                 ui.label(design::heading(ui, format!("Bar {}  ·  {}", bar_index + 1, design::count(bar.pieces.len(), "piece")), 15.0));
                 if ui.add_enabled_ui(!draft, |ui| ui.button("Create bar program").on_hover_text("Review the cuts on this bar offline").on_disabled_hover_text("Nest bars or use the saved settings first.").clicked()).inner {
                     *program = Some((None, Some(bar_index)));
+                }
+                match bar.weld_position(parts) {
+                    Ok(Some(position)) => {
+                        ui.label(format!("Weld {position}")).on_hover_text("Check this position on the stock before setup.");
+                    }
+                    Err(reason) => { ui.colored_label(th().accent_fg, reason); }
+                    _ => {}
                 }
                 if let Some(p) = bar.pieces.get(*piece) {
                     ui.separator();
@@ -230,7 +282,8 @@ impl App {
                 return;
             }
             let stock = bars.iter().map(|b| b.length).sum::<f64>();
-            let used = bars.iter().map(|b| b.used).sum::<f64>();
+            let used = bars.iter().map(Bar::occupied).sum::<f64>();
+            let gain = bars.iter().map(Bar::gain).sum::<f64>();
             let keep = bars.iter().filter(|b| b.keep).map(|b| b.leftover).sum::<f64>();
             let max = bars.iter().map(|b| b.length).fold(0.0, f64::max);
             let count = bars.iter().map(|b| b.pieces.len()).sum::<usize>();
@@ -243,7 +296,11 @@ impl App {
                         ui.label(format!("{} mm stock", fmt(stock)));
                     }
                     design::badge(ui, Tone::Info, &format!("{:.1}% in parts", 100.0 * used / stock))
-                        .on_hover_text("Total part length divided by total bar length");
+                        .on_hover_text("Part length after mitre savings divided by total bar length");
+                    if gain > 0. {
+                        design::badge(ui,Tone::Info,&format!("{} mm saved",fmt(gain)))
+                            .on_hover_text("Axial savings from nested mitres. Sharing a cut can also remove a gap.");
+                    }
                     design::badge(ui, Tone::Good, &format!("{} mm reusable", fmt(keep)))
                         .on_hover_text(format!("{} mm stock  ·  {} mm in parts", fmt(stock), fmt(used)));
                 });
@@ -299,33 +356,43 @@ fn material_name(p: &TubePart) -> String {
     material::name_or(p.material, if p.material_name.is_empty() { "?" } else { &p.material_name })
 }
 
-fn settings_editor(ui: &mut egui::Ui, s: &mut Settings) {
+fn settings_editor(ui: &mut egui::Ui, s: &mut Settings, unlimited: bool) {
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn mm(ui: &mut egui::Ui, label: egui::Response, value: &mut f64) {
-        ui.add(egui::DragValue::new(value).speed(0.5).range(0.0..=f64::MAX).max_decimals(3).suffix(" mm")).labelled_by(label.id);
+        ui.add(egui::DragValue::new(value).speed(0.5).range(0.0..=f64::MAX).max_decimals(3).suffix(" mm"))
+            .labelled_by(label.id);
     }
-    design::inset(ui, "Stock lengths", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Bar length");
-            mm(ui, label, &mut s.length);
-        });
-        let mut remove = None;
-        for (i, v) in s.lengths.iter_mut().enumerate() {
+    if unlimited {
+        design::inset(ui, "Stock lengths", |ui| {
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label(format!("Option {}", i + 2));
-                mm(ui, label, v);
-                if ui.small_button("Remove").accessible_name(format!("Remove length option {}", i + 2)).on_hover_text("Remove this stock length option").clicked() {
-                    remove = Some(i);
-                }
+                let label = ui.label("Bar length");
+                mm(ui, label, &mut s.length);
             });
-        }
-        if let Some(i) = remove {
-            s.lengths.remove(i);
-        }
-        if ui.button("Add stock length").on_hover_text("Offer another length of stock for every section").clicked() {
-            s.lengths.push(s.length);
-        }
-    });
-    ui.add_space(4.0);
+            let mut remove = None;
+            for (i, v) in s.lengths.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(format!("Option {}", i + 2));
+                    mm(ui, label, v);
+                    if ui
+                        .small_button("Remove")
+                        .accessible_name(format!("Remove length option {}", i + 2))
+                        .on_hover_text("Remove this stock length option")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                s.lengths.remove(i);
+            }
+            if ui.button("Add stock length").on_hover_text("Offer another length of stock for every section").clicked()
+            {
+                s.lengths.push(s.length);
+            }
+        });
+        ui.add_space(4.0);
+    }
     design::inset(ui, "Allowances", |ui| {
         egui::Grid::new("bar_limits").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
             for (label, value, help) in [
@@ -340,7 +407,22 @@ fn settings_editor(ui: &mut egui::Ui, s: &mut Settings) {
             }
         });
         ui.add_space(6.0);
-        ui.checkbox(&mut s.common, "Share square ends").on_hover_text("Use one cut where two square ends meet. Other ends keep the set gap.");
+        ui.checkbox(&mut s.common, "Share square ends").on_hover_text("Use one cut where two square ends meet.");
+        ui.checkbox(&mut s.reverse,"Allow end-for-end reversal")
+            .on_hover_text("Try turning complete parts with their cuts and weld. Keep the original layout on a tie. Unequal angles and parts with measurements tied to one orientation stay as drawn.");
+        ui.add_space(3.);
+        ui.label(design::caption(ui, "Mitres"));
+        ui.radio_value(&mut s.mitres, Mitres::Off, "Keep full lengths")
+            .on_hover_text("Reserve the entire drawing length between the long points.");
+        ui.radio_value(&mut s.mitres, Mitres::Gap, "Nest matching mitres")
+            .on_hover_text("Place matching slopes closer along the bar. Keep the part gap between the cuts.");
+        ui.radio_value(&mut s.mitres, Mitres::Fit, "Fit unequal mitres")
+            .on_hover_text("Try matching and unequal planar slopes. Keep both cuts and a positive axial gap at the closest point. Check head clearance separately.");
+        ui.radio_value(&mut s.mitres, Mitres::Share, "Share planar mitres")
+            .on_hover_text("Use one pass for coincident planes. A radial cut or chosen start stays separate. Check kerf, access and the LT8 layout separately.");
+        if s.mitres == Mitres::Share {
+            ui.label(design::secondary("Shared mitres need LT8 review."));
+        }
     });
 }
 
@@ -350,7 +432,7 @@ fn swatch(ui: &mut egui::Ui, color: Color32, name: &str) {
     ui.label(design::secondary(name));
 }
 
-fn part_color(i: usize) -> Color32 {
+pub(crate) fn part_color(i: usize) -> Color32 {
     let [r, g, b] = [
         [78, 70, 194], [12, 120, 116], [172, 81, 28], [35, 104, 177],
         [164, 54, 108], [100, 102, 41], [104, 67, 155], [16, 111, 133],
@@ -358,34 +440,75 @@ fn part_color(i: usize) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn diagram(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], s: &Settings, max: f64, index: usize, selected: Option<usize>, height: f32) -> Option<(usize, bool)> {
+fn diagram(
+    ui: &mut egui::Ui,
+    bar: &Bar,
+    parts: &[TubePart],
+    s: &Settings,
+    max: f64,
+    index: usize,
+    selected: Option<usize>,
+    height: f32,
+) -> Option<(usize, bool)> {
     let (r, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let part = &parts[bar.pieces.first()?.part];
     let t = th();
     let p = ui.painter().with_clip_rect(r);
-    let fill = if selected.is_some() { t.accent_soft } else if response.hovered() || response.has_focus() { t.hover } else { t.pane_header };
+    let fill = if selected.is_some() {
+        t.accent_soft
+    } else if response.hovered() || response.has_focus() {
+        t.hover
+    } else {
+        t.pane_header
+    };
     p.rect_filled(r, 6, fill);
-    p.rect_stroke(r, 6, Stroke::new(1.0, if selected.is_some() { t.accent_fg } else { t.border }), egui::StrokeKind::Inside);
+    p.rect_stroke(
+        r,
+        6,
+        Stroke::new(1.0, if selected.is_some() { t.accent_fg } else { t.border }),
+        egui::StrokeKind::Inside,
+    );
     let body = r.shrink2(Vec2::new(12.0, 9.0));
     let top = body.top() + 9.0;
-    let number = format!("Bar {}    ·    {} mm", index + 1, fmt(bar.length));
-    let section = format!("{}  {} mm    ·    {}", part.section.shape.name(), part.section.label(), material_name(part));
+    let source = bar.stock_ref.as_ref().map_or_else(String::new, |r| format!("    ·    {r}"));
+    let weld = match bar.weld_position(parts) {
+        Ok(Some(position)) => format!("    ·    Weld {position}"),
+        Ok(None) => String::new(),
+        Err(_) => "    ·    Check weld positions".into(),
+    };
+    let number = format!("Bar {}    ·    {} mm{weld}{source}", index + 1, fmt(bar.length));
+    let section =
+        format!("{}  {} mm    ·    {}", part.section.shape.name(), part.section.dimensions(), material_name(part));
     let heading = format!("{number}    ·    {section}");
-    let right = format!("{}    ·    {:.1}% in parts", design::count(bar.pieces.len(), "piece"), 100.0 * bar.used / bar.length);
-    let label = p.text(Pos2::new(body.right(), top), Align2::RIGHT_CENTER, &right, FontId::proportional(13.0), t.text_dim);
+    let right = format!(
+        "{}    ·    {:.1}% in parts",
+        design::count(bar.pieces.len(), "piece"),
+        100.0 * bar.occupied() / bar.length
+    );
+    let label =
+        p.text(Pos2::new(body.right(), top), Align2::RIGHT_CENTER, &right, FontId::proportional(13.0), t.text_dim);
     let clip = Rect::from_min_max(body.min, Pos2::new(label.left() - 8.0, body.bottom()));
     let stacked = height > 96.0;
     let font = design::weight(ui, 14.0);
     let (short, _) = design::elide(ui, if stacked { &number } else { &heading }, font.clone(), clip.width());
     p.with_clip_rect(clip).text(Pos2::new(body.left(), top), Align2::LEFT_CENTER, short, font, t.text_strong);
     if stacked {
-        design::row_label(ui, Pos2::new(body.left(), top + 20.0), body.right(), &section, FontId::proportional(13.0), t.text);
+        design::row_label(
+            ui,
+            Pos2::new(body.left(), top + 20.0),
+            body.right(),
+            &section,
+            FontId::proportional(13.0),
+            t.text,
+        );
     }
 
     // Draw all bars at the same scale. Even a narrow piece can be selected
     // by its numbered row in the list below.
     let x = |mm: f64| body.left() + body.width() * (mm / max) as f32;
-    let segment = |a: f64, b: f64| Rect::from_min_max(Pos2::new(x(a), body.bottom() - 53.0), Pos2::new(x(b), body.bottom() - 23.0));
+    let segment = |a: f64, b: f64| {
+        Rect::from_min_max(Pos2::new(x(a), body.bottom() - 53.0), Pos2::new(x(b), body.bottom() - 23.0))
+    };
     let stock = segment(0.0, bar.length);
     p.rect_filled(stock, 0, t.border);
     for reserve in [segment(0.0, s.trim), segment(bar.length - s.tail, bar.length)] {
@@ -396,7 +519,10 @@ fn diagram(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], s: &Settings, max: 
         hatch.rect_filled(reserve, 0, t.control_edge);
         let mut a = reserve.left() - reserve.height();
         while a < reserve.right() {
-            hatch.line_segment([Pos2::new(a, reserve.bottom()), Pos2::new(a + reserve.height(), reserve.top())], Stroke::new(1.0, t.panel));
+            hatch.line_segment(
+                [Pos2::new(a, reserve.bottom()), Pos2::new(a + reserve.height(), reserve.top())],
+                Stroke::new(1.0, t.panel),
+            );
             a += 7.0;
         }
     }
@@ -421,39 +547,73 @@ fn diagram(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], s: &Settings, max: 
     let mut hit = None;
     for (i, item) in bar.pieces.iter().enumerate() {
         let rect = segment(item.start, item.end);
-        let over = hover.is_some_and(|v| rect.contains(v));
+        let next = bar.pieces.get(i + 1).map_or(0., |p| p.gain);
+        let band = band::Band::new(rect, x(item.start + item.gain), x(item.end - next));
+        let over = hover.is_some_and(|v| band.contains(v));
         if over {
             hit = Some(i);
         }
         if rect.width() < 0.5 && i > 0 && x(bar.pieces[i - 1].start).floor() == rect.left().floor() {
             continue;
         }
-        p.rect_filled(rect, 0, part_color(item.part));
-        if rect.width() >= 3.0 {
-            p.vline(rect.left(), rect.y_range(), Stroke::new(1.0, Color32::WHITE));
-        }
-        if (selected == Some(i) || over) && rect.width() > 6.0 {
-            p.rect_stroke(rect.shrink(2.0), 1, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
-        }
+        let rect = if item.gain > 0. || next > 0. {
+            band.paint(&p, part_color(item.part), Color32::WHITE, selected == Some(i) || over);
+            band.label
+        } else {
+            p.rect_filled(rect, 0, part_color(item.part));
+            if rect.width() >= 3.0 {
+                p.vline(rect.left(), rect.y_range(), Stroke::new(1.0, Color32::WHITE));
+            }
+            if (selected == Some(i) || over) && rect.width() > 6.0 {
+                p.rect_stroke(rect.shrink(2.0), 1, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+            rect
+        };
         if rect.width() > 23.0 {
             let name = &parts[item.part].name;
-            let mut tag = p.layout_no_wrap(name.clone(), FontId::proportional(12.0), Color32::WHITE);
+            let label = if item.reversed { format!("REV · {name}") } else { name.clone() };
+            let mut tag = p.layout_no_wrap(label, FontId::proportional(12.0), Color32::WHITE);
             if tag.size().x + 10.0 > rect.width() {
-                tag = p.layout_no_wrap(format!("#{}", i + 1), FontId::proportional(12.0), Color32::WHITE);
+                tag = p.layout_no_wrap(
+                    format!("{}#{}", if item.reversed { "R" } else { "" }, i + 1),
+                    FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
             }
-            if tag.size().x + 4.0 > rect.width() { continue; }
+            if tag.size().x + 4.0 > rect.width() {
+                continue;
+            }
             let at = rect.center() - tag.size() / 2.0;
             p.with_clip_rect(rect).galley(at, tag, Color32::WHITE);
         }
     }
-    let info = format!("{} mm front trim    ·    {} mm in parts    ·    {} mm {rest}    ·    {} mm tail",
-        fmt(s.trim), fmt(bar.used), fmt(bar.leftover), fmt(s.tail));
+    let gain = bar.gain();
+    let savings = if gain > 0. { format!("    ·    {} mm saved", fmt(gain)) } else { String::new() };
+    let info = format!(
+        "{} mm front trim    ·    {} mm in parts{savings}    ·    {} mm {rest}    ·    {} mm tail",
+        fmt(s.trim),
+        fmt(bar.used - gain),
+        fmt(bar.leftover),
+        fmt(s.tail)
+    );
     let font = FontId::proportional(12.0);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected.is_some(), format!("{heading} · {right} · {info}")));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::RadioButton,
+            true,
+            selected.is_some(),
+            format!("{heading} · {right} · {info}"),
+        )
+    });
     let (mut short, cut) = design::elide(ui, &info, font.clone(), body.width());
     if cut {
-        let compact = format!("Trim {} mm · Parts {} mm · {} mm {rest} · Tail {} mm",
-            fmt(s.trim), fmt(bar.used), fmt(bar.leftover), fmt(s.tail));
+        let compact = format!(
+            "Trim {} mm · Parts {} mm · {} mm {rest} · Tail {} mm",
+            fmt(s.trim),
+            fmt(bar.used - gain),
+            fmt(bar.leftover),
+            fmt(s.tail)
+        );
         short = design::elide(ui, &compact, font.clone(), body.width()).0;
     }
     p.text(body.left_bottom(), Align2::LEFT_BOTTOM, short, font, t.text_dim);
@@ -462,17 +622,43 @@ fn diagram(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], s: &Settings, max: 
     }
     if let Some(i) = hit {
         let item = &bar.pieces[i];
-        response.on_hover_text(format!("#{}  {}  ·  {} mm\n{} to {} mm{}", i + 1, parts[item.part].name,
-            fmt(parts[item.part].length), fmt(item.start), fmt(item.end), if item.shared { "  ·  shared start" } else { "" }));
+        let mut saving = saved_at_start(item);
+        if item.reversed {
+            saving.push_str("  ·  Reversed");
+        }
+        response.on_hover_text(format!(
+            "#{}  {}  ·  {} mm\n{} to {} mm{}{saving}",
+            i + 1,
+            parts[item.part].name,
+            fmt(parts[item.part].length),
+            fmt(item.start),
+            fmt(item.end),
+            if item.shared { "  ·  shared start" } else { "" }
+        ));
     } else {
-        response.on_hover_text(format!("{heading}\n{info}\nPick a piece for its position. Double-click to open Part 3D."));
+        response
+            .on_hover_text(format!("{heading}\n{info}\nPick a piece for its position. Double-click to open Part 3D."));
     }
     None
 }
 
+fn saved_at_start(item: &crate::engine::bars::Piece) -> String {
+    if item.gain > 0. {
+        format!("\nNested mitres save {} mm along the bar. The slope shows this range.", fmt(item.gain))
+    } else {
+        String::new()
+    }
+}
+
 /// UX10: keep the length and position in view together. At high zoom
 /// put the range on the next line with its own origin label.
-fn piece_table(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], selected: usize, reveal: bool) -> Option<(usize, bool)> {
+fn piece_table(
+    ui: &mut egui::Ui,
+    bar: &Bar,
+    parts: &[TubePart],
+    selected: usize,
+    reveal: bool,
+) -> Option<(usize, bool)> {
     let mut picked = None;
     let t = th();
     let width = (ui.available_width() - 12.0).max(336.0);
@@ -491,41 +677,74 @@ fn piece_table(ui: &mut egui::Ui, bar: &Bar, parts: &[TubePart], selected: usize
         }
     }
     let show = design::reveal_selection(ui, (selected, bar.pieces.len(), stacked)) || reveal;
-    design::visible_rows(ui, egui::ScrollArea::both(), ("bar_positions", stacked), height, bar.pieces.len(), show.then_some(selected), |ui, range| {
-        for i in range {
-            let item = &bar.pieces[i];
-            let part = &parts[item.part];
-            let (r, row) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-            let length = format!("{} mm", fmt(part.length));
-            let range = format!("{} to {} mm", fmt(item.start), fmt(item.end));
-            let start = if item.shared { "Shared start" } else if stacked { "Separate start" } else { "Separate" };
-            let detail = format!("Piece {} · {} · {length}\n{range} from front · {start}", i + 1, part.name);
-            row.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, i == selected, &detail));
-            design::table_row(ui, &row, i == selected, i % 2 == 1);
-            let p = ui.painter_at(r);
-            let top = r.top() + 13.0;
-            let at = |x| Pos2::new(x, top);
-            let font = FontId::proportional(13.0);
-            p.text(at(r.left() + 9.0), Align2::LEFT_CENTER, format!("#{}", i + 1), font.clone(), t.text_dim);
-            p.rect_filled(Rect::from_center_size(at(r.left() + 64.0), Vec2::splat(11.0)), 2, part_color(item.part));
-            let x = r.right() - if stacked { 8.0 } else { 266.0 };
-            let value = p.text(at(x), Align2::RIGHT_CENTER, length, font.clone(), t.text);
-            design::row_label(ui, at(r.left() + 79.0), value.left() - 10.0, &part.name, design::weight(ui, 13.0), t.text_strong);
-            let y = if stacked { top + 21.0 } else { top };
-            if stacked {
-                p.text(Pos2::new(r.left() + 9.0, y), Align2::LEFT_CENTER, format!("From front  ·  {range}"), font.clone(), t.text);
-            } else {
-                p.text(at(r.right() - 102.0), Align2::RIGHT_CENTER, range, font.clone(), t.text);
+    design::visible_rows(
+        ui,
+        egui::ScrollArea::both(),
+        ("bar_positions", stacked),
+        height,
+        bar.pieces.len(),
+        show.then_some(selected),
+        |ui, range| {
+            for i in range {
+                let item = &bar.pieces[i];
+                let part = &parts[item.part];
+                let (r, row) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+                let length = format!("{} mm", fmt(part.length));
+                let range = format!("{} to {} mm", fmt(item.start), fmt(item.end));
+                let start = match (item.gain > 0., item.shared, stacked) {
+                    (true, true, _) => "One mitre",
+                    (true, false, _) => "Two mitres",
+                    (_, true, _) => "Shared start",
+                    (_, _, true) => "Separate start",
+                    _ => "Separate",
+                };
+                let name = if item.reversed { format!("Reversed · {}", part.name) } else { part.name.clone() };
+                let detail = format!(
+                    "Piece {} · {} · {length}\n{range} from front · {start}{}",
+                    i + 1,
+                    name,
+                    saved_at_start(item)
+                );
+                row.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, i == selected, &detail));
+                design::table_row(ui, &row, i == selected, i % 2 == 1);
+                let p = ui.painter_at(r);
+                let top = r.top() + 13.0;
+                let at = |x| Pos2::new(x, top);
+                let font = FontId::proportional(13.0);
+                p.text(at(r.left() + 9.0), Align2::LEFT_CENTER, format!("#{}", i + 1), font.clone(), t.text_dim);
+                p.rect_filled(Rect::from_center_size(at(r.left() + 64.0), Vec2::splat(11.0)), 2, part_color(item.part));
+                let x = r.right() - if stacked { 8.0 } else { 266.0 };
+                let value = p.text(at(x), Align2::RIGHT_CENTER, length, font.clone(), t.text);
+                design::row_label(
+                    ui,
+                    at(r.left() + 79.0),
+                    value.left() - 10.0,
+                    &name,
+                    design::weight(ui, 13.0),
+                    t.text_strong,
+                );
+                let y = if stacked { top + 21.0 } else { top };
+                if stacked {
+                    p.text(
+                        Pos2::new(r.left() + 9.0, y),
+                        Align2::LEFT_CENTER,
+                        format!("From front  ·  {range}"),
+                        font.clone(),
+                        t.text,
+                    );
+                } else {
+                    p.text(at(r.right() - 102.0), Align2::RIGHT_CENTER, range, font.clone(), t.text);
+                }
+                let ink = if item.shared { t.ok_fg } else { t.text_dim };
+                p.text(Pos2::new(r.right() - 8.0, y), Align2::RIGHT_CENTER, start, font, ink);
+                if row.clicked() || row.double_clicked() {
+                    picked = Some((i, row.double_clicked()));
+                }
+                row.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{detail}\nDouble-click to open Part 3D."));
             }
-            let ink = if item.shared { t.ok_fg } else { t.text_dim };
-            p.text(Pos2::new(r.right() - 8.0, y), Align2::RIGHT_CENTER, start, font, ink);
-            if row.clicked() || row.double_clicked() {
-                picked = Some((i, row.double_clicked()));
-            }
-            row.on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{detail}\nDouble-click to open Part 3D."));
-        }
-    });
+        },
+    );
     picked
 }
 

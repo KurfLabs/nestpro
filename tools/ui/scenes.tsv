@@ -249,10 +249,13 @@ stock-remnants	dcx	Nesting/Home/Stock:Remnants	0	-	=Minimum remnant area
 stock-remove	dcx	Nesting/Home/Stock:Stock	0	stock-DEMO-R1	=Remove from stock|=Cancel
 stock-sheets	dcx	Nesting/Home	0	-	=DEMO-R1 ×1 · 1 used
 stock-size	dcx	Nesting/Home/Sheets	0	-	=Swap length and width
+tube-bar-print	d	Bars/Home/Tube	0	bar-1 tube-1	=US Letter|=All bars
 tube-bar-review	dcx	Bars/Home/Tube/Program	0	bar-1 programs-2 tube-1	=Next bar|=Save review…
+tube-bar-stock	d	Bars/Home/Tube	0	bar-1 tube-1	=Refresh stock|=Receive bars
 tube-bars	dcx	Bars/Home/Tube	0	bar-1 tube-1	=Find piece by reference|~3 bars · 7 pieces
 tube-check	cx	Part3D/Home/Tube	0	feature-1 tube-3	~Feature 1 · Ø30 hole
-tube-details	cx	Part3D/Home/Tube	0	feature-2 tube-1	~Checks passed
+tube-copy-part	d	Part3D/Home/Tube	0	tube-1	~Copy tube part
+tube-details	cx	Part3D/Home/Tube	0	feature-2 tube-1	~Drawing checked|~Feature 2 · 40 × 24 rectangle R4
 tube-during	dcx	Part3D/Home/Tube	0	feature-3 tube-1 tube-run	=✔ Start cut
 tube-end	dcx	Part3D/Home/Tube	0	feature-3 tube-1 tube-run	=✔ Separation cut
 tube-features	x	Part3D/Home/Tube	0	tube-1	=Hole
@@ -262,19 +265,23 @@ tube-hidden	dcx	Part3D/Home/Tube/Folded	0	feature-2 tube-1	=Separation cut
 tube-hole	dcx	Part3D/Home/Tube	0	tube-1	=Diameter|~Round hole
 tube-new	dcx	Part3D/Home/Tube	0	new-tube tube-1	~Square tube
 tube-no-bars	dcx	Bars/Home/Tube	0	bar-1	~Add a tube part to nest on bars
+tube-order	d	Part3D/Home/Tube	0	tube-1	~Review cut order
 tube-part	dcx	Part3D/Home/Tube	0	feature-2 tube-1	=DEMO-TUBE-1
+tube-pattern	d	Part3D/Home/Tube	0	tube-1	~Feature pattern
 tube-pending	dcx	Bars/Home/Tube	0	bar-1 tube-1	~Tube order
 tube-playback	dcx	Part3D/Home/Tube	0	tube-1 tube-run	*Start cut
 tube-positions	x	Bars/Home/Tube	0	bar-1 tube-1	~Bar 1 of 3
+tube-presets	d	Jobs/Home/Tube/Program	0	tube-1	=New preset|=Refresh presets
 tube-profile-material	dcx	Part3D/Home/Tube	1	new-tube tube-1	@Material|=Brass
 tube-program	dcx	Jobs/Home/Tube/Program	0	programs-1 tube-1	~Cut (mm)|=Close
+tube-program-status	d	Jobs/Home/Tube/Program	0	tube-1	=Check again|=Change selection
 tube-rectangle	dcx	Part3D/Home/Tube	0	tube-1	=Kind|~Rectangle
 tube-rectangular	dcx	Part3D/Home/Tube	0	feature-1 tube-3	=1 Ø30 hole · Side · 60
 tube-round	dcx	Part3D/Home/Tube	0	feature-2 tube-2	=1 Ø16 hole · 0° round · 80
 tube-seam	cx	Part3D/Home/Tube	0	feature-1 tube-2	~0° to 360°
-tube-selected	dcx	Bars/Home/Tube/Program	0	bar-1 programs-1 tube-1	=Save review…|~Bar 1
+tube-selected	dcx	Bars/Home/Tube/Program	0	bar-1 programs-1 tube-1	=Save review…|~Sample job 1-3.0000-B001
 tube-slot	dcx	Part3D/Home/Tube	0	tube-2	~Slot|=Around
-tube-solid	d	Part3D/Home/Tube	0	feature-2 tube-1	=Left end bevel
+tube-solid	d	Part3D/Home/Tube	0	feature-2 tube-1	=Set entry|=Set finish|~Feature 2 · 40 × 24 rectangle R4
 tube-start	dcx	Part3D/Home/Tube	0	-	~Create the first tube part
 tube-unrolled	cx	Part3D/Home/Tube	0	feature-2 tube-1	~Flat faces
 updates-notes	dcx	Nesting/Home/Settings:About	0	-	~Tube work|~Sheet work

@@ -54,10 +54,20 @@ pub mod sheetlist;
 pub mod stockflow;
 pub mod tube;
 pub mod bars;
+pub mod barpaper;
+pub mod barstock;
 pub mod tubeplan;
+pub mod programstatus;
 pub mod tubeprogram;
+pub mod tubeplay;
+pub mod tubebook;
+pub mod tubesizes;
 pub mod tubecam;
+pub mod tubestep;
+pub mod tubedxf;
+pub mod tubelt8;
 pub mod tubebench;
+pub mod tubebpx;
 
 use crate::cnc::{self, ManualCut, SheetPlan};
 use crate::cutoff::{self, CutKind, CutLine};
@@ -2851,6 +2861,14 @@ fn blm_sets<'m>(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat],
     Ok(sets)
 }
 
+fn export_parts_csv(parts: &[Part], sheets: &[Vec<Placed>], formats: &[SheetFormat]) -> String {
+    let mut csv = String::from("reference,shape,width_mm,height_mm,quantity,nested\n");
+    for (i, p) in parts.iter().enumerate() {
+        csv.push_str(&format!("{},{},{:.1},{:.1},{},{}\n", p.name.replace(',', " "), p.shape.label(), p.w, p.h, p.qty, nest::placed_on(sheets, formats, i)));
+    }
+    csv
+}
+
 /// Write every sheet's machine program (G-code, or BLM LC5 sets) and the CSV
 /// parts report into `base\<job>`.
 #[allow(clippy::too_many_arguments)]
@@ -2952,10 +2970,7 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
             files.push(f);
         }
         remove_stale_programs(&dir, job_name, post, blm, &files)?;
-        let mut csv = String::from("reference,shape,width_mm,height_mm,quantity,nested\n");
-        for (i, p) in parts.iter().enumerate() {
-            csv.push_str(&format!("{},{},{:.1},{:.1},{},{}\n", p.name.replace(',', " "), p.shape.label(), p.w, p.h, p.qty, nest::placed_on(sheets, formats, i)));
-        }
+        let csv = export_parts_csv(parts, sheets, formats);
         let f = dir.join("parts.csv");
         std::fs::write(&f, csv)?;
         files.push(f);

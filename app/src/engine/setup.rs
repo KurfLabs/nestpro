@@ -318,7 +318,7 @@ pub fn places(cfg: &AppSettings, r: &Roots) -> Vec<Place> {
     let sub = |n: &str| lib.join(n);
     add(Area::Library, "Jobs", sub("Jobs"), "Saved jobs, in a numbered folder for each thousand", "The first job saved to the Library");
     add(Area::Library, "Products", sub("Products"), "Library parts, numbered the same way", "The first part saved to the Library");
-    add(Area::Library, crate::stock::FOLDER, sub(crate::stock::FOLDER), "The sheet stock and the material list", "The first stock or material change");
+    add(Area::Library, crate::stock::FOLDER, sub(crate::stock::FOLDER), "Sheet and bar stock and the material list", "The first stock or material change");
     add(Area::Library, super::inuse::FOLDER, sub(super::inuse::FOLDER), "Which PC has which job open, one small file each", "The first job opened with \"warn when someone else has it\" on");
     add(Area::Library, super::feedback::FOLDER, sub(super::feedback::FOLDER), "Notes saved with Feedback, a folder each", "The first note saved");
     if r.shop {

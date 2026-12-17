@@ -74,16 +74,96 @@ In **Jobs**, choose **Tube parts**. Open **Part 3D** to draw or check a design.
 check the stock lengths, trim, tail and gap, then choose **Nest bars**. Select a
 piece to see its position. Create a program for the selected bar or all bars.
 
-The saved JSON contains nominal 3D cut paths for offline review only. Stock lengths
-are assumed available and reusable lengths are marked without booking inventory.
-**LT8 from BPF** regenerates a main program for inspection from an existing part
-file with machine settings. Neither route creates a loadable machine package.
+For a single solid, choose **Import STEP**. Check the ends and openings,
+turn the part or choose a different angle or channel orientation, then
+choose the material and **Add STEP part**. The [STEP guide](docs/lt8-coverage.md#import-one-step-solid)
+lists the supported cuts and the matching agent commands.
+
+Draw round, square, rectangular or flat oval tube, angle and U or C channel. Set the
+opening, wall, outside bend, inside root and free-edge radius. Check the
+available flats and look at **End** in Part 3D before nesting. Open end cuts
+stop at the free edge. Use **End cuts** to cope one angle leg or set back
+each channel flange separately.
+
+In the new part or part editor, use **Save size** to keep the section and
+grades in the Library. **Saved sizes** recalls them for other parts and bar
+receipts. Keep LT8 settings and process choices in **Settings → Machines →
+LT8 presets**. Check the material code against the stock on every study.
+See [reusing stock sizes](docs/lt8-coverage.md#reuse-a-stock-size) and
+[machine presets](docs/lt8-coverage.md#keep-a-machine-and-material-for-the-next-job).
+
+By default the selected stock lengths are unlimited. To plan with real counts,
+open **Bar stock → Receive bars**, pick a matching part or size and enter the lot.
+Select **Use Library stock** and nest. Each bar shows its source. Planning
+leaves the counts alone. After cutting the whole layout, use **Review bars
+used** to record the bars and any drops you measured. Stock changes are
+separate from job undo.
+
+Use **Tongues and notches** on box or round tube. On round tube give
+the centre angle and measure the width along the outside. In **End profiles**,
+enter measured positions and setbacks for an end that changes direction
+on the same face.
+
+Choose **Contour** to enter a window point by point. On box tube the
+outline can run over a corner. On angle or channel it can cross a heel.
+**Split scrap** cuts through the waste before the opening releases.
+**Mark** adds a surface line or lettering. The preview counts cuts and marks separately.
+Select a hole, slot or rectangle in **Part 3D** to add tabs. Amber segments
+show where the laser stays off. Use **Individual tabs** to position each
+one from the selected start. The preview keeps optional tabs in place.
+Choose **Lead type** for an automatic approach, a straight move or a
+tangent arc. Tab restarts and arc leads need separate process review.
+On a flat hole, look for **Estimated finish** to see the two closing
+distances the LT8 study will use. Choose **Set finish** to enter a measured
+pair. On a projected round hole without tabs, use **Set finish** to position
+arc joins and finishing stops. The LT8 study checks curve spacing at
+both the outside and the bore.
+
+**Create part program** shows nominal paths. **LT8 from BPF** compares
+regenerated programs and tables to a saved part. **Stored records** checks
+the repacked documents and program bytes in memory.
+
+**Editable BPF copies and new LT8 studies are disabled (TUB-286).**
+Each conversion can mirror an asymmetric part, even when a round trip
+matches the saved program. Check any earlier copies against the original
+solid. Use **Import STEP** for editing. Use the original CAM for path review.
+On **Part 3D**, use **Stock properties** to check the metal area,
+balance point, resting contacts, gross weight and outside radius of a blank.
+Choose **Outline edges** to inspect the length of each flat, root or toe
+and its position on the section. A conflicting saved outline blocks an
+editable copy even when the program text matches.
+In a saved LT8 program review, use **Path** to inspect a cut, its signed
+cutting-front angle and any small gaps closed by the post. Use
+**Show in main** to jump to the program lines. In **Path** or **Trim path**,
+use **Play path** to follow each command, condition and restart across the
+program. **Open line** shows the printed command. Playback counts review
+events per second. It leaves machine timing and conditional choices open.
+Open [**Head**](docs/lt8-coverage.md#check-head-clearance-within-a-cut)
+to estimate the gap between the head and uncut stock along each cut.
+Enter the measured profile including stand-off or check just the body
+listed by a compatible target. **Open on path** shows the limiting move.
+This check excludes transfers, restart motion, clamps and the chuck.
+On saved work,
+`tube-bench --travel_check=true` requires both complete travel lists.
+**Check bar nest**
+checks a completed BPX layout.
+Each saves a separate JSON review. **Jobs → Program status** compares
+saved reviews and the sheet export with this order. One design file
+credits no bar quantities. Machine packages and transfer remain
+open. See [LT8 coverage, examples and limits](docs/lt8-coverage.md).
 
 ```sh
+nestpro tube-section DEMO-001.snjob --part=1 --out=stock-details.json
 nestpro tube-program DEMO-001.snjob --part=1 --out=part-review.json
+nestpro tube-order DEMO-001.snjob --part=1 --auto=travel --settings=target.ini --grade=FE --preview=true
 nestpro tube-nest DEMO-001.snjob --length=6000 --lengths=3000,4500 --trim=10 --tail=200 --gap=5 --common=true
 nestpro tube-bars DEMO-001.snjob
+nestpro tube-print DEMO-001.snjob --bar=all --paper=letter --out=bar-plan.pdf
 nestpro tube-program DEMO-001.snjob --bar=all --out=bar-review.json
+nestpro program-status DEMO-001.snjob --reviews=bar-review.json --require=paths
+nestpro tube-bpf --file=DEMO.bpf --head_check=report --out=body-review.json
+nestpro tube-bpf --file=DEMO.bpf --playback=main --setup_check=true --move_check=true --out=path-review.json
+nestpro tube-bench --folder=references --rebuild=true --setup_check=true --move_check=true
 ```
 
 ## For agents and scripts: command line and MCP

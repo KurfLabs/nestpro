@@ -99,7 +99,7 @@ name and Enter picks the first match.
 |---|---|
 | Shop | Library identity and access, administrator PC, joining, other PCs, backups and recovery. Keep the scope of shared changes explicit. |
 | General | Part technology, jobs in use, naming and prefix or suffix, smoothing, marking text, sample jobs, database jobs and unavailable commands. |
-| Appearance | Theme previews, scrolling and interface scale. A check identifies the current choice. The sun and moon override the desktop preference. Choose **Follow system** to restore it. |
+| Appearance | Choose a theme, scroll speed and interface size. Each mode remembers its own accent. Pick a swatch or enter six hex digits and press Enter or **Apply color**. **Reset color** restores the current mode’s default. The sun and moon override the desktop preference. Choose **Follow system** to restore it. |
 | Shortcuts | Search gestures, combinations and actions. Copy the reference for use away from this screen. |
 | Connections | Pick the profile to edit and identify the one in use. Review credentials, test, open the database or confirm removal. |
 | Machines & output | Identify the active machine separately from the machine being edited. Group process, post, gas, programs folder, post files, quality names, size rules and cut order. Look up switches by code, name or changes made here. |
@@ -108,7 +108,7 @@ name and Enter picks the first match.
 | Materials | Match names, aliases or standards. Inspect one grade, review the list and explicitly save or undo the draft. |
 | Folders | Export, Library, auto-refresh and optional installation folders. The Library path is applied when typing is finished. Confirm creating a Library. |
 | ERP / MES | Connection, token source and test are distinct from work ownership, work stations, operation and equipment mappings, reporting and drawing units. Changing connection details clears an old test result. |
-| Agents | Test local access, find the correct client, copy its command or configuration and check the script examples. |
+| Agents | Test local access, select a client by logo and copy its command or configuration. VS Code uses the workspace file `.vscode/mcp.json`. Cursor and Windsurf share the **Other agents** example. |
 | About | Identify the build, settings file, active machine, database and update options for the platform. |
 
 For a work order, narrow the waiting list, review its operations and select
@@ -128,7 +128,7 @@ provide small controls shared by lists, menus and view tools.
 |---|---|
 | Type | Use IBM Plex Sans regular for body and controls at 13.5 points, supporting text at 12, semibold for section and page names, and 17 for a principal heading. Reserve 13 point monospace for code, identifiers and program lines. Keep the bundled symbol fallback. |
 | Geometry | Start with 12 points of panel padding, 8 between adjacent controls and 4 between related rows. Standard controls are 28 points high and principal actions are 32. Use an 8 point corner radius on panels. Tighter menus and drawing handles have their own hit targets. |
-| Color | Use the current theme for the field, panel, card, hover, border, selection and text roles. Blue locates or selects. Green indicates a positive result, amber requires attention and red marks a problem or removal. Pair color with words, a mark or a distinct edge. Preserve geometry and cut-quality colors. |
+| Color | Use the current theme for the field, panel, card, hover, border, selection and text roles. By default, Light uses blue for selections and actions. Dark uses copper against black and charcoal. Custom accents adjust for contrast. Green indicates a positive result, yellow or amber requires attention and red marks a problem or removal. Pair color with words, a mark or a distinct edge. Preserve geometry and cut-quality colors. |
 | Composition | Use `toolbar` or `strip` for related commands, `section` for a named task, `inset` for a smaller group and `actions` for its decisions. Give each area one clear next step. Avoid a separate box around every label. |
 | Lists | Start with `search`, `record`, `check_record`, `choice` or `tab`. Use `pick_list` for a single choice or `ChoiceList::show_choices` for a custom list. Make the whole intended row interactive. Keep a separate control for an independent action such as locking stock. Reveal a changed selection once so the operator can still scroll away. Elide a long name by measured width and expose the full text on hover. |
 | Tables | Define each `column` with a minimum width, let descriptive columns grow and align numbers to the right. Use `table` for the header, row backgrounds and scrolling. Named columns expose the `ColumnHeader` role. Use `.hint()` to explain the basis of a quantity or percentage without adding an extra tab stop. Provide the selected index and use `reveal` for an external jump. Use `visible_rows` for a list with its own layout. |

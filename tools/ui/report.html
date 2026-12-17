@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:">
-<title>Desktop review · Nestpro</title>
+<title>Desktop checks · Nestpro</title>
 <style>
 :root{font:15px/1.5 system-ui,sans-serif;color:#182e46;background:#f1f5f9;--edge:#ced9e6;--blue:#105ca8}
 *{box-sizing:border-box}body,p,h1,h2,h3,figure{margin:0}header{background:#112940;color:#fff;padding:24px 4vw}
@@ -25,9 +25,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#eaf0f6;
 #counts{font-variant-numeric:tabular-nums}#counts strong{font-size:20px}#total{color:#4e6377}label>*{margin-left:6px}
 @media(max-width:740px){nav{position:static}label{display:flex;align-items:center}.frames{display:block}figure{margin:12px 0}}
 </style>
-<header><div><h1>Nestpro · Desktop review</h1><p id="display"></p></div><div id="counts"></div></header>
+<header><div><h1>Nestpro · Desktop checks</h1><p id="display"></p></div><div id="counts"></div></header>
 <nav aria-label="Filter scenes">
-<label>Show<select id="filter"><option value="review">Needs review</option><option value="failed">Failures</option><option value="all">All scenes</option></select></label>
+<label>Show<select id="filter"><option value="review">Changes</option><option value="failed">Failures</option><option value="all">All scenes</option></select></label>
 <label>Find<input type="search" id="query" placeholder="Scene, page or control"></label><span id="total" role="status"></span>
 </nav>
 <main><section id="overview" class="note" aria-label="Run details"></section><section id="list" aria-label="Results"></section></main>
@@ -45,7 +45,7 @@ function add(parent,tag,text,style) {
 }
 const plural=(n,label)=>n+" "+label+(n===1?"":"s");
 byId("display").textContent=run.display+" · "+plural(run.scenes,"scene");
-add(byId("counts"),"strong",run.failed+" failed · "+plural(run.changed,"visual change")+" · "+plural(run.tradeoffs,"measurement")+" to review");
+add(byId("counts"),"strong",run.failed+" failed · "+plural(run.changed,"visual change")+" · "+plural(run.tradeoffs,"measurement change"));
 const info=byId("overview");
 add(info,"h3",[plural(run.ribbon,"ribbon path"),plural(run.form,"form path"),plural(run.flows,"interaction"),plural(run.revealed,"hidden control")+" reached"].join(" · "));
 if(run.frames)add(info,"p",(run.comparisons?"Target and candidate show the starting view. Pink marks every changed pixel. ":"")+"Replay images show the result of input. Open any image at full resolution.");
@@ -80,7 +80,7 @@ function card(row) {
     img.loading="lazy";img.alt=row.name+" · "+label;img.src=href;
   }
   for(const metric of row.metrics) {
-    add(box,"p",metric.name+" · "+(metric.source||"design")+" "+metric.reference+" → "+metric.current+(metric.review?" · Review":""),"metrics");
+    add(box,"p",metric.name+" · "+(metric.source||"design")+" "+metric.reference+" → "+metric.current+(metric.review?" · Changed":""),"metrics");
   }
   const details=add(box,"details");
   add(details,"summary","Actions, focus and reproduction");

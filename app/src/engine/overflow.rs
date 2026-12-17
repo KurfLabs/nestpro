@@ -173,6 +173,23 @@ pub struct Earlier {
     pub unread: Option<String>,
 }
 
+/// EXP7, TU807. The export and the read-only status check recognize the
+/// same names. The status check never opens unrelated directory entries.
+pub(super) fn program_names(job_name: &str, post: &crate::post::PostConfig, blm_job: &str) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for k in 1..=999 {
+        let nest = crate::blm::nest_name(blm_job, k);
+        let bv = crate::bystar::program_name(job_name, k);
+        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML"), format!("{bv}.bvc"), format!("{bv}.ccp"), format!("{bv}.png")] {
+            names.insert(n.to_lowercase());
+        }
+        for ext in crate::post::PostConfig::PROGRAM_EXTENSIONS {
+            names.insert(crate::post::PostConfig::name_with(job_name, k, ext).to_lowercase());
+        }
+    }
+    names
+}
+
 /// This job's program files in `dir` as `post` and the LC5 job name
 /// `blm_job` name them (sheets 1–999): plain G-code (under any of the
 /// usual program extensions too, EXP7), OMAX `.omx`, LC5 `.zip` and `.XML`,
@@ -187,17 +204,7 @@ pub(super) fn job_programs(dir: &Path, job_name: &str, post: &crate::post::PostC
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], None),
         Err(e) => return (vec![], Some(e.to_string())),
     };
-    let mut names = std::collections::HashSet::new();
-    for k in 1..=999 {
-        let nest = crate::blm::nest_name(blm_job, k);
-        let bv = crate::bystar::program_name(job_name, k);
-        for n in [post.iso_file_name(job_name, k), crate::post::PostConfig::name_with(job_name, k, crate::omax::EXTENSION), format!("{nest}.zip"), format!("{nest}.XML"), format!("{bv}.bvc"), format!("{bv}.ccp"), format!("{bv}.png")] {
-            names.insert(n.to_lowercase());
-        }
-        for ext in crate::post::PostConfig::PROGRAM_EXTENSIONS {
-            names.insert(crate::post::PostConfig::name_with(job_name, k, ext).to_lowercase());
-        }
-    }
+    let names = program_names(job_name, post, blm_job);
     let mut out: Vec<PathBuf> = vec![];
     let mut unread = None;
     for e in rd {

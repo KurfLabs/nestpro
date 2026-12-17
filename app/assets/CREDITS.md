@@ -8,4 +8,18 @@
   (https://github.com/jslegers/emoji-icon-font, MIT).
 - [IBM Plex Sans](https://github.com/IBM/plex/tree/master/packages/plex-sans/fonts/complete/ttf)
   Regular and SemiBold, © IBM Corp., bundled unchanged under the
-  [SIL Open Font License 1.1](OFL-Plex.txt). Used only for the desktop interface.
+  [SIL Open Font License 1.1](OFL-Plex.txt). Used for the desktop interface and embedded in operator bar plans.
+- [zlib-bitexact-rs](https://docs.rs/zlib-bitexact-rs/0.131.1/) provides the
+  deflate encoder for offline comparisons of stored records. See the bundled
+  [BSD 3-Clause and zlib notices](zlib-bitexact-LICENSE.txt).
+
+## Settings → Agents
+
+The following unmodified product marks identify compatible clients. Each
+mark belongs to its respective owner. They are bundled for offline use.
+
+- [Claude](https://claude.com/icon.png) for Claude Desktop and Claude Code, Anthropic
+- [OpenAI](https://openai.com/apple-touch-icon.png) for Codex, OpenAI
+- [Cursor](https://cursor.com/marketing-static/icon-192x192-light.png), Cursor
+- [Visual Studio Code](https://code.visualstudio.com/assets/apple-touch-icon.png), Microsoft
+- [Windsurf](https://windsurf.com/favicon.png), Windsurf

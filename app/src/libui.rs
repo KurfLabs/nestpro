@@ -699,7 +699,8 @@ impl App {
         } else {
             None
         };
-        let r = lib.save_job_with(to, &name, folder, self.spec.material, || {
+        let materials = crate::jobfile::materials(self.spec.material, self.tube_parts());
+        let r = lib.save_job_with(to, &name, folder, &materials, || {
             // Overwrite (LB9): their sheets go back to stock and their unused
             // remnants come out, then this job is booked as a new one. Done
             // once: saving again after a failure books only what changed.

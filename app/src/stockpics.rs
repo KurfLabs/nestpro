@@ -328,10 +328,10 @@ pub(crate) fn efficiency(ui: &mut Ui, settings: &crate::stock::StockSettings, un
     ui.label(design::secondary(format!("{}  ·  {}", unit.size(e.spec.w, e.spec.h, 0), mode.label())));
     e.paint(ui, mode);
     ui.label(design::secondary(match mode {
-        EffMode::RealArea => "Blue counts the parts, excluding holes.",
-        EffMode::ExternalArea => "Blue counts each outer profile, including its holes.",
-        EffMode::RectangularArea => "Blue counts the rectangle around each part.",
-        EffMode::PartsBox => "Blue counts one rectangle from the sheet origin to the farthest edges of the layout.",
+        EffMode::RealArea => "The shaded area excludes holes.",
+        EffMode::ExternalArea => "The shaded area includes holes inside each outer profile.",
+        EffMode::RectangularArea => "Each shaded rectangle encloses one part.",
+        EffMode::PartsBox => "The shaded rectangle runs from the sheet origin to the farthest edges of the layout.",
     }));
 }
 

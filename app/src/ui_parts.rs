@@ -4,7 +4,7 @@
 use crate::design::ChoiceList;
 use crate::controls::Mark;
 use crate::design::{self, heading, weight};
-use crate::theme::{TITLE, TITLE_ACCENT, TITLE_HOVER, TITLE_MUTED};
+use crate::theme::{TITLE_EDGE, TITLE_HOVER, TITLE_MUTED};
 use crate::engine::arrange::Dir;
 use crate::nest::{Part, Shape, P};
 use crate::theme::{is_dark, paint_gradient, small_column, th};
@@ -65,6 +65,7 @@ pub enum Icon {
     MirrorTb,
     Times,
     Program,
+    BarPrint,
     CutPath,
     Fit,
     Numbers,
@@ -232,11 +233,11 @@ fn gas_short(g: &crate::gas::JobGas) -> String {
 /// window (dragged to the right, takes what is wholly inside) with a solid
 /// light indigo edge, a crossing window (to the left, takes what it touches)
 /// with a dashed green edge. The drawing canvas is dark in both themes, so
-/// both take the dark theme's bright colours.
+/// both use bright line colours.
 pub fn paint_select_window(painter: &egui::Painter, r: Rect, take: crate::engine::selection::Take) {
     use crate::engine::selection::Take;
     let col = match take {
-        Take::Inside => crate::theme::DARK.accent_fg,
+        Take::Inside => crate::theme::DIAGRAM_ACCENT,
         Take::Touching => crate::theme::DARK.ok_fg,
     };
     // A window started before a zoom can reach far past the canvas: only
@@ -459,7 +460,7 @@ pub fn paint_texts(painter: &egui::Painter, part: &Part, map: &crate::view::Map,
 
 pub fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, dim: bool) {
     let t = th();
-    let (ink, accent) = if dim { (with_alpha(t.text_dim, 140), with_alpha(t.text_dim, 140)) } else { (t.text, t.accent_fg) };
+    let (ink, accent) = if dim { (with_alpha(t.text_dim, 140), with_alpha(t.text_dim, 140)) } else { (t.text, t.icon_detail()) };
     draw_icon_with(p, r, icon, ink, accent, false);
 }
 
@@ -706,6 +707,13 @@ fn icon_paths(p: &egui::Painter, c: Pos2, icon: Icon, ink: Color32, accent: Colo
             p.circle_stroke(c, 9.0, s);
             p.line_segment([c, v(0.0, -5.5)], a);
             p.line_segment([c, v(4.0, 2.0)], a);
+        }
+        Icon::BarPrint => {
+            poly(vec![v(-6., -4.), v(-6., -10.), v(6., -10.), v(6., -4.)], s);
+            poly(vec![v(-6., 5.), v(-10., 5.), v(-10., -4.), v(10., -4.), v(10., 5.), v(6., 5.)], s);
+            rr(Rect::from_min_max(v(-6., 2.), v(6., 10.)), s);
+            p.line_segment([v(-3., 6.), v(3., 6.)], a);
+            p.circle_filled(v(6., -1.), 1., accent);
         }
         Icon::Program => {
             poly(vec![v(-5.0, -6.0), v(-10.0, 0.0), v(-5.0, 6.0)], s);
@@ -1430,7 +1438,7 @@ pub(crate) fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, sentence: &s
         p.rect_filled(rect, CornerRadius::same(5), t.hover);
     }
     let ir = Rect::from_center_size(Pos2::new(rect.left() + 14.0, rect.center().y), Vec2::splat(22.0));
-    let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
+    let (ink, acc) = if enabled { (t.text, t.icon_detail()) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
     draw_icon_with(&p.clone().with_clip_rect(rect), ir, icon, ink, acc, false);
     p.galley(Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, col);
     if more {
@@ -1479,7 +1487,7 @@ pub(crate) fn ribbon_small(ui: &mut egui::Ui, icon: Icon, label: &str, active: b
         p.rect_filled(rect, CornerRadius::same(6), with_alpha(t.hover, (hover * 255.0) as u8));
     }
     let ir = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(22.0));
-    let (ink, acc) = if enabled { (t.text, t.accent_fg) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
+    let (ink, acc) = if enabled { (t.text, if active { t.accent_fg } else { t.icon_detail() }) } else { (with_alpha(t.text_dim, 150), with_alpha(t.text_dim, 150)) };
     draw_icon_with(&p.clone().with_clip_rect(rect.expand(1.0)), ir, icon, ink, acc, false);
     p.galley(Pos2::new(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, col);
     command_focus(ui, &resp, label, enabled);
@@ -2250,22 +2258,22 @@ fn page_step(ui: &mut egui::Ui, label: &str, dir: Dir, rect: Rect, enabled: bool
 /// UX7: two workspaces share the same job. Its screen tabs follow below.
 fn workspace_button(ui: &mut egui::Ui, label: &str, mark: Mark, selected: bool) -> egui::Response {
     let compact = ui.ctx().content_rect().width() < 820.0;
-    let col = if selected { Color32::WHITE } else { TITLE_MUTED };
+    let (fill, col) = if selected { th().workspace_colors() } else { (TITLE_HOVER, TITLE_MUTED) };
     let visible = if compact { label.strip_suffix(" cutting").unwrap_or(label) } else { label };
     let text = ui.painter().layout_no_wrap(visible.to_owned(), weight(ui, 13.5), col);
     let w = if compact { text.size().x + 14.0 } else { text.size().x + 44.0 };
     let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     if selected || r.hovered() || r.has_focus() {
-        let fill = if selected { th().accent } else { TITLE_HOVER };
         ui.painter().rect_filled(rect, 5, fill);
     }
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, 5, Stroke::new(1.5, TITLE_ACCENT), egui::StrokeKind::Inside);
+        let focus = if selected { col } else { th().title_accent() };
+        ui.painter().rect_stroke(rect.shrink(1.0), 4, Stroke::new(1.5, focus), egui::StrokeKind::Inside);
     }
     if !compact {
         let icon = Rect::from_center_size(rect.left_center() + Vec2::new(19.0, 0.0), Vec2::splat(18.0));
-        mark.paint(ui.painter(), icon, col, if selected { Color32::WHITE } else { TITLE_ACCENT });
+        mark.paint(ui.painter(), icon, col, if selected { col } else { th().title_accent() });
     }
     let offset = if compact { 7.0 } else { 34.0 };
     ui.painter().galley(rect.left_center() + Vec2::new(offset, -text.size().y / 2.0), text, col);
@@ -2280,7 +2288,7 @@ fn title_button(ui: &mut egui::Ui, label: &str, menu: bool, on: bool) -> egui::R
         ui.painter().rect_filled(rect, 5, TITLE_HOVER);
     }
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, 5, Stroke::new(1.5, TITLE_ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 5, Stroke::new(1.5, th().title_accent()), egui::StrokeKind::Inside);
     }
     ui.painter().galley(rect.left_center() + Vec2::new(9.0, -text.size().y / 2.0), text, Color32::WHITE);
     if menu {
@@ -2330,9 +2338,13 @@ impl App {
                 if enabled && (resp.hovered() || resp.has_focus() || (ic == Icon::Times && self.show_times)) {
                     ui.painter().rect_filled(r, 5, TITLE_HOVER);
                 }
-                let (ink, acc) = if enabled { (Color32::WHITE, TITLE_ACCENT) } else { (with_alpha(TITLE_MUTED, 115), with_alpha(TITLE_MUTED, 115)) };
+                let detail = if is_dark() { TITLE_MUTED } else { th().title_accent() };
+                let (ink, acc) = if enabled { (Color32::WHITE, detail) } else { (with_alpha(TITLE_MUTED, 115), with_alpha(TITLE_MUTED, 115)) };
                 draw_icon_with(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(21.0)), ic, ink, acc, false);
-                command_focus(ui, &resp, tip, enabled);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+                if enabled && resp.has_focus() {
+                    ui.painter().rect_stroke(r, 5, Stroke::new(1.5, th().title_accent()), egui::StrokeKind::Inside);
+                }
                 if ic == Icon::Folder {
                     // The same recent-jobs list as Home › Open job.
                     let resp = resp.on_hover_text(tip);
@@ -2608,17 +2620,18 @@ impl App {
         let hover = resp.hovered();
         let p = ui.painter();
         // Track: a pill, slightly tinted on hover.
-        let track = if hover || resp.has_focus() { TITLE_HOVER } else { TITLE };
+        let track = if hover || resp.has_focus() { TITLE_HOVER } else { t.title };
         p.rect_filled(r, CornerRadius::same(14), track);
-        p.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, if resp.has_focus() { TITLE_ACCENT } else { TITLE_HOVER }), egui::StrokeKind::Inside);
+        let edge = if resp.has_focus() { Stroke::new(2.0, th().title_accent()) } else { Stroke::new(1.0, TITLE_EDGE) };
+        p.rect_stroke(r, CornerRadius::same(14), edge, egui::StrokeKind::Inside);
         // Two slots; the round knob slides from the sun (light) to the moon (dark).
         let (ls, rs) = (Pos2::new(r.left() + 14.0, r.center().y), Pos2::new(r.right() - 14.0, r.center().y));
         let kc = ls + (rs - ls) * k;
         p.circle_filled(kc + Vec2::new(0.0, 1.0), 11.5, Color32::from_black_alpha(t.shadow.saturating_add(20)));
-        p.circle_filled(kc, 11.0, t.card);
-        p.circle_stroke(kc, 11.0, Stroke::new(1.0, with_alpha(t.accent, 90)));
-        let sun_col = if dark { TITLE_MUTED } else { Color32::from_rgb(193, 107, 0) };
-        let moon_col = if dark { t.accent_fg } else { TITLE_MUTED };
+        let (knob, icon) = t.switch_colors();
+        p.circle_filled(kc, 11.0, knob);
+        let sun_col = if dark { TITLE_MUTED } else { icon };
+        let moon_col = if dark { icon } else { TITLE_MUTED };
         // Sun: a small disc and eight short rays.
         let w = Stroke::new(1.5, sun_col);
         p.circle_filled(ls, 3.0, sun_col);
@@ -2630,7 +2643,7 @@ impl App {
         if dark {
             p.circle_filled(rs, 6.0, moon_col);
             // The bite takes the colour of whatever is under it (knob or track).
-            let under = lerp_color(track, t.card, ((k - 0.5) * 2.0).clamp(0.0, 1.0));
+            let under = lerp_color(track, knob, ((k - 0.5) * 2.0).clamp(0.0, 1.0));
             p.circle_filled(rs + Vec2::new(2.9, -2.4), 5.1, under);
         } else {
             p.add(EShape::closed_line(crescent(rs, 6.0), Stroke::new(1.4, moon_col)));
@@ -2642,7 +2655,7 @@ impl App {
             action.to_owned()
         };
         if resp.on_hover_text(hint).clicked() {
-            crate::theme::set_dark(ui.ctx(), !is_dark());
+            crate::theme::apply(ui.ctx(), !dark, self.cfg.accents[!dark as usize]);
             // A manual choice overrides the system theme.
             self.follow_system = false;
         }

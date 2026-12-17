@@ -1,3 +1,8 @@
 # Reviewed images: "<sha256>  <path>". Add a line only after checking the image shows
 # no shop data, personal paths or screens of the original program (AGENTS.md).
 9e076c34e32a0b0ef35c62ebf6be8b5594a4601e7bcd478b681e9eff1f327973  app/assets/icon.png
+733f24f4c52acb15eb0fbded1cf40eb42b4ba8e62b882acac70b6234b50919a8  app/assets/agents/claude.png
+20e104394082ee2d501a2bd118ec36b8ae8bcf75c8ab5dee51c3a361e34f6837  app/assets/agents/openai.png
+267649be4d2a26dea632bb6cc1f7a400daa117e5cd3335a140ba5cb0148aaedc  app/assets/agents/cursor.png
+6baf5c58f993ac6a564ac851b90e154816f4245d2e36cb5e6da99393350b6161  app/assets/agents/vscode.png
+ca1eda0afdc3e41ce0ce0f5f2a68289a5ce009bc3b15472def1d88c4c5d8555e  app/assets/agents/windsurf.png

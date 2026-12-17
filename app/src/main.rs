@@ -3991,7 +3991,7 @@ impl App {
             if let Some(t) = ctx.system_theme() {
                 let dark = t == egui::Theme::Dark;
                 if dark != theme::is_dark() {
-                    theme::set_dark(&ctx, dark);
+                    theme::apply(&ctx, dark, self.cfg.accents[dark as usize]);
                 }
             }
         }
@@ -4061,7 +4061,7 @@ impl App {
         self.remember_sheet_notice(ctx.input(|i| i.time));
 
         egui::Panel::top("title")
-            .frame(egui::Frame::new().fill(theme::TITLE).inner_margin(egui::Margin::symmetric(8, 5)))
+            .frame(egui::Frame::new().fill(th().title).inner_margin(egui::Margin::symmetric(8, 5)))
             .show_separator_line(false)
             .show(ui, |ui| self.title_row(ui));
         egui::Panel::top("tabs")
@@ -4361,9 +4361,9 @@ fn main() -> eframe::Result {
                 ctx.system_theme() == Some(egui::Theme::Dark)
             };
             theme::install_fonts(ctx);
-            theme::set_dark(ctx, dark);
             let load_layout = shot.is_none();
             let mut app = App::new(shot);
+            theme::apply(ctx, dark, app.cfg.accents[dark as usize]);
             if extra_large_shot {
                 ctx.set_zoom_factor(settings::UI_ZOOM_XLARGE);
             }
@@ -4445,7 +4445,8 @@ fn main() -> eframe::Result {
                 match app.cfg.theme.as_str() {
                     "light" | "dark" => {
                         app.follow_system = false;
-                        theme::set_dark(ctx, app.cfg.theme == "dark");
+                        let dark = app.cfg.theme == "dark";
+                        theme::apply(ctx, dark, app.cfg.accents[dark as usize]);
                     }
                     _ => app.follow_system = true,
                 }
@@ -5270,18 +5271,192 @@ fn main() -> eframe::Result {
                 app.workspace = Workspace::Tube;
                 app.screen = Screen::Jobs;
                 app.status.clear();
-                if !app.tube_parts().is_empty() { app.pick_tube(0); }
+                let part = arg("--tube-part=").and_then(|s|s.parse::<usize>().ok()).and_then(|n|n.checked_sub(1))
+                    .filter(|&k|k<app.tube_parts().len()).unwrap_or(0);
+                if !app.tube_parts().is_empty() { app.pick_tube(part); }
                 match view.as_str() {
-                    "part" => app.screen = Screen::Part3D,
+                    "program-status" => {
+                        app.demo_program_status(
+                            arg("--tube-reviews=").as_deref(), arg("--tube-settings=").as_deref(), arg("--tube-grade="),
+                            arg("--sheet-output=").map(std::path::PathBuf::from),
+                        );
+                    }
+                    "part" => {
+                        app.screen = Screen::Part3D;
+                        if let Some(k) = arg("--tube-feature=").and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) {
+                            app.tube.sel_feature = app.tube_parts().get(part).filter(|p| k < p.features.len()).map(|_| k);
+                        }
+                    }
+                    "order" => {
+                        app.screen = Screen::Part3D;
+                        app.begin_tube_order(part);
+                        if let Some(path)=arg("--tube-settings=") {
+                            app.tube_order_settings(std::path::Path::new(&path),arg("--tube-grade=").unwrap_or_default());
+                        }
+                    }
+                    "face" => {
+                        app.screen = Screen::Part3D;
+                        let k = arg("--tube-feature=").and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).unwrap_or(0);
+                        if let Some(on) = app.tube_parts().get(part).and_then(|p| p.features.get(k)).map(|f| f.on) {
+                            app.tube.sel_feature = Some(k);
+                            app.look_at_wall(on);
+                            app.tube.cam = on.wall_view();
+                        }
+                    }
+                    "dxf" => {
+                        app.screen = Screen::Part3D;
+                        if let Some(file) = arg("--tube-dxf=") {
+                            app.begin_tube_dxf(part, std::path::PathBuf::from(file));
+                        }
+                    }
+                    "pattern" => {
+                        app.screen = Screen::Part3D;
+                        let k = arg("--tube-feature=").and_then(|s|s.parse::<usize>().ok()).and_then(|n|n.checked_sub(1)).unwrap_or(0);
+                        app.begin_tube_pattern(part, k);
+                    }
+                    "stock-properties" | "stock-edges" => {
+                        app.screen = Screen::Part3D;
+                        app.tube_review = app.tube_parts().get(part).map(tubeoutput::Review::stock);
+                        if view == "stock-edges" && let Some(tubeoutput::Review::Section(r, _, edge)) = &mut app.tube_review {
+                            *edge = arg("--tube-edge=").and_then(|v| v.parse::<usize>().ok()).and_then(|n| n.checked_sub(1))
+                                .filter(|&i| i < r.outline.edges().count())
+                                .or_else(|| r.outline.edges().position(|e| e.arc.is_some_and(|a| a.sweep_deg < 0.)))
+                                .or(Some(0));
+                        }
+                    }
+                    "edit-part" | "copy-part" => {
+                        app.screen = Screen::Part3D;
+                        app.begin_tube_revision(part, view == "copy-part");
+                    }
                     "pending" => app.screen = Screen::Bars,
-                    "part-program" => app.create_tube_program(Some(0), None),
-                    "bars" | "bar-program" | "pieces" | "selected-bar" => {
+                    "step" => {
+                        if let Some(file) = arg("--tube-step=") {
+                            app.tube_review = Some(tubeoutput::Review::open_step(std::path::Path::new(&file)));
+                        }
+                    }
+                    "design" => {
+                        if let Some(file) = arg("--tube-design=") {
+                            app.tube_review = Some(tubeoutput::Review::open_design(std::path::Path::new(&file)));
+                        }
+                    }
+                    "bar-check" => {
+                        if let Some(file) = arg("--tube-bpx=") {
+                            app.tube_review = Some(tubeoutput::Review::open_nest(std::path::Path::new(&file)));
+                        }
+                    }
+                    "lt8-coverage" => {
+                        if let Some(dir) = arg("--tube-folder=") {
+                            app.tube_review = Some(tubeoutput::Review::open_coverage(std::path::Path::new(&dir)));
+                        }
+                    }
+                    "lt8-target" => {
+                        if let Some(file) = arg("--tube-settings=") {
+                            app.tube_review = Some(tubeoutput::Review::open_target(std::path::Path::new(&file)));
+                        }
+                    }
+                    "lt8-review" | "lt8-fresh" | "lt8-settings" | "lt8-checks" | "lt8-compare" | "lt8-design" | "lt8-stored" | "lt8-ends" | "lt8-offsets" | "lt8-path" | "lt8-trim-path" | "lt8-copy" | "lt8-head" => {
+                        if let Some(file) = arg("--tube-bpf=") {
+                            let mut review = tubeoutput::Review::open_lt8(std::path::Path::new(&file));
+                            if let tubeoutput::Review::Lt8(r, selected, cursor, _) = &mut review {
+                                if view == "lt8-design" { *selected = 10; }
+                                if view == "lt8-stored" { *selected = 11; }
+                                if view == "lt8-ends" { *selected = 13; }
+                                if view == "lt8-fresh" { *selected = 15; }
+                                if view == "lt8-head" {
+                                    *selected = 16;
+                                    cursor.head.profile = arg("--tube-head-profile=").unwrap_or_default();
+                                    cursor.head.margin = arg("--tube-head-margin=").and_then(|s| s.parse().ok()).unwrap_or(0.);
+                                    cursor.head.include_approaches = flag("--tube-head-approach");
+                                    cursor.head.show_approaches = cursor.head.include_approaches;
+                                    cursor.head.error = cursor.head.request().and_then(|q| r.programs.check_head(&q)).err();
+                                }
+                                if view == "lt8-settings" && r.programs.verification.calculated.is_some() { *selected = 14; }
+                                if view == "lt8-offsets" && r.programs.verification.offsets.table { *selected = 12; }
+                                if let Some(design) = arg("--tube-design=") {
+                                    let _ = r.check_design(std::path::Path::new(&design));
+                                }
+                                if view == "lt8-checks" { *selected = 5; }
+                                if view == "lt8-compare" { *selected = 8; }
+                                if view == "lt8-path" { *selected = 6; }
+                                if view == "lt8-trim-path" { *selected = 9; cursor.select_path(true); }
+                                cursor.show_setup = std::env::args().any(|s| matches!(s.as_str(), "--tube-setup" | "--tube-approach"));
+                                cursor.cut=arg("--tube-cut=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
+                                if view == "lt8-copy" { *selected = 7; }
+                                cursor.point = arg("--tube-point=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
+                                if matches!(*selected,6|9) && let Some(n)=arg("--tube-event=").and_then(|s|s.parse::<usize>().ok()) {
+                                    let trim=*selected==9;
+                                    cursor.play(if trim{r.programs.stock_path()}else{&r.programs.trace},trim,1,Some(n));
+                                }
+                            }
+                            app.tube_review = Some(review);
+                        }
+                    }
+                    "sizes" | "edit-size" => {
+                        if let Some(name) = arg("--tube-size=") {
+                            app.demo_saved_size(&name, view == "edit-size");
+                        } else {
+                            app.open_tube(None);
+                        }
+                    }
+                    "presets" => {
+                        let panel = tubeoutput::presets::Manager::new(&app.library_dir(), arg("--tube-preset=").as_deref());
+                        app.tube_review = Some(tubeoutput::Review::Presets(panel, engine::tubeplan::Target::Part(part)));
+                    }
+                    "lt8-study" | "lt8-study-package" | "lt8-study-bar" | "lt8-study-settings" | "lt8-study-ends" | "lt8-study-cam" | "lt8-study-path" | "lt8-study-trim-path" | "lt8-study-head" => {
+                        if let Some(why) = engine::tubelt8::STUDY_HOLD {
+                            app.tube_review = Some(tubeoutput::Review::Problem(why.into()));
+                        } else if let Some(file) = arg("--tube-settings=") {
+                            let target = if view == "lt8-study-bar" {
+                                let bar = arg("--tube-bar=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1);
+                                engine::tubeplan::Target::Bar(bar.saturating_sub(1))
+                            } else { engine::tubeplan::Target::Part(part) };
+                            let path = std::path::Path::new(&file);
+                            app.tube_review = Some(if let Some(grade) = arg("--tube-grade=") {
+                                tubeoutput::Review::study(engine::tubelt8::Profile::read(path, None).and_then(|mut p| {
+                                    p.down_before = arg("--tube-down-before=").unwrap_or_default();
+                                    p.check_cam = view == "lt8-study-cam";
+                                    p.check_package = matches!(view.as_str(), "lt8-study-package" | "lt8-study-bar");
+                                    engine::tubelt8::Review::make(&app.job_name, app.tube_parts(), app.bar_plan(), target, &p, &grade)
+                                }))
+                            } else {tubeoutput::Review::open_study(path, target)});
+                            if view == "lt8-study-settings" && let Some(tubeoutput::Review::Study(_,_,selected,_))=&mut app.tube_review {
+                                *selected = 14;
+                            }
+                            if view == "lt8-study-ends" && let Some(tubeoutput::Review::Study(_,_,selected,_))=&mut app.tube_review {
+                                *selected = 13;
+                            }
+                            if view == "lt8-study-head" && let Some(tubeoutput::Review::Study(r, _, selected, cursor)) = &mut app.tube_review {
+                                *selected = 16;
+                                cursor.head.profile = arg("--tube-head-profile=").unwrap_or_default();
+                                cursor.head.margin = arg("--tube-head-margin=").and_then(|s| s.parse().ok()).unwrap_or(0.);
+                                cursor.head.include_approaches = flag("--tube-head-approach");
+                                cursor.head.show_approaches = cursor.head.include_approaches;
+                                cursor.head.error = cursor.head.request().and_then(|q| r.check_head(&q)).err();
+                            }
+                            if matches!(view.as_str(), "lt8-study-path" | "lt8-study-trim-path")
+                                && let Some(tubeoutput::Review::Study(r,_,selected,cursor))=&mut app.tube_review {
+                                let trim = view == "lt8-study-trim-path";
+                                *selected = if trim { 9 } else { 6 };
+                                cursor.select_path(trim);
+                                cursor.show_setup = std::env::args().any(|s| matches!(s.as_str(), "--tube-setup" | "--tube-approach"));
+                                cursor.cut=arg("--tube-cut=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
+                                cursor.point=arg("--tube-point=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
+                                if let Some(n)=arg("--tube-event=").and_then(|s|s.parse::<usize>().ok()){
+                                    cursor.play(if trim{&r.trim_trace}else{&r.programs[0].trace},trim,1,Some(n));
+                                }
+                            }
+                        }
+                    }
+                    "part-program" => app.create_tube_program(Some(part), None),
+                    "bars" | "bar-program" | "pieces" | "selected-bar" | "bar-stock" | "bar-use" | "bar-print" => {
                         app.screen = Screen::Bars;
                         if arg("--open-job=").is_none() { app.nest_bars(Default::default()); }
                         match view.as_str() {
                             "bar-program" => app.create_tube_program(None, None),
                             "selected-bar" => app.create_tube_program(None, Some(0)),
                             "pieces" => app.preview_bar_positions(),
+                            "bar-print" => app.open_bar_print(),
+                            "bar-stock" | "bar-use" => app.open_bar_stock(view=="bar-use"),
                             _ => {}
                         }
                     }

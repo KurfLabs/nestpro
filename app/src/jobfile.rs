@@ -240,6 +240,17 @@ pub fn load_versioned(path: &std::path::Path) -> Result<(JobFile, Option<String>
     Ok((with_material(j), written))
 }
 
+/// The materials a job uses: its sheets' and each tube part's (TU12, MA20).
+pub fn materials(sheets: usize, tubes: &[crate::engine::tube::TubePart]) -> Vec<usize> {
+    std::iter::once(sheets).chain(tubes.iter().map(|t| t.material)).collect()
+}
+
+impl JobFile {
+    pub fn materials(&self) -> Vec<usize> {
+        materials(self.spec.material, &self.tube_parts)
+    }
+}
+
 /// MA17: the job's material as the list has it: by id, else by the name it
 /// was saved with; each tube part's the same way. The file itself is left
 /// as it is until it is saved.

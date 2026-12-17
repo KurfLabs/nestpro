@@ -2119,8 +2119,6 @@ mod tests {
                 assert!(contrast(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
             }
             for (ink, fill) in [
-                (crate::theme::TITLE_MUTED, crate::theme::TITLE),
-                (crate::theme::TITLE_ACCENT, crate::theme::TITLE_HOVER),
                 (t.text_dim, t.field), (t.text, t.pressed), (t.danger_fg, t.field),
                 (t.text_strong, t.accent_soft), (t.text_dim, t.card),
             ] {
@@ -2130,9 +2128,59 @@ mod tests {
     }
 
     #[test]
+    fn accent_choices_keep_the_controls_legible_and_the_drawing_independent() {
+        use crate::theme::{ACCENTS, LIGHT, DARK, palette, swatch_ink, TITLE_HOVER};
+        for dark in [false, true] {
+            let base = if dark { DARK } else { LIGHT };
+            let levels = [0, 3, 14, 68, 128, 192, 255];
+            let sample = levels.into_iter().flat_map(|r| levels.into_iter().flat_map(move |g|
+                levels.into_iter().map(move |b| [r, g, b])));
+            for rgb in ACCENTS.map(|(_, c)| c).into_iter().chain(sample) {
+                let t = palette(dark, Some(rgb));
+                let (fill, ink) = t.workspace_colors();
+                let raw = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                assert!(contrast(swatch_ink(raw), raw) >= 4.5);
+                assert!(contrast(fill, t.title) >= 3.0, "selected workspace {rgb:?}");
+                assert!(contrast(ink, fill) >= 4.5);
+                assert!(contrast(t.title_accent(), TITLE_HOVER) >= 4.5);
+                for bg in [t.panel, t.pane_header, t.accent_soft, t.field, t.hover, t.card, t.bg] {
+                    assert!(contrast(t.accent_fg, bg) >= 4.5, "{rgb:?} dark={dark} on {bg:?}");
+                }
+                for bg in [t.accent, crate::ui_parts::lerp_color(t.accent, Color32::WHITE, 0.10)] {
+                    assert!(contrast(Color32::WHITE, bg) >= 4.5, "{rgb:?} on {bg:?}");
+                }
+                assert_eq!((t.selected_path, t.sheet, t.canvas_a), (base.selected_path, base.sheet, base.canvas_a));
+                assert_eq!((t.warn_fg, t.danger_fg, t.ok_fg), (base.warn_fg, base.danger_fg, base.ok_fg));
+            }
+        }
+    }
+
+    #[test]
+    fn title_controls_stand_out_in_both_workspaces_and_themes() {
+        use crate::theme::{DARK, LIGHT, TITLE_EDGE, TITLE_HOVER, TITLE_MUTED};
+        for t in [LIGHT, DARK] {
+            let (fill, ink) = t.workspace_colors();
+            assert!(contrast(fill, t.title) >= 3.0);
+            assert!(contrast(ink, fill) >= 4.5);
+            let (knob, icon) = t.switch_colors();
+            assert!(contrast(icon, knob) >= 4.5);
+            for band in [t.title, TITLE_HOVER] {
+                for color in [TITLE_EDGE, knob] {
+                    assert!(contrast(color, band) >= 3.0, "{color:?} on {band:?}");
+                }
+                for color in [TITLE_MUTED, t.title_accent(), Color32::WHITE] {
+                    assert!(contrast(color, band) >= 4.5, "{color:?} on {band:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_states_remain_legible_in_both_themes() {
         for t in [crate::theme::LIGHT, crate::theme::DARK] {
             for (ink, fill) in [
+                (t.icon_detail(), t.chrome), (t.text_dim, t.bg), (t.accent_fg, t.pane_header),
+                (Color32::WHITE, crate::ui_parts::lerp_color(t.accent, Color32::WHITE, 0.10)),
                 (t.text, t.field), (t.text_strong, t.card), (t.text_dim, t.panel),
                 (t.text_dim, t.pane_header), (t.text_dim, t.hover),
                 (t.accent_fg, t.accent_soft), (Color32::WHITE, t.accent),

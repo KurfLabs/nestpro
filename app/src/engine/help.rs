@@ -22,7 +22,7 @@ pub const BRIEFS: &[(&str, &str)] = &[
     ("part-info", "A part's geometry and technology: size, area, cut length, every contour (numbered, with its box on the part, its state: cut, mark, no-cut, bend-line or leave-out, its cut quality and its place in the cut order), every element (numbered, for lead-at and joint-at), texts, and Verify Part results."),
     ("contour-tech", "Set contours of an imported part (numbers from part-info) to cut, mark, no-cut, bend-line or leave-out, and/or give cut contours a cut quality by hand (1-12, or auto). same=true also sets every contour of the same shape. The outline is always cut; a mark has no pierce and no lead-in."),
     ("library", "The Library of saved jobs and parts: list it, open a library job into this job file, add a library part to the job, save parts or the job into it, or delete one. Saving a job books its sheets and remnants against the stock. Saving over someone else's newer save, or a job in use, is refused."),
-    ("tube-bench", "Score the program our BLM LT8 post writes against the maker's: for each BLM part file (.bpf) in a folder, write our main program for the same part and compare the two line by line. Gives each part's lines, whether it matches and where it first differs. Reads the files only; writes nothing."),
+    ("tube-bench", "Compare saved LT8 parts against their main and companion programs. Check coverage, redraws and settings without changing the originals."),
     ("tube-info", "The job's tube parts: each one's section, length, quantity, material, end cuts and features, the problems with where its features are (with what to do), and its cutting run, cut by cut, with lengths and times."),
     ("nest", "Nest all sheet parts (Do All): on the job's sheet list first, then the stock's sheets and remnants for the job's material and thickness, then the job's own sheet size. Sheets added by hand stay as they are; every other sheet is nested again, and its cut lines and hand-picked cut order go."),
     ("sheet-list", "The sheets the job has to nest on, with how many of each: sizes of its own, stock sheets, remnants or drops. nest fills them first, then goes on as the Do All options say. Modes: list, add, remove, qty, move, clear, from_added (sheets added by hand become counts on the list)."),
@@ -168,8 +168,9 @@ Cut or mark
 Tube work
 - info says what a job holds: sheet parts and tube parts are counted apart.
 - tube-add adds a tube part; tube-feature and tube-end put holes, slots and end cuts on it (tube-feature-change, tube-feature-remove and tube-order change them); tube-info lists every part with its checks and its cutting run; render tube= draws it.
-- tube-nest places the ordered pieces on bars; tube-bars lists them.
-- tube-program reviews one part or the nested bars offline; tube-bpf regenerates the main program from a separate BPF for review. Neither writes a file a machine loads: export writes sheet programs only.
+- For one STEP solid, review tube-step first. For tube-import-step use the same orientation and material, with expect set to the reviewed source_sha256.
+- tube-stock lists counted bars. Use tube-nest with inventory=true to plan from them. tube-bars shows the layout. Only tube-receive, tube-count and tube-issue change bar stock.
+- tube-program reviews a part or nested bars offline. tube-lt8 and tube-import-bpf are disabled because they can mirror a part. tube-bpf compares saved main and companion outputs. tube-bpx checks a saved bar layout. Only sheet jobs can export machine programs.
 - ready and the next step in answers are about sheet work; tube-info has the tube parts' checks.",
     },
     Topic {

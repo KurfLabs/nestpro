@@ -34,10 +34,17 @@ pub fn codex_toml(exe: &Path) -> String {
 }
 
 /// AG5: the `mcpServers` block most agents read (Claude Desktop, Cursor,
-/// VS Code, Windsurf…).
+/// Windsurf…).
 pub fn mcp_servers_json(exe: &Path) -> String {
     let v = json!({ "mcpServers": { SERVER_NAME: server_entry(exe) } });
     serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+/// AG5: a VS Code workspace file uses a top-level servers object.
+pub fn vscode_json(exe: &Path) -> String {
+    let mut entry = server_entry(exe);
+    entry["type"] = json!("stdio");
+    serde_json::to_string_pretty(&json!({"servers": {SERVER_NAME: entry}})).unwrap_or_default()
 }
 
 fn server_entry(exe: &Path) -> Value {
@@ -294,6 +301,8 @@ mod tests {
         let j: Value = serde_json::from_str(&mcp_servers_json(exe)).unwrap();
         assert_eq!(j["mcpServers"]["nestpro"]["command"], r"C:\Program Files\Sheet Nesting\nestpro.exe");
         assert_eq!(j["mcpServers"]["nestpro"]["args"], json!(["mcp"]));
+        let vs: Value = serde_json::from_str(&vscode_json(exe)).unwrap();
+        assert_eq!(vs, json!({"servers": {"nestpro": {"type":"stdio","command":exe,"args":["mcp"]}}}));
         assert!(codex_toml(exe).contains(r"command = 'C:\Program Files\Sheet Nesting\nestpro.exe'"));
     }
 

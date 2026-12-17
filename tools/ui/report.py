@@ -68,7 +68,7 @@ def frame_links(out, name, outcome):
 def change_label(row):
     diff = row.get("difference", {})
     if not changed(row) and review(row):
-        return "Review task measurements"
+        return "Task measurements changed"
     if diff.get("new"):
         return "New scene"
     if diff.get("pixels"):
@@ -85,14 +85,14 @@ def markdown(status, rows):
              f"{total(status['ribbon'], 'ribbon path')} · {total(status['form'], 'form path')} · "
              f"{total(status['flows'], 'interaction')} · {total(status['revealed'], 'hidden control')} reached", "",
              f"**{status['failed']} failed · {total(status['changed'], 'visual change')} · "
-             f"{total(status['tradeoffs'], 'measurement')} to review**", ""]
+             f"{total(status['tradeoffs'], 'measurement change')}**", ""]
     if status["problems"]:
         lines.append(" · ".join(f"{kind} {n}" for kind, n in status["problems"].items()))
     if status["legacy"]:
         lines.append("The target predates the native state report and fixed demo clock. "
                      "Candidate captures were checked for repeatability.")
     if status["review"]:
-        lines.append("Review the changed areas and task measurements in the desktop artifact.")
+        lines.append("The Changes filter shows visual differences and task measurements.")
     lines.append("Extract the artifact and open **index.html** for full-size frames, "
                  "focus traces and reproduction commands.")
     metrics = [(r["name"], m) for r in rows for m in r["metrics"]]
