@@ -28,8 +28,12 @@ prompts identify the affected records, unsaved edits and sheet bookings.
 A part missing after a restore keeps its drawing reference for review.
 Shared stock counts are checked
 against the latest Library record before changes go through.
-See the [interface guide](../docs/interface.md) for the audit, component choices
-and desktop checks.
+
+**Have** — Shared controls and the desktop review suite protect keyboard
+access, contrast, active selections and the space available for the drawing
+in both workspaces (MECHANICS UX12). The [interface guide](../docs/interface.md)
+covers the audit and component choices. The [desktop checks guide](../docs/desktop-checks.md)
+explains how to add scenes, reproduce a failure and review a visual change.
 
 ## Jobs manager (Home / Manage / Utilities / View)
 
@@ -134,12 +138,20 @@ and desktop checks.
 | **Work orders for agents**: list the planner's work orders, open one as job files with each part's print, model, drawing, purchase order and notes, and what each drawing layer came in as; the job waits for a programmer's review (no programs, booking or Library save until **Mark as reviewed** in the window); questions for the programmer; `work-order` says what comes next; a left-out layer read back in the part's place; a marking text says what it touches and is made as tall as is clear of holes, never under the shop's smallest (Settings → General → Marking text) | Part — `work-orders`, `work-order-open`, `work-order`, `import-drawing replace=`, `text` (MECHANICS F38, F39, AG9–AG13, IM13, TX1–TX3); `mark-check` reads each sheet's written program back and says whether any mark, bend line or uncut line is under the beam (AG15); a marking text turns with its part (TX4); `work-order-open past=true` and `check-answers answers=` try an agent on work the shop has cut, against the shop's own program (AG16). Missing: a basis per inner contour, the print as pictures, reading the model, one part per purchase order, marking rules, release in one operation (FEATURES AGT-23–AGT-38, JOB-107–JOB-109, TEC-44–TEC-46) | ★★★ |
 | **Practice shop and answer sheet**: eight made-up work orders with known right answers to try an agent on, and `check-answers` scoring a job contour by contour (the count that must be zero: a mark or bend line that would be cut) against them or against a job known to be right | Have (MECHANICS AG14); cases from the shop's own past work missing (FEATURES AGT-28) | ★★★ |
 | **Part check against the customer's drawing**: a part as the job has it laid over the customer's DXF, line by line: an etch line cut, a cut only etched, an etch or cut missing, something machined the drawing doesn't have, a part turned over; the drawing's roles given by colour, true colour or layer, and anything it can't account for makes it unproven | Part — `check-part` for agents (MECHANICS AG17); no window, no written-program check, no stop on export (FEATURES AGT-40–AGT-49) | ★★ |
+| **Ready list**: one answer for this PC (Library, machine and its files, programs folder, order system) and the job (every ordered piece on a sheet, machining, programs read back, review), each line with who fixes it; answers say what is left (`next`); `export` says when its programs aren't the whole order | Part — `ready` for agents (MECHANICS AG18–AG20); no list in the window and no tube work (FEATURES AGT-62) | ★★ |
+| A small MCP connection: short tool descriptions, the whole text and step-by-step topics behind `help`, guidance with the rules first, sizes held by tests | Part — MECHANICS AG21; the options' descriptions are still long (FEATURES AGT-58) | ★ |
 | Lantek database browser for agents | Missing (`todo:` in GUI_MAP; needs a Lantek SQL Server connection, Windows) | ★ |
 | Sheet stock / remnant stock operations | Have — `stock`, `stock-book` (with `refs=` for new remnants' names; changed remnant lines remake unused remnants), `sheet-add`, `sheet-change`, `sheet-delete`, `sheet-empty`, `sheet-list` (the job's own sheets to nest on, JS6–JS8); `nest` takes from stock through the window's code, with the best sheet format / combination searches when the window's options are on (`engine/stockflow.rs`, MECHANICS SA1–SA6, BN6–BN8) | |
 | Semi-automatic remnant and rotate/flip remnant sheet for agents | Missing (`todo:` in GUI_MAP) | ★ |
 | True-shape nesting, automatic leads and micro-joints for agents | Have — `nest`, `leads` (default type: the machine's tables), `joints` (`every=`) run the window's code (`nest::nest_plan`, `engine::TechEdit`, `cnc::plan`); the joint size classes are the machine's (FEATURES TEC-9) | |
 
 ## Tube cutting (ADR 0009; FEATURES TUB, MECHANICS TU)
+
+**TUB-286 blocks new LT8 studies and editable BPF copies.** These conversions
+can mirror asymmetric parts. The entries below describe their engineering
+coverage. Use STEP for editing, native programs for offline drawing review and
+saved CAM for LT8 comparisons. TU6 checks the inside of sharp box sections.
+MA20 protects materials used by tube parts in open and saved jobs.
 
 | Feature | Rebuild | Pri |
 |---|---|---|

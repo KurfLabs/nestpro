@@ -107,6 +107,7 @@ impl Form {
             design::message(ui, Tone::Warning, issue);
         }
     }
+    // ui-check tube-new turn_the_step_channel_and_pick_the_grade_before_the_job_changes
     pub(super) fn show(&mut self, app: &App, ui: &mut egui::Ui, height: f32) {
         ui.horizontal(|ui| {
             ui.label(design::heading(ui, "Import STEP", 18.));
@@ -193,6 +194,7 @@ impl Form {
         app.open_tube(Some(i));
         Ok(())
     }
+    // ui-check tube-new turn_the_step_channel_and_pick_the_grade_before_the_job_changes
     pub(super) fn action(&mut self, app: &mut App, ui: &mut egui::Ui) -> bool {
         if design::primary(ui, "Add STEP part", Self::unavailable(app).is_none() && material::exists(self.material))
             .clicked()

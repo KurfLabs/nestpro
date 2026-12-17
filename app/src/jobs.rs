@@ -217,6 +217,7 @@ fn part_count(n: usize, qty: u64) -> String {
 }
 
 impl App {
+    // ui-check jobs-switch inspect_program_status_from_jobs_and_detect_a_changed_settings_file
     pub fn ribbon_jobs(&mut self, ui: &mut egui::Ui) {
         let has_sheets = !self.result.sheets.is_empty();
         ribbon_group(ui, "Jobs", |ui| {
@@ -1367,7 +1368,7 @@ impl App {
                     row(ui, "Cut time", format!("{} min {:02} s", s / 60, s % 60));
                 }
                 if self.cam_changed.is_some() {
-                    row(ui, "Changed", crate::jobtree::cam_date_label(self.cam_changed));
+                    row(ui, "Changed", crate::jobtree::cam_date_label(self.cam_changed, &self.clock));
                 }
             });
         });
@@ -2117,6 +2118,71 @@ mod product_list_tests {
     }
 
     #[test]
+    fn bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone() {
+        let (mut a, mut l, _dir) = tube_window("bar_windows");
+        crate::library::create(&a.library_dir()).unwrap();
+        l.click(&mut a, "Bars", Modifiers::NONE);
+        l.click(&mut a, "Nest bars", Modifiers::NONE);
+        let bars = a.bar_layout().unwrap().to_vec();
+        a.open_bar_stock(false);
+        // The modal recentres as the height of each tab changes.
+        let step = |l: &mut List, a: &mut App, label: &str| {
+            for _ in 0..4 { l.frame(a, vec![], Modifiers::NONE); }
+            l.click(a, label, Modifiers::NONE);
+        };
+        step(&mut l, &mut a, "Receive bars");
+        assert!(l.shows("Lot reference"));
+        step(&mut l, &mut a, "Record use");
+        assert!(l.shows("Select Use Library stock, then nest the order to see which bars it needs."));
+        step(&mut l, &mut a, "History");
+        step(&mut l, &mut a, "On hand");
+        step(&mut l, &mut a, "Close");
+        assert!(!l.shows("Refresh stock"));
+        step(&mut l, &mut a, "Bar plan\nPDF");
+        step(&mut l, &mut a, "US Letter");
+        step(&mut l, &mut a, "All bars");
+        assert!(l.shows("Each bar starts on a new page with its program reference, profile and ordered cuts."));
+        step(&mut l, &mut a, "Cancel");
+        assert_eq!(a.bar_layout().unwrap(), bars);
+    }
+
+    #[test]
+    fn inspect_machine_presets_and_return_without_changing_the_machine() {
+        let (mut a, mut l, _dir) = tube_window("machine_presets");
+        let active = a.cfg.active_machine;
+        a.open_settings(crate::settings_ui::Section::Machines);
+        l.draw = |app, ui| app.settings_window(ui.ctx());
+        for _ in 0..5 { l.frame(&mut a, vec![], Modifiers::NONE); }
+        l.click(&mut a, "LT8 presets…", Modifiers::NONE);
+        l.click(&mut a, "Refresh presets", Modifiers::NONE);
+        l.click(&mut a, "New preset", Modifiers::NONE);
+        l.click(&mut a, "Back to machines", Modifiers::NONE);
+        assert!(l.shows("+ New machine"));
+        assert_eq!(a.cfg.active_machine, active);
+    }
+
+    #[test]
+    fn cancel_face_dxf_and_size_edits_keeps_the_drawing() {
+        let (mut a, mut l, dir) = tube_window("tube_draft_cancel");
+        crate::library::create(&a.library_dir()).unwrap();
+        let parts = a.tube_parts().to_vec();
+        a.open_tube(Some(0));
+        let file = dir.join("DEMO.dxf");
+        std::fs::write(&file, crate::engine::tubedxf::tests::demo()).unwrap();
+        a.begin_tube_dxf(0, file);
+        for _ in 0..4 { l.frame(&mut a, vec![], Modifiers::NONE); }
+        assert!(l.shows("Place face DXF"));
+        l.click(&mut a, "Cancel", Modifiers::NONE);
+        assert!(!l.shows("Place face DXF"));
+        a.open_tube(None);
+        for _ in 0..4 { l.frame(&mut a, vec![], Modifiers::NONE); }
+        l.click(&mut a, "Save size…", Modifiers::NONE);
+        l.click(&mut a, "Cancel size edit", Modifiers::NONE);
+        assert!(l.shows("Save size…"));
+        assert_eq!(a.tube_parts(), parts);
+    }
+
+    #[test]
     fn inspect_program_status_from_jobs_and_detect_a_changed_settings_file() {
         use crate::engine::{tubelt8, tubeplan};
         let (mut a, mut l, d) = tube_window("tube_status");
@@ -2730,7 +2796,9 @@ mod product_list_tests {
         let ini = dir.join("DEMO.ini");
         std::fs::write(&ini, tubebench::demo::MACHINE_INI).unwrap();
         let before = app.tube_parts().to_vec();
-        app.tube_review = Some(Review::open_study(&ini, Target::Part(0)));
+        // Test the isolated settings panel. Opening a new study from a job is held by TU936.
+        let profile = crate::engine::tubelt8::Profile::read(&ini, None).unwrap();
+        app.tube_review = Some(Review::Material(Box::new(profile), Target::Part(0)));
         wait(&mut list, &mut app);
         list.click(&mut app, "Check CAM read-back", Modifiers::NONE);
         wait(&mut list, &mut app);
@@ -2768,7 +2836,9 @@ mod product_list_tests {
         let ini = dir.join("DEMO.ini");
         std::fs::write(&ini, DEMO_INI).unwrap();
         let before = app.tube_parts().to_vec();
-        app.tube_review = Some(Review::open_study(&ini, Target::Part(0)));
+        // Test the isolated settings panel. Opening a new study from a job is held by TU936.
+        let profile = crate::engine::tubelt8::Profile::read(&ini, None).unwrap();
+        app.tube_review = Some(Review::Material(Box::new(profile), Target::Part(0)));
         wait(&mut list, &mut app);
         for name in ["Automatic nozzle", "Nozzle 9  ·  17 mm", "Automatic extension", "Extension 2  ·  35 mm", "FE", "Target"] {
             list.click(&mut app, name, Modifiers::NONE);
@@ -2985,7 +3055,9 @@ mod product_list_tests {
             list.click(&mut app, text, Modifiers::NONE);
             wait(&mut list, &mut app);
         }
-        assert!(list.shows("Add editable copy"));
+        assert!(!list.shows("Add editable copy"));
+        assert!(crate::ui_parts::shown_text(list.out.as_ref().unwrap()).contains("mirror"));
+        assert!(matches!(Review::open_study(&file, crate::engine::tubeplan::Target::Part(0)), Review::Problem(why) if why.contains("mirror")));
         assert_eq!(app.tube_parts(), before);
     }
 

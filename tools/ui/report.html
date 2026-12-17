@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:">
+<title>Desktop review · Nestpro</title>
+<style>
+:root{font:15px/1.5 system-ui,sans-serif;color:#182e46;background:#f1f5f9;--edge:#ced9e6;--blue:#105ca8}
+*{box-sizing:border-box}body,p,h1,h2,h3,figure{margin:0}header{background:#112940;color:#fff;padding:24px 4vw}
+header p{color:#c4ddf5}h1{font-size:23px;font-weight:650}h2{font-size:19px}h3{font-size:15px}
+header,nav,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+main{padding:20px 4vw}nav{position:sticky;top:0;padding:12px 4vw;background:white;border-bottom:1px solid var(--edge);z-index:2}
+input,select{padding:8px 12px;border:1px solid #71869b;border-radius:6px;color:inherit;font:inherit;background:white;max-width:100%}
+input{width:min(26em,65vw)}:focus-visible{outline:3px solid #1685ce;outline-offset:3px}
+article,.note{background:white;border:1px solid var(--edge);border-radius:10px;padding:18px;margin-bottom:16px}
+article{scroll-margin-top:92px}.tag{padding:4px 12px;border-radius:20px;font-weight:600;font-size:14px;display:inline-block;color:#166044;background:#daf5e8}
+.review .tag{color:#854305;background:#fff0d3}.failed .tag{color:#962538;background:#ffe6ed}
+.failed{border-color:#b84d60}article p,figcaption,small{color:#475d73;overflow-wrap:anywhere}
+.frames{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:14px}
+img{display:block;width:100%;border:1px solid #aab8c8;border-radius:5px;margin-top:6px;cursor:zoom-in}
+figure:only-child{max-width:720px}figcaption{font-weight:600}a{color:var(--blue);text-underline-offset:3px}
+.frames,details,.issue,.metrics{margin-top:12px}summary{cursor:pointer;color:var(--blue);font-weight:600;width:fit-content}
+details>div,.metrics{border-top:1px solid var(--edge);padding:10px 0}.issue{background:#fff4f5;border-left:4px solid #bb3450;padding:10px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#eaf0f6;border-radius:5px;font-size:13px}code{overflow-wrap:anywhere}
+#counts{font-variant-numeric:tabular-nums}#counts strong{font-size:20px}#total{color:#4e6377}label>*{margin-left:6px}
+@media(max-width:740px){nav{position:static}label{display:flex;align-items:center}.frames{display:block}figure{margin:12px 0}}
+</style>
+<header><div><h1>Nestpro · Desktop review</h1><p id="display"></p></div><div id="counts"></div></header>
+<nav aria-label="Filter scenes">
+<label>Show<select id="filter"><option value="review">Needs review</option><option value="failed">Failures</option><option value="all">All scenes</option></select></label>
+<label>Find<input type="search" id="query" placeholder="Scene, page or control"></label><span id="total" role="status"></span>
+</nav>
+<main><section id="overview" class="note" aria-label="Run details"></section><section id="list" aria-label="Results"></section></main>
+<script id="evidence" type="application/json"><!--DATA--></script>
+<script>
+"use strict";
+const byId=id=>document.getElementById(id);
+const {status:run,rows}=JSON.parse(byId("evidence").textContent);
+function add(parent,tag,text,style) {
+  const item=document.createElement(tag);
+  if(text!=null)item.textContent=text;
+  if(style)item.className=style;
+  parent.append(item);
+  return item;
+}
+const plural=(n,label)=>n+" "+label+(n===1?"":"s");
+byId("display").textContent=run.display+" · "+plural(run.scenes,"scene");
+add(byId("counts"),"strong",run.failed+" failed · "+plural(run.changed,"visual change")+" · "+plural(run.tradeoffs,"measurement")+" to review");
+const info=byId("overview");
+add(info,"h3",[plural(run.ribbon,"ribbon path"),plural(run.form,"form path"),plural(run.flows,"interaction"),plural(run.revealed,"hidden control")+" reached"].join(" · "));
+if(run.frames)add(info,"p",(run.comparisons?"Target and candidate show the starting view. Pink marks every changed pixel. ":"")+"Replay images show the result of input. Open any image at full resolution.");
+if(run.legacy)add(info,"p","The target predates the fixed demo clock and native state report. Check date and path differences separately.");
+const provenance=[run.candidate&&"Build "+run.candidate,run.comparisons&&run.revision&&"Reference "+run.revision,run.renderer&&"Renderer "+run.renderer].filter(Boolean);
+if(provenance.length)add(info,"small",provenance.join(" · "));
+function path(container,entry){
+  if(entry.actions.length)add(container,"p",entry.actions.join(" → "));
+  if(entry.focus)add(container,"small","Focus · "+entry.focus);
+}
+function card(row) {
+  const failed=row.issues.length>0;
+  const box=add(byId("list"),"article",null,failed?"failed":row.review?"review":"passed");
+  box.id=row.name;
+  const heading=add(box,"div",null,"line");
+  add(heading,"h2",row.name);
+  add(heading,"span",failed?"Failed · "+row.issues[0].kind:row.change,"tag");
+  add(box,"p",[row.state,...(row.selection||[]),plural(row.checks.length,"check")].filter(Boolean).join(" · "));
+  for(const failure of row.issues) {
+    const area=add(box,"div",null,"issue");
+    add(area,"h3",failure.phase+" · "+failure.kind);
+    failure.reasons.forEach(message=>add(area,"p",message));
+    path(area,failure);
+  }
+  const frames=add(box,"div",null,"frames");
+  for(const [label,href] of Object.entries(row.frames)) {
+    const figure=add(frames,"figure");
+    add(figure,"figcaption",label);
+    const link=add(figure,"a");
+    link.href=href;link.target="_blank";link.rel="noopener";
+    const img=add(link,"img");
+    img.loading="lazy";img.alt=row.name+" · "+label;img.src=href;
+  }
+  for(const metric of row.metrics) {
+    add(box,"p",metric.name+" · "+(metric.source||"design")+" "+metric.reference+" → "+metric.current+(metric.review?" · Review":""),"metrics");
+  }
+  const details=add(box,"details");
+  add(details,"summary","Actions, focus and reproduction");
+  add(details,"pre",row.reproduce);
+  add(details,"code",row.flags.join(" "));
+  for(const check of row.checks) {
+    if(!check.actions.length)continue;
+    const area=add(details,"div");
+    add(area,"h3",check.label);
+    path(area,check);
+  }
+}
+const filter=byId("filter"),query=byId("query");
+filter.value=run.failed?"failed":run.review.length?"review":"all";
+function render(){
+  const term=query.value.toLowerCase().trim();
+  const selected=rows.filter(r=>(filter.value==="all" || (filter.value==="failed"?r.issues.length:r.review)) &&
+    (!term || [r.name,r.state,...(r.labels||[]),...(r.selection||[]),...r.checks.map(c=>c.label),
+      ...r.metrics.map(m=>m.name),...r.issues.flatMap(i=>i.reasons)].join(" ").toLowerCase().includes(term)));
+  byId("list").replaceChildren();
+  selected.forEach(card);
+  byId("total").textContent=selected.length+" of "+plural(rows.length,"scene");
+  if(!selected.length)add(byId("list"),"p","No matching scenes. Choose All scenes or clear the search.");
+}
+filter.onchange=render;query.oninput=render;render();
+</script>
+</html>

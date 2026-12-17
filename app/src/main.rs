@@ -15,6 +15,11 @@ mod iconfile;
 mod cli;
 mod controls;
 mod design;
+#[cfg(feature = "ui-checks")]
+mod ui_checks;
+#[cfg(any(test, feature = "ui-checks"))]
+#[path = "ui_checks/components.rs"]
+mod components;
 mod cnc;
 mod engine;
 mod filewatch;
@@ -118,7 +123,7 @@ use theme::th;
 use ui_parts::*;
 use widgets::grid_row;
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Tab {
     #[default]
     Home,
@@ -142,7 +147,7 @@ pub enum BottomTab {
 /// The screens: the jobs manager (what the original program is), the
 /// nesting screen it hands sheets to, one part opened on its own, and a tube
 /// part in 3D.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Screen {
     Jobs,
     #[default]
@@ -1520,11 +1525,12 @@ impl App {
         let unique = enter && rows.len() == 1;
         let mut open_file = None;
         let mut open_lib = None;
+        let now = self.clock.now();
         let when = |t: u64| {
             if t == 0 {
                 return String::new();
             }
-            let days = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(t)) / 86_400;
+            let days = now.saturating_sub(t) / 86_400;
             match days {
                 0 => "today".to_string(),
                 1 => "yesterday".to_string(),
@@ -3219,6 +3225,8 @@ impl App {
         // UX10: fit the whole sheet alongside the zoom controls. A panned
         // or enlarged view can still draw to every edge of the canvas.
         let view = controls::sheet_view(rect);
+        #[cfg(feature = "ui-checks")]
+        crate::ui_checks::canvas(ui.ctx(), view);
         let cspec = self.cur_spec();
         let cformat = self.result.format(self.cur_sheet, &self.spec);
         let fit = view::View::fit([0.0, 0.0, cspec.w, cspec.h], view, Vec2::new(40.0, 24.0), 0.0001);
@@ -3778,16 +3786,70 @@ impl App {
     }
 }
 
+fn request_shot(ctx: &egui::Context, path: PathBuf) {
+    ctx.request_screenshot(move |img| {
+        let [w, h] = img.size;
+        let mut bytes = Vec::with_capacity(w * h * 4);
+        for c in &img.pixels {
+            bytes.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let code = match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+            Some(im) => match im.save(&path) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("screenshot save failed: {e}");
+                    1
+                }
+            },
+            None => 1,
+        };
+        std::process::exit(code);
+    });
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.review_shot {
+            // Ignore the host cursor and focus transfers between concurrent
+            // demo windows. Only scripted gestures should reveal a tooltip.
+            #[cfg(feature = "ui-checks")]
+            ctx.enable_accesskit();
+            raw.events.clear();
+            raw.focused = true;
+            if let Some(viewport) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                viewport.focused = Some(true);
+            }
+            raw.time = Some(self.frames as f64 / 10.0);
+        }
         if self.drag_test_on {
             self.drag_test_input(ctx, raw, self.frames + 1);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.desktop_frame(ui);
+    }
+}
+
+impl App {
+    fn desktop_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(feature = "ui-checks")]
+        if self.review_shot && self.frames < 4 && std::env::args().any(|s| s == "--ui-2x") {
+            ui_checks::fit_viewport(&ctx, Vec2::new(1920.0, 1200.0), 2.0);
+        }
         self.keyboard_focus.begin(&ctx);
+        #[cfg(feature = "ui-checks")]
+        if self.review_shot && std::env::args().any(|s| s == "--ui-components") {
+            self.frames += 1;
+            components::show(ui);
+            self.keyboard_focus.finish(&ctx);
+            self.shot_tick(&ctx);
+            return;
+        }
         self.catch_up_plans(&ctx);
         self.frame_ui(ui);
         self.tube_review_window(&ctx);
@@ -3804,31 +3866,14 @@ impl App {
     }
 
     fn shot_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "ui-checks")]
+        if self.shot.is_some() && std::env::args().any(|a| a.starts_with("--ui-check=")) { return; }
         if let Some(path) = &self.shot {
             ctx.request_repaint();
             if self.frames == self.capture_frame() {
-                let path = path.clone();
-                ctx.request_screenshot(move |img| {
-                    let [w, h] = img.size;
-                    let mut bytes = Vec::with_capacity(w * h * 4);
-                    for c in &img.pixels {
-                        bytes.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
-                    }
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let code = match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
-                        Some(im) => match im.save(&path) {
-                            Ok(_) => 0,
-                            Err(e) => {
-                                eprintln!("screenshot save failed: {e}");
-                                1
-                            }
-                        },
-                        None => 1,
-                    };
-                    std::process::exit(code);
-                });
+                #[cfg(feature = "ui-checks")]
+                if self.review_shot { crate::ui_checks::native_state(self, ctx); }
+                request_shot(ctx, path.clone());
             }
             if self.frames > 900 {
                 eprintln!("screenshot timed out");
@@ -4225,6 +4270,10 @@ pub fn export_tip(app: &App) -> String {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(feature = "ui-checks")]
+    if std::env::args().nth(1).as_deref() == Some("--ui-compare") {
+        return ui_checks::compare();
+    }
     // UP2: the installer's hook runs before anything else (Windows only).
     updates::startup_hook();
     std::panic::set_hook(Box::new(|info| eprintln!("panic: {info}")));
@@ -4278,9 +4327,14 @@ fn main() -> eframe::Result {
     let size = if extra_large_shot { [900.0, 600.0] } else if shot.is_some() && args.iter().any(|a| a == "--narrow") {
         [900.0, 680.0]
     } else { [1440.0, 880.0] };
+    #[cfg(feature = "ui-checks")]
+    let hidpi = shot.is_some() && args.iter().any(|a| a == "--ui-2x");
+    #[cfg(feature = "ui-checks")]
+    let size = if hidpi { [1920.0, 1200.0] } else { size };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
+            .with_clamp_size_to_monitor_size(shot.is_none())
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(maximized)
             .with_title("Nesting and Machining - Sheet Nesting")
@@ -4289,10 +4343,11 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: icon.rgba, width: icon.width, height: icon.height })),
         ..Default::default()
     };
-    let res = eframe::run_native(
-        "Sheet Nesting",
-        options,
-        Box::new(move |cc| {
+    // Use the same start-up, demo fixtures and input paths for native and
+    // headless checks. Only the host of the egui context is different.
+    let create = {
+        let args = args.clone();
+        move |ctx: &egui::Context| {
             // The command line's --name=value and --name switches.
             let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
             let flag = |name: &str| std::env::args().any(|a| a == name);
@@ -4303,19 +4358,24 @@ fn main() -> eframe::Result {
             } else if want_light || shot.is_some() {
                 false
             } else {
-                cc.egui_ctx.system_theme() == Some(egui::Theme::Dark)
+                ctx.system_theme() == Some(egui::Theme::Dark)
             };
-            theme::install_fonts(&cc.egui_ctx);
-            theme::set_dark(&cc.egui_ctx, dark);
+            theme::install_fonts(ctx);
+            theme::set_dark(ctx, dark);
             let load_layout = shot.is_none();
             let mut app = App::new(shot);
             if extra_large_shot {
-                cc.egui_ctx.set_zoom_factor(settings::UI_ZOOM_XLARGE);
+                ctx.set_zoom_factor(settings::UI_ZOOM_XLARGE);
             }
             app.ribbon_collapsed = app.shot.is_some() && flag("--hide-ribbon");
             app.review_shot = app.shot.is_some() && flag("--ui-review");
+            if app.review_shot {
+                app.clock = shared::Clock::at(1_794_216_000);
+                app.cam_changed = app.cam_changed.map(|_| app.clock.now());
+                ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+            }
             if app.shot.is_some() && let Some(group) = arg("--ribbon-group=") {
-                ui_parts::show_group_for_shot(&cc.egui_ctx, &group);
+                ui_parts::show_group_for_shot(ctx, &group);
             }
             // SH9: until the first-run screen is answered, nothing saves this
             // PC's settings: a person who closes the program first gets the
@@ -4385,7 +4445,7 @@ fn main() -> eframe::Result {
                 match app.cfg.theme.as_str() {
                     "light" | "dark" => {
                         app.follow_system = false;
-                        theme::set_dark(&cc.egui_ctx, app.cfg.theme == "dark");
+                        theme::set_dark(ctx, app.cfg.theme == "dark");
                     }
                     _ => app.follow_system = true,
                 }
@@ -4773,28 +4833,38 @@ fn main() -> eframe::Result {
                 app.cfg.stock.keep_completed = true;
                 app.ready_to_save(stockui::SaveTarget::Library { stage: None });
             }
+            // Both stock demos use the review clock, including the sheet that
+            // can be added on its own to exercise the material filter.
+            let review_date = app.review_shot.then(|| jobtree::civil_date(app.clock.now()));
+            let demo_sheet = |reference: &str, material, thickness, length, width, qty| {
+                let mut item = stock::Item::sheet(reference, material, thickness, length, width, qty);
+                if let Some(date) = &review_date {
+                    item.created.clone_from(date);
+                }
+                item
+            };
             // --stock-demo (screenshots): two made-up sheets in the stock, the
             // smaller one picked, so the window shows a real choice.
             if std::env::args().any(|a| a == "--stock-demo") {
                 let (m, t) = (app.spec.material, app.spec.thickness);
                 let _ = stock::Stock::update(&app.library_at(), |s| {
-                    s.add_sheet(stock::Item::sheet("DEMO-S1", m, t, 2000.0, 1000.0, 5), true)?;
-                    let mut r = stock::Item::sheet("DEMO-R1", m, t, 1200.0, 1000.0, 1);
+                    s.add_sheet(demo_sheet("DEMO-S1", m, t, 2000.0, 1000.0, 5), true)?;
+                    let mut r = demo_sheet("DEMO-R1", m, t, 1200.0, 1000.0, 1);
                     r.kind = stock::Kind::UserRemnant;
                     s.add_sheet(r, true)?;
                     // More made-up stock, so the material shelf and the cards
                     // have something to show: another size, an L-shaped
                     // remnant, another thickness and the other materials.
-                    s.add_sheet(stock::Item::sheet("DEMO-S2", m, t, 3048.0, 1219.2, 8), true)?;
-                    let mut l = stock::Item::sheet("DEMO-001-R1", m, t, 2032.0, 1067.0, 1);
+                    s.add_sheet(demo_sheet("DEMO-S2", m, t, 3048.0, 1219.2, 8), true)?;
+                    let mut l = demo_sheet("DEMO-001-R1", m, t, 2032.0, 1067.0, 1);
                     l.kind = stock::Kind::NestRemnant;
                     l.origin = "3".into();
                     l.from_job = "DEMO-001".into();
                     l.outline = Some(stock::Outline { outer: vec![[0.0, 0.0], [2032.0, 0.0], [2032.0, 457.0], [1016.0, 457.0], [1016.0, 1067.0], [0.0, 1067.0]], holes: vec![] });
                     s.add_sheet(l, true)?;
-                    s.add_sheet(stock::Item::sheet("DEMO-S3", m, 5.0, 3657.6, 1524.0, 3), true)?;
-                    s.add_sheet(stock::Item::sheet("DEMO-SS2", (m + 1) % crate::engine::material::count(), 2.0, 2438.4, 1219.2, 4), true)?;
-                    s.add_sheet(stock::Item::sheet("DEMO-AL1", (m + 2) % crate::engine::material::count(), 3.0, 3048.0, 1524.0, 1), true)
+                    s.add_sheet(demo_sheet("DEMO-S3", m, 5.0, 3657.6, 1524.0, 3), true)?;
+                    s.add_sheet(demo_sheet("DEMO-SS2", (m + 1) % crate::engine::material::count(), 2.0, 2438.4, 1219.2, 4), true)?;
+                    s.add_sheet(demo_sheet("DEMO-AL1", (m + 2) % crate::engine::material::count(), 3.0, 3048.0, 1524.0, 1), true)
                 });
                 app.stockui.sel = Some("DEMO-R1".into());
                 if app.shot.is_some() && flag("--stock-review") {
@@ -4834,7 +4904,7 @@ fn main() -> eframe::Result {
             // picked, so the window offers to switch the job to it (ST16).
             if std::env::args().any(|a| a == "--stock-other") {
                 let (m, t) = ((app.spec.material + 1) % crate::engine::material::count(), app.spec.thickness);
-                let _ = stock::Stock::update(&app.library_at(), |s| s.add_sheet(stock::Item::sheet("DEMO-SS1", m, t, 1486.0, 724.0, 1), true));
+                let _ = stock::Stock::update(&app.library_at(), |s| s.add_sheet(demo_sheet("DEMO-SS1", m, t, 1486.0, 724.0, 1), true));
                 app.stockui.sel = Some("DEMO-SS1".into());
                 app.stockui.shelf = Some(crate::stockui::Shelf::Thickness(m, t));
             }
@@ -5181,12 +5251,12 @@ fn main() -> eframe::Result {
             if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--material-open=").map(str::to_string)) {
                 let (salt, text) = v.split_once(':').unwrap_or((v.as_str(), ""));
                 if app.shot.is_some() && salt == "sheet_tab" {
-                    ui_parts::show_group_for_shot(&cc.egui_ctx, "Material & machine");
+                    ui_parts::show_group_for_shot(ctx, "Material & machine");
                 }
-                crate::matpick::open_for_shot(&cc.egui_ctx, salt, text);
+                crate::matpick::open_for_shot(ctx, salt, text);
             }
             if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--material-find=").map(str::to_string)) {
-                crate::matpick::set_find_text(&cc.egui_ctx, "shelf", &v);
+                crate::matpick::set_find_text(ctx, "shelf", &v);
             }
             if flag("--jobs") {
                 app.screen = Screen::Jobs;
@@ -5332,7 +5402,9 @@ fn main() -> eframe::Result {
                         app.tube_review = Some(tubeoutput::Review::Presets(panel, engine::tubeplan::Target::Part(part)));
                     }
                     "lt8-study" | "lt8-study-package" | "lt8-study-bar" | "lt8-study-settings" | "lt8-study-ends" | "lt8-study-cam" | "lt8-study-path" | "lt8-study-trim-path" | "lt8-study-head" => {
-                        if let Some(file) = arg("--tube-settings=") {
+                        if let Some(why) = engine::tubelt8::STUDY_HOLD {
+                            app.tube_review = Some(tubeoutput::Review::Problem(why.into()));
+                        } else if let Some(file) = arg("--tube-settings=") {
                             let target = if view == "lt8-study-bar" {
                                 let bar = arg("--tube-bar=").and_then(|s|s.parse::<usize>().ok()).unwrap_or(1);
                                 engine::tubeplan::Target::Bar(bar.saturating_sub(1))
@@ -5491,7 +5563,17 @@ fn main() -> eframe::Result {
             if std::env::args().any(|a| a == "--open-job-menu") {
                 let dir = library::documents_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                app.save_job_to(&dir.join("DEMO-002 base plates.snjob"));
+                let file = dir.join("DEMO-002 base plates.snjob");
+                app.save_job_to(&file);
+                #[cfg(feature = "ui-checks")]
+                if app.review_shot && app.job_path.as_ref() == Some(&file)
+                    && std::env::var("NESTPRO_UI_FIXTURE").as_deref() == Ok("1")
+                {
+                    // The isolated file was saved yesterday, the Library job today.
+                    let yesterday = std::time::UNIX_EPOCH + std::time::Duration::from_secs(app.clock.now() - 86_400);
+                    std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(yesterday))
+                        .expect("date the recent job fixture");
+                }
                 app.save_job_to_library();
                 app.demo_open_menu = true;
             }
@@ -5641,7 +5723,7 @@ fn main() -> eframe::Result {
             if let Some(t) = std::env::args().find_map(|a| a.strip_prefix("--lead-menu=").and_then(leadmenu::named)) {
                 app.tab = Tab::Technology;
                 app.lead_menu_demo = Some(t);
-                if app.shot.is_some() { ui_parts::show_group_for_shot(&cc.egui_ctx, "Lead-ins"); }
+                if app.shot.is_some() { ui_parts::show_group_for_shot(ctx, "Lead-ins"); }
             }
             // --lead-pick=<contour> (screenshots, with --part): that cut
             // contour's lead clicked on, its card shown (LE9); with
@@ -5699,7 +5781,7 @@ fn main() -> eframe::Result {
                     }).collect();
                     app.review = Some(jobfile::Review { questions });
                     if flag("--review-open") {
-                        cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::unique("review_demo"), true));
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("review_demo"), true));
                     }
                 }
             }
@@ -5708,8 +5790,25 @@ fn main() -> eframe::Result {
             if app.review_shot && !flag("--keep-notices") {
                 app.last_status.clone_from(&app.status);
             }
-            Ok(Box::new(app))
-        }),
+            #[cfg(feature = "ui-checks")]
+            if app.review_shot { ui_checks::labels::prepare(&mut app); }
+            app
+        }
+    };
+    #[cfg(feature = "ui-checks")]
+    if let Some(check) = args.iter().find_map(|a| a.strip_prefix("--ui-check=")) {
+        // The interaction tests edit records. Only the isolated fixture host
+        // may run them, never the user's configured Library or Documents.
+        assert!(std::env::var("NESTPRO_UI_FIXTURE").as_deref() == Ok("1")
+            && args.iter().any(|a| a == "--screenshot") && args.iter().any(|a| a == "--ui-review")
+            && args.iter().filter(|s| s.starts_with("--library-dir=")).map(String::as_str)
+                .eq(["--library-dir=Library"]), "use tools/ui/desktop.py to run UI checks");
+        return ui_checks::run(create, size, check, options);
+    }
+    let res = eframe::run_native(
+        "Sheet Nesting",
+        options,
+        Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx)))),
     );
     if let Err(e) = &res {
         eprintln!("window error: {e}");
@@ -7355,6 +7454,22 @@ mod screenshot_settings_tests {
         a.refresh_after_drag();
         assert!(!a.plans_behind);
         same_as_fresh(&a, "a drag on the sheet screen");
+    }
+
+    #[test]
+    fn drawing_navigation_updates_the_opening_message_and_keeps_later_feedback() {
+        let mut app = App::new(None);
+        app.open_scope = OpenScope::All;
+        app.open_part(3);
+        assert!(app.status.contains("“Square hole”"));
+        app.open_part_step(-1);
+        assert_eq!(app.shown_part(), Some(2));
+        assert!(app.status.contains("“Square”"));
+        app.show_open_part(3);
+        assert!(app.status.contains("“Square hole”"));
+        app.status = "Review the changes before saving.".into();
+        app.show_open_part(2);
+        assert_eq!(app.status, "Review the changes before saving.");
     }
 
     #[test]

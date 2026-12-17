@@ -80,6 +80,7 @@ pub(super) fn show(ui: &mut egui::Ui, c: &Check, height: f32) {
 }
 
 // TU311. Keep reverse requests visible separately from the program outputs.
+// ui-check tube-program inspect_stored_records_and_return_to_the_main_program
 pub(super) fn route(ui: &mut egui::Ui, frames: &crate::engine::tubecam::FrameCheck, estimated: bool) {
     let t = &frames.travel;
     let n = t.reverse_order.len();

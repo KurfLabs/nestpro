@@ -1,10 +1,17 @@
 # Tube cutting and LT8 verification
 
 **Offline review only.** You can design tube, angle and channel parts, nest
-them on bars, inspect the cuts and study them against selected LT8 settings.
+them on bars, inspect the cuts and compare saved LT8 programs.
 Only a part with its own CAM and reference outputs supports a paired program
 comparison. None of these reviews creates a loadable part or bar package.
 Keep the qualified programming workflow for production.
+
+**TUB-286 holds two conversions.** The desktop, CLI and MCP block creation
+of editable copies from BPF and new LT8 paths from job parts and bars. The
+sections below on those conversions document work under validation. A part
+can be mirrored even when the two conversions together reproduce a reference.
+Use STEP for editable geometry. Review saved CAM directly. Treat any recovered
+drawing in diagnostic reports as unsuitable for making a part.
 
 ## Choose the check
 

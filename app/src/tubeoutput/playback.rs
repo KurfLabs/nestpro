@@ -56,6 +56,7 @@ impl Cursor {
     }
 }
 
+// ui-check tube-program play_the_whole_prepared_angle_and_check_trim_has_its_own_cursor
 fn event_picker(ui: &mut egui::Ui, label: &str, p: &mut Player) {
     let total = p.run.events.len();
     let mut k = p.index + 1;
@@ -68,6 +69,7 @@ fn event_picker(ui: &mut egui::Ui, label: &str, p: &mut Player) {
     ui.label(format!("of {total}"));
 }
 
+// ui-check tube-program play_the_whole_prepared_angle_and_check_trim_has_its_own_cursor
 pub fn show(ui: &mut egui::Ui, trace: &[Cut], section: Option<&Section>, cursor: &mut Cursor, height: f32) -> bool {
     let Some(mut view) = cursor.playback.take() else { return false };
     let mut leave = false;
@@ -215,6 +217,7 @@ pub fn show(ui: &mut egui::Ui, trace: &[Cut], section: Option<&Section>, cursor:
 
 /// TU430–431. Fit the end to the active cut, and the oblique view
 /// to all cuts or just one. Only movement events connect contacts.
+// ui-check tube-program play_the_whole_prepared_angle_and_check_trim_has_its_own_cursor
 fn draw(
     ui: &mut egui::Ui,
     trace: &[Cut],

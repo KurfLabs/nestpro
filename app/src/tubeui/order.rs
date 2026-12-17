@@ -251,6 +251,7 @@ impl Draft {
             self.review = Some(report);
         }
     }
+    // ui-check tube-order target_order_ignores_stale_reviews_and_detects_a_replaced_settings_file
     fn target_controls(&mut self, ui: &mut egui::Ui, library: &Path) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -327,6 +328,7 @@ impl Draft {
         changed
     }
 
+    // ui-check tube-order inspect_the_order_preserve_the_selected_hole_and_undo_in_one_step
     fn controls(&mut self, ui: &mut egui::Ui, library: &Path) {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -468,6 +470,7 @@ impl App {
         Ok(())
     }
 
+    // ui-check tube-order inspect_the_order_preserve_the_selected_hole_and_undo_in_one_step
     pub(crate) fn tube_order_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.tube.order.take() else {
             return;

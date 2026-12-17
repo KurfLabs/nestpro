@@ -262,6 +262,8 @@ impl Lt8Review {
                 "{} intermediate unload(s). Check release turns and clearances. Original paths only. Synthetic tests only.",
                 verified.intermediate_unloads
             )
+        } else if let Some(reason) = super::tubelt8::COPY_HOLD {
+            reason.into()
         } else if verified.editable_copy.available {
             format!("An estimated editable copy with {} feature(s) is available.", verified.editable_copy.features)
         } else if let Some(p) = verified.repair.as_ref().filter(|r| r.fit.available) {
@@ -290,7 +292,7 @@ pub fn lt8_review(path: &Path, machine: Option<u32>, paths: bool) -> Result<Lt8R
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let programs = super::tubebench::review_paths(&bytes, machine, paths)?;
     Ok(Lt8Review {
-        warning: "LT8 review only. No loadable part file. Dates use source headers when present. The support timer is zero in this review.",
+        warning: "LT8 review only. The recovered drawing can be mirrored. Use the original CAM for path review. No loadable part file. Dates use source headers when present. The support timer is zero in this review.",
         source: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         programs,
         design: None,

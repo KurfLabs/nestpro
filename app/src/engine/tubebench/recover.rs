@@ -24,7 +24,7 @@ use fit::FIT;
 use serde::Serialize;
 
 const AXIS: f64 = 1e-5;
-pub const NOTICE: &str = "Estimated drawing only. Check dimensions, end starts and material. Straight leads, finishing spans and measured mark heights are optional. Tabs, machine settings, support data and programs stay with the original part.";
+pub const NOTICE: &str = "Diagnostic drawing only. This may be mirrored. Do not use it to make a part. Straight leads, finishing spans and measured mark heights are optional. Tabs, machine settings, support data and programs stay with the original part.";
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Status {

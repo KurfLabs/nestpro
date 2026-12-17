@@ -36,6 +36,9 @@ echo "== Public check";  tools/public-check.sh | tail -40
 [ "${PIPESTATUS[0]}" = 0 ] || failed+=("public check")
 echo "== Rule IDs";      tools/unique-ids.sh || failed+=("rule IDs")
 echo "== Agent parity";  tools/agent-parity.sh || failed+=("agent parity")
+echo "== Desktop coverage"
+python3 -B -m unittest discover -s tools/ui || failed+=("desktop guardrails")
+python3 -B tools/ui/policy.py || failed+=("desktop inventory and coverage")
 echo "== Line endings";  { tools/line-endings-test.sh && tools/line-endings.sh; } || failed+=("line endings")
 echo "== Release scripts"; tools/release-test.sh || failed+=("release scripts")
 if $boat; then

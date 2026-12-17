@@ -27,6 +27,7 @@ impl Draft {
         self.error = None;
     }
 
+    // ui-check tube-copy-part inspect_roll_then_turn_the_copy_with_its_cuts
     fn turns(&mut self, ui: &mut egui::Ui) {
         let from = self.source.section.shape;
         if self.roll || self.form.shape == from {
@@ -159,6 +160,7 @@ impl App {
         Ok(())
     }
 
+    // ui-check tube-copy-part inspect_roll_then_turn_the_copy_with_its_cuts
     pub(crate) fn tube_revision_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.tube.revision.take() else {
             return;

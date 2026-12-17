@@ -25,6 +25,11 @@ pub struct BarsUi {
     print: Option<print::Dialog>,
 }
 
+#[cfg(feature = "ui-checks")]
+impl BarsUi {
+    pub(crate) fn selected_piece(&self) -> usize { self.piece }
+}
+
 impl App {
     /// Loading a job and Undo/Redo can change the saved layout independently
     /// of the controls in this workspace.
@@ -60,6 +65,7 @@ impl App {
         self.sync_bar_settings();
     }
 
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub fn ribbon_bars(&mut self, ui: &mut egui::Ui) {
         self.ribbon_job_group(ui, |_| "Save the job with its tube parts and nested bars (Ctrl + S)".into());
         self.sync_bar_settings();
@@ -96,6 +102,7 @@ impl App {
         });
     }
 
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub fn bars_workspace(&mut self, ui: &mut egui::Ui) {
         self.sync_bar_settings();
         self.bar_stock_window(ui.ctx());
@@ -308,7 +315,7 @@ impl App {
                     ui.label(design::secondary("Pick a piece for its position. Double-click to open Part 3D."));
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(if compact { 5.0 } else { 10.0 });
             ui.spacing_mut().item_spacing.y = 8.0;
             let height = if ui.available_width() < 650.0 { 116.0_f32 } else { 96.0 };
             let changed = design::reveal_selection(ui, (selected, bars.len(), height.to_bits()));
@@ -350,6 +357,7 @@ fn material_name(p: &TubePart) -> String {
 }
 
 fn settings_editor(ui: &mut egui::Ui, s: &mut Settings, unlimited: bool) {
+    // ui-check tube-bars bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn mm(ui: &mut egui::Ui, label: egui::Response, value: &mut f64) {
         ui.add(egui::DragValue::new(value).speed(0.5).range(0.0..=f64::MAX).max_decimals(3).suffix(" mm"))
             .labelled_by(label.id);

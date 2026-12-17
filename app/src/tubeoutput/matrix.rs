@@ -54,6 +54,7 @@ impl Reading {
             }
         }
     }
+    // ui-check tube-program inspect_an_lt8_reference_folder_without_changing_the_job
     pub(super) fn show(&self, ui: &mut egui::Ui) {
         ui.label(design::heading(ui, "Checking the LT8 reference folder", 19.));
         if self.total == 0 {
@@ -84,6 +85,7 @@ impl Panel {
             Review::Coverage(Box::new(Self { report, page: 0, missing: false, target: None, filter: String::new() }))
         })
     }
+    // ui-check tube-program inspect_an_lt8_reference_folder_without_changing_the_job
     pub(super) fn show(&mut self, ui: &mut egui::Ui, height: f32) -> Option<Review> {
         let c = &self.report.coverage;
         let t = &c.total;

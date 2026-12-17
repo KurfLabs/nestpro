@@ -17,6 +17,7 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    // ui-check tube-pattern inspect_a_feature_pattern_and_undo_the_whole_pair_series
     fn controls(&mut self, ui: &mut egui::Ui) {
         let seed = &self.source.features[self.feature];
         let round = self.source.section.shape == Shape::Round;
@@ -102,6 +103,7 @@ impl Draft {
         ui.checkbox(&mut v.opposite, "Pair on opposite wall");
     }
 
+    // ui-check tube-pattern inspect_a_feature_pattern_and_undo_the_whole_pair_series
     fn proposal(&mut self, ui: &mut egui::Ui) -> bool {
         let mut spec = self.input.clone();
         if self.measured {
@@ -192,6 +194,7 @@ impl App {
         Ok(())
     }
 
+    // ui-check tube-pattern inspect_a_feature_pattern_and_undo_the_whole_pair_series
     pub(crate) fn tube_pattern_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.tube.pattern.take() else { return };
         let mut close = false;

@@ -4,9 +4,10 @@ name: CI
 # check (public-check.yml) still runs on those. FEATURES.md is compiled into
 # the tests, so a change to it does run them. Later patterns override earlier ones.
 on:
+  # A PR tests the proposed merge. Branches without a PR can run CI by hand.
+  workflow_dispatch:
   push:
-    # The CLA bot's signature list lives on its own branch; nothing to test there.
-    branches-ignore: [cla-signatures]
+    branches: [main]
     paths:
       - '**'
       - '!**.md'
@@ -25,6 +26,12 @@ on:
       - '!.github/workflows/public-check.yml'
       - 'FEATURES.md'
 
+# A newer revision of the same PR supersedes the previous one.
+# Each main push and manual run gets its own group.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-windows:
     runs-on: windows-latest
@@ -36,7 +43,7 @@ jobs:
           workspaces: app
       - name: Tests
         working-directory: app
-        run: cargo test --locked
+        run: cargo test --locked --config 'profile.test.package.nestpro.debug=0'
 
   test-linux:
     runs-on: ubuntu-latest
@@ -50,4 +57,4 @@ jobs:
           workspaces: app
       - name: Tests
         working-directory: app
-        run: cargo test --locked
+        run: cargo test --locked --config 'profile.test.package.nestpro.debug=0'

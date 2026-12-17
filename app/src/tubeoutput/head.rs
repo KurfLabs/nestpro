@@ -31,6 +31,7 @@ impl Form {
         req.approaches = self.include_approaches;
         Ok(req)
     }
+    // ui-check tube-program review_head_clearance_and_jump_to_the_limiting_station
     fn controls(&mut self, ui: &mut egui::Ui, body: bool) -> (bool, bool) {
         let mut changed = false;
         let mut check = false;
@@ -111,6 +112,7 @@ pub(super) fn saved(
     show(ui, r.head_check.as_ref(), body, r.section.as_ref(), None, selected, cursor, height);
 }
 
+// ui-check tube-program review_head_clearance_and_jump_to_the_limiting_station
 fn show(
     ui: &mut egui::Ui,
     report: Option<&Report>,
@@ -239,6 +241,7 @@ fn show(
     }
 }
 
+// ui-check tube-program review_head_clearance_and_jump_to_the_limiting_station
 fn approach(ui: &mut egui::Ui, f: &mut Form, r: &Report, s: &Section) -> Option<(Option<usize>, usize, usize)> {
     let a = r.approaches.as_ref()?;
     egui::Frame::NONE.show(ui, |ui| {

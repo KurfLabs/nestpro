@@ -3,6 +3,7 @@
 use super::{Tone, design, egui, path};
 use crate::engine::tubebench::prepared::Check;
 
+// ui-check tube-program inspect_the_first_missing_exit_from_the_package
 pub(super) fn show(
     ui: &mut egui::Ui,
     c: &Check,

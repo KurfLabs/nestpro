@@ -15,6 +15,7 @@ struct Image {
     texture: Result<egui::TextureHandle, String>,
 }
 
+// ui-check tube-program inspect_design_dimensions_and_block_a_copy_until_the_conflict_is_cleared
 fn preview(ui: &mut egui::Ui, report: &Report, height: f32) {
     let key = ui.scope_id().with("design_preview");
     let image = ui.data(|d| d.get_temp::<Image>(key)).filter(|p| p.source == report.source_sha256);
@@ -204,6 +205,7 @@ pub(super) fn show(ui: &mut egui::Ui, r: &Report, height: f32) {
     });
 }
 
+// ui-check tube-program inspect_design_dimensions_and_block_a_copy_until_the_conflict_is_cleared
 pub(super) fn compare(ui: &mut egui::Ui, r: &mut tubeplan::Lt8Review, height: f32) {
     ui.horizontal_wrapped(|ui| {
         if ui.button("Choose design…").clicked()

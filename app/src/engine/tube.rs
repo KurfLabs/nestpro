@@ -330,6 +330,10 @@ impl Section {
         let half = self.half_span(face);
         let mut bend = self.corner_radius();
         if !self.shape.is_open() {
+            // TU6. A through cut also needs clearance on the inside of a box.
+            if through && matches!(self.shape, Shape::Square | Shape::Rectangular) {
+                bend = bend.max(self.wall);
+            }
             return (bend - half, half - bend);
         }
         if through {
@@ -1747,14 +1751,20 @@ fn placement_problems(part: &TubePart) -> Vec<Problem> {
                 }
             }
             On::Face(face) => {
-                let (_, half) = s.flat_limits(face, true);
+                let through = !f.kind.marking();
+                let (_, half) = s.flat_limits(face, through);
                 let reach = (f.across+y0).abs().max((f.across+y1).abs());
                 if reach > half + 1e-6 {
+                    let limit = if through && s.corner_radius() < s.wall {
+                        "side wall beside"
+                    } else {
+                        "corner radius of"
+                    };
                     out.push(Problem {
                         feature: k,
                         rule: "TU6",
                         text: format!(
-                            "{name} reaches {} mm into the corner radius of {}: keep it within {} mm of the face's centre line (move it across or make it smaller).",
+                            "{name} reaches {} mm into the {limit} {}: keep it within {} mm of the face's centre line (move it across or make it smaller).",
                             fmt(reach - half),
                             face.name(),
                             fmt(half)
@@ -2972,6 +2982,30 @@ mod tests {
         assert_eq!(p.features[1].on, On::Around(180.0));
         assert!(p.add_feature(hole(On::Around(0.0), 50.0, 3.0, 8.0)).unwrap_err().contains("around="));
     }
+
+    /// TU6: cut square to the face, a feature also keeps clear of the side
+    /// walls, which stand under the flat when the corner is sharper than
+    /// the wall; with a bigger corner the radius is the limit, as before.
+    #[test]
+    fn a_feature_over_the_side_wall_of_a_sharp_box_tube_is_a_problem() {
+        let at = |corner: f64, across: f64| {
+            let s = Section::new(Shape::Rectangular, 80.0, Some(50.0), 3.0, Some(corner)).unwrap();
+            let mut p = TubePart::new("DEMO-TUBE-1", 0, "", s, 600.0, 1).unwrap();
+            p.add_feature(hole(On::Face(Face::Side), 100.0, across, 8.0)).unwrap();
+            problems(&p).into_iter().map(|x| x.text).collect::<Vec<_>>().join(" ")
+        };
+        for corner in [0.0, 2.0, 3.0] {
+            assert_eq!(at(corner, 18.0), "", "R{corner}");
+            assert_eq!(at(corner, -18.0), "", "R{corner}");
+            for across in [20.0, -20.0] {
+                assert!(!at(corner, across).is_empty(), "R{corner} at {across}");
+            }
+        }
+        assert!(at(0.0, 20.0).contains("reaches 2 mm into the side wall beside Side: keep it within 22 mm"), "{}", at(0.0, 20.0));
+        assert_eq!(at(5.0, 16.0), "");
+        assert!(at(5.0, 17.0).contains("reaches 1 mm into the corner radius of Side: keep it within 20 mm"), "{}", at(5.0, 17.0));
+    }
+
 
     /// TU6, TU7, TU8: problems name the feature and what to do.
     #[test]

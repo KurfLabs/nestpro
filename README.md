@@ -17,7 +17,7 @@ can move its work over, and aims to match that program's features and behaviour.
 | Folder | What's in it |
 |---|---|
 | `app/` | The app. `ROADMAP.md` = done and missing features, `MECHANICS.md` / `mechanics.json` = the behaviour rules the app follows |
-| `tools/` | `check.sh` (public check + Linux tests + Windows type-check; `--boat` runs the tests on a boat.dev cloud machine via `boat-check.sh`), `shot.sh out.png` (build + screenshot on a virtual display), `public-check.sh`, `install-hooks.sh` |
+| `tools/` | `check.sh` runs the public and coverage checks, Linux tests and Windows type-check. `--boat` runs the builds and tests on a boat.dev cloud machine. Also includes `shot.sh` for screenshots, `public-check.sh` and `install-hooks.sh`. |
 | `FEATURES.md` | The list of what isn't built yet (IDs, status, priority) |
 | `examples/drawings/` | Made-up part drawings (DXF) to try Import drawings and nesting; `DEMO-OPEN-SKETCH` can't make a part, to show what the import window says then; `DEMO-BEND-PLATE` has a bend line, a stray open line and four equal holes, to try the cut technology panel |
 | `research/` | Not in this repo: a private checkout of the research notes (see `AGENTS.md`) |
@@ -26,12 +26,14 @@ can move its work over, and aims to match that program's features and behaviour.
 
 ```bash
 cd app && cargo run --release          # Windows or Linux
-tools/check.sh                         # public check + Linux tests + Windows compile check
+tools/check.sh                         # public and desktop checks + Linux tests + Windows compile check
 tools/check.sh --boat                  # the same, with the tests on a boat.dev cloud machine
 ```
 
 Linux needs GTK 3 for file dialogs (`libgtk-3-dev` on Debian/Ubuntu). To read an existing
 Lantek install, set `LANTEK_DIR` to its folder (default `C:\Lantek\Expert`).
+The local checks use Python 3.10 or newer. The [desktop checks guide](docs/desktop-checks.md)
+explains how to test one screen or compare a pull request with its target.
 
 ## Finding tools
 
@@ -117,23 +119,20 @@ pair. On a projected round hole without tabs, use **Set finish** to position
 arc joins and finishing stops. The LT8 study checks curve spacing at
 both the outside and the bore.
 
-**Create part program** shows nominal paths. **Study on LT8** makes an
-estimated offline study for one design or one bar using selected settings
-and a material code. **LT8 from BPF** compares regenerated programs and
-tables to a saved part. **Checks** also reports individual paths and a
-fresh study of each complete drawing. **Stored records** checks the
-repacked documents, program bytes, sizes and read-back of a complete
-reference in memory. **Copy to job** adds an eligible
-drawing after you choose the job material. On a sharp box profile, leave
-**Keep measured end positions** selected to retain fine differences at
-the joins. Review the number used under **Cuts** or remove one end’s
-measurements with **Clear readings** in Part 3D.
+**Create part program** shows nominal paths. **LT8 from BPF** compares
+regenerated programs and tables to a saved part. **Stored records** checks
+the repacked documents and program bytes in memory.
+
+**Editable BPF copies and new LT8 studies are disabled (TUB-286).**
+Each conversion can mirror an asymmetric part, even when a round trip
+matches the saved program. Check any earlier copies against the original
+solid. Use **Import STEP** for editing. Use the original CAM for path review.
 On **Part 3D**, use **Stock properties** to check the metal area,
 balance point, resting contacts, gross weight and outside radius of a blank.
 Choose **Outline edges** to inspect the length of each flat, root or toe
 and its position on the section. A conflicting saved outline blocks an
 editable copy even when the program text matches.
-In either program review, use **Path** to inspect a cut, its signed
+In a saved LT8 program review, use **Path** to inspect a cut, its signed
 cutting-front angle and any small gaps closed by the post. Use
 **Show in main** to jump to the program lines. In **Path** or **Trim path**,
 use **Play path** to follow each command, condition and restart across the
@@ -144,11 +143,7 @@ to estimate the gap between the head and uncut stock along each cut.
 Enter the measured profile including stand-off or check just the body
 listed by a compatible target. **Open on path** shows the limiting move.
 This check excludes transfers, restart motion, clamps and the chuck.
-On a new LT8 study,
-tick **Check CAM read-back** before choosing the grade to compare the
-forward paths and programs after a second read. Open **Show reverse travel**
-to inspect each alternate approach. New studies assume lifted reverse
-moves. Only the forward route is posted. On saved work,
+On saved work,
 `tube-bench --travel_check=true` requires both complete travel lists.
 **Check bar nest**
 checks a completed BPX layout.
@@ -166,7 +161,6 @@ nestpro tube-bars DEMO-001.snjob
 nestpro tube-print DEMO-001.snjob --bar=all --paper=letter --out=bar-plan.pdf
 nestpro tube-program DEMO-001.snjob --bar=all --out=bar-review.json
 nestpro program-status DEMO-001.snjob --reviews=bar-review.json --require=paths
-nestpro tube-lt8 DEMO-001.snjob --part=1 --settings=target.ini --grade=FE --cam_check=require
 nestpro tube-bpf --file=DEMO.bpf --head_check=report --out=body-review.json
 nestpro tube-bpf --file=DEMO.bpf --playback=main --setup_check=true --move_check=true --out=path-review.json
 nestpro tube-bench --folder=references --rebuild=true --setup_check=true --move_check=true
@@ -192,7 +186,8 @@ nestpro compensation jobs/frames.snjob --system=on   # kerf: offset path instead
 nestpro remnant jobs/frames.snjob --mode=auto --sheet=1
 nestpro verify jobs/frames.snjob
 nestpro render jobs/frames.snjob --sheet=1          # PNG next to the job
-nestpro export jobs/frames.snjob                    # programs + parts.csv
+nestpro ready jobs/frames.snjob                     # is this PC and the job ready? each line says who fixes it: the agent or a person
+nestpro export jobs/frames.snjob                    # programs + parts.csv; says when ordered parts aren't on a sheet
 nestpro export jobs/frames.snjob --machine=2        # for machine 2 in Settings (number or name), this call only
 nestpro stock-book jobs/frames.snjob --mode=book    # sheets out of stock, remnants in
 nestpro work-orders                                 # the planner's work orders waiting for a nest (ERP link)
@@ -204,11 +199,13 @@ nestpro check-part jobs/frames.snjob --part=DEMO-001 --drawing=drawings/DEMO-001
 nestpro work-order-open --work_order=DEMO-WO-3 --past  # a work order the shop cut already, to try an agent on; never sent back
 nestpro check-answers jobs/DEMO-WO-3.snjob --answers=shop-cut.snjob   # score it against the job the shop cut
 nestpro ops            # every operation;  nestpro help <operation>  for its options
+nestpro help sheet-job # step by step; the topics: rules, sheet-job, work-order, marks, tube, set-up
 nestpro ops --gui      # which GUI ribbon command each operation stands for
 ```
 
 - Answers are JSON on stdout (`--text` for plain lines). Exit code 0 = done,
-  1 = refused/failed (the JSON says why), 2 = bad command.
+  1 = refused/failed (the JSON says why), 2 = bad command. An answer that
+  changed a sheet job carries `next`: what is left before it is ready.
 - **The job file is the truth.** Every change is saved straight into the
   `.snjob`; the previous version is kept as `<job>.snjob~` and `undo` goes back.
   The app opens the same file (Open job), so a person can check or finish what
@@ -265,8 +262,11 @@ nestpro ops --gui      # which GUI ribbon command each operation stands for
   settings (machines, posts, materials are set in the app).
 
 **MCP server** (`nestpro mcp`, stdio): every operation is a tool, `render`
-also returns the picture, and the server tells the agent how a CAM programmer
-works through a job. **Settings → Agents** in the app does the set-up: it adds
+also returns the picture, and the server tells the agent the rules for every
+call and the order a job is worked through. Tool descriptions are a sentence
+or two so the list stays small; the `help` tool gives an operation's whole
+text and the step-by-step topics, and `ready` says what is left on this PC and
+in the job before its programs are written. **Settings → Agents** in the app does the set-up: it adds
 nestpro to Claude Desktop in one click, gives the command or settings block for
 Claude Code, Codex and other agents with this PC's path filled in, and tests the
 connection. By hand, register it with the agent, for example:

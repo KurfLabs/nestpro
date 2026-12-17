@@ -135,7 +135,7 @@ provide small controls shared by lists, menus and view tools.
 | Forms | Use `widgets::value_row` for one editor, `grid_row` or `hrow` for a group. Connect visible labels with `labelled_by` or `label_inputs_by`. Give an editor without a label an `accessible_name`. Use `split_form` or `form_columns` to stack the preview below a narrow form. |
 | Menus | Use `command_menu` for a command and `form_popup` if a series of edits should stay open. Use `reference_menu` to find a drawing or position. Use `action_link` for a short link that must stay together. Let a truncated label supply its own tooltip or replace it with a single, more specific explanation. |
 | Feedback | Use `badge` for a short state and `message` for a result or recovery path. Put the meaning close to the action. Preserve the reason a disabled action cannot run. Distinguish no data, no matches, no access, a busy task and a failed request. |
-| Windows | Use `window` and `window_body` for a task, `inspector` for controls beside the work, `prompt` for a review and `removal` for destructive confirmation. Keep the record and the consequence visible. A simple dismiss must leave the data alone. |
+| Windows | Use `window` and `window_body` for a task, `short_window` for a compact form like Feedback, and `inspector` for controls beside the work. Use `prompt` for a decision that blocks the workspace, and `removal` for destructive confirmation. Keep the record and the consequence visible. A simple dismiss must leave the data alone. |
 | Input | Use the shared workspace, window and Escape checks. A text field, picker, decision or active tool owns its input. Supply keyboard focus, an accessible name and an explanation for custom-painted controls. Check disabled, hovered, pressed, focused, selected and active states. |
 | Sizing | Reserve space for commands and the drawing first. Wrap controls, stack label and field, or keep a related record together. Confine horizontal scrolling to wide content. Use actual available space with the current scale. Keep the menu, title and exit reachable. |
 
@@ -147,6 +147,11 @@ provide small controls shared by lists, menus and view tools.
 4. Add a deterministic state to [the desktop review script](../tools/ux-shots.sh). Exercise the actual pointer and keyboard path as well. Check the neighboring workspace because shared components appear in both.
 
 ## Reproducing the review
+
+For automated layout and keyboard checks, native image comparisons and the
+Windows scaling run, see [Desktop checks](desktop-checks.md). Add the expected
+page, selection and controls to [the scene registry](../tools/ui/scenes.tsv)
+when adding a case to the capture script.
 
 Run from the project root on Linux with the dependencies for `tools/shot.sh`.
 The script uses temporary user and Library paths, demonstration work and

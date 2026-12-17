@@ -52,6 +52,7 @@ mod weld;
 impl NewTube {
     fn fields(&mut self, ui: &mut egui::Ui, hint: &str, material: &mut usize, editing: bool, turned: bool, size_only: bool) {
         let f = self;
+        // ui-check tube-solid inspect_and_reopen_an_end_in_the_correct_direction
         fn mm(v: &mut f64) -> egui::DragValue<'_> { size(v).clamp_existing_to_range(false) }
         let pick_width = (ui.available_width() - 95.0).clamp(84.0, 150.0);
         egui::Grid::new("tube_new_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
@@ -321,6 +322,7 @@ const END_VIEW: (f64, f64) = (-90.0, 0.0);
 
 /// TU98. Preserve a pasted draft on refusal. Reset it on a changed
 /// end, including after undo or loading another part.
+// ui-check tube-solid inspect_and_reopen_an_end_in_the_correct_direction
 fn profile_field(ui: &mut egui::Ui, p: &TubePart, end: &mut tube::EndCut, name: &str) {
     ui.separator();
     ui.label(design::heading(ui, &format!("{name} · {}", end.label_on(&p.section)), 13.));
@@ -383,6 +385,7 @@ fn profile_field(ui: &mut egui::Ui, p: &TubePart, end: &mut tube::EndCut, name: 
 }
 
 /// TU74. Step edits share the end form's validation and undo group.
+// ui-check tube-solid inspect_and_reopen_an_end_in_the_correct_direction
 fn step_fields(ui: &mut egui::Ui, p: &TubePart, end: &mut tube::EndCut, name: &str) -> bool {
     use tube::StepKind::{Notch, Tongue};
     let mut busy = false;
@@ -461,6 +464,7 @@ fn step_fields(ui: &mut egui::Ui, p: &TubePart, end: &mut tube::EndCut, name: &s
 }
 
 /// A size in mm (0 or more).
+// ui-check tube-solid inspect_and_reopen_an_end_in_the_correct_direction
 fn cope_size(ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64, max: f64) -> bool {
     let r = ui
         .add(egui::DragValue::new(v).speed(0.1).range(min..=max).max_decimals(4).clamp_existing_to_range(false))
@@ -484,6 +488,7 @@ fn place(v: &mut f64) -> egui::DragValue<'_> {
 }
 
 /// TU84. Edit a single point without showing a long list of coordinates.
+// ui-check tube-unrolled join_mark_spans_at_the_inserted_point_and_drop_it_again
 fn point_fields(
     ui: &mut egui::Ui,
     points: &mut Vec<[f64; 2]>,
@@ -566,6 +571,7 @@ fn point_fields(
 
 /// Point order is shared by paste and the individual vertex editor.
 /// Keep an invalid paste out of the geometry and preserve its text.
+// ui-check tube-unrolled join_mark_spans_at_the_inserted_point_and_drop_it_again
 fn contour_text(ui: &mut egui::Ui, kind: &mut Kind, s: &tube::Section, on: On, across: f64) {
     let Kind::Contour { points } = kind else { return };
     if let On::Face(face) = on && let Some([lo, hi]) = s.window_across(face) {
@@ -616,6 +622,7 @@ fn contour_text(ui: &mut egui::Ui, kind: &mut Kind, s: &tube::Section, on: On, a
 }
 
 /// A feature's sizes, a row each; `track` sees each field's response.
+// ui-check tube-part inspect_measured_caps_and_restore_the_nominal_slot_in_part_3d
 fn kind_fields(ui: &mut egui::Ui, kind: &mut Kind, keep_angle: bool, wrapped: bool, mut track: impl FnMut(egui::Response)) {
     match kind {
         Kind::Mark { points, joins, heights } => {
@@ -1003,6 +1010,7 @@ pub(crate) fn job_preview(ui: &mut egui::Ui, part: &TubePart) {
 }
 
 /// TU252. Look into the opening on stock with a free edge.
+// ui-check tube-new turn_the_step_channel_and_pick_the_grade_before_the_job_changes
 pub(crate) fn step_preview(ui: &mut egui::Ui, height: f32, part: &TubePart, cam: &mut Camera, selected: &mut Option<usize>) {
     let (r, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click_and_drag());
     if response.dragged_by(egui::PointerButton::Primary) {
@@ -1351,6 +1359,7 @@ impl App {
 
     /// The part, the picked feature (its fields change it), the Add
     /// feature form and the checks.
+    // ui-check tube-details inspect_the_extra_flat_stops_on_an_imported_angle
     fn tube_inspector(&mut self, ui: &mut egui::Ui, run: &Run) {
         ui.spacing_mut().item_spacing.y = 5.0;
         let Some(i) = self.shown_tube() else {
@@ -1405,7 +1414,9 @@ impl App {
                 }
             });
         }
-        if picked.is_none() && !self.tube.adding {
+        // Keep the fields above Add feature stable across the opening frame.
+        // Inserting them after scrolling pushes the form below a short window.
+        if picked.is_none() {
             self.spacing_fields(ui, i, &p);
             self.weld_fields(ui, i, &p);
         }
@@ -1441,7 +1452,9 @@ impl App {
                 .id_salt(("tube_feat", i)).default_open(p.features.is_empty()).open(add.then_some(true))
                 .show(ui, |ui| self.new_feature_form(ui, i, &p.section))
         });
-        if add { form.header_response.scroll_to_me(Some(egui::Align::Min)); }
+        if add {
+            ui.scroll_to_rect_animation(form.header_response.rect, Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+        }
         for x in problems.iter().filter(|x| Some(x.feature) != picked) {
             design::message(ui, Tone::Warning, &x.text);
         }
@@ -1493,6 +1506,7 @@ impl App {
     }
 
     /// Both ends of the tube, in degrees (TU19, TU20).
+    // ui-check tube-solid inspect_and_reopen_an_end_in_the_correct_direction
     fn end_fields(&mut self, ui: &mut egui::Ui, i: usize, p: &TubePart) {
         ui.spacing_mut().button_padding.x = 5.0;
         let mut ends = p.ends.clone();
@@ -1692,6 +1706,7 @@ impl App {
         });
     }
 
+    // ui-check tube-part inspect_short_returns_and_clear_them_on_the_angle
     fn waste_fields(&mut self, ui: &mut egui::Ui, i: usize, k: usize, p: &TubePart) {
         let f = &p.features[k];
         let On::Face(anchor) = f.on else { return };
@@ -1767,6 +1782,7 @@ impl App {
 
     /// The picked feature's place and sizes; a change is made at once
     /// (`tube-feature-change`, TU17), one undo step for each drag or typing.
+    // ui-check tube-part inspect_measured_caps_and_restore_the_nominal_slot_in_part_3d
     fn feature_fields(&mut self, ui: &mut egui::Ui, i: usize, k: usize, p: &TubePart) {
         let mut f = p.features[k].clone();
         let mut busy = false;
@@ -1852,6 +1868,7 @@ impl App {
                     f.finish = manual.then(||tube::ClosingSpans::selected(&f));
                 }
                 if let Some(span) = &mut f.finish {
+                    // ui-check tube-part inspect_measured_caps_and_restore_the_nominal_slot_in_part_3d
                     fn value(v: &mut f64) -> egui::DragValue<'_> {
                         egui::DragValue::new(v).speed(0.01).range(0.001..=100000.).max_decimals(7).suffix(" mm")
                     }
@@ -2053,6 +2070,7 @@ impl App {
         self.said_line(ui, Form::Part);
     }
 
+    // ui-check tube-slot a_round_new_feature_shows_its_bearing_without_flat_limits
     fn new_feature_form(&mut self, ui: &mut egui::Ui, i: usize, section: &Section) {
         let shape = section.shape;
         let f = &mut self.tube.feat;
@@ -2408,6 +2426,8 @@ impl App {
         // The room the cards leave: the name or the part card above, the
         // play bar below, in full view the inspector on the right.
         let free = model_area(rect, v.full);
+        #[cfg(feature = "ui-checks")]
+        crate::ui_checks::canvas(ui.ctx(), free);
         let origin = free.center();
         if v.zoom <= 0.0 {
             v.zoom = model_zoom(free, w, h);
@@ -2891,6 +2911,7 @@ impl App {
     }
 
     /// The Part 3D tab's ribbon: the job, features, the cut order, the view.
+    // ui-check tube-part turn_the_step_channel_and_pick_the_grade_before_the_job_changes
     pub fn ribbon_tube(&mut self, ui: &mut egui::Ui) {
         use crate::engine::arrange::Dir;
         use crate::ui_parts::{ribbon_button, ribbon_group};

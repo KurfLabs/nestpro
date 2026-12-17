@@ -699,7 +699,8 @@ impl App {
         } else {
             None
         };
-        let r = lib.save_job_with(to, &name, folder, self.spec.material, || {
+        let materials = crate::jobfile::materials(self.spec.material, self.tube_parts());
+        let r = lib.save_job_with(to, &name, folder, &materials, || {
             // Overwrite (LB9): their sheets go back to stock and their unused
             // remnants come out, then this job is booked as a new one. Done
             // once: saving again after a failure books only what changed.
@@ -1525,7 +1526,11 @@ fn lib_row(ui: &mut egui::Ui, e: &Entry, folder: Option<&str>, same_name: Option
     let part = e.kind == Kind::Product;
     let reference = crate::library::auto_ref(e.kind, e.id);
     let name = if cut { format!("✂ {}", e.name) } else { e.name.clone() };
-    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), RECORD_HEIGHT), egui::Sense::click());
+    // Culling an earlier row also omits its child buttons. Keep focus on
+    // this record when those auto-generated ids shift during a scroll.
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), RECORD_HEIGHT));
+    let row_id = ui.make_persistent_id(("library_row", part, e.id));
+    let row = ui.interact(rect, row_id, egui::Sense::click());
     if !ui.is_rect_visible(rect) { return; }
     row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     let t = th();
@@ -1547,7 +1552,7 @@ fn lib_row(ui: &mut egui::Ui, e: &Entry, folder: Option<&str>, same_name: Option
         menu_pick(action_button(ui, "Delete from the library", Icon::Remove).clicked(), ui, act, || TreeAct::Remove(e.id));
     });
     let body = rect.shrink2(egui::vec2(11.0, 5.0));
-    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    let mut line = ui.new_child(egui::UiBuilder::new().scope_id(row_id.with("actions")).max_rect(body));
     // Labels must leave double-click and secondary click to the row.
     line.style_mut().interaction.selectable_labels = false;
     line.spacing_mut().item_spacing.y = 3.0;

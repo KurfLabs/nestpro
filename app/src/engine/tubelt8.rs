@@ -66,6 +66,19 @@ pub(super) fn check_chamfer_guides(p: &TubePart, right: bool) -> Result<(), Stri
     Ok(())
 }
 
+// TU936. A round trip can hide two reflections. Keep both conversions
+// closed until each direction passes an independent handedness check.
+pub const COPY_HOLD: Option<&str> = Some("Editable BPF import is disabled because it can mirror the part. Review the saved program or import the original STEP solid.");
+pub const STUDY_HOLD: Option<&str> = Some("New LT8 paths are disabled because they can mirror the part. Use the native tube review or inspect a saved BPF.");
+
+pub fn conversion_hold(operation: &str) -> Option<&'static str> {
+    match operation {
+        "tube-import-bpf" => COPY_HOLD,
+        "tube-lt8" => STUDY_HOLD,
+        _ => None,
+    }
+}
+
 pub const WARNING: &str = "Estimated CAM for offline review only. No reference comparison, process qualification, path offset or chuck collision check. Do not load on a machine.";
 const DATE: &str = "01/01/2000 00:00:00";
 

@@ -22,6 +22,7 @@ impl App {
         self.sync_bar_settings();
         self.bars_ui.print = Some(Dialog::default());
     }
+    // ui-check tube-bar-print bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub(super) fn bar_print_window(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.bars_ui.print.take() else { return };
         let mut close = false;
@@ -69,6 +70,7 @@ impl App {
 }
 
 impl Dialog {
+    // ui-check tube-bar-print bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn options(&mut self, ui: &mut egui::Ui, app: &App) {
         let Some(plan) = app.bar_plan() else { return };
         let index = app.bars_ui.selected;

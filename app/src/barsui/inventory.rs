@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
+    // ui-check tube-bar-stock
     OnHand,
     Receive,
+    // ui-check tube-bar-stock
     Use,
     History,
 }
@@ -58,6 +60,7 @@ impl App {
         });
     }
 
+    // ui-check tube-bar-stock bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     pub(super) fn bar_stock_window(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.bars_ui.stock.take() else {
             return;
@@ -148,6 +151,7 @@ impl Dialog {
         }
     }
 
+    // ui-check tube-bar-stock bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn on_hand(&mut self, ui: &mut egui::Ui, app: &App, height: f32, editable: bool) {
         let book = self.book.as_ref().unwrap();
         let lots = &book.stock.lots;
@@ -219,6 +223,7 @@ impl Dialog {
         }
     }
 
+    // ui-check tube-bar-stock bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn receive(&mut self, ui: &mut egui::Ui, app: &App, editable: bool) {
         let parts = app.tube_parts();
         let dir = app.library_dir();
@@ -294,6 +299,7 @@ impl Dialog {
         }
     }
 
+    // ui-check tube-bar-stock bar_stock_tabs_and_plan_scope_leave_the_nested_order_alone
     fn usage(&mut self, ui: &mut egui::Ui, app: &App, height: f32, editable: bool) {
         let book = self.book.as_ref().unwrap();
         let Some(plan) =

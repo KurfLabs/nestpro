@@ -102,6 +102,7 @@ fn comparisons(ui: &mut egui::Ui, c: &Check) {
     ui.label(design::secondary("Samples do not change the bar. Check cut width and head clearance separately."));
 }
 
+// ui-check tube-bar-review inspect_bar_links_open_the_package_for_each_placement
 pub(super) fn show(ui: &mut egui::Ui, r: &tubelt8::Review, c: &Check, height: f32) -> Option<usize> {
     ui.horizontal_wrapped(|ui| {
         ui.label(design::heading(ui, "Bar layout", 17.));

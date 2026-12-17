@@ -686,9 +686,12 @@ impl Library {
                     }
                     let written = stamp.0.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                     let e = match kind {
-                        Kind::Job => crate::jobfile::load(&p).ok().map(|j| job_entry(id, &j, written)),
+                        Kind::Job => crate::jobfile::load(&p).ok().map(|j| (job_entry(id, &j, written), j.materials())),
                         // MA17, MA31: its material as read (`product_entry`).
-                        Kind::Product => std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<ProductFile>(&t).ok()).map(|pf| product_entry(id, &pf, written)),
+                        Kind::Product => std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<ProductFile>(&t).ok()).map(|pf| product_entry(id, &pf, written)).map(|e| {
+                            let m = e.material;
+                            (e, vec![m])
+                        }),
                     };
                     if let Some(e) = e {
                         out.insert((kind as u8, id), (stamp, e));
@@ -940,7 +943,7 @@ impl Library {
     /// (LB7). Returns its record. A new record goes into the top-level
     /// folder named like the job's folder (JX15).
     pub fn save_job(&self, job: &JobFile, to: SaveTo) -> Result<Record, Refused> {
-        self.save_job_with(to, &job.name, None, job.spec.material, || Ok(job.clone()))
+        self.save_job_with(to, &job.name, None, &job.materials(), || Ok(job.clone()))
     }
 
     /// Save the job `job` makes, under the name `name`, while the write lock
@@ -953,11 +956,14 @@ impl Library {
     /// is one hold of the write lock, so of two PCs saving one new name at
     /// the same moment, one is stored and the other refused. A place in the
     /// folder tree that can't be written leaves the job at the top, saved.
-    /// The job's material is `material`: refused, booking nothing, when it
-    /// was deleted from the material list since it was picked (MA20).
-    pub fn save_job_with(&self, to: SaveTo, name: &str, folder: Option<u64>, material: usize, job: impl FnOnce() -> Result<JobFile, String>) -> Result<Record, Refused> {
+    /// The job's materials are `materials` (`JobFile::materials`): refused,
+    /// booking nothing, when one was deleted from the material list since it
+    /// was picked (MA20).
+    pub fn save_job_with(&self, to: SaveTo, name: &str, folder: Option<u64>, materials: &[usize], job: impl FnOnce() -> Result<JobFile, String>) -> Result<Record, Refused> {
         let _lock = self.lock()?;
-        crate::materials::not_deleted(&self.dir, material, "the job").map_err(Refused::Failed)?;
+        for &m in materials {
+            crate::materials::not_deleted(&self.dir, m, "the job").map_err(Refused::Failed)?;
+        }
         // Not over a job taken over from this PC, nor under a new name over
         // one someone else has in use (an agent: not over any job in use),
         // CU9, CU11, CU12: checked first, under the lock, so nothing is
@@ -1155,8 +1161,9 @@ fn record_words(kind: Kind, id: u64) -> String {
     format!("{what} {}", auto_ref(kind, id))
 }
 
-/// Record files read: (kind, number) → (stamp, line in the list).
-type Scanned = std::collections::HashMap<(u8, u64), ((Option<std::time::SystemTime>, u64), Entry)>;
+/// Record files read: (kind, number) → (stamp, (line in the list, the
+/// materials it uses)).
+type Scanned = std::collections::HashMap<(u8, u64), ((Option<std::time::SystemTime>, u64), (Entry, Vec<usize>))>;
 
 /// The Library's record files as one scan read them (`scan_records`).
 pub struct RecordScan(Scanned);
@@ -1164,9 +1171,10 @@ pub struct RecordScan(Scanned);
 impl RecordScan {
     /// The saved jobs and library parts in the material, each as (record
     /// number, name), in record order (MA20). A record is in the material
-    /// its file means once read: its number, else its saved name (MA17).
+    /// its file means once read: its number, else its saved name (MA17); a
+    /// job in each of its tube parts' materials too (TU12).
     pub fn using_material(&self, material: usize) -> (Vec<(u64, String)>, Vec<(u64, String)>) {
-        let mut found: Vec<&Entry> = self.0.values().map(|(_, e)| e).filter(|e| e.material == material).collect();
+        let mut found: Vec<&Entry> = self.0.values().filter(|(_, (_, m))| m.contains(&material)).map(|(_, (e, _))| e).collect();
         found.sort_by_key(|e| (e.kind as u8, e.id));
         let of = |k: Kind| found.iter().filter(|e| e.kind == k).map(|e| (e.id, e.name.clone())).collect::<Vec<_>>();
         (of(Kind::Job), of(Kind::Product))
@@ -1175,7 +1183,7 @@ impl RecordScan {
 
 /// The lines of a scan, in the list's order.
 fn entries_of(s: Scanned) -> Vec<Entry> {
-    let mut out: Vec<Entry> = s.into_values().map(|(_, e)| e).collect();
+    let mut out: Vec<Entry> = s.into_values().map(|(_, (e, _))| e).collect();
     out.sort_by_key(|e| (e.kind as u8, e.id));
     out
 }
@@ -1824,7 +1832,7 @@ mod library_tests {
         // LB8: what a save does before writing (the window books the stock
         // there) never runs for a refused save.
         let mut booked = false;
-        let r = prog2.save_job_with(SaveTo::Read(on2.library.unwrap()), &on2.name, None, on2.spec.material, || {
+        let r = prog2.save_job_with(SaveTo::Read(on2.library.unwrap()), &on2.name, None, &on2.materials(), || {
             booked = true;
             Ok(on2.clone())
         });

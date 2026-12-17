@@ -27,6 +27,7 @@ impl Picker {
         }
         Ok(())
     }
+    // ui-check tube-presets inspect_machine_presets_and_return_without_changing_the_machine
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, dir: &Path) -> Option<Result<(Preset, Profile), String>> {
         let mut picked = None;
         let mut shown = false;
@@ -207,6 +208,7 @@ impl Manager {
         self.name.clear();
         self.path = None;
     }
+    // ui-check tube-presets inspect_machine_presets_and_return_without_changing_the_machine
     fn saved(&mut self, ui: &mut egui::Ui, lib: &Library) {
         let mut select = None;
         ui.horizontal_wrapped(|ui| {
@@ -280,10 +282,11 @@ impl Manager {
             }
         }
     }
+    // ui-check tube-presets inspect_machine_presets_and_return_without_changing_the_machine
     fn actions(&mut self, ui: &mut egui::Ui, lib: &Library, valid: bool) {
         ui.horizontal_wrapped(|ui| {
             copy_field(ui, "Preset name", |ui| {
-                if ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(190.)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(190.)).accessible_name("Preset name").changed() {
                     self.removing = false;
                     self.note = None;
                 }
@@ -318,6 +321,7 @@ impl Manager {
             design::message(ui, *tone, msg);
         }
     }
+    // ui-check tube-presets inspect_machine_presets_and_return_without_changing_the_machine
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -368,6 +372,10 @@ impl Manager {
             return None;
         }
         if part.is_some() {
+            if let Some(why) = crate::engine::tubelt8::STUDY_HOLD {
+                design::message(ui, Tone::Warning, why);
+                return None;
+            }
             let mut run = false;
             if let Some(profile) = &mut self.profile {
                 ui.horizontal_wrapped(|ui| {

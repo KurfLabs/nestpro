@@ -148,6 +148,7 @@ impl Panel {
         })
     }
 
+    // ui-check tube-program-status inspect_program_status_from_jobs_and_detect_a_changed_settings_file
     fn inputs(&mut self, app: &App, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Tube reviews…").on_hover_text("Select all saved reviews together.").clicked()
@@ -269,6 +270,7 @@ impl Panel {
         }
     }
 
+    // ui-check tube-program-status inspect_program_status_from_jobs_and_detect_a_changed_settings_file
     pub(super) fn show(&mut self, app: &mut App, ui: &mut egui::Ui, height: f32) {
         if let Some(rx) = &self.running {
             match rx.try_recv() {

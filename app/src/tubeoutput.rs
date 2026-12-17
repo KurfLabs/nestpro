@@ -63,6 +63,7 @@ pub enum Review {
     Problem(String),
 }
 
+// ui-check tube-program choose_tools_by_code_and_see_the_result_in_the_post
 pub(crate) fn lt8_choice(ui: &mut egui::Ui, label: &str, selected: bool, text: String) -> bool {
     ui.selectable_label(selected, text).on_hover_text(label).clicked()
 }
@@ -118,6 +119,7 @@ impl App {
         }
     }
 
+    // ui-check tube-bar-review inspect_bar_links_open_the_package_for_each_placement
     pub fn tube_program_buttons(&mut self, ui: &mut egui::Ui, part: Option<usize>) {
         ribbon_group(ui, "Programming", |ui| {
             if self.screen == Screen::Part3D
@@ -191,6 +193,7 @@ impl App {
         self.tube_review = Some(result.map_or_else(Review::Problem, |r| Review::Native(r, 0)));
     }
 
+    // ui-check tube-bar-review inspect_bar_links_open_the_package_for_each_placement
     pub fn tube_review_window(&mut self, ctx: &egui::Context) {
         let Some(mut review) = self.tube_review.take() else { return };
         if let Review::ReadingSet(scan) = &mut review && let Some(result) = scan.poll() {
@@ -370,7 +373,9 @@ impl App {
                                 .unwrap_or_else(|| Target::Bar(r.first_bar.unwrap_or(1) - 1 + *i));
                             next = Some(Review::Presets(presets::Manager::new(&self.library_dir(), None), target));
                         }
-                        if ui
+                        if let Some(why) = tubelt8::STUDY_HOLD {
+                            ui.add_enabled(false, egui::Button::new("Study on LT8…")).on_disabled_hover_text(why);
+                        } else if ui
                             .button("Study on LT8…")
                             .on_hover_text("Choose LT8 settings for the displayed design or bar")
                             .clicked()
@@ -526,6 +531,7 @@ impl App {
 
 // TU893. Keep explicit cut numbers intact when switching studies.
 // Program status uses exactly the same choice as the review.
+// ui-check tube-program choose_tools_by_code_and_see_the_result_in_the_post
 fn checks(ui: &mut egui::Ui, profile: &mut tubelt8::Profile) {
     let mut cam = profile.check_cam || profile.check_package;
     ui.add_enabled_ui(!profile.check_package, |ui| {
@@ -541,6 +547,7 @@ fn checks(ui: &mut egui::Ui, profile: &mut tubelt8::Profile) {
         .on_hover_text("Check each part and start treatment in memory. On a bar also reopen the layout, verify program links and compare both walls. No machine file is written.");
 }
 
+// ui-check tube-program inspect_cam_with_a_second_post_without_changing_the_drawing
 fn transfer_field(ui: &mut egui::Ui, value: &mut String) {
     let mut estimate = value.trim().eq_ignore_ascii_case("estimate");
     copy_field(ui, "Head down before", |ui| {
@@ -585,6 +592,7 @@ fn transfer_result(ui: &mut egui::Ui, name: &str, result: &tubelt8::transfers::C
     }
 }
 
+// ui-check tube-program choose_tools_by_code_and_see_the_result_in_the_post
 fn lt8_size(ui: &mut egui::Ui, name: &str, prefix: &str, value: &mut f64) {
     ui.add(egui::DragValue::new(value).speed(0.1).range(0.01..=f64::MAX).prefix(prefix).suffix(" mm"))
         .accessible_name(name);
@@ -597,6 +605,7 @@ pub(crate) fn study_settings(ui: &mut egui::Ui, profile: &mut tubelt8::Profile, 
     target::choose_tools(ui, profile);
 }
 
+// ui-check tube-program choose_tools_by_code_and_see_the_result_in_the_post
 fn lt8_settings(ui: &mut egui::Ui, choices: &mut tubelt8::Choices, wall: f64) {
     use tubelt8::MarkGas;
     let Ok(auto) = tubelt8::Choices::default().resolve(wall, "") else { return };
@@ -654,6 +663,7 @@ fn lt8_settings(ui: &mut egui::Ui, choices: &mut tubelt8::Choices, wall: f64) {
     ui.separator();
 }
 
+// ui-check tube-program inspect_cam_with_a_second_post_without_changing_the_drawing
 fn study_panel(
     ui: &mut egui::Ui,
     r: &mut tubelt8::Review,
@@ -910,12 +920,20 @@ fn copy_field(ui: &mut egui::Ui, label: &str, edit: impl FnOnce(&mut egui::Ui)) 
 }
 
 impl CopyForm {
+    // ui-check tube-program inspect_design_dimensions_and_block_a_copy_until_the_conflict_is_cleared
     fn show(
         &mut self, app: &mut App, ui: &mut egui::Ui, review: &tubeplan::Lt8Review, height: f32,
         selected: &mut usize, cursor: &mut path::Cursor,
     ) -> bool {
         use crate::engine::{material, tube};
         let v = &review.programs.verification;
+        if let Some(reason) = tubelt8::COPY_HOLD {
+            design::message(ui, Tone::Warning, reason);
+            if review.require_design_match().is_err() {
+                ui.label("Use Compare design to review the source.");
+            }
+            return false;
+        }
         let repair = v.repair.as_ref().filter(|r| r.fit.available);
         let Some(d) = review.programs.drawing.as_ref().or(review.programs.repair_drawing.as_ref()) else {
             let reason =
@@ -1125,6 +1143,7 @@ impl CopyForm {
 }
 
 /// TU245–246. Keep the drawing comparison distinct from the saved CAM.
+// ui-check tube-program inspect_trim_and_return_to_the_saved_part_point_in_both_lt8_reviews
 fn compare_cuts(ui: &mut egui::Ui, p: &tubeplan::Lt8Review, selected: &mut usize, cursor: &mut path::Cursor) {
     let v = &p.programs.verification;
     let study = &v.native_study;
@@ -1808,6 +1827,7 @@ pub(crate) fn rest_note(p: &crate::lt8calc::rest::Position) -> String {
     )
 }
 
+// ui-check tube-program inspect_trim_and_return_to_the_saved_part_point_in_both_lt8_reviews
 fn restart_controls(ui: &mut egui::Ui, cut: &crate::lt8::trace::Cut, cursor: &mut path::Cursor) -> bool {
     let r = &cut.restarts;
     if let Some(msg) = &r.error {
@@ -1856,6 +1876,7 @@ fn restart_controls(ui: &mut egui::Ui, cut: &crate::lt8::trace::Cut, cursor: &mu
 
 /// TU421–422. A printed point may own multiple separated ranges.
 /// The cut inspection includes references that have no movement line.
+// ui-check tube-program inspect_trim_and_return_to_the_saved_part_point_in_both_lt8_reviews
 fn motion_controls(ui: &mut egui::Ui, cut: &crate::lt8::trace::Cut, cursor: &mut path::Cursor) -> bool {
     if let Some(reason) = &cut.motion.issue {
         design::message(ui, Tone::Warning, reason);
@@ -1921,6 +1942,7 @@ fn motion_controls(ui: &mut egui::Ui, cut: &crate::lt8::trace::Cut, cursor: &mut
     jump
 }
 
+// ui-check tube-program inspect_trim_and_return_to_the_saved_part_point_in_both_lt8_reviews
 fn trace_panel(
     ui: &mut egui::Ui,
     trace: &[crate::lt8::trace::Cut],
@@ -2186,6 +2208,9 @@ impl Review {
     }
 
     pub fn open_study(path: &Path, target: Target) -> Self {
+        if let Some(why) = tubelt8::STUDY_HOLD {
+            return Self::Problem(why.into());
+        }
         Self::open(path, TargetUse::Study(target))
     }
 

@@ -97,6 +97,7 @@ impl Draft {
         }
     }
 
+    // ui-check tube-part cancel_face_dxf_and_size_edits_keeps_the_drawing
     fn layers(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(design::heading(ui, "Drawing layers", 15.));
@@ -166,6 +167,7 @@ impl Draft {
         ui.label(design::caption(ui, "Only select features. Leave out borders, dimensions and construction lines."));
     }
 
+    // ui-check tube-part cancel_face_dxf_and_size_edits_keeps_the_drawing
     fn controls(&mut self, ui: &mut egui::Ui) {
         let shape = self.original.section.shape;
         let v = &mut self.placement;
@@ -379,6 +381,7 @@ impl App {
         Ok(())
     }
 
+    // ui-check tube-part cancel_face_dxf_and_size_edits_keeps_the_drawing
     pub(super) fn tube_dxf_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.tube.face_dxf.take() else { return };
         let mut done = false;

@@ -47,6 +47,7 @@ impl Picker {
         Ok(choice)
     }
     /// Keep a single snapshot while the menu is open, even on a shared drive.
+    // ui-check tube-new cancel_face_dxf_and_size_edits_keeps_the_drawing
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, dir: &Path) -> bool {
         let mut open = false;
         let mut selected = None;
@@ -200,6 +201,7 @@ impl Editor {
         grades.extend_from_slice(&self.others);
         Size::new(&self.name, section, &grades, self.weld, bar)
     }
+    // ui-check tube-new cancel_face_dxf_and_size_edits_keeps_the_drawing
     fn fields(&mut self, ui: &mut egui::Ui) {
         ui.label(design::heading(ui, "Save tube size", 15.));
         egui::Grid::new("size_header").num_columns(2).spacing([10., 5.]).show(ui, |ui| {
@@ -244,6 +246,7 @@ impl Editor {
             ui.label(design::secondary("To include a weld, set it on the part first."));
         }
     }
+    // ui-check tube-new cancel_face_dxf_and_size_edits_keeps_the_drawing
     fn show(&mut self, ui: &mut egui::Ui, lib: &Library, picker: &mut Picker) -> bool {
         let mut done = false;
         self.fields(ui);
@@ -311,6 +314,7 @@ impl Panel {
     pub(super) fn editing(&self) -> bool {
         self.editor.is_some()
     }
+    // ui-check tube-new cancel_face_dxf_and_size_edits_keeps_the_drawing
     pub(super) fn fields(
         &mut self,
         ui: &mut egui::Ui,

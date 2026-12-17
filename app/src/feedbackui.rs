@@ -155,7 +155,8 @@ impl App {
         let (mut save, mut post, mut show) = (false, false, false);
         let has_job = !self.parts.is_empty() || !self.result.sheets.is_empty() || !self.tube_parts().is_empty();
         let shot = self.shot.is_some();
-        design::prompt(ctx, "feedback", "Feedback", 592.0).order(egui::Order::Middle).open(&mut open).show(ctx, |ui| {
+        // ui-check jobs-feedback
+        design::short_window(ctx, "feedback", "Feedback", 592.0).open(&mut open).show(ctx, |ui| {
             design::window_body(ui);
             let f = &mut self.feedback;
             ui.horizontal_wrapped(|ui| {

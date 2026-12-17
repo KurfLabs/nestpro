@@ -994,6 +994,8 @@ impl App {
                                 Section::Agents => self.settings_agents(ui),
                             }
                             ui.add_space(6.0);
+                            #[cfg(feature = "ui-checks")]
+                            crate::ui_checks::settings_body(ui);
                             let contents = ui.data_mut(|d| d.remove_temp::<Option<Contents>>(contents_id())).flatten().unwrap_or_default();
                             // Paint inside the page clip, over the card and clear of its text.
                             if let Some(rect) = contents.marker {
@@ -1611,6 +1613,7 @@ impl App {
         }
     }
 
+    // ui-check settings-machines inspect_machine_presets_and_return_without_changing_the_machine
     fn settings_machines(&mut self, ui: &mut egui::Ui) {
         if let Some(mut panel) = self.setui.tube_presets.take() {
             if ui.button("Back to machines").clicked() {
@@ -2325,7 +2328,7 @@ impl App {
         self.store_job();
         // MA35: with the name each was read with and whether the list has
         // it, so an unknown one is found again against the list as stored.
-        self.jobs.iter().map(|j| crate::materials::Open::new(&j.name, j.spec.material, &crate::engine::material::read_name(j.spec.material, &j.material_names), j.lib_id)).collect()
+        self.jobs.iter().map(|j| crate::materials::Open::new(&j.name, j.spec.material, &crate::engine::material::read_name(j.spec.material, &j.material_names), &j.tube_parts, j.lib_id)).collect()
     }
 
     /// Settings → Materials: the material list (MA21). The page edits a copy
@@ -2405,6 +2408,7 @@ impl App {
         };
         let mut reveal = false;
         let count = d.rows.iter().filter(|r| !r.delete).count();
+        let mut focused_list = None;
         card(ui, "Material list", &format!("{where_} · {}. Select a row to edit its properties.", design::count(count, "grade")), |ui| {
             ui.add_enabled_ui(can, |ui| {
                 let combo_width = (ui.available_width() - 248.0).clamp(146.0, 230.0);
@@ -2434,7 +2438,8 @@ impl App {
             }
             // Bound the picker so a long catalogue cannot bury the editor.
             let max_h = (ui.ctx().content_rect().height() * 0.30).clamp(152.0, 290.0);
-            let out = egui::ScrollArea::vertical().id_salt(("material_rows", !filter.is_empty())).max_height(max_h)
+            let mut focus_list = false;
+            let out = egui::ScrollArea::vertical().id_salt(("material_rows", !filter.is_empty())).max_height(max_h).animated(false)
                 .auto_shrink([false, true]).show(ui, |ui| {
                 for (index, &(k, r)) in rows.iter().enumerate() {
                     let state = if r.delete { " · Will be deleted" } else if r.is_new() { " · New" } else if r.changed() { " · Changed" } else { "" };
@@ -2444,14 +2449,21 @@ impl App {
                     let aliases = r.other_names.trim();
                     if !aliases.is_empty() { detail.push_str(&format!("  ·  {aliases}")); }
                     let item = design::record(ui, &name, &detail, &standard, None, su.mat_sel == Some(k));
+                    focus_list |= design::reveal_nested_row(ui, &item);
                     if item.clicked() || (enter && index == 0) {
                         su.mat_sel = Some(k);
                         reveal = true;
                     }
                 }
             });
+            if focus_list { focused_list = Some(out.inner_rect); }
             crate::ui_parts::fade_if_more(ui, &out);
         });
+        // The card's horizontal scroll area consumes both scroll axes.
+        // Reveal the list on the page after leaving that area.
+        if let Some(rect) = focused_list {
+            ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+        }
 
         // The material picked, every value editable; a blank one shows its
         // standard's, greyed (MA16).
@@ -2744,6 +2756,21 @@ mod settings_ui_tests {
         assert!(a.setui.removal.is_none());
         a.cfg.machines.truncate(1);
         assert!(!a.confirm_config_removal(&ctx, Section::Machines, 0, true));
+    }
+
+    /// MA20: Settings → Materials counts the open jobs' tube parts too.
+    #[test]
+    fn the_materials_page_sees_an_open_jobs_tube_material() {
+        let dir = crate::libui::libui_tests::new_library("materials_tube");
+        let mut a = crate::libui::libui_tests::window(&dir, "demo", "DEMO-PC", &crate::shared::Clock::pc());
+        a.jobs.truncate(1);
+        a.job_name = "DEMO-11".into();
+        let section = crate::engine::tube::Section::new(crate::engine::tube::Shape::Square, 50.0, None, 3.0, None).unwrap();
+        a.add_tube_part(crate::engine::tube::TubePart::new("DEMO-TUBE-1", 2, "", section, 600.0, 1).unwrap()).unwrap();
+        assert_ne!(a.spec.material, 2);
+        let open = a.open_material_jobs();
+        let lib = crate::library::Library::at(&a.library_dir(), &a.who, &a.clock);
+        assert_eq!(crate::materials::uses(&lib, 2, &open).unwrap().open, ["DEMO-11"]);
     }
 
     #[test]
@@ -3340,6 +3367,13 @@ impl App {
         }
         if self.setui.shop.is_none() {
             self.setui.backups = Some(crate::backup::overview(&dir, &self.cfg.backups));
+            #[cfg(feature = "ui-checks")]
+            if self.review_shot && let Some(Ok(overview)) = &mut self.setui.backups
+                && let Ok(folder) = &mut overview.folder
+                && let Some(root) = crate::ui_checks::labels::DemoFolders::current()
+            {
+                root.folder(folder);
+            }
             // A Library that is no shop must be one to start a shop in
             // (LB12): read once with the shop, not at every frame.
             self.setui.shop = Some(crate::engine::shop::status(&dir).and_then(|s| match s {
@@ -3634,6 +3668,12 @@ impl App {
         }
         let now = self.clock.now();
         let at = |ago: u64| Clock::at(now - ago);
+        // A backup's label includes the first eight digits of its Library id.
+        // Seed only this just-created demo Library, before its first backup.
+        if self.review_shot && let Ok(lock) = crate::shared::WriteLock::take(&dir) {
+            let _ = crate::shared::write_existing(&dir.join(crate::backup::ID_FILE),
+                b"0123456789abcdef0123456789abcdef", &lock);
+        }
         let _ = crate::engine::shop::start(&dir, "Acme", &Who::new("sam", "PC-A"), &at(40 * 86400), "0.1.0");
         let _ = crate::engine::shop::record_pc(&dir, &Who::new("sam", "PC-A"), &at(25 * 60), "0.1.0");
         if what != "unrecorded" {
@@ -4355,6 +4395,16 @@ pub fn shop_demo_dir() -> Option<std::path::PathBuf> {
 /// folder had: made with create-dir, so a folder already there (another
 /// run's, whatever it holds) is never used, and nothing is deleted.
 pub fn new_temp_folder(stem: &str) -> Option<std::path::PathBuf> {
+    // In desktop CI each process starts in a new, disposable directory.
+    // Keep folder labels stable and still refuse any existing directory.
+    #[cfg(feature = "ui-checks")]
+    if std::env::var_os("NESTPRO_UI_FIXTURE").is_some()
+        && std::env::args().any(|s| s == "--ui-review")
+        && std::env::args().any(|s| s == "--screenshot")
+    {
+        let dir = std::path::PathBuf::from(if stem == "nestpro-shop-demo" { "Demo shop" } else { "Demo setup" });
+        return std::fs::create_dir(&dir).ok().map(|_| dir);
+    }
     // A test's demo shop goes in the test run's folder, deleted after the run.
     let base = if cfg!(test) { crate::testdir::run_dir().to_path_buf() } else { std::env::temp_dir() };
     for n in 0..1000u32 {

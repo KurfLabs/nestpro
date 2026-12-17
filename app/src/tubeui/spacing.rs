@@ -24,6 +24,7 @@ impl TubeView {
 }
 
 impl App {
+    // ui-check tube-round inspect_measured_arc_spacing_and_restore_the_projected_hole
     pub(super) fn spacing_fields(&mut self, ui: &mut egui::Ui, i: usize, p: &TubePart) {
         design::inset(ui, "Cut spacing", |ui| {
             let mut minimum = p.min_web.unwrap_or(0.);

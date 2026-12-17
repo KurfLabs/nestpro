@@ -3,6 +3,7 @@
 //! starts the window. Answers are JSON on stdout (`--text` for plain lines);
 //! exit code 0 = done, 1 = the operation refused or failed, 2 = bad command.
 
+use crate::engine::help::{op_help, op_list};
 use crate::engine::ops::{self, refuse_if, Kind};
 use crate::engine::session::Session;
 use crate::engine::Ctx;
@@ -50,13 +51,22 @@ pub fn main(args: Vec<String>) -> i32 {
     attach_console();
     let rest = &args[2..];
     match args[1].as_str() {
-        "help" | "--help" | "-h" | "/?" => {
-            match rest.first().and_then(|n| ops::find(n)) {
-                Some(op) => say!("{}", op_help(op)),
-                None => say!("{}", usage()),
+        "help" | "--help" | "-h" | "/?" => match rest.first() {
+            None => {
+                say!("{}", usage());
+                0
             }
-            0
-        }
+            Some(n) if !n.starts_with("--") => match ops::find(n) {
+                Some(op) => {
+                    say!("{}", op_help(op));
+                    0
+                }
+                // AG21: `nestpro help rules` is the topic.
+                None => run_op("help", &[format!("--topic={n}"), "--text".into()]),
+            },
+            // `nestpro help --topic=…` / `--operation=…`, as an agent calls it.
+            Some(_) => run_op("help", rest),
+        },
         "version" | "--version" => {
             say!("nestpro {}", env!("CARGO_PKG_VERSION"));
             0
@@ -85,6 +95,11 @@ fn run_op(name: &str, rest: &[String]) -> i32 {
         eprintln!("unknown command '{name}'\n\n{}", usage());
         return 2;
     };
+    // `nestpro nest --help` is that operation's help, not an option without a value.
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        say!("{}", op_help(op));
+        return 0;
+    }
     let (job, args, text) = match parse(op, rest) {
         Ok(x) => x,
         Err(e) => {
@@ -197,7 +212,7 @@ fn parse(op: &ops::Op, rest: &[String]) -> Result<(Option<String>, Value, bool),
     if job.is_none() && op.kind != Kind::Global {
         job = std::env::var("NESTPRO_JOB").ok().filter(|s| !s.is_empty());
     }
-    refuse_if!(job.is_none() && op.kind != Kind::Global, "give the job file first, e.g. `nestpro info jobs/frames.snjob` (or set NESTPRO_JOB)");
+    refuse_if!(job.is_none() && op.kind != Kind::Global && !op.job_optional(), "give the job file first, e.g. `nestpro info jobs/frames.snjob` (or set NESTPRO_JOB)");
     Ok((job, Value::Object(m), text))
 }
 
@@ -207,42 +222,18 @@ fn usage() -> String {
          USAGE\n  nestpro                         open the window\n  nestpro <file.snjob>            open a job in the window\n  \
          nestpro <operation> <job.snjob> [--arg=value …] [--text]\n  nestpro mcp                     MCP server on stdin/stdout (for AI agents)\n  \
          nestpro ops [--json|--gui]      list every operation (--gui: the GUI command each stands for)\n  nestpro help <operation>        one operation's arguments\n  \
+         nestpro help <topic>            how to work, step by step: rules, sheet-job, work-order, marks, tube, set-up\n  \
+         nestpro ready [job.snjob]       is this PC, and the job, ready for its programs? what is left and who fixes it\n  \
          nestpro library-check <folder> --minutes 10 --text   the two-PC Library check (start it on two PCs at once)\n  \
          nestpro setup --join <folder> [--leave]              join the shop in that folder: prints each check (`nestpro shop` shows it)\n  \
          nestpro setup --start <folder> --name <name>         start a shop in that Library folder\n\n\
          A typical job:\n  nestpro new jobs/frames.snjob --w=3000 --h=1500 --material=steel --thickness=5\n  \
          nestpro import-dxf jobs/frames.snjob --path=\"bracket.dxf\" --qty=20\n  nestpro add-shape jobs/frames.snjob --shape=disc --w=300 --qty=8\n  \
          nestpro nest jobs/frames.snjob\n  nestpro leads jobs/frames.snjob --mode=machine\n  nestpro remnant jobs/frames.snjob --mode=auto --sheet=1\n  \
-         nestpro verify jobs/frames.snjob\n  nestpro render jobs/frames.snjob --sheet=1\n  nestpro export jobs/frames.snjob\n\n\
+         nestpro verify jobs/frames.snjob\n  nestpro render jobs/frames.snjob --sheet=1\n  nestpro ready jobs/frames.snjob --text\n  nestpro export jobs/frames.snjob\n\n\
          Answers are JSON on stdout; --text prints plain lines. Every change is saved to the job file (the previous version as <job>.snjob~; `undo` goes back).\n\n{}",
         op_list()
     )
-}
-
-fn op_list() -> String {
-    let mut s = String::from("OPERATIONS\n");
-    let mut group = "";
-    for o in ops::OPS {
-        if o.group != group {
-            group = o.group;
-            s.push_str(&format!("  {group}\n"));
-        }
-        let first = o.help.split(". ").next().unwrap_or(o.help).trim_end_matches('.');
-        s.push_str(&format!("    {:<16} {first}\n", o.name));
-    }
-    s
-}
-
-fn op_help(op: &ops::Op) -> String {
-    let mut s = format!("nestpro {}{} [options]\n\n{}\n", op.name, if op.kind == Kind::Global { "" } else { " <job.snjob>" }, op.help);
-    if !op.args.is_empty() {
-        s.push_str("\nOPTIONS\n");
-        for a in op.args {
-            let choices = if a.choices.is_empty() { String::new() } else { format!(" [{}]", a.choices.join("|")) };
-            s.push_str(&format!("  --{:<14} {}{}{} — {}\n", a.name, a.ty.label(), choices, if a.required { ", required" } else { "" }, a.help));
-        }
-    }
-    s
 }
 
 #[cfg(test)]
@@ -270,5 +261,20 @@ mod tests {
         let info = ops::find("info").unwrap();
         let (_, a, plain) = parse(info, &words(&["t.snjob", "--text"])).unwrap();
         assert_eq!((a.get("text"), plain), (None, true));
+    }
+
+    #[test]
+    fn ready_takes_a_job_or_none() {
+        // AG18: `nestpro ready` looks at this PC alone; any other job
+        // operation still asks for its job file.
+        let ready = ops::find("ready").unwrap();
+        let (job, a, _) = parse(ready, &words(&["--text"])).unwrap();
+        assert_eq!((job, a), (None, json!({})));
+        let (job, a, _) = parse(ready, &words(&["t.snjob", "--machine=2"])).unwrap();
+        assert_eq!((job.as_deref(), a["machine"].as_str()), (Some("t.snjob"), Some("2")));
+        if std::env::var_os("NESTPRO_JOB").is_none() {
+            assert!(parse(ops::find("verify").unwrap(), &words(&[])).unwrap_err().contains("give the job file first"));
+        }
+        assert!(op_help(ready).starts_with("nestpro ready [job.snjob]"));
     }
 }

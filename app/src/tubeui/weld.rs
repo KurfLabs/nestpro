@@ -19,6 +19,7 @@ fn label(on: &Option<On>) -> &'static str {
 }
 
 impl App {
+    // ui-check tube-details inspect_stock_properties_and_select_a_different_contact_line
     pub(super) fn weld_fields(&mut self, ui: &mut egui::Ui, i: usize, p: &TubePart) {
         if p.section.shape.is_open() && p.weld.is_none() {
             return;

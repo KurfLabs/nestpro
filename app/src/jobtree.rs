@@ -85,7 +85,7 @@ impl App {
     /// The open job's nestings changed: a sheet nested, added or removed
     /// (rule ND1: the job's CAM last date is updated).
     pub fn mark_cam_changed(&mut self) {
-        self.cam_changed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+        self.cam_changed = Some(self.clock.now());
     }
 
     /// The job list changed: a name being typed for a job, or a delete
@@ -464,7 +464,7 @@ impl App {
             tip.push_str(&format!(
                 "\nSheet: {} · {}\n{} · {} · {} · {}\nLast nesting change: {}",
                 count(w.sheet_parts, "design"), count(w.sheet_pieces, "piece"), count(w.sheets, "sheet"), self.mat_thk(spec.material, spec.thickness),
-                crate::engine::job_gas(spec, &self.blm).shown(), self.unit().size(spec.w, spec.h, 0), cam_date_label(cam)
+                crate::engine::job_gas(spec, &self.blm).shown(), self.unit().size(spec.w, spec.h, 0), cam_date_label(cam, &self.clock)
             ));
         }
         tip.push_str("\nRight-click for job commands");
@@ -474,9 +474,9 @@ impl App {
 
 /// "today 14:05", "yesterday 09:30" or "2026-11-01" for a CAM-change time
 /// (UTC; "—" when never changed in this app).
-pub fn cam_date_label(t: Option<u64>) -> String {
+pub fn cam_date_label(t: Option<u64>, clock: &crate::shared::Clock) -> String {
     let Some(t) = t else { return "—".into() };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(t, |d| d.as_secs());
+    let now = clock.now();
     let (day, today) = (t / 86400, now / 86400);
     let hm = format!("{:02}:{:02}", (t % 86400) / 3600, (t % 3600) / 60);
     if day == today {
@@ -762,12 +762,12 @@ mod jobtree_tests {
 
     #[test]
     fn nesting_change_dates_read_plainly() {
-        assert_eq!(cam_date_label(None), "—");
-        // 2026-11-01 08:00 UTC = 1793520000 s.
-        assert_eq!(cam_date_label(Some(1_793_520_000)), "2026-11-01");
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        assert!(cam_date_label(Some(now)).starts_with("today "));
-        assert!(cam_date_label(Some(now - 86400)).starts_with("yesterday "));
+        let now = 1_794_216_000;
+        let clock = crate::shared::Clock::at(now);
+        assert_eq!(cam_date_label(None, &clock), "—");
+        assert_eq!(cam_date_label(Some(1_793_520_000), &clock), "2026-11-01");
+        assert!(cam_date_label(Some(now), &clock).starts_with("today "));
+        assert!(cam_date_label(Some(now - 86400), &clock).starts_with("yesterday "));
         assert_eq!(civil_date(0), "1970-01-01");
         // A file time far past 2262 still reads forward, never 1969.
         assert!(!civil_date(u64::MAX).starts_with("1969"), "{}", civil_date(u64::MAX));

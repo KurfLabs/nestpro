@@ -7456,7 +7456,7 @@
  {
   "name": "delete material",
   "group": "materials",
-  "value": "never 0-2; refused while a saved job, library part, stock item or the open job uses it, naming the first 3 of each",
+  "value": "never 0-2; refused while a saved or open job (including tube grades), library part or stock item uses it, naming the first 3 of each",
   "source": "MA20",
   "estimated": true
  },
@@ -9087,6 +9087,60 @@
   "source": "MECHANICS AG17; estimate"
  },
  {
+  "name": "ready: parts short of their quantity named on its nested line, at most",
+  "group": "agents",
+  "value": "6 (then how many more)",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "ready: Verify Machining problems named on its machining line, at most",
+  "group": "agents",
+  "value": "5 (then how many more)",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "ready: verdict",
+  "group": "agents",
+  "value": "fix while the agent has something to fix, else person while a person has, else ready",
+  "source": "MECHANICS AG18"
+ },
+ {
+  "name": "answers that say what is left on a sheet job (next)",
+  "group": "agents",
+  "value": "every change to a sheet job, new, info and verify",
+  "source": "MECHANICS AG19"
+ },
+ {
+  "name": "export with ordered pieces not on a sheet, or a job changed since its nest",
+  "group": "agents",
+  "value": "written, and the answer says so (not refused)",
+  "source": "MECHANICS AG20"
+ },
+ {
+  "name": "MCP guidance sent at connect, at most",
+  "group": "agents",
+  "value": "2000 characters, the rules first",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "MCP tool description: the short form, at most",
+  "group": "agents",
+  "value": "300 characters, then where the rest is (help operation=)",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "MCP tool list, at most",
+  "group": "agents",
+  "value": "1300 bytes a tool on average",
+  "source": "MECHANICS AG21"
+ },
+ {
+  "name": "help topics",
+  "group": "agents",
+  "value": "rules, sheet-job, work-order, marks, tube, set-up",
+  "source": "MECHANICS AG21"
+ },
+ {
   "name": "Tube frame",
   "group": "Tube parts",
   "value": "x along the bar from the left end, y across level, z up, origin on the axis; faces Top +z, Side -y, Bottom, Other side; round tube by angle from the top (0 top, 90 side)",
@@ -9119,7 +9173,7 @@
  {
   "name": "Usable flats",
   "group": "Tube parts",
-  "value": "A feature fits entirely on its face. For hollow rectangular stock allow for the outside corners. For an open face apply TU36 at each edge separately. A feature on round tube must span less than a full turn.",
+  "value": "A feature fits entirely on its face. Through cuts on box tube must clear both the outside bend and the side wall. Use the larger of the corner radius and wall thickness. Surface marks only need to clear the bend. For an open face apply TU36 at each edge separately. A feature on round tube must span less than a full turn.",
   "source": "TU6"
  },
  {
@@ -12839,6 +12893,12 @@
   "group": "Controls",
   "value": "Use common type, spacing, light and dark surfaces, status text and focus outlines in both workspaces. Reveal a selection that moves out of view. Bring a newly focused control into view without an animation and let the user scroll away. Keep reviews within the display and show destinations before export. In Sheet stock with items, Ctrl+F finds a reference on the current shelf. Enter selects without applying. Show everything clears both searches and all filters. Keep filtered selections available with a warning and give the reset priority when there are no matches. Short windows link to inventory controls and back. Review deletion of a shared job, product or stock record, including a reduction to zero. Show quantities used on the job and booked in the Library. Identify unsaved edits and the consequences for sheet stock when a Library record changes. A part removed by a restore keeps its drawing reference for review. Before adjusting or removing stock, compare the item with the current record under the write lock. Stop if the record changed.",
   "source": "UX11"
+ },
+ {
+  "name": "Keyboard access and contrast",
+  "group": "Controls",
+  "value": "Show enabled text at a contrast of at least 4.5 to 1 and essential control outlines and focus marks at 3 to 1 on their working surfaces. Keep focus distinct from selection. A decision blocks clicks, drags and keyboard actions in the workspace behind it. Feedback remains available alongside the work. When a keyboard action reaches a hidden grade or stock card, reveal both the row and its list. Keep Library actions with their record while scrolling. When changing drawings, keep the opening message with the selected part and preserve newer feedback. At large text sizes keep the machine picker, sheet thumbnails and selected bar within reach.",
+  "source": "UX12"
  },
  {
   "name": "Job contents",
@@ -18317,6 +18377,12 @@
   "group": "Tube cutting",
   "value": "The weld specifies a drawing requirement. A stock receipt counts lengths by section and grade and does not establish the physical seam position.",
   "source": "TU935"
+ },
+ {
+  "name": "LT8 handedness",
+  "group": "Tube cutting",
+  "value": "Block editable BPF import and new LT8 studies from drawings or bars in the desktop, CLI and MCP. A pair of reflections can pass a round trip while swapping left and right. Keep native drawing review and comparison of saved CAM available.",
+  "source": "TU936"
  }
 ]
 }

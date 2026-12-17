@@ -580,7 +580,8 @@ impl App {
                             let mut use_now: Option<String> = None;
                             let hint = "Click to pick; double-click to put it on the sheet you're looking at";
                             if su.cards {
-                                egui::ScrollArea::vertical().id_salt("stock_cards").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                                let mut focus_list = false;
+                                let cards = egui::ScrollArea::vertical().id_salt("stock_cards").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                                     let reveal = design::reveal_selection(ui, (&su.sel, &su.find, rows.len()));
                                     let scale = stockpics::common_scale(&rows, egui::vec2(CARD_W - 16.0, CARD_DRAW_H));
                                     ui.horizontal_wrapped(|ui| {
@@ -588,6 +589,7 @@ impl App {
                                         for it in &rows {
                                             let on = su.sel.as_deref() == Some(it.reference.as_str());
                                             let r = stock_card(ui, it, scale, on, shelf, &job_txt(&it.reference), u);
+                                            focus_list |= design::reveal_nested_row(ui, &r);
                                             if on && reveal { design::reveal_row(ui, &r); }
                                             let who = if r.hovered() { it.changed_note(&clock) } else { String::new() };
                                             let r = r.on_hover_text(if who.is_empty() { hint.to_string() } else { format!("{who}\n\n{hint}") });
@@ -598,11 +600,16 @@ impl App {
                                                 use_now = Some(it.reference.clone());
                                             }
                                         }
-                                        if new_card(ui).on_hover_text("Add a sheet to stock, set to the material and thickness picked on the left").clicked() {
+                                        let add = new_card(ui).on_hover_text("Add a sheet to stock, set to the material and thickness picked on the left");
+                                        focus_list |= design::reveal_nested_row(ui, &add);
+                                        if add.clicked() {
                                             start_new(su, shelf, mat, thk);
                                         }
                                     });
                                 });
+                                if focus_list {
+                                    ui.scroll_to_rect_animation(cards.inner_rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                                }
                             } else {
                                 let size = egui::vec2(ui.available_width(), if height < 360.0 { 110.0 } else { list_h.max(124.0) });
                                 let choice = ui.allocate_ui(size, |ui| {
