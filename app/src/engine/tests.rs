@@ -1759,6 +1759,26 @@ fn use_machine_values_takes_the_plates_gap_and_margin() {
 }
 
 #[test]
+fn automatic_slot_leads_leave_room_on_the_far_wall() {
+    let (_d, job, mut s) = made_job("slot_clearance", "slot.snjob", json!({"w": 500, "h": 300, "thickness": 3}));
+    // AL20: a 4 mm slot. Both leads fit by centreline alone, with 0.01 mm to spare.
+    call(&mut s, "add-shape", None, json!({"shape": "slotted-plate", "w": 70, "h": 16, "qty": 1}));
+    call(&mut s, "tech-set", None, json!({"lead_in": 3.99, "lead_out": 3.99, "lead_type": "perpendicular", "corner_start": true, "position": 2}));
+    let info = call(&mut s, "part-info", None, json!({"part": 1}));
+    let hole = &info["data"]["contours"][0];
+    call(&mut s, "nest", None, json!({}));
+    let j = jobfile::load(&job).unwrap();
+    let spec = j.spec_at(0);
+    let p = crate::cnc::plan(&j.parts, &j.sheets[0], &spec);
+    let slot = p.contours.iter().find(|c| c.inner).unwrap();
+    for (end, path) in [("lead_in", &slot.lead_path), ("lead_out", &slot.lead_out_path)] {
+        let len = crate::leads::path_len(path);
+        assert!(len > 2.0 && len <= 4.0 - crate::kerf::kerf_mm(&spec), "{end} {path:?}");
+        assert!((hole[end]["length_mm"].as_f64().unwrap() - len).abs() < 0.051, "{hole}");
+    }
+}
+
+#[test]
 fn leads_on_thick_plate_are_longer_than_on_thin_sheet() {
     demo_machine();
     let (_d, job, mut s) = made_job("mtl_leads", "plate.snjob", json!({"w": 1000, "h": 1000, "material": "mild steel", "thickness": 1}));

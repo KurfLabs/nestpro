@@ -74,11 +74,11 @@
         <EndCutOut Id="68" />
         <SetToolCorrection Id="69" Value="None" />
         <SetToolCorrection Id="70" Value="Left" />
-        <MoveLineTo Id="71" X="4.108169291" Y="2.159200787" />
+        <MoveLineTo Id="71" X="4.090087795" Y="2.120454724" />
         <BeginLeadIn Id="72" />
         <SetPiercingMode Id="73" Value="Fine" />
         <ExecPiercing Id="74" />
-        <LineTo Id="75" X="3.927354331" Y="2.159200787" />
+        <LineTo Id="75" X="3.927354331" Y="2.120454724" />
         <ArcTo Id="76" X="3.927354331" Y="1.771740157" SweepAngle="180" />
         <EndLeadIn Id="77" />
         <BeginCutOut Id="78" Contour="Interior" />
@@ -89,8 +89,8 @@
         <LineTo Id="83" X="3.927354331" Y="1.771740157" />
         <BeginLeadOut Id="84" />
         <LineTo Id="85" X="3.94703937" Y="1.771740157" />
-        <ArcTo Id="86" X="3.94703937" Y="2.161503937" SweepAngle="180" />
-        <LineTo Id="87" X="3.769874016" Y="2.161503937" />
+        <ArcTo Id="86" X="3.94703937" Y="2.122527559" SweepAngle="180" />
+        <LineTo Id="87" X="3.787590551" Y="2.122527559" />
         <EndLeadOut Id="88" />
         <EndCutOut Id="89" />
         <SetToolCorrection Id="90" Value="None" />
@@ -190,11 +190,11 @@
         <EndCutOut Id="178" />
         <SetToolCorrection Id="179" Value="None" />
         <SetToolCorrection Id="180" Value="Left" />
-        <MoveLineTo Id="181" X="3.765972441" Y="1.778177165" />
+        <MoveLineTo Id="181" X="3.784053937" Y="1.816923228" />
         <BeginLeadIn Id="182" />
         <SetPiercingMode Id="183" Value="Fine" />
         <ExecPiercing Id="184" />
-        <LineTo Id="185" X="3.946787402" Y="1.778177165" />
+        <LineTo Id="185" X="3.946787402" Y="1.816923228" />
         <ArcTo Id="186" X="3.946787402" Y="2.165637795" SweepAngle="180" />
         <EndLeadIn Id="187" />
         <BeginCutOut Id="188" Contour="Interior" />
@@ -205,8 +205,8 @@
         <LineTo Id="193" X="3.946787402" Y="2.165637795" />
         <BeginLeadOut Id="194" />
         <LineTo Id="195" X="3.927102362" Y="2.165637795" />
-        <ArcTo Id="196" X="3.927102362" Y="1.775874016" SweepAngle="180" />
-        <LineTo Id="197" X="4.104267717" Y="1.775874016" />
+        <ArcTo Id="196" X="3.927102362" Y="1.814850394" SweepAngle="180" />
+        <LineTo Id="197" X="4.086551181" Y="1.814850394" />
         <EndLeadOut Id="198" />
         <EndCutOut Id="199" />
         <SetToolCorrection Id="200" Value="None" />

@@ -22,6 +22,7 @@ pub mod help;
 pub mod imports;
 pub mod inuse;
 pub mod librarycheck;
+pub mod leadclearance;
 pub mod overflow;
 pub mod material;
 pub mod materialedit;

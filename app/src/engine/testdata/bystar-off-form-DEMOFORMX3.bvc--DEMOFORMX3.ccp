@@ -74,11 +74,11 @@
         <EndCutOut Id="68" />
         <SetToolCorrection Id="69" Value="None" />
         <SetToolCorrection Id="70" Value="Left" />
-        <MoveLineTo Id="71" X="104.8427" Y="55.3415" />
+        <MoveLineTo Id="71" X="104.38343" Y="54.35735" />
         <BeginLeadIn Id="72" />
         <SetPiercingMode Id="73" Value="Fine" />
         <ExecPiercing Id="74" />
-        <LineTo Id="75" X="100.25" Y="55.3415" />
+        <LineTo Id="75" X="100.25" Y="54.35735" />
         <ArcTo Id="76" X="100.25" Y="45.5" SweepAngle="180" />
         <EndLeadIn Id="77" />
         <BeginCutOut Id="78" Contour="Interior" />
@@ -89,8 +89,8 @@
         <LineTo Id="83" X="100.25" Y="45.5" />
         <BeginLeadOut Id="84" />
         <LineTo Id="85" X="100.75" Y="45.5" />
-        <ArcTo Id="86" X="100.75" Y="55.4" SweepAngle="180" />
-        <LineTo Id="87" X="96.25" Y="55.4" />
+        <ArcTo Id="86" X="100.75" Y="54.41" SweepAngle="180" />
+        <LineTo Id="87" X="96.7" Y="54.41" />
         <EndLeadOut Id="88" />
         <EndCutOut Id="89" />
         <SetToolCorrection Id="90" Value="None" />

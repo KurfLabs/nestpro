@@ -8925,6 +8925,12 @@
   "source": "AL19"
  },
  {
+  "name": "Room at the far wall of a hole",
+  "group": "Leads",
+  "value": "Estimated. Where shortening is allowed, aim for one kerf between the free half of each generated inside lead and the drawn wall. Keep the prior path if no shorter lead fits above the length floor and passes collision checks.",
+  "source": "AL20"
+ },
+ {
   "name": "Posts the program ships",
   "group": "Posts",
   "value": "G-code (ISO) as iso, BLM LC5 as blm, OMAX waterjet as omax; a machine is saved with its post's key",

@@ -106,7 +106,7 @@ fn golden_cases(d: &Path) -> Vec<(&'static str, Session, &'static str)> {
 }
 
 #[test]
-fn with_this_apps_own_switches_off_the_files_are_byte_for_byte_what_127_wrote() {
+fn with_this_apps_own_switches_off_the_files_match_the_recorded_programs() {
     let d = dir("bysoft_golden");
     let cases = golden_cases(&d);
     for (name, mut s, job) in cases {
