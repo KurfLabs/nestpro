@@ -196,6 +196,8 @@ pub struct DrawView {
     pub cursor: Option<P>,
     /// The Smooth window, open with the values being set (SM21).
     pub smooth: Option<crate::engine::smooth::Smooth>,
+    /// The Resize window, open with the offset being set (FO9).
+    pub resize: Option<crate::resizeui::ResizeBox>,
     /// The Break elements tool in use, and the points clicked for it so far
     /// (each on the element it picked, so zooming between clicks keeps it).
     pub modify: Option<Modify>,
@@ -241,6 +243,7 @@ impl Default for DrawView {
             sim_follow: false,
             cursor: None,
             smooth: None,
+            resize: None,
             modify: None,
             modify_picks: vec![],
             modify_note: None,
@@ -294,7 +297,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
 
 /// What the rebuild already has in the Drawing module.
 pub const BUILT: &[(&str, &str)] = &[
-    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Break elements (the Fix lines group: Split at point, Trim overhang, Trim several, Make corner, Add bridge), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
+    ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Resize (holes and contours bigger or smaller), Break elements (the Fix lines group: Split at point, Trim overhang, Trim several, Make corner, Add bridge), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
     ("Technology", "Lead-ins (4 types, keypad position, on element), micro-joints (gap, leads, corner; edit leads), loops, cut quality, marking / special / note texts (curved), apply to selected or all parts"),
     ("Machining", "Automatic, Delete instructions, Contours (Manual Contours by click, box or sweep, Automatic, Parts, All Marks, All Cut, All Contours of one Quality), cut order numbers and rapids, CN and system (kerf) compensation, Current status, Verify the Machining"),
     ("View", "Axis, Color Display, Machining Window, Restore Panels, Full Screen, Show Parts, Zoom All / Window / Previous / In / Out"),

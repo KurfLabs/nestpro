@@ -664,7 +664,7 @@ fn drawing_of(part: &Part) -> Drawing {
 /// go from the ones it did; hand picks on the sheets follow; the part's
 /// drawing is moved back to start at 0, 0 when its outline's box moved, and
 /// nested copies keep their place on the sheet.
-fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, old: &[Contour], list: Vec<Contour>, map: &[Option<usize>]) -> bool {
+pub(super) fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<ManualCut>], i: usize, old: &[Contour], list: Vec<Contour>, map: &[Option<usize>]) -> bool {
     let mut p = parts[i].clone();
     let mut geo: CustomGeo = match (&p.shape, &p.custom) {
         (Shape::Custom, Some(g)) => (**g).clone(),

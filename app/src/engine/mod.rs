@@ -36,6 +36,7 @@ pub mod readback;
 pub mod ready;
 pub mod refresh;
 pub mod render;
+pub mod resize;
 pub mod rollout;
 pub mod selection;
 pub mod session;

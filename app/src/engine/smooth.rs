@@ -514,6 +514,18 @@ fn nothing_smoothed(name: &str, contours: &[Contour], picks: Option<&[usize]>, o
     }
 }
 
+/// LE8: a lead set for All the same contours stays on the holes still of
+/// its shape; a hole changed differently (its points start elsewhere, or it
+/// has another size) is cut with the automatic lead again, and this says so.
+pub(super) fn lost_shared_leads(old: &Part, new: &Part) -> String {
+    let (before, after) = (super::hand_leads(old), super::hand_leads(new));
+    let lost: Vec<String> = (0..before.len()).filter(|&j| before[j].is_some() && after.get(j).copied().flatten().is_none()).map(|j| super::contour_number(new, j).to_string()).collect();
+    if lost.is_empty() {
+        return String::new();
+    }
+    format!(" Contour(s) {} no longer match the hole whose lead they shared (All the same contours), so they take the automatic lead: set theirs again.", lost.join(", "))
+}
+
 pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, picks: Option<&[usize]>, o: &Smooth) -> Result<PartSmoothed, String> {
     o.check()?;
     let Some(old) = parts.get(i) else { return Err(format!("There is no part {} (the job has {}).", i + 1, parts.len())) };
@@ -549,15 +561,7 @@ pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, pic
     // Nested copies stay put: the same drawing points land on the same spots.
     let nested = super::keep_in_place(sheets, &p, i, Placed::angle, [0.0, 0.0], [-d[0], -d[1]]);
     let mut message = what(&p);
-    // LE8: a lead set for All the same contours stays on the holes still of
-    // its shape; a hole smoothed differently (its points start elsewhere) is
-    // cut with the automatic lead again, and the message says so.
-    let (before, after) = (super::hand_leads(old), super::hand_leads(&p));
-    let lost: Vec<usize> = (0..before.len()).filter(|&j| before[j].is_some() && after.get(j).copied().flatten().is_none()).collect();
-    if !lost.is_empty() {
-        let nos: Vec<String> = lost.iter().map(|&j| super::contour_number(&p, j).to_string()).collect();
-        message.push_str(&format!(" Contour(s) {} no longer match the hole whose lead they shared (All the same contours), so they take the automatic lead: set theirs again.", nos.join(", ")));
-    }
+    message.push_str(&lost_shared_leads(old, &p));
     if nested {
         message.push_str(" Its nested copies stay where they are; an arc can bulge out by up to the tolerance, so check their gaps or nest again.");
     }

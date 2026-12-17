@@ -472,6 +472,7 @@ impl App {
         }
         self.missing_window(&ui.ctx().clone());
         self.smooth_window(&ui.ctx().clone());
+        self.resize_window(&ui.ctx().clone());
         // The cut technology panel (CS6), opened from Technology → Paint contours.
         if self.cut_panel.open {
             let mut open = true;
@@ -918,6 +919,7 @@ impl App {
                 }
             }
         }
+        self.paint_resize(&painter, &map, MODIFY_NEW);
         // The Break elements tool: what the next click would do is drawn
         // before it is made (BE15).
         if self.dv.modify.is_some() {

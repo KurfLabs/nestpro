@@ -81,6 +81,7 @@ part-pitch	dcx	Nesting/Technology	0	-	=Joint lead-in
 part-playback	dcx	Part/Simulation	0	part-4	*10.8 /
 part-quality-help	dcx	Nesting/Technology	0	-	~What is a quality?
 part-ranges	dcx	Nesting/Technology	0	-	=Row 1 cut quality
+part-resize	dcx	Part/Home	0	part-4	~New diameter|=Offset each side
 part-ring	dcx	Part/Home	0	ring part-4	~Add text
 part-simulation	dcx	Part/Simulation	0	part-4	=Simulation speed
 part-smooth	dcx	Part/Home	0	part-4	~Arc limits

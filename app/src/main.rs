@@ -26,6 +26,7 @@ mod filewatch;
 mod gas;
 mod feedbackui;
 mod grainui;
+mod resizeui;
 mod smoothui;
 mod mcp;
 mod ct1;
@@ -4559,6 +4560,12 @@ fn main() -> eframe::Result {
             // --smooth-window: the part screen's Smooth window open (SM21).
             if std::env::args().any(|a| a == "--smooth-window") {
                 app.dv.smooth = Some(app.cfg.smooth.command);
+            }
+            // --resize=<mm>: the part's first hole picked and the Resize window
+            // open with that change in size (FO9).
+            if let Some(by) = args.iter().find_map(|a| a.strip_prefix("--resize=").and_then(|v| v.parse::<f64>().ok())) {
+                app.sel_elems = vec![0];
+                app.dv.resize = Some(resizeui::ResizeBox { by: by / 2.0, same: true });
             }
             app.apply_settings(true);
             // --part-sim-at=<share>: the part's simulation that far through its program.

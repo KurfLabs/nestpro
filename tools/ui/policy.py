@@ -23,7 +23,7 @@ AREAS = {
     "jobtree": "jobs", "libui": "files", "libtree": "files jobs",
     "measureui": "part", "partview": "part", "refreshui": "recovery",
     "rolloutui": "updates", "settings_ui": "settings erp", "setupui": "setup",
-    "sheetlistui": "stock sheets", "smoothui": "sheets", "stockui": "stock",
+    "resizeui": "part", "sheetlistui": "stock sheets", "smoothui": "sheets", "stockui": "stock",
     "techui": "sheets part", "tubeui": "tube", "turnbar": "sheets",
     "leadmenu": "sheets part", "matpick": "sheets stock tube",
     "cutpanel": "files part", "orderpick": "part sheets", "ui_parts": "sheets",
