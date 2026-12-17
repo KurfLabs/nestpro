@@ -803,10 +803,11 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "unplace", group: "Nesting", kind: Kind::Write, help: "Take one placed part off its sheet.", args: &[SHEET, ITEM] },
     // --- technology ---
-    Op { name: "leads", group: "Technology", kind: Kind::Write, help: "Lead-ins: auto (placed by contour class — round, rectangular or other part or hole: round ones at the keypad position's angle, rectangles at its corner or nearest side, other shapes at the nearest valid corner, else the middle of the nearest long-enough line), machine (lengths and position from the machine's CT1), or delete. on=holes or on=outline does auto or delete on those cuts alone: the other side keeps the leads it has (part-info's tech shows hole_leads / outline_leads).", args: &[
-        Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, machine or delete", choices: &["auto", "machine", "delete"] }, PARTS,
+    Op { name: "leads", group: "Technology", kind: Kind::Write, help: "Lead-ins: auto (placed by contour class — round, rectangular or other part or hole: round ones at the keypad position's angle, rectangles at its corner or nearest side, other shapes at the nearest valid corner, else the middle of the nearest long-enough line), machine (lengths and position from the machine's CT1), smooth (set enabled=true or false for this process), or delete. on=holes or on=outline does auto, smooth or delete on those cuts alone: the other side keeps the leads it has (part-info's tech shows hole_leads / outline_leads).", args: &[
+        Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, machine, smooth or delete", choices: &["auto", "machine", "smooth", "delete"] }, PARTS,
+        a("enabled", Ty::Bool, "smooth only: true pairs tangent arcs on automatic leads for the current sheet process, false restores the base shapes. Keeps separate lengths, missing exits and hand edits."),
         c("type", LEADS, "auto: lead type (default machine = the machine's lead tables per contour class and quality; line = inclined)"), a("position", Ty::Int, "auto: keypad position 1-9 (1 bottom-left, 5 nearest origin (drawing for a loose part, sheet for the first copy cut), 9 top-right; default 1)"),
-        Arg { name: "on", ty: Ty::Str, required: false, help: "auto / delete: which cuts — all (default), holes (inside contours) or outline (the outside contour)", choices: &["all", "holes", "outline"] },
+        Arg { name: "on", ty: Ty::Str, required: false, help: "auto / smooth / delete: which cuts — all (default), holes (inside contours) or outline (the outside contour)", choices: &["all", "holes", "outline"] },
     ] },
     Op { name: "lead-at", group: "Technology", kind: Kind::Write, help: "Start a contour on one element of a part (see part-info for element numbers): by the third of a line nearest `at`, else at its middle.", args: &[PART, r("element", Ty::Int, "Element number from part-info"), a("at", Ty::Points, "Pick point \"x,y\" in part mm (optional)")] },
     Op { name: "lead-edit", group: "Technology", kind: Kind::Write, help: "Change one contour's lead by hand, as the Part view does. type= gives it its own shape (clicking the lead and picking one); it keeps where it starts and about how far it reaches. The lengths and angles move its ends, as dragging them does: the lead-in's pierce and/or the lead-out's end, each as a length (mm, straight from where it meets the contour) and an angle from the contour into the scrap (lead-in: measured from the contour behind its start; lead-out: from the contour ahead; 90 = square off it). The contour keeps its start and lead type, and an arc lead keeps its arc into the contour; what you leave out stays as it is cut now (part-info lists each contour's lead_in / lead_out and the angles it can take). at=\"x,y\" (part mm) slides where the lead meets the contour to the nearest point of it, as dragging the lead's foot does; the lead keeps its shape and angles. mode=add puts a lead starting exactly at at= (a contour without one gets the part's shape at the machine table's length); mode=remove cuts the contour without a lead, piercing on it. Every piece of the part type gets it. same=true (All the same contours) puts the lead on every hole of the same shape too (moved, not turned or mirrored; part-info's lead_same_as shows which share it), at the same place on each; without lengths or angles it shares the lead the contour has now. Sharing replaces their own moved leads and starts picked on an element; a hole given its own lead or start afterwards keeps that. mode=reset puts the contour's lead back (one it shares goes from all of them; with same=true the leads of every hole like it go too; without contour: every lead of the part).", args: &[
@@ -1429,6 +1430,7 @@ fn side_json(s: &nest::SideLeads) -> Value {
 }
 
 pub fn tech_json(t: &Option<PartTech>) -> Value {
+    let processes = |t: &PartTech, inner| crate::machine::MachineKind::ALL.into_iter().filter(|&m| t.smooth_leads.enabled(m, inner)).map(|m| m.key()).collect::<Vec<_>>();
     match t {
         None => json!("automatic (the sheet's default lead-in, no micro-joints)"),
         Some(t) => json!({
@@ -1437,6 +1439,7 @@ pub fn tech_json(t: &Option<PartTech>) -> Value {
             "joint_type": format!("{:?}", t.joint_type).to_lowercase(), "joint_every": t.joint_every, "joint_lead": t.joint_lead, "joint_lead_out": t.joint_lead_out.unwrap_or(t.joint_lead), "joint_angle": t.joint_angle,
             "loops": t.loops, "loop_size": t.loop_size, "quality": t.quality.map_or(json!("auto"), |q| json!(q.number())),
             "leads_on_elements": t.starts.iter().flatten().count(), "leads_moved_by_hand": t.lead_edits.iter().flatten().count(), "joints_on_elements": t.joint_picks.iter().flatten().count(),
+            "smooth_leads": {"holes": processes(t, true), "outline": processes(t, false)},
             "hole_leads": side_json(&t.hole_leads), "outline_leads": side_json(&t.outline_leads),
             "cut_ranges": t.cut_ranges.iter().filter(|c| c.on).map(|c| format!("{}-{}:{}", c.min_r, c.max_r, c.quality.number())).collect::<Vec<_>>(),
         }),
@@ -1669,6 +1672,7 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
                 let (k, own) = lead_shape(p, pc.contour);
                 v["lead_type"] = json!(k.key());
                 v["lead_type_own"] = json!(own);
+                v["smooth_join"] = json!(pc.smooth_join);
                 // LE8: a lead shared by the holes of its shape, by the contour it is set on.
                 if let Some((_, from)) = hand_lead(p, pc.contour).filter(|(h, _)| h.same) {
                     v["lead_same_as"] = json!(contour_number(p, from));
@@ -4894,6 +4898,15 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             Ok(Outcome::msg(format!("Took #{} '{}' off sheet {}.{gone}", i + 1, job.parts[p.part].name, s + 1)))
         }
         "leads" => match a.need_str("mode")?.as_str() {
+            m if m != "smooth" && a.get("enabled").is_some() => Err("Use leads mode=smooth enabled=true or false to change smooth joins.".into()),
+            "smooth" => {
+                let machine = job.spec.machine;
+                refuse_if!(machine == crate::machine::MachineKind::Punch, "Punching has no leads. Choose a cutting process with set-sheet first.");
+                let enabled = a.bool("enabled")?.ok_or("Use enabled=true for smooth joins or enabled=false to restore the original shapes.")?;
+                let scope = lead_scope(&a)?;
+                let state = if enabled { "enabled" } else { "disabled" };
+                edit_tech(job, &a, TechEdit::SmoothLeads { machine, scope, enabled }, &format!("{} smooth joins {state}{}", machine.process(), scope_words(scope)))
+            }
             "auto" => {
                 let lead_type = lead_from(&a.str("type").unwrap_or_else(|| "machine".into()))?;
                 let position = int_in(&a, "position", 1..=9, "position is 1 to 9 (keypad)")?.unwrap_or(1);
@@ -7522,6 +7535,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("techui.rs/All", "leads"),
     ("techui.rs/Holes", "leads"),
     ("techui.rs/Outline", "leads"),
+    ("techui.rs/Smooth joins", "leads"),
+    ("cutpanel.rs/All the same contours", "contour-tech"),
+    ("ui_parts.rs/may turn 90°", "edit-part"),
     // LE11: one lead removed on its card.
     ("partview.rs/Remove lead", "lead-edit"),
     ("Micro-joints/Auto\njoints", "joints"),
@@ -8464,7 +8480,7 @@ mod parity {
             ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false),
             (".button(", false), ("Button::new(", false), (".small_button(", false), (".menu_button(", false),
             (".selectable_value(", true), (".radio_value(", true), (".link(", false),
-            (".selectable_label(", true), (".checkbox(", true), ("wiz_primary(ui, ", false),
+            (".selectable_label(", true), (".checkbox(", true), ("Checkbox::new(", true), ("wiz_primary(ui, ", false),
             ("wiz_secondary(ui, ", false), ("wiz_link(ui, ", false), ("way_card(ui, ", false),
             ("start_option(ui, ", false), ("job_tab(ui, ", false), ("job_route(ui, ", false), ("job_button(", false),
             ("scope_choice(ui, ", false), ("joint_tab(ui, ", false),

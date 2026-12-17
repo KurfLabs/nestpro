@@ -677,7 +677,7 @@ impl Session {
                 "The tube is grey. Dark areas are openings, red lines are cut paths and teal lines are surface marks. The unrolled view numbers openings as listed in tube-info."
             }
         } else {
-            "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
+            "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), indigo = lead-out, yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
         };
         let o = Outcome::read(format!("Drew {what} to {}. {colours}", out.display()), Value::Null).with_files(vec![out]);
         Ok(Reply { json: o.to_json(), image })

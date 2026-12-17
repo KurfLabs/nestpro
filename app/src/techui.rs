@@ -142,6 +142,31 @@ impl App {
         self.status = format!("{what} for {who}.");
     }
 
+    // ui-check part-lead-type smooth_joins_follow_the_selected_cuts_and_process
+    fn smooth_joins(&mut self, ui: &mut egui::Ui) {
+        let machine = self.spec.machine;
+        let scope = self.lead_scope;
+        let (mut any, mut all) = (false, true);
+        let targets = self.tech_targets();
+        for &i in &targets {
+            for inner in [false, true].into_iter().filter(|&inner| scope.takes(inner)) {
+                let on = self.parts[i].tech.is_some_and(|t| t.smooth_leads.enabled(machine, inner));
+                any |= on;
+                all &= on;
+            }
+        }
+        let mut enabled = all && !targets.is_empty();
+        let can_cut = machine != crate::machine::MachineKind::Punch;
+        let tip = format!("{} · {}\nCurve onto and off the edge in the direction of the cut. Applies immediately to automatic leads with both ends. Keeps separate lengths and hand edits. Clear to use the base shapes.\n\n{}", machine.process(), scope.label(), self.scope_line());
+        if ui.add_enabled(can_cut && !targets.is_empty(), egui::Checkbox::new(&mut enabled, "Smooth joins").indeterminate(any && !all))
+            .on_hover_text(tip).on_disabled_hover_text("Select a part and a cutting process.").changed()
+        {
+            let edit = TechEdit::SmoothLeads { machine, scope, enabled };
+            let state = if enabled { "enabled" } else { "disabled" };
+            self.edit_tech(&format!("{} smooth joins {state}{}", machine.process(), scope_words(scope)), |t, h| edit.apply(t, h));
+        }
+    }
+
     pub fn ribbon_part_tech(&mut self, ui: &mut egui::Ui) {
         // On the sheet the commands work on all part types until the user
         // picks "This part type" by hand; that choice is then kept. (Picking a
@@ -219,8 +244,15 @@ impl App {
             }
             ui.add_space(4.0);
             ui.vertical(|ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Type").size(11.0).color(th().text_dim));
+                // Fit the three rows above the ribbon group caption.
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.spacing_mut().button_padding.y = 1.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(design::caption(ui, "Type"));
+                    self.smooth_joins(ui);
+                });
                 let table = crate::leadmenu::table_lines(&self.machine_tech().leads.quality(1).recs, self.unit());
                 crate::leadmenu::picker(ui, &mut self.lead_choice, self.lead_menu_demo, "The lead shape Auto lead-ins puts on. Click to see each one.\nTo change just one lead, click that lead on the part.", &table);
                 // LE12: which cuts Auto and Delete lead-ins act on.
@@ -1025,6 +1057,32 @@ mod picker_tests {
                     assert!(text_center(&out, action).is_some_and(|p| bounds.contains(p)), "{action} must be reachable");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn smooth_joins_follow_the_selected_cuts_and_process() {
+        use crate::machine::MachineKind;
+        let mut app = crate::App::new(Some("demo.png".into()));
+        app.sel_part = Some(0);
+        app.tech_all = false;
+        app.lead_scope = crate::nest::LeadScope::Holes;
+        app.spec.machine = MachineKind::Laser;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut crate::App, events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.smooth_joins(ui));
+            out.textures_delta.clear();
+            crate::ui_parts::text_center(&out, "Smooth joins").unwrap()
+        };
+        for on in [true, false] {
+            let pos = frame(&mut app, vec![]);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(&mut app, vec![button(false)]);
+            let setting = app.parts[0].tech.unwrap_or_default().smooth_leads;
+            assert_eq!(setting.enabled(MachineKind::Laser, true), on);
+            assert!(!setting.enabled(MachineKind::Laser, false));
+            assert!(!setting.enabled(MachineKind::Plasma, true));
         }
     }
 

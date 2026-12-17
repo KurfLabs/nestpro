@@ -31,6 +31,7 @@ const SHEET: Rgba = [226, 232, 240, 255];
 const EDGE: Rgba = [71, 85, 105, 255];
 const INK: Rgba = [15, 23, 42, 255];
 const LEAD: Rgba = [22, 163, 74, 255];
+const EXIT: Rgba = [76, 84, 200, 255];
 const CUT: Rgba = [220, 38, 38, 255];
 const RAPID: Rgba = [37, 99, 235, 160];
 const JOINT: Rgba = [234, 179, 8, 255];
@@ -227,6 +228,9 @@ fn draw_plan(sc: &mut Scene, plan: &SheetPlan, numbers: bool) {
         }
         if c.lead_path.len() >= 2 {
             sc.line(c.lead_path.clone(), false, LEAD, 2.0);
+        }
+        if c.lead_out_path.len() >= 2 {
+            sc.line(c.lead_out_path.clone(), false, EXIT, 2.0);
         }
         sc.dot(c.lead_in, 2.5, LEAD);
         for (a, b) in &c.joints {

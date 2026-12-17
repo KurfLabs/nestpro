@@ -592,11 +592,11 @@ fn write_piece(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, 
 /// What a contour cuts after it is back at its start (BL94): the points its
 /// overlap runs on through, ending where its lead-out starts, and that
 /// lead-out's points, when they are the ones the program its part was
-/// opened from had (AL19); none for any other (MAC-30). A lead-out is
+/// opened from had (AL19) or a matched pair was requested (LE14). A lead-out is
 /// written when it is one move from where the cut ends; one of more moves,
 /// or one from elsewhere (an overlap short of the start), isn't yet.
 pub fn cut_tail(c: &crate::cnc::Contour) -> (Vec<P>, Vec<P>) {
-    if !c.kept_tail {
+    if !c.kept_tail && !c.smooth_join {
         return (vec![], vec![]);
     }
     let mut past = crate::cnc::overlap_run(&c.points, c.overlap);

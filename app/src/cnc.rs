@@ -97,9 +97,9 @@ pub struct Contour {
     pub ends: Vec<P>,
     /// Those of `ends` that program marked as sharp corners (BL28).
     pub corners: Vec<P>,
-    /// Its overlap and lead-out are the ones the program its part was
-    /// opened from had (AL19): the LC5 post writes them (BL94), and no
-    /// others (MAC-30).
+    /// Both leads were built tangent to the cut for this process (LE14).
+    pub smooth_join: bool,
+    /// Its overlap and lead-out came from an opened program (AL19).
     pub kept_tail: bool,
 }
 
@@ -590,10 +590,10 @@ pub fn beam_runs(c: &Contour) -> Vec<Vec<P>> {
     runs_of(c, true)
 }
 
-/// The pieces a contour's micro-joints cut it into, without the overlap and
-/// lead-out past the last joint: what an LC5 program writes (BL76).
+/// The pieces an LC5 program writes (BL76). Only a matched pair runs
+/// on through the overlap and exit after the last gap (LE14).
 pub fn joint_pieces(c: &Contour) -> Vec<Vec<P>> {
-    runs_of(c, false)
+    runs_of(c, c.smooth_join)
 }
 
 fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
@@ -1567,6 +1567,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let program = if kept && tech.lead_type == LeadType::Machine { part.custom.as_ref().and_then(|c| c.program_lead(pl.unmap(pts[0]))) } else { None };
             // BL90: and the end micro-joint the program gave each contour.
             let program_joint = part.custom.as_ref().and_then(|c| c.program_end_joint(pl.unmap(pts[0])));
+            let smooth = tech.smooth_leads.enabled(spec.machine, inner) && program.is_none() && edit.is_none() && !bare && !removed;
             let mut placement = None;
             if let Some((sp, rev)) = man {
                 if rev {
@@ -1582,7 +1583,20 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 // sheet; another copy takes that place on itself.
                 let r = first_copy[pl.part].filter(|&r| obst[r].1.get(ci).is_some_and(|c| c.0.len() == pts.len())).unwrap_or(i);
                 let (at_pts, at_circle) = if r == i { (&pts, circle) } else { (&obst[r].1[ci].0, crate::leads::classify(&obst[r].1[ci].0, inner).1) };
-                placement = crate::leads::place(at_pts, inner, class, at_circle, &lq, &recs, zone, LEAD_ZONE5_POINT, tol, mt.leads.ang_tol);
+                let place = |records: &[LeadRec; 8]| crate::leads::place(at_pts, inner, class, at_circle, &lq, records, zone, LEAD_ZONE5_POINT, tol, mt.leads.ang_tol);
+                // LE14: a sharp corner has no common tangent. Prefer an
+                // element for a matched pair, keeping normal placement as
+                // fallback when there isn't a long enough element.
+                if smooth {
+                    let mut edge = recs;
+                    for r in &mut edge {
+                        if matches!(r.kind, 10 | 11) && crate::leads::smooth_radii(*r, tol).is_some() {
+                            r.kind = 9;
+                        }
+                    }
+                    placement = place(&edge);
+                }
+                placement = placement.or_else(|| place(&recs));
                 if r != i {
                     placement = placement.map(|p| crate::leads::Placement { at: pl.map(placed[r].unmap(p.at)), ..p });
                 }
@@ -1603,7 +1617,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     pos = h;
                 }
                 let first = p.hits.first().copied().unwrap_or(pts[0]);
-                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], kept_tail: false };
+                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false };
                 (con.time, con.pierces) = timing.contour(&con);
                 times += con.time;
                 contours.push(con);
@@ -1639,7 +1653,17 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 rec = LeadRec { kind, d_in: len, a_in: 90.0, r_in: k.radius(), d_out: 0.0, a_out: 0.0, r_out: 0.0, ..rec };
                 hand = crate::leads::Hand { lead_in: (kind != 0).then_some((len, deg)), lead_out: None };
             }
-            let mut geo = crate::leads::build_hand(&pts, inner, &rec, circle, lq.limit_to_centre && program.is_none(), tol, hand);
+            // LE14: keep hand shapes and program paths. A fixed start on
+            // a sharp corner keeps its original lead too.
+            let radii = crate::leads::smooth_radii(rec, tol).filter(|_| smooth && !at_corner(&pts));
+            let build = |q: &[P], r: &LeadRec| {
+                if let Some(pair) = radii {
+                    crate::leads::smooth_pair(q, inner, circle, lq.limit_to_centre, pair, r.overlap)
+                } else {
+                    crate::leads::build_hand(q, inner, r, circle, lq.limit_to_centre && program.is_none(), tol, hand)
+                }
+            };
+            let mut geo = build(&pts, &rec);
             // On a copy that isn't mirrored the lead is the program's, move
             // for move; a mirrored one, cut the other way, is built from it.
             if let Some(k) = program.filter(|_| rec.kind != 0 && !pl.mirror) {
@@ -1699,7 +1723,10 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     if matches!(r2.kind, 10 | 11) && !at_corner(&p2) {
                         r2.kind = 1;
                     }
-                    let g2 = crate::leads::build(&p2, inner, &r2, circle, lq.limit_to_centre, tol);
+                    if radii.is_some() && at_corner(&p2) {
+                        continue;
+                    }
+                    let g2 = build(&p2, &r2);
                     if !bad(&g2, &p2) {
                         pts = p2;
                         geo = g2;
@@ -1717,7 +1744,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             }
             // The leads as built on the drawn contour, before joints or kerf
             // compensation move them (LE1, LE2).
-            let lead_spots = crate::leads::spots(&pts, inner, circle, &geo, tol);
+            let lead_spots = crate::leads::spots(&pts, inner, circle, &geo, tol, radii.is_some());
             let mut path = geo.lead_in.clone();
             let mut lead_len = crate::leads::path_len(&path);
             let mut lead_in = path[0];
@@ -1926,7 +1953,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let ends: Vec<P> = if ends_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| ends_at.contains(&end_key(pl.unmap(q)))).collect() };
             let corners_at = &program_corners[pl.part];
             let corners: Vec<P> = if corners_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| corners_at.contains(&end_key(pl.unmap(q)))).collect() };
-            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, kept_tail };
+            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, smooth_join: radii.is_some() && !closing, kept_tail };
             match crate::kerf::compensate(&mut con, &comp, &sys_opts) {
                 Err(t) => {
                     // Not cut at all: no pierce, no time (our check, KC18).
@@ -3096,6 +3123,55 @@ mod hand_lead_tests {
     fn polar_in(c: &Contour) -> (f64, f64) {
         let (_, circle) = crate::leads::classify(&c.points, c.inner);
         crate::leads::polar_of(crate::leads::in_frame(&c.points, c.inner, circle), true, c.lead_path[0])
+    }
+
+    #[test]
+    fn smooth_joins_follow_the_cut_at_both_contacts_instead_of_retracing() {
+        let mut tech = PartTech { lead_type: LeadType::Perpendicular, corner_start: true, ..Default::default() };
+        let plate = |t| part(Shape::PlateHole, 200.0, 150.0, Some(t));
+        let before = plan_part(&[plate(tech)], 0, &spec());
+        let c = before.contours.iter().find(|c| !c.inner).unwrap();
+        let dir = |a: P, b: P| norm([b[0] - a[0], b[1] - a[1]]);
+        let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1];
+        assert!(dot(dir(c.lead_in, c.points[0]), dir(c.points[0], c.lead_out.unwrap())) < -0.999);
+        tech.smooth_leads.set(spec().machine, crate::nest::LeadScope::All, true);
+        for (mirror, overlap) in [(false, 0.0), (true, 0.7)] {
+            tech.overlap = overlap;
+            let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 150.0, turns: 0, mirror, spin: Default::default() };
+            let parts = [plate(tech)];
+            let p = plan(&parts, &[pl], &spec());
+            assert_eq!(p.contours.len(), 2);
+            for c in &p.contours {
+                let (_, circle) = crate::leads::classify(&c.points, c.inner);
+                let (a, t, n) = crate::leads::in_frame(&c.points, c.inner, circle);
+                let (b, u, m) = crate::leads::out_frame(&c.points, c.inner, circle, overlap);
+                assert!(c.smooth_join);
+                assert!(dist(*c.lead_path.last().unwrap(), a) < 1e-8);
+                assert!(dist(c.lead_out_path[0], b) < 1e-8);
+                assert!(dot(dir(c.lead_path[c.lead_path.len() - 2], a), t) > 0.999);
+                assert!(dot(dir(b, c.lead_out_path[1]), u) > 0.999);
+                assert!(dot(dir(a, c.lead_in), n) > 0.7 && dot(dir(b, c.lead_out.unwrap()), m) > 0.7);
+                assert!((dist(a, c.lead_in) / dist(b, c.lead_out.unwrap()) - 2.5).abs() < 1e-6);
+            }
+            let iso = program(1, &parts, &[pl], &spec(), &p);
+            assert!(iso.contains("( LEAD-OUT )"));
+        }
+        tech.lead_out = 0.0;
+        assert!(plan_part(&[plate(tech)], 0, &spec()).contours.iter().all(|c| !c.smooth_join && c.lead_out.is_none()));
+    }
+
+    #[test]
+    fn smooth_joins_measure_both_ends_from_the_same_tangent_on_a_slot() {
+        let mut t = PartTech { lead_type: LeadType::Perpendicular, corner_start: true, ..Default::default() };
+        t.smooth_leads.set(spec().machine, crate::nest::LeadScope::Holes, true);
+        let slot = part(Shape::SlottedPlate, 120.0, 80.0, Some(t));
+        let p = plan_part(&[slot], 0, &spec());
+        let c = p.contours.iter().find(|c| c.inner).unwrap();
+        assert!(c.smooth_join && crate::leads::starts_inside_curve(&c.points));
+        for spot in c.lead_spots {
+            assert!((spot.end.unwrap().1 - 45.0).abs() < 1e-6);
+        }
+        assert!(p.contours.iter().all(|c| c.smooth_join == c.inner));
     }
 
     #[test]

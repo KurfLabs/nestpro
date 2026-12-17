@@ -390,6 +390,45 @@ pub struct PartTech {
     /// outline alone (LE12).
     #[serde(default, skip_serializing_if = "SideLeads::is_plain")]
     pub outline_leads: SideLeads,
+    /// LE13: process choices for the outline and holes, independent of the base shapes.
+    #[serde(default, skip_serializing_if = "SmoothLeads::is_empty")]
+    pub smooth_leads: SmoothLeads,
+}
+
+/// LE13: fixed file bits so adding or reordering machine kinds can't move a setting.
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SmoothLeads([u8; 2]);
+
+impl SmoothLeads {
+    fn bit(machine: crate::machine::MachineKind) -> u8 {
+        use crate::machine::MachineKind::*;
+        match machine {
+            Laser => 1,
+            Plasma => 2,
+            Oxyfuel => 4,
+            Waterjet => 8,
+            LaserPunch => 16,
+            Punch => 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; 2]
+    }
+
+    pub fn enabled(self, machine: crate::machine::MachineKind, inner: bool) -> bool {
+        self.0[inner as usize] & Self::bit(machine) != 0
+    }
+
+    pub fn set(&mut self, machine: crate::machine::MachineKind, scope: LeadScope, enabled: bool) {
+        let bit = Self::bit(machine);
+        for inner in [false, true] {
+            if scope.takes(inner) {
+                let flags = &mut self.0[inner as usize];
+                *flags = if enabled { *flags | bit } else { *flags & !bit };
+            }
+        }
+    }
 }
 
 /// How many contours of one part can have a lead moved by hand.
@@ -613,6 +652,7 @@ impl Default for PartTech {
             joint_every_machine: None,
             hole_leads: SideLeads::default(),
             outline_leads: SideLeads::default(),
+            smooth_leads: SmoothLeads::default(),
         }
     }
 }

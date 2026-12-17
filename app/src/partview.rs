@@ -1238,10 +1238,12 @@ impl App {
 
         // Technology summary card.
         let t = part.tech;
+        let smooth = plan.contours.iter().filter(|c| c.smooth_join).count();
         let lines = [
             // CS9: open lines cut through count with the closed contours.
             format!("{}  ·  Contours {}", part.name, plan.contours.len() + plan.paths.iter().filter(|p| p.cut.is_some()).count()),
             match t {
+                Some(t) if smooth > 0 => format!("Smooth joins on {}  ·  Base shape: {}", crate::design::count(smooth, "cut"), t.lead_type.label()),
                 Some(t) if t.lead_type == crate::nest::LeadType::Machine => format!("Leads from the machine's tables by contour class{}", if t.corner_start { format!(" · automatic, pos {}", t.position) } else { String::new() }),
                 Some(t) => format!(
                     "Lead-in {} {}{}  ·  lead-out {}",
@@ -1760,7 +1762,7 @@ impl App {
                 ui.add_space(2.0);
                 crate::widgets::hrow(ui, RichText::new("Shape").color(th().text_dim), |ui| crate::leadmenu::picker(ui, &mut pick, demo, "The shape of this one lead. It keeps where it starts and about how far it reaches.", &table));
                 let small = |t: String, col: Color32| RichText::new(t).size(12.0).color(col);
-                let what = if own { format!("Its own shape. The part's other leads: {}.", part_kind.label()) } else { "The same shape as the part's other leads.".to_string() };
+                let what = if c.smooth_join { format!("Smooth joins for {}. Picking a shape overrides them.", self.spec.machine.process()) } else if own { format!("Its own shape. The part's other leads: {}.", part_kind.label()) } else { "The same shape as the part's other leads.".to_string() };
                 ui.label(small(what, th().text_dim));
                 let len = |x: Option<(f64, f64)>| x.map_or("none".to_string(), |(l, a)| format!("{} at {a:.0}°", u.len(l, 1)));
                 ui.label(small(format!("Lead-in {}  ·  lead-out {}", len(ends.lead_in), len(ends.lead_out)), th().text));

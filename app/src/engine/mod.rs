@@ -1482,6 +1482,8 @@ pub enum TechEdit {
     /// Lead-in, lead-out, overlap and position from the machine's CT1
     /// (E044, E045, B156, E000).
     MachineLeads(crate::ct1::MachineTech),
+    /// LE13: match automatic leads for this cutting process only.
+    SmoothLeads { machine: crate::machine::MachineKind, scope: nest::LeadScope, enabled: bool },
     /// No leads on the cuts `scope` names (LE12).
     DeleteLeads(nest::LeadScope),
     /// Automatic micro-joints (joints.rs): one per `every` mm of each contour,
@@ -1514,6 +1516,12 @@ impl TechEdit {
         match self {
             TechEdit::AutoLeads { lead_type, position, scope: nest::LeadScope::All } => {
                 let x = t.get_or_insert_with(PartTech::default);
+                // LE13: switching on smooth joins alone must not turn
+                // the sheet's placeholder lengths into a disabled exit
+                // when Auto is later used on a part with no other settings.
+                if !x.smooth_leads.is_empty() && *x == (PartTech { smooth_leads: x.smooth_leads, ..cnc::auto_tech() }) {
+                    *x = PartTech { smooth_leads: x.smooth_leads, ..PartTech::default() };
+                }
                 x.corner_start = true;
                 x.lead_type = *lead_type;
                 x.position = *position;
@@ -1533,6 +1541,16 @@ impl TechEdit {
                 // takes a length of its own, so the other side stays bare.
                 let lead_in = (x.lead_in <= 0.0 && *lead_type != nest::LeadType::Machine).then_some(PartTech::default().lead_in);
                 *x.side_mut(inner) = nest::SideLeads { off: false, auto: Some((*lead_type, *position)), lead_in };
+            }
+            TechEdit::SmoothLeads { machine, scope, enabled } => {
+                let mut x = t.unwrap_or_else(cnc::auto_tech);
+                let before = x.smooth_leads;
+                x.smooth_leads.set(*machine, *scope, *enabled);
+                if x.smooth_leads != before {
+                    // A plain automatic part returns to following the sheet
+                    // when its last process choice is cleared.
+                    *t = (x != cnc::auto_tech()).then_some(x);
+                }
             }
             TechEdit::MachineLeads(mt) => {
                 let x = t.get_or_insert_with(PartTech::default);

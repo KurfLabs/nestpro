@@ -533,7 +533,7 @@ mod tests {
             end_micro: None,
             ends: vec![],
             corners: vec![],
-            kept_tail: false,
+            smooth_join: false, kept_tail: false,
         }
     }
 
