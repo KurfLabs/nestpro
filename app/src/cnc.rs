@@ -1741,6 +1741,18 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 if let Some(&o) = geo.lead_out.first() {
                     geo.lead_out = crate::leads::shorten_until(&geo.lead_out, o, mt.leads.shorten, floor, |p| !hits(p, o, full));
                 }
+                // AL20: once clear of collisions, give generated hole leads
+                // room at the opposite wall. Honour hand and program paths.
+                if inner && (auto || kept) && program.is_none() {
+                    let fit = |path: &mut Vec<P>, anchor| {
+                        crate::engine::leadclearance::fit(path, anchor, &obst[i].1[ci].0, &edge_boxes[i][ci],
+                            2.0 * cutter_r, mt.leads.shorten, floor, |p| !hits(p, anchor, full));
+                    };
+                    fit(&mut geo.lead_in, a);
+                    if let Some(&o) = geo.lead_out.first() {
+                        fit(&mut geo.lead_out, o);
+                    }
+                }
             }
             // The leads as built on the drawn contour, before joints or kerf
             // compensation move them (LE1, LE2).

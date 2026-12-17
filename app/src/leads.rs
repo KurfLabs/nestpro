@@ -1303,7 +1303,7 @@ fn segs_cross(a: P, b: P, c: P, d: P) -> bool {
 /// A lead path with `trim` mm cut off the end that sits on its own contour
 /// (`anchor`), along the path, so the lead's own foot doesn't count; that end
 /// comes last.
-fn trimmed(path: &[P], anchor: P, trim: f64) -> Vec<P> {
+pub(crate) fn trimmed(path: &[P], anchor: P, trim: f64) -> Vec<P> {
     let mut v = path.to_vec();
     if dist(v[v.len() - 1], anchor) >= dist(v[0], anchor) {
         v.reverse();
