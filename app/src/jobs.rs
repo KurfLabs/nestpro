@@ -2503,37 +2503,46 @@ mod product_list_tests {
         a.screen = Screen::Part3D;
         let path = dir.join("DEMO.ini");
         std::fs::write(&path, DEMO_INI).unwrap();
-        let wait = |l: &mut List, a: &mut App, word: &str| {
+        // The asynchronous result resizes and recentres the modal. Track the
+        // actual control until it stays under the pointer, then click once.
+        let wait = |l: &mut List, a: &mut App, word: &str, control: &str| {
             let start = std::time::Instant::now();
+            let mut target = None;
+            let mut stable = 0;
             loop {
-                l.frame(a, vec![], Modifiers::NONE);
+                l.frame(a, target.into_iter().map(Event::PointerMoved).collect(), Modifiers::NONE);
                 let text = crate::ui_parts::shown_text(l.out.as_ref().unwrap());
-                if text.contains(word) {
-                    break;
+                let next = l.at(control).filter(|_| text.contains(word));
+                if next.is_some() && next == target {
+                    stable += 1;
+                    if stable == 3 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
                 }
-                if !text.contains("Checking the proposed order")
+                target = next;
+                if !text.contains(word)
+                    && !text.contains("Checking the proposed order")
                     && text.contains("Review cut order")
                     && start.elapsed().as_secs() >= 3
                 {
                     panic!("Missing {word} from {text}");
                 }
-                assert!(start.elapsed().as_secs() < 12, "{word} missing from {text}");
+                assert!(start.elapsed().as_secs() < 12, "Waiting for {word} and a steady {control} in {text}");
                 std::thread::yield_now();
-            }
-            for _ in 0..3 {
-                l.frame(a, vec![], Modifiers::NONE);
             }
         };
         a.begin_tube_order(0);
         a.tube_order_settings(&path, "FE".into());
         a.tube_order_settings(&path, "DEMO".into());
-        wait(&mut l, &mut a, "Choose the LT8 material");
+        wait(&mut l, &mut a, "Choose the LT8 material", "FE");
         l.click(&mut a, "FE", Modifiers::NONE);
-        wait(&mut l, &mut a, "120.00 → 120.00 mm peak");
+        wait(&mut l, &mut a, "120.00 → 120.00 mm peak", "Apply order");
         assert!(!crate::ui_parts::shown_text(l.out.as_ref().unwrap()).contains("over limit in original"));
         std::fs::write(&path, format!("{DEMO_INI}\n")).unwrap();
         l.click(&mut a, "Apply order", Modifiers::NONE);
-        wait(&mut l, &mut a, "settings changed");
+        wait(&mut l, &mut a, "settings changed", "Cancel");
         assert_eq!(a.tube_parts(), std::slice::from_ref(&p));
         l.click(&mut a, "Cancel", Modifiers::NONE);
         for f in &mut p.features {
@@ -2543,7 +2552,7 @@ mod product_list_tests {
         a.jobs[a.cur_job].tube_parts = vec![p.clone()];
         a.begin_tube_order(0);
         a.tube_order_settings(&path, "FE".into());
-        wait(&mut l, &mut a, "over limit in original");
+        wait(&mut l, &mut a, "over limit in original", "Apply order");
         l.click(&mut a, "Apply order", Modifiers::NONE);
         assert_eq!(a.tube_parts()[0].features[0].along, 200.);
         a.undo();
