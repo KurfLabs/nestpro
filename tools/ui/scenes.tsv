@@ -63,6 +63,7 @@ part-drawing	dcx	Part/Home	0	part-4	=Find drawing by reference
 part-hidden	dcx	Part/Home/Folded	0	part-4	=Part group
 part-hole-leads	dcx	Part/Technology	0	part-8	~Lead-ins removed for 'Clip'.
 part-inspect	dcx	Part/Machining	0	part-4	=All Cut|=All Marks
+part-joint-features	dcx	Nesting/Technology	0	-	~Joints by feature|=Every
 part-joints	dcx	Nesting/Technology	0	-	=Joint lead-in|=Angled leads
 part-lead-offer	dcx	Part/Home	0	part-8	=Share lead
 part-lead-position	dcx	Part/Technology	0	part-4	=Back to automatic

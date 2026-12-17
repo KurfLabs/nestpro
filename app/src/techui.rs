@@ -5,7 +5,7 @@
 use crate::design::ChoiceList;
 use crate::design::{self, Tone};
 use crate::engine::TechEdit;
-use crate::nest::{Part, PartTech};
+use crate::nest::{JointRule, Part, PartTech};
 use crate::theme::th;
 use crate::ui_parts::*;
 use crate::widgets::{grid_head, grid_row, hrow, pick_list};
@@ -248,7 +248,7 @@ impl App {
         let every = self.unit().len(self.machine_tech().joint_every, 0);
         ribbon_group_noted(ui, "Micro-joints", note, |ui| {
             if ribbon_button(ui, Icon::Joint, "Auto\njoints", false, has,
-                tip(&format!("Add micro-joints (small uncut tabs that hold the part in the sheet) on every cut, holes too: about one every {every}, spread evenly. Spacing, gap and type are in Joint settings.")))
+                tip(&format!("Add micro-joints (small uncut tabs that hold the part in the sheet) on every cut, holes too: about one every {every}, spread evenly. Feature settings stay in effect.")))
                 .clicked()
             {
                 self.run_tech(TechRerun::AutoJoints);
@@ -263,7 +263,7 @@ impl App {
             {
                 self.joint_on_elements();
             }
-            if ribbon_button(ui, Icon::Gear, "Joint\nsettings", self.show_joint_sizes, true, "Joint type, gap width, joint leads, spacing, and how many joints a contour gets by its size.").clicked() {
+            if ribbon_button(ui, Icon::Gear, "Joint\nsettings", self.show_joint_sizes, true, "Set type, gap and leads. Choose Features to set a count or spacing for individual holes and outlines.").clicked() {
                 if !self.show_joint_sizes {
                     self.auto_joints = crate::ct1::for_spec(&self.spec).joint_sizes;
                 }
@@ -433,8 +433,8 @@ impl App {
     }
 
     /// The Micro-joints window: a *Joint* tab (type and sizes, set on a
-    /// drawing of one joint) and a *How many* tab (spacing and the count by
-    /// contour size, rule P7).
+    /// drawing of one joint), How many (P7) and Features (AM7).
+    // ui-check part-joint-features edit_feature_joints
     pub fn joint_sizes_window(&mut self, ctx: &egui::Context) {
         self.cut_ranges_window(ctx);
         if !self.show_joint_sizes {
@@ -446,6 +446,7 @@ impl App {
         let mut edit = cur;
         let mt = self.machine_tech();
         let sizes_before = self.auto_joints;
+        let mut change = None;
         let unit = self.cfg.nesting.units;
         let applies = self.scope_line();
         let height = if self.joint_tab == 0 { 512.0 } else { 602.0 };
@@ -462,7 +463,18 @@ impl App {
                 if joint_tab(ui, "How many", self.joint_tab == 1, rules_on).on_hover_text(tip).clicked() {
                     self.joint_tab = 1;
                 }
+                if joint_tab(ui, "Features", self.joint_tab == 2, false).on_hover_text("Set micro-joints on individual holes or outlines").clicked() {
+                    self.joint_tab = 2;
+                }
             });
+            if self.joint_tab == 2 {
+                if let [i] = targets.as_slice() {
+                    change = self.joint_features_ui(ui, *i, mt.joint_every);
+                } else {
+                    joint_hint(ui, "Choose This part in the Technology ribbon to edit individual features.");
+                }
+                return;
+            }
             // Joint and How many keep separate scroll positions.
             egui::ScrollArea::vertical().id_salt(("micro_joint_options", self.joint_tab)).auto_shrink([false, false]).show(ui, |ui| {
                 design::inset(ui, "", |ui| {
@@ -515,6 +527,18 @@ impl App {
         if !open {
             self.show_joint_sizes = false;
         }
+        if let Some((i, picks, rule)) = change {
+            match crate::engine::feature_joints(&self.parts[i], &picks, rule) {
+                Ok(tech) if tech != self.parts[i].tech => {
+                    self.checkpoint();
+                    self.parts[i].tech = tech;
+                    self.refresh();
+                    self.status = format!("Updated micro-joints on {}.", design::count(picks.len(), "feature"));
+                }
+                Ok(_) => {}
+                Err(e) => self.status = e,
+            }
+        }
         if edit != cur && !targets.is_empty() {
             let (jt, w, l, lo, a, every) = (edit.joint_type, edit.joint_width, edit.joint_lead, edit.joint_lead_out, edit.joint_angle, edit.joint_every);
             // A gap or spacing set here is the programmer's: a gas change
@@ -538,6 +562,97 @@ impl App {
             });
         }
     }
+
+    /// AM7: part drawing selections count edges, but the rule applies once per cut.
+    fn joint_features_ui(&self, ui: &mut egui::Ui, i: usize, machine_every: f64) -> Option<(usize, Vec<usize>, Option<JointRule>)> {
+        let part = &self.parts[i];
+        let tech = part.tech.unwrap_or_default();
+        let unit = self.unit();
+        let list = crate::engine::contours::list(part);
+        let cuts = crate::dxf::cut_order(&list);
+        let plan = self.part_plans.plan(&self.parts, i, &self.spec);
+        let mut planned = vec![0; cuts.len()];
+        for c in &plan.contours {
+            if let Some(n) = planned.get_mut(c.contour) {
+                *n = c.joints.len();
+            }
+        }
+        let mut selected = vec![];
+        if self.screen == crate::Screen::Part && self.shown_part() == Some(i) {
+            selected.extend(self.sel_elem_info.iter().filter_map(|e| cuts.get(e.0).copied()));
+            selected.sort_unstable();
+            selected.dedup();
+        }
+        let every = if tech.joint_every > 0.0 { tech.joint_every } else { machine_every };
+        let mut change = None;
+        joint_section(ui, "Joints by feature", "Count sets a target. Every uses the machine’s size limits. Short edges and nearby leads can reduce the planned count. Hand-placed joints are included in the total.");
+        joint_hint(ui, "Pick edges in Part or edit a row below. Choose Part to follow the part settings. Off also clears hand picks.");
+        if !selected.is_empty() {
+            let title = if selected.len() == 1 { format!("Selected feature {}", selected[0] + 1) } else { format!("{} selected features", selected.len()) };
+            ui.label(design::heading(ui, title, 14.0));
+            let first = tech.joint_rule(self.sel_elem_info[0].0);
+            let common = self.sel_elem_info.iter().all(|e| tech.joint_rule(e.0) == first);
+            if let Some(rule) = feature_controls(ui, common.then_some(first), every, unit) {
+                change = Some((i, selected.clone(), rule));
+            }
+        }
+        egui::ScrollArea::vertical().id_salt(("joint_features", i)).show(ui, |ui| {
+            for (ci, &k) in cuts.iter().enumerate() {
+                ui.push_id(k, |ui| {
+                    ui.separator();
+                    let kind = if ci + 1 == cuts.len() { "Outline" } else { "Hole" };
+                    let picked = selected.binary_search(&k).is_ok();
+                    let n = planned[ci];
+                    let rule = tech.joint_rule(ci);
+                    let title = format!("{kind} {}{}  ·  {n} planned", k + 1, if picked { " (selected)" } else { "" });
+                    ui.label(design::heading(ui, title, 14.0));
+                    let [x, y, x1, y1] = crate::nest::bbox_of(&list[k].pts);
+                    joint_hint(ui, &format!("{}  ·  Centre X {}  Y {}", unit.size(x1 - x, y1 - y, 1), unit.num((x + x1) / 2.0), unit.num((y + y1) / 2.0)));
+                    if let Some(rule) = feature_controls(ui, Some(rule), every, unit) {
+                        change = Some((i, vec![k], rule));
+                    }
+                });
+            }
+        });
+        change
+    }
+}
+
+/// Mixed picks have no active button. Return only explicit edits, including
+/// choosing Part (None) to remove the override.
+// ui-check part-joint-features edit_feature_joints
+fn feature_controls(ui: &mut egui::Ui, current: Option<Option<JointRule>>, every: f64, unit: crate::units::LenUnit) -> Option<Option<JointRule>> {
+    use JointRule::*;
+    let mut change = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let rule = current.flatten();
+        if ui.selectable_label(current == Some(None), "Part").clicked() {
+            change = Some(None);
+        }
+        if ui.selectable_label(rule == Some(Off), "Off").on_hover_text("Remove all joints on this feature, including hand picks").clicked() {
+            change = Some(Some(Off));
+        }
+        let by_count = matches!(rule, Some(Count(_)));
+        if ui.selectable_label(by_count, "Count").clicked() && !by_count {
+            change = Some(Some(Count(1)));
+        }
+        if let Some(Count(mut n)) = rule {
+            if ui.add(egui::DragValue::new(&mut n).range(1..=999)).changed() {
+                change = Some(Some(Count(n)));
+            }
+        }
+        let by_spacing = matches!(rule, Some(Every(_)));
+        if ui.selectable_label(by_spacing, "Every").clicked() && !by_spacing {
+            change = Some(Some(Every(every.clamp(0.1, 5000.0))));
+        }
+        if let Some(Every(mut d)) = rule {
+            if ui.add(crate::units::len_drag(&mut d, unit, 0.1, 5000.0)).changed() {
+                change = Some(Some(Every(d)));
+            }
+        }
+    });
+    change
 }
 
 /// UX10: keep the quantity aligned and the scope readable even when the
@@ -984,6 +1099,42 @@ mod picker_tests {
             }
         }).textures_delta.clear();
         assert_eq!(sizes, vec![egui::vec2(262.0, 34.0); 2]);
+    }
+
+    #[test]
+    fn edit_feature_joints() {
+        use crate::nest::JointRule;
+        use egui::{Event, PointerButton};
+        let mut app = crate::App::new(Some("demo.png".into()));
+        let i = app.parts.iter().position(|p| p.name == "Square hole").unwrap();
+        app.sel_part = Some(i);
+        app.tech_all = false;
+        app.show_joint_sizes = true;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut crate::App, events| {
+            time += 0.1;
+            let input = egui::RawInput { events, time: Some(time), ..Default::default() };
+            let mut out = ctx.run_pass(input, |ctx| app.joint_sizes_window(ctx));
+            out.textures_delta.clear();
+            out
+        };
+        for (label, want) in [("Features", None), ("Count", Some(JointRule::Count(1))), ("Off", Some(JointRule::Off)), ("Part", None)] {
+            for _ in 0..4 {
+                frame(&mut app, vec![]);
+            }
+            let out = frame(&mut app, vec![]);
+            let pos = crate::ui_parts::text_center(&out, label).unwrap_or_else(|| panic!("Missing {label}: {}", crate::ui_parts::shown_text(&out)));
+            frame(&mut app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(&mut app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            assert_eq!(app.joint_tab, 2);
+            let t = app.parts[i].tech.unwrap();
+            assert_eq!(t.joint_rule(0), want, "{label}");
+            assert_eq!(t.joint_rule(1), None);
+            assert_eq!(t.micro_joints, 4);
+        }
     }
 
     #[test]

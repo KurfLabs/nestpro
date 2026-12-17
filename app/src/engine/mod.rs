@@ -435,7 +435,7 @@ pub fn gas_change_note(old: &[Part], parts: &[Part], sheets: &[Vec<Placed>], for
     });
     // Parts that have micro-joints and whose gap or spacing changed.
     let joints = |t: &Option<PartTech>| t.map(|t| (t.joint_width, t.joint_every));
-    let has_joints = |t: &Option<PartTech>| t.is_some_and(|t| t.joint_every > 0.0 || t.micro_joints > 0 || t.joint_picks.iter().any(Option::is_some));
+    let has_joints = |t: &Option<PartTech>| t.is_some_and(|t| t.joint_every > 0.0 || t.micro_joints > 0 || t.joint_features.iter().flatten().any(|r| r.1 != nest::JointRule::Off) || t.joint_picks.iter().any(Option::is_some));
     let followed = old.iter().zip(parts).filter(|(a, b)| (has_joints(&a.tech) || has_joints(&b.tech)) && joints(&a.tech) != joints(&b.tech)).count();
     said.push(match followed {
         0 => "automatic micro-joints unchanged".to_string(),
@@ -1598,6 +1598,7 @@ impl TechEdit {
                     x.joint_every = 0.0;
                     x.joint_every_machine = None;
                     x.joint_picks = [None; 12];
+                    x.joint_features = Default::default();
                 }
             }
             TechEdit::Loops(on) => {
@@ -2337,6 +2338,49 @@ pub fn reset_lead_edits(part: &mut Part, ci: Option<usize>, same: bool) -> usize
     }
     let after = hand_leads(part);
     (0..before.len().max(after.len())).filter(|&k| before.get(k).copied().flatten() != after.get(k).copied().flatten()).count()
+}
+
+/// AM7–AM8: edit one part atomically. Picks are drawing numbers from zero,
+/// while the saved overrides follow the closed cuts like picked joints.
+/// None restores inheritance. Off also removes existing hand picks here.
+pub fn feature_joints(part: &Part, picks: &[usize], rule: Option<nest::JointRule>) -> Result<Option<PartTech>, String> {
+    use nest::JointRule;
+    match rule {
+        Some(JointRule::Count(n)) if !(1..=999).contains(&n) => return Err("Choose 1–999 joints per feature or delete them.".into()),
+        Some(JointRule::Every(d)) if !(0.1..=5000.0).contains(&d) => return Err("Choose a spacing from 0.1 to 5000 mm.".into()),
+        _ => {}
+    }
+    let list = contours::list(part);
+    let cuts = dxf::cut_order(&list);
+    let mut t = part.tech;
+    for &k in picks {
+        let Some(ci) = cuts.iter().position(|&n| n == k) else {
+            return Err(format!("Contour {} must be a closed cut. Pick a cut hole or outline in part-info.", k + 1));
+        };
+        if rule.is_none() && t.is_none() {
+            continue;
+        }
+        // Preserve the automatic machine leads of a part without settings.
+        let x = t.get_or_insert_with(|| PartTech { joint_width: PartTech::default().joint_width, ..cnc::auto_tech() });
+        if let Some(row) = x.joint_features.iter_mut().find(|r| r.is_some_and(|r| r.0 == ci)) {
+            *row = None;
+        }
+        if let Some(r) = rule {
+            if r == JointRule::Off {
+                for pick in &mut x.joint_picks {
+                    if pick.is_some_and(|p| p.0 as usize == ci) {
+                        *pick = None;
+                    }
+                }
+            } else if x.joint_width <= 0.0 {
+                return Err("Set a positive joint width in Joint settings or tech-set first.".into());
+            }
+            let slot = x.joint_features.iter_mut().find(|s| s.is_none())
+                .ok_or_else(|| format!("At most {} feature settings per part. Reset another feature to the part settings first.", nest::JOINT_FEATURES))?;
+            *slot = Some((ci, r));
+        }
+    }
+    Ok(t)
 }
 
 /// A micro-joint in the middle of each element listed; returns how many fitted.

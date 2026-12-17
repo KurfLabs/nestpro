@@ -818,9 +818,11 @@ pub static OPS: &[Op] = &[
         a("at", Ty::Points, "Where on the contour its lead starts, \"x,y\" in part mm: set moves the lead's start there, add puts a lead there"),
         Arg { name: "mode", ty: Ty::Str, required: false, help: "set (default), add (a lead at at=), remove (no lead) or reset", choices: &["set", "add", "remove", "reset"] },
     ] },
-    Op { name: "joints", group: "Technology", kind: Kind::Write, help: "Micro-joints: auto (one per the machine's maximum distance — 100 mm by default — on every contour, holes too, rounded up to an even number and centred on its line or arc, within the machine's fewest/most for the contour's size class) or delete.", args: &[
-        Arg { name: "mode", ty: Ty::Str, required: true, help: "auto or delete", choices: &["auto", "delete"] }, PARTS,
-        a("every", Ty::Num, "auto: one joint per this many mm of each contour (default: the machine's maximum distance for the part's quality)"),
+    Op { name: "joints", group: "Technology", kind: Kind::Write, help: "Space micro-joints around eligible cuts, holes too. With contours, override one part's settings on those features. Check part-info for fitted counts, including hand picks. Whole-part auto keeps overrides and whole-part delete clears everything.", args: &[
+        Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, delete (including hand picks), or reset (use part settings on these contours)", choices: &["auto", "delete", "reset"] }, PARTS,
+        a("contours", Ty::Str, "Closed cuts from part-info, e.g. 1,3 or 2-4. Give one part with parts=. Up to 32 overrides per part"),
+        a("count", Ty::Int, "auto with contours: target 1–999 joints per feature instead of spacing"),
+        a("every", Ty::Num, "auto: one per this many mm, rounded up and limited by size. With contours give every (0.1–5000 mm) or count. Otherwise defaults to part or machine spacing"),
     ] },
     Op { name: "machine-tech", group: "Technology", kind: Kind::Read, help: "Which material × thickness section of the machine's technology file applies to the job (or to another material/thickness/gas), picked by the job's material, thickness and gas, and the values it gives: lead and joint tables, joint gap, pierce radius, kerf, part gap and margins (compare with the sheet's; take them with set-sheet machine_spacing=true), the cutting speeds, pierce times and time settings that time the job (from the machine's technology table and time file), and the machine's 12 cut qualities by name and colour (offered = listed in the window's pickers).", args: &[
         a("material", Ty::Str, "Look at this material instead of the job's (name or number)"), a("thickness", Ty::Num, "Look at this thickness instead of the job's, mm"),
@@ -1654,6 +1656,8 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
             }
             // Its leads as cut (LE1): what lead-edit changes.
             if let Some(pc) = numbers.iter().position(|&x| x == k).and_then(|ci| plan.contours.iter().find(|pc| pc.contour == ci)) {
+                v["joint_rule"] = tech.joint_rule(pc.contour).map_or(json!("part"), |r| json!(r));
+                v["planned_joints"] = json!(pc.joints.len());
                 let e = lead_ends(pc);
                 let end = |x: Option<(f64, f64)>, ang: (f64, f64)| x.map_or(Value::Null, |(l, a)| json!({"length_mm": r1(l), "angle_deg": r1(a) + 0.0, "angles_deg": [r1(ang.0), r1(ang.1)]}));
                 v["lead_in"] = end(e.lead_in, e.in_angles);
@@ -2635,6 +2639,43 @@ fn scope_words(s: nest::LeadScope) -> &'static str {
         nest::LeadScope::All => "",
         nest::LeadScope::Holes => " on the holes",
         nest::LeadScope::Outline => " on the outline",
+    }
+}
+
+fn joints_op(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
+    use nest::JointRule;
+    let mode = a.need_str("mode")?;
+    let every = a.num("every")?;
+    let count = a.qty("count")?;
+    refuse_if!(mode != "auto" && (count.is_some() || every.is_some()), "Use mode=auto to set count or every.");
+    if let Some(numbers) = a.str("contours") {
+        let parts = parts_sel(&job.parts, a.get("parts"), true)?;
+        refuse_if!(parts.len() != 1, "Choose one part with parts= for these contours.");
+        let i = parts[0];
+        let part = &job.parts[i];
+        let picks = contours::parse_numbers(&numbers, contours::list(part).len())?;
+        let rule = match (mode.as_str(), count, every) {
+            ("auto", Some(n), None) => Some(JointRule::Count(n)),
+            ("auto", None, Some(d)) => Some(JointRule::Every(d)),
+            ("auto", _, _) => return Err("Set either count or every for the selected contours.".into()),
+            ("delete", _, _) => Some(JointRule::Off),
+            ("reset", _, _) => None,
+            _ => return Err("Use mode=auto, delete or reset.".into()),
+        };
+        job.parts[i].tech = feature_joints(part, &picks, rule)?;
+        return Ok(Outcome::msg(format!("Updated micro-joints on {} contour(s) of '{}'. Check part-info for planned_joints.", picks.len(), job.parts[i].name)));
+    }
+    refuse_if!(count.is_some() || mode == "reset", "Specify contours from part-info for count or reset.");
+    match mode.as_str() {
+        "auto" => {
+            refuse_if!(every.is_some_and(|e| e <= 0.0), "every must be more than 0 mm (use mode=delete to remove joints)");
+            let mt = crate::ct1::for_spec(&job.spec);
+            let mut o = edit_tech(job, a, TechEdit::auto_joints(&mt, every), "Automatic micro-joints")?;
+            o.message.push_str(" Spacing follows the machine's size limits. Feature settings stay in effect.");
+            Ok(o)
+        }
+        "delete" => edit_tech(job, a, TechEdit::DeleteJoints, "Micro-joints removed"),
+        m => Err(format!("joints mode '{m}'?")),
     }
 }
 
@@ -4978,19 +5019,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 m => Err(format!("lead-edit mode '{m}'? Use set, add, remove or reset.")),
             }
         }
-        "joints" => match a.need_str("mode")?.as_str() {
-            "auto" => {
-                let every = a.num("every")?;
-                refuse_if!(every.is_some_and(|e| e <= 0.0), "every must be more than 0 mm (use mode=delete to remove joints)");
-                // The machine's joint table for the job's material and thickness (MTL7).
-                let mt = crate::ct1::for_spec(&job.spec);
-                let mut o = edit_tech(job, &a, TechEdit::auto_joints(&mt, every), "Automatic micro-joints")?;
-                o.message.push_str(" Each contour's count is kept within the machine's fewest/most for its size class.");
-                Ok(o)
-            }
-            "delete" => edit_tech(job, &a, TechEdit::DeleteJoints, "Micro-joints removed"),
-            m => Err(format!("joints mode '{m}'?")),
-        },
+        "joints" => joints_op(job, &a),
         "machine-tech" => {
             let spec = looked_at(job, ctx, &a)?;
             let (msg, data) = machine_tech_report(&spec, &job.spec, &ctx.blm);
@@ -8066,6 +8095,11 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("techui.rs/This part", "view: limit the next technology commands to the selected part type"),
     ("techui.rs/All parts", "view: apply the next technology commands to every part type"),
     ("techui.rs/Joint", "tech-set"),
+    ("techui.rs/Features", "joints"),
+    ("techui.rs/Part", "joints"),
+    ("techui.rs/Count", "joints"),
+    ("techui.rs/Every", "joints"),
+    ("techui.rs/Off", "joints"),
     ("techui.rs/How many", "view: review spacing and the machine's size rules for joints (TEC-9)"),
     ("techui.rs/Machine values", "todo: [TEC-9] edit the active machine’s micro-joint size rules"),
     ("techui.rs/No size rules", "todo: [TEC-9] edit the active machine’s micro-joint size rules"),

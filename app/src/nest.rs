@@ -318,6 +318,22 @@ fn part_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CutQual
     }
 }
 
+/// AM7: a closed cut can override the part's automatic spacing or count.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointRule {
+    Off,
+    Count(u32),
+    Every(f64),
+}
+
+pub const JOINT_FEATURES: usize = 32;
+type JointFeatures = [Option<(usize, JointRule)>; JOINT_FEATURES];
+
+fn no_joint_features(rows: &JointFeatures) -> bool {
+    rows.iter().all(Option::is_none)
+}
+
 /// Technology applied to one part: lead-in/lead-out, micro-joints (small
 /// uncut bridges that hold the part in the sheet) and cut quality.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -346,6 +362,9 @@ pub struct PartTech {
     pub starts: [Option<(u8, P)>; 8],
     /// Micro-joints placed by picking an element.
     pub joint_picks: [Option<(u8, P)>; 12],
+    /// AM7: indexed like joint_picks, independently of machining order.
+    #[serde(default, skip_serializing_if = "no_joint_features")]
+    pub joint_features: JointFeatures,
     /// Micro-joint type (the original's numbering, rule J1).
     pub joint_type: JointType,
     /// Length of each joint lead (lead-out before the gap, lead-in after it), mm.
@@ -601,6 +620,7 @@ impl Default for PartTech {
             loop_size: 2.0,
             starts: [None; 8],
             joint_picks: [None; 12],
+            joint_features: Default::default(),
             joint_type: JointType::Gap,
             joint_lead: JOINT_LEAD_DEFAULT,
             joint_angle: JOINT_ANGLE_DEFAULT,
@@ -961,6 +981,17 @@ impl AutoJoints {
 }
 
 impl PartTech {
+    pub fn joint_rule(&self, ci: usize) -> Option<JointRule> {
+        self.joint_features.iter().flatten().find(|r| r.0 == ci).map(|r| r.1)
+    }
+
+    /// AM8: follow cut contours through drawing edits, dropping removed cuts.
+    pub fn move_joint_features(&mut self, moved: &[Option<usize>]) {
+        for row in &mut self.joint_features {
+            *row = row.and_then(|(ci, rule)| Some((moved.get(ci).copied().flatten()?, rule)));
+        }
+    }
+
     /// How many technology items the part carries (shown in the warning, like the
     /// count the original passes to its warning dialog).
     pub fn items(&self) -> u32 {
@@ -968,6 +999,7 @@ impl PartTech {
             + self.micro_joints
             + u32::from(self.quality.is_some())
             + self.starts.iter().flatten().count() as u32
+            + self.joint_features.iter().flatten().count() as u32
             + self.joint_picks.iter().flatten().count() as u32
             + self.lead_edits.iter().flatten().count() as u32
     }

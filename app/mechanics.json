@@ -3769,6 +3769,18 @@
   "source": "MECHANICS AM6, MJ4"
  },
  {
+  "name": "feature joint targets",
+  "group": "automatic micro-joints",
+  "value": "Estimated. Up to 32 closed cuts per part with count 1–999 or spacing 0.1–5000 mm. Type, width and fit checks stay shared.",
+  "source": "AM7"
+ },
+ {
+  "name": "feature joint overrides",
+  "group": "automatic micro-joints",
+  "value": "Estimated. Overrides follow surviving cuts. Off clears existing hand picks on a cut. Reset inherits the part rule. Whole-part delete clears all.",
+  "source": "AM8"
+ },
+ {
   "name": "nesting method",
   "group": "true-shape nesting",
   "value": "strip (band) profiles: parts and sheet sliced across X into strips of B057, each holding Y stretches in 0.1 mm",
