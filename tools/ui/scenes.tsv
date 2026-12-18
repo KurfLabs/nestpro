@@ -28,8 +28,8 @@ files-mark	dcx	Nesting/Home/Import	0	-	=Sort by Date
 files-measure	dcx	Nesting/Home/Import	0	-	~DEMO-FLANGE-200
 files-missing-folder	dcx	Nesting/Home/Import	0	-	~No drawings in this folder.
 files-open-sketch	dcx	Nesting/Home/Import	0	-	~DEMO-OPEN-SKETCH
-files-compare	dcx	Nesting/Parts/Part Library	0	-	=Drawing and setup history
-files-repeat	dcx	Nesting/Parts/Part Library	0	-	=Find parts
+files-compare	dcx	Nesting/Home/PartLibrary	0	-	+This job|~Drawing and setup history|~1 added|~1 removed
+files-repeat	dcx	Nesting/Home/PartLibrary	0	-	+Find parts|=Add to job|~10 results · 0 selected · 0 pieces
 files-products	dcx	Jobs/Home/Library	0	-	~SHP000001
 files-result	dcx	Nesting/Home	0	-	~DEMO-102
 files-search	dcx	Jobs/Home/Library	0	-	~plate

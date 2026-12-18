@@ -377,6 +377,8 @@ impl Browser {
             for r in &found[range] {
                 let s = &r.setup;
                 let p = &s.part;
+                // show_rows skips one widget ID per offscreen row. Keep the
+                // separator inside that row so scrolling preserves focus.
                 ui.push_id(r.key(), |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_height(58.0);
@@ -415,9 +417,9 @@ impl Browser {
                         ui.label("Qty");
                         ui.add(egui::DragValue::new(self.picks.entry(r.key()).or_default()).range(0..=99999))
                             .accessible_name(format!("Quantity of {} setup {}", p.name, s.number));
-                    })
+                    });
+                    ui.separator();
                 });
-                ui.separator();
             }
         });
     }
