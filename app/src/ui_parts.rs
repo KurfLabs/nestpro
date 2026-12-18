@@ -3781,6 +3781,8 @@ impl App {
     fn parts_view(&mut self, ui: &mut egui::Ui, folded: bool, next: &mut bool) {
         design::single_strip(ui, |ui| {
             use crate::controls::view_button;
+            let narrow = ui.available_width() < 790.0;
+            if narrow { ui.spacing_mut().button_padding.x = 5.0; }
             ui.spacing_mut().item_spacing.x = 4.0;
             let arrow = Mark::Chevron(if folded { Dir::Up } else { Dir::Down });
             if view_button(ui, "Parts", arrow, false).on_hover_text(if folded { "Show parts" } else { "Collapse the parts tray" }).clicked() {
@@ -3795,7 +3797,7 @@ impl App {
                 *next = false;
             }
             ui.separator();
-            ui.spacing_mut().item_spacing.x = 7.0;
+            if !narrow { ui.spacing_mut().item_spacing.x = 7.0; }
             if ui.button("Part Library").clicked() { self.open_repeat_library(false); }
             let count = self.lib_read.repeats.values().filter(|l|l.review).count();
             if count>0 && ui.button(format!("Review {count}")).clicked() {self.open_repeat_library(true);}
@@ -3866,19 +3868,27 @@ impl App {
         // header. A part moving past an edge must not move the drawing.
         if issues {
             let mut details = Vec::new();
-            if !self.collision { details.push("Collisions off".into()); }
             if pairs > 0 { details.push(design::count(pairs, "overlap")); }
             if off > 0 { details.push(format!("{off} off sheet")); }
-            let all = details.join(" · ");
+            let counts = details.join(" · ");
+            let all = if self.collision { counts.clone() } else { format!("Collisions off · {counts}") };
             let bad = self.problem_parts();
             let next = self.problem_cursor % bad.len().max(1);
-            let short = if self.collision { "Check sheet" } else { "Collisions off" };
-            let space = ui.available_width() - 120.0;
-            let fits = ui.painter().layout_no_wrap(all.clone(), FontId::proportional(12.0), th().text).size().x <= space;
-            design::badge(ui, Tone::Danger, if fits { &all } else { short })
+            // Keep the actual problem visible even when library actions take
+            // up space. Reserve the badge padding and at least the Show button.
+            let text_width = |s: &str, font| ui.painter().layout_no_wrap(s.into(), font, th().text).size().x;
+            let button = egui::TextStyle::Button.resolve(ui.style());
+            let space = ui.available_width() - ui.spacing().item_spacing.x - 14.0 - 2.0 * ui.spacing().button_padding.x;
+            let badge_space = space - text_width("Show", button.clone());
+            let summary = [&all, &counts].into_iter()
+                .find(|s| text_width(s, weight(ui, 12.0)) <= badge_space)
+                .unwrap_or(&details[0]);
+            let position = format!("Show  ·  {} / {} →", next + 1, bad.len());
+            let numbered = text_width(summary, weight(ui, 12.0)) + text_width(&position, button) <= space;
+            design::badge(ui, Tone::Danger, summary)
                 .on_hover_text(format!("{all}. CNC export will warn. Move the red parts apart or turn on Collision and nest again."));
             if let Some(&part) = bad.get(next) {
-                let r = design::count_button(ui, "Show", format!("{} / {} →", next + 1, bad.len()))
+                let r = design::named_button(ui, "Show", if numbered { &position } else { "Show" })
                     .on_hover_text("Zoom to and select the next overlapping part or part outside the sheet");
                 if r.clicked() {
                     self.focus_placed = Some(part);

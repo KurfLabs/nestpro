@@ -200,7 +200,7 @@ sheets-first	dcx	Nesting/Home	0	sheet-1	~Drilled strip 1
 sheets-hidden	dcx	Nesting/Home/Folded	0	sheet-1	=810, 4 of 4 placed
 sheets-home	dcx	Nesting/Home	0	sheet-1	=Sheet nests|*Nested 105 parts
 sheets-inches	dcx	Nesting/Home	0	ghost sheet-1	~in|*78.7402 × 39.3701
-sheets-issues	dcx	Nesting/Home	0	sheet-1	*overlaps
+sheets-issues	dcx	Nesting/Home	0	sheet-1	*Collisions off|*overlaps|*off sheet|*Show
 sheets-list	dcx	Nesting/Home	0	sheet-1	~Rotation
 sheets-machining	dcx	Nesting/Machining	0	sheet-1	~CNC
 sheets-manual	dcx	Nesting/Machining	0	manual	~M2
