@@ -458,8 +458,9 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
 }
 
 /// What the LC5 files can't carry yet (MAC-30): a part planned with these would
-/// be cut differently from what the screen and the times show. Plain
-/// micro-joints are written (BL76); joints with their own leads aren't yet.
+/// be cut differently from what the screen and the times show. Micro-joints
+/// are written, plain or with their own lead-in (BL76); a joint's lead-out
+/// isn't yet.
 fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String> {
     let mut seen: Vec<(String, &str)> = vec![];
     for c in &plan.contours {
@@ -468,7 +469,7 @@ fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String
         let missing_exit = c.smooth_join && c.joints.is_empty() && crate::blm::cut_tail(c).1.is_empty();
         for (has, what) in [
             (missing_exit, "a smooth exit that cannot be written as one move from the cut end (clear Smooth joins)"),
-            (!c.joints.is_empty() && (c.closing || c.joint_leads.iter().any(|(o, i)| !o.is_empty() || !i.is_empty())), "micro-joints with leads (set the joint type to a plain gap)"),
+            (!c.joints.is_empty() && c.joint_leads.iter().any(|(o, _)| o.len() >= 2), "micro-joints with a lead-out (set the joint lead-out to 0: the lead-in is written)"),
             (!c.loops.is_empty(), "corner loops"),
             (c.punch.is_some(), "punched holes"),
         ] {
@@ -1771,13 +1772,42 @@ mod tests {
     }
 
     #[test]
-    fn micro_joints_with_leads_are_refused_until_the_files_can_carry_them() {
-        // MAC-30: they'd be cut differently from the plan otherwise.
+    fn a_micro_joints_lead_out_is_refused_until_the_files_can_carry_it() {
+        // MAC-30: it'd be cut differently from the plan otherwise.
         let (parts, placed, mut plan, set) = job();
         plan.contours[0].joints.push((10.0, 10.5));
         plan.contours[0].joint_leads.push((vec![[0.0, 0.0], [1.0, 1.0]], vec![[2.0, 2.0], [3.0, 3.0]]));
         let out = check_set(&set, &parts, &placed, &plan, &[], &[]);
-        assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints with leads")), "{out:?}");
+        assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints with a lead-out")), "{out:?}");
+    }
+
+    #[test]
+    fn micro_joints_with_a_lead_in_are_read_back_piece_by_piece() {
+        // BL76: written with their lead-ins, the set passes; written
+        // without them (the gaps cut through, no lead-in), it doesn't.
+        let (parts, placed, mut plan, before) = job();
+        let c = &mut plan.contours[0];
+        let per: f64 = (0..c.points.len()).map(|i| dist(c.points[i], c.points[(i + 1) % c.points.len()])).sum();
+        c.joints = vec![(per * 0.3, per * 0.3 + 0.4), (per * 0.7, per * 0.7 + 0.4)];
+        // Each lead-in comes 3 mm square off the cut, from its left.
+        c.joint_leads = c
+            .joints
+            .iter()
+            .map(|j| {
+                let (a, b, on) = (crate::cnc::point_at(&c.points, j.0), crate::cnc::point_at(&c.points, j.1), crate::cnc::point_at(&c.points, j.1 + 1.0));
+                let (tx, ty) = (on[0] - b[0], on[1] - b[1]);
+                (vec![a], vec![[b[0] - ty * 3.0, b[1] + tx * 3.0], b])
+            })
+            .collect();
+        let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
+        let sub = &set.spf.iter().find(|f| f.0.ends_with("701.SPF")).unwrap().1;
+        // Each gap's length before it, and a lead-in after it.
+        let lines: Vec<&str> = sub.lines().collect();
+        let led = (1..lines.len() - 2).filter(|&i| lines[i].starts_with("NEXT_L(") && lines[i - 1].split(',').nth(2) == Some("0.4") && lines[i + 1].starts_with("G01 G4") && lines[i + 2] == "PROFILE").count();
+        assert_eq!(led, 2, "{sub}");
+        let out = check_set(&before, &parts, &placed, &plan, &[], &[]);
+        assert!(out.iter().any(|m| m.contains("cuts")), "{out:?}");
     }
 
     #[test]

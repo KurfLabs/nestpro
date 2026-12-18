@@ -505,8 +505,9 @@ impl PathKind {
 
 /// The first three LASTLINE values (BL27, BL76, BL43): `0,0,0` where a
 /// contour ends; `1,<lead-arc radius>,0` where it ends on an end micro-joint of
-/// 0 mm (BL68); before a micro-joint gap of more than 0.09 mm and at most 5 mm
-/// `0,<lead-arc radius>,<gap>`, else `1,<lead-arc radius>,0`.
+/// 0 mm (BL68); before a micro-joint gap `0,<lead-arc radius>,<distance>` when
+/// the cut goes on within more than 0.09 mm and at most 5 mm, else
+/// `1,<lead-arc radius>,0.` (BL76).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LastLine {
     a: u8,
@@ -515,36 +516,48 @@ struct LastLine {
     /// The radius is always written as a number (`0.` for none): the end
     /// micro-joint form (BL43, as in the original's programs).
     r_num: bool,
+    /// The distance too (`0.` for none): the forms before a micro-joint gap
+    /// (BL76).
+    gap_num: bool,
 }
 
 impl LastLine {
-    const END: LastLine = LastLine { a: 0, r: 0.0, gap: 0.0, r_num: false };
+    const END: LastLine = LastLine { a: 0, r: 0.0, gap: 0.0, r_num: false, gap_num: false };
     /// No LASTLINE at all: a marking stroke whose last move is written as
     /// any other, as the program it was opened from ended it (BL95).
-    const PLAIN: LastLine = LastLine { a: u8::MAX, r: 0.0, gap: 0.0, r_num: false };
+    const PLAIN: LastLine = LastLine { a: u8::MAX, r: 0.0, gap: 0.0, r_num: false, gap_num: false };
 
     /// A contour's end with no micro-joint gap (BL43): `1,R,0` when it was
     /// given an end micro-joint of 0 mm, else `0,0,0`. A longer end
     /// micro-joint isn't cut as a gap yet (MAC-121) and ends as `0,0,0`.
     fn contour_end(end_micro: Option<f64>, r: f64) -> LastLine {
         match end_micro {
-            Some(v) if v == 0.0 => LastLine { a: 1, r, gap: 0.0, r_num: true },
+            Some(v) if v == 0.0 => LastLine { a: 1, r, gap: 0.0, r_num: true, gap_num: false },
             _ => LastLine::END,
         }
     }
 
-    fn before_gap(gap: f64, r: f64) -> LastLine {
-        if gap > 0.09 && gap <= 5.0 {
-            LastLine { a: 0, r, gap, r_num: false }
+    /// The last move before a micro-joint gap (BL76). `on` is how far from
+    /// its end the next thing cut ends: the joint's lead-in (so the gap's
+    /// length), or with a plain gap the first move after it.
+    fn before_gap(on: f64, r: f64) -> LastLine {
+        if on > 0.09 && on <= 5.0 {
+            LastLine { a: 0, r, gap: on, r_num: true, gap_num: true }
         } else {
-            LastLine { a: 1, r, gap: 0.0, r_num: false }
+            LastLine { a: 1, r, gap: 0.0, r_num: true, gap_num: true }
         }
     }
 
+    /// An arc that is the last move before a gap with a lead-in (BL76): the
+    /// distance is from its end to the contour's first point, whatever its
+    /// size.
+    fn arc_before_lead(to_start: f64, r: f64) -> LastLine {
+        LastLine { a: 0, r, gap: to_start, r_num: true, gap_num: true }
+    }
+
     fn text(self) -> String {
-        let v = |x: f64| if x == 0.0 { "0".to_string() } else { coord(x) };
-        let r = if self.r_num { coord(self.r) } else { v(self.r) };
-        format!("{},{},{}", self.a, r, v(self.gap))
+        let v = |x: f64, num: bool| if x == 0.0 && !num { "0".to_string() } else { coord(x) };
+        format!("{},{},{}", self.a, v(self.r, self.r_num), v(self.gap, self.gap_num))
     }
 }
 
@@ -586,7 +599,7 @@ fn write_path(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, f
 /// of them in `corners` and no others (BL28).
 #[allow(clippy::too_many_arguments)]
 fn write_piece(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind, last: LastLine, ends: &[P], corners: &[P]) {
-    write_cut(s, pts, closed, lead, comp, first, kind, last, ends, corners, (&[], &[]));
+    write_cut(s, pts, closed, lead, comp, first, kind, last, ends, corners, (&[], &[]), false);
 }
 
 /// What a contour cuts after it is back at its start (BL94): the points its
@@ -614,9 +627,10 @@ pub fn cut_tail(c: &crate::cnc::Contour) -> (Vec<P>, Vec<P>) {
 /// `write_piece` for a closed cut that runs on past its start along `tail.0`
 /// (its overlap) and leaves along `tail.1` (a lead-out of one move), as
 /// `cut_tail` gives them (BL94): the contour's last move keeps its LASTLINE,
-/// and the lead-out is a LASTLINE of its own after it (`0,0,0`).
+/// and the lead-out is a LASTLINE of its own after it (`0,0,0`). `restart`
+/// is a piece that pierces again where a plain micro-joint gap ends (BL76).
 #[allow(clippy::too_many_arguments)]
-fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind, last: LastLine, ends: &[P], corners: &[P], tail: (&[P], &[P])) {
+fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind, last: LastLine, ends: &[P], corners: &[P], tail: (&[P], &[P]), restart: bool) {
     let mark = matches!(kind, PathKind::Mark | PathKind::MarkOn | PathKind::MarkBack);
     let same = |b: &mut P, a: &mut P| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
     let mut ring: Vec<P> = pts.to_vec();
@@ -669,7 +683,12 @@ fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, fi
         (PathKind::MarkBack, Some(&q)) => on_grid(q),
         _ => start,
     };
-    if !has_lead && !mark && !comp.is_empty() {
+    // BL76: after a plain micro-joint gap PROFILE comes first and the
+    // compensation word goes on the whole first straight. A piece of one
+    // move keeps the form below (its only move is the LASTLINE, which
+    // carries no word).
+    let word_on_first = restart && !has_lead && !mark && !comp.is_empty() && path.len() > 1 && matches!(path.first(), Some(Move::Line(_)));
+    if !has_lead && !mark && !comp.is_empty() && !word_on_first {
         // No lead-in to carry the compensation word (BL24): it goes on a move
         // Z028 along the first straight (halfway when shorter) before PROFILE,
         // or on a zero-length move when the contour starts with an arc.
@@ -689,7 +708,7 @@ fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, fi
         1 | 2 => 1,
         _ => 2,
     };
-    let mut first_word = if has_lead { comp } else { "" };
+    let mut first_word = if has_lead || word_on_first { comp } else { "" };
     if kind == PathKind::MarkBack && from != start {
         // BL89: a plain move back to where the stroke starts, then its moves;
         // no G40 and no PROFILE.
@@ -1127,7 +1146,7 @@ fn subprogram_turned(name: &str, plan: &SheetPlan, part_nos: &[usize], origin: P
                     // Its overlap and lead-out (BL94).
                     let (past, out) = cut_tail(c);
                     let (past, out): (Vec<P>, Vec<P>) = (past.iter().map(|&q| rel(q)).collect(), out.iter().map(|&q| rel(q)).collect());
-                    write_cut(&mut s, &p, true, &lead, &comp, first, PathKind::of(plan, c), last, &ends, &corners, (&past, &out));
+                    write_cut(&mut s, &p, true, &lead, &comp, first, PathKind::of(plan, c), last, &ends, &corners, (&past, &out), false);
                 } else {
                     write_joint_pieces(&mut s, c, &rel, &comp, first, PathKind::of(plan, c));
                 }
@@ -1141,22 +1160,61 @@ fn subprogram_turned(name: &str, plan: &SheetPlan, part_nos: &[usize], origin: P
 }
 
 /// A contour with micro-joints (BL76): one piece per run of the beam. Each
-/// piece but the last ends with a LASTLINE that gives its gap's length; the
-/// next starts with its own NEXT_L where the gap ends, its compensation word
-/// again and `PROFILE`. Only the first piece has the lead-in.
+/// piece that stops at a gap ends with a LASTLINE that says how far on the
+/// cut goes on; the next starts with its own NEXT_L: where the gap ends, with
+/// PROFILE and then its compensation word again, or at the start of the
+/// joint's own lead-in, which carries the word to where the gap ends. Only
+/// the first piece has the contour's lead-in. A joint's lead-out isn't
+/// written (the read-back refuses a part planned with one, BL39).
 fn write_joint_pieces(s: &mut String, c: &crate::cnc::Contour, rel: &dyn Fn(P) -> P, comp: &str, first: bool, kind: PathKind) {
-    let pieces = crate::cnc::joint_pieces(c);
     let lead_n = if c.lead_path.len() >= 2 { c.lead_path.len() } else { 0 };
-    let lead: Vec<P> = c.lead_path.iter().take(lead_n).map(|&q| rel(q)).collect();
-    let r = lead_arc_radius(&lead);
-    for (k, piece) in pieces.iter().enumerate() {
-        let pts: Vec<P> = piece.iter().map(|&q| rel(q)).collect();
-        let (lead, body) = if k == 0 && lead_n > 0 && pts.len() > lead_n { (&lead[..], &pts[lead_n - 1..]) } else { (&[][..], &pts[..]) };
+    let ends: Vec<P> = c.ends.iter().map(|&q| rel(q)).collect();
+    let corners: Vec<P> = c.corners.iter().map(|&q| rel(q)).collect();
+    // Each piece as its lead-in (the contour's, a joint's, or none) and the
+    // cut after it.
+    let pieces: Vec<(Vec<P>, Vec<P>)> = crate::cnc::joint_pieces(c)
+        .iter()
+        .enumerate()
+        .map(|(k, piece)| {
+            let pts: Vec<P> = piece.iter().map(|&q| rel(q)).collect();
+            let own = k > 0 && pts.len() > 2 && c.joint_leads.get(k - 1).is_some_and(|l| l.1.len() >= 2) && on_grid(pts[0]) != on_grid(pts[1]);
+            let n = if k == 0 && pts.len() > lead_n { lead_n } else if own { 2 } else { 0 };
+            if n >= 2 {
+                (pts[..n].to_vec(), pts[n - 1..].to_vec())
+            } else {
+                (vec![], pts)
+            }
+        })
+        .collect();
+    let r = pieces.first().map_or(0.0, |p| lead_arc_radius(&p.0));
+    let first_point = c.points.first().map(|&q| on_grid(rel(q)));
+    let moves_of = |body: &[P]| -> Vec<Move> { fit_moves_at(body, &ends).iter().map(move_on_grid).collect() };
+    for (k, (lead, body)) in pieces.iter().enumerate() {
         // Piece k stops at joint k; a last piece past every joint ends the contour.
-        let last = c.joints.get(k).map_or(LastLine::END, |j| LastLine::before_gap(j.1 - j.0, r));
-        let ends: Vec<P> = c.ends.iter().map(|&q| rel(q)).collect();
-        let corners: Vec<P> = c.corners.iter().map(|&q| rel(q)).collect();
-        write_piece(s, body, false, lead, comp, first && k == 0, kind, last, &ends, &corners);
+        let last = match (c.joints.get(k), body.last()) {
+            (Some(_), Some(&e)) => {
+                let e = on_grid(e);
+                let next = pieces.get(k + 1);
+                // Where the next thing cut ends: the next piece's lead-in, or
+                // its first move; with no piece after it, the contour's start
+                // (the joint that closes it, MJ5).
+                let on = match next {
+                    Some((l, _)) if l.len() >= 2 => Some(on_grid(l[1])),
+                    Some((_, b)) => moves_of(b).first().map(move_end),
+                    None => first_point,
+                };
+                let far = |q: Option<P>| q.map_or(0.0, |q| (q[0] - e[0]).hypot(q[1] - e[1]));
+                let arc_last = matches!(moves_of(body).last(), Some(Move::Arc { .. }));
+                if arc_last && next.is_some_and(|(l, _)| l.len() >= 2) {
+                    LastLine::arc_before_lead(far(first_point), r)
+                } else {
+                    LastLine::before_gap(far(on), r)
+                }
+            }
+            _ => LastLine::END,
+        };
+        let restart = k > 0 && lead.is_empty();
+        write_cut(s, body, false, lead, comp, first && k == 0, kind, last, &ends, &corners, (&[], &[]), restart);
     }
 }
 
@@ -2395,10 +2453,12 @@ mod blm_tests {
     fn a_piece_before_a_micro_joint_says_how_long_the_gap_is() {
         // BL76: 0.09 < gap <= 5 mm is passed on; outside that, a 1.
         assert_eq!(LastLine::END.text(), "0,0,0");
-        assert_eq!(LastLine::before_gap(0.8, 0.0).text(), "0,0,0.8");
+        assert_eq!(LastLine::before_gap(0.8, 0.0).text(), "0,0.,0.8");
         assert_eq!(LastLine::before_gap(2.0, 1.004).text(), "0,1.004,2.");
-        assert_eq!(LastLine::before_gap(0.05, 1.0).text(), "1,1.,0");
-        assert_eq!(LastLine::before_gap(6.0, 0.0).text(), "1,0,0");
+        assert_eq!(LastLine::before_gap(0.05, 1.0).text(), "1,1.,0.");
+        assert_eq!(LastLine::before_gap(6.0, 0.0).text(), "1,0.,0.");
+        // The end micro-joint keeps its own form (BL43).
+        assert_eq!(LastLine::contour_end(Some(0.0), 0.0).text(), "1,0.,0");
         // The lead's arc radius only for a straight line and an arc that
         // carries straight on from it.
         let arc: Vec<P> = (0..=8).map(|k| { let a = std::f64::consts::FRAC_PI_2 * k as f64 / 8.0; [5.0 + 2.0 * a.sin(), 2.0 - 2.0 * a.cos()] }).collect();
@@ -2407,6 +2467,113 @@ mod blm_tests {
         lead[1] = [5.0, 0.0];
         assert!((lead_arc_radius(&lead) - 2.0).abs() < 0.01, "{}", lead_arc_radius(&lead));
         assert_eq!(lead_arc_radius(&[[0.0, 0.0], [5.0, 0.0]]), 0.0);
+    }
+
+    /// A 100 × 50 plate cut anticlockwise from its corner at (0, 0) with a
+    /// straight lead-in, for the micro-joint tests.
+    fn jointed_plate() -> crate::cnc::Contour {
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let sheet = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
+        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 10.0, material: 1, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let mut c = crate::cnc::plan(&parts, &sheet, &spec).contours.remove(0);
+        c.points = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
+        c.lead_in = [-3.0, -3.0];
+        c.lead_path = vec![[-3.0, -3.0], [0.0, 0.0]];
+        (c.lead_out, c.overlap, c.end_micro, c.closing, c.smooth_join) = (None, 0.0, None, false, false);
+        c.lead_out_path.clear();
+        c.loops.clear();
+        c.ends.clear();
+        c.corners.clear();
+        c
+    }
+
+    fn joint_text(c: &crate::cnc::Contour) -> Vec<String> {
+        let mut s = String::new();
+        write_joint_pieces(&mut s, c, &|q| q, " G42", true, PathKind::Cut { pierce: 2, quality: 3 });
+        s.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_micro_joint_with_a_lead_in_pierces_off_the_part_and_cuts_in_to_the_gaps_end() {
+        // BL76, as the shop's real programs have it: the gap's length before
+        // the gap, then a pierce at the lead-in's start, the lead-in with the
+        // compensation word, PROFILE and CORNER.
+        let mut c = jointed_plate();
+        c.joints = vec![(120.0, 120.4)];
+        c.joint_leads = vec![(vec![[100.0, 20.0]], vec![[105.0, 20.4], [100.0, 20.4]])];
+        assert_eq!(
+            joint_text(&c),
+            [
+                "NEXT_L(-3.,-3.,0,2,3)", "G01 G42 X0. Y0.", "PROFILE", "G01 X100. Y0.", "CORNER",
+                "LASTLINE(0,0.,0.4,1,100.,0.,100.,20.,0,0)",
+                "NEXT_L(105.,20.4,1,2,3)", "G01 G42 X100. Y20.4", "PROFILE", "CORNER",
+                "G01 X100. Y50.", "CORNER", "G01 X0. Y50.", "CORNER",
+                "LASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)",
+            ]
+        );
+        // An inclined lead-in comes from beyond the gap, so it turns back
+        // sharply onto the cut: CORNER there too. Its gap is measured between
+        // the written points.
+        c.joints = vec![(120.0, 120.3)];
+        c.joint_leads = vec![(vec![[100.0, 20.0]], vec![[102.0, 22.3], [100.0, 20.3]])];
+        let t = joint_text(&c);
+        assert_eq!(t[5..10], ["LASTLINE(0,0.,0.3,1,100.,0.,100.,20.,0,0)", "NEXT_L(102.,22.3,1,2,3)", "G01 G42 X100. Y20.3", "PROFILE", "CORNER"], "{t:?}");
+    }
+
+    #[test]
+    fn a_plain_micro_joint_says_how_far_on_the_next_move_ends() {
+        // BL76: the distance is to the end of the first move after the gap,
+        // not the gap's length; PROFILE comes before that move, which
+        // carries the compensation word whole.
+        let mut c = jointed_plate();
+        c.joints = vec![(120.0, 120.3)];
+        let t = joint_text(&c);
+        assert_eq!(t[5..9], ["LASTLINE(1,0.,0.,1,100.,0.,100.,20.,0,0)", "NEXT_L(100.,20.3,1,2,3)", "PROFILE", "G01 G42 X100. Y50."], "{t:?}");
+        // 3 mm short of the corner the next move ends 2.7 mm on.
+        c.joints = vec![(147.0, 147.3)];
+        let t = joint_text(&c);
+        assert_eq!(t[5..9], ["LASTLINE(0,0.,3.,1,100.,0.,100.,47.,0,0)", "NEXT_L(100.,47.3,1,2,3)", "PROFILE", "G01 G42 X100. Y50."], "{t:?}");
+        // Two joints: each piece between them is written the same way.
+        c.joints = vec![(120.0, 120.3), (170.0, 170.3)];
+        let t = joint_text(&c);
+        assert_eq!(t.iter().filter(|l| l.starts_with("NEXT_L(")).count(), 3, "{t:?}");
+        assert_eq!(t.iter().filter(|l| l.contains(" G42 ")).count(), 3, "{t:?}");
+    }
+
+    #[test]
+    fn a_contour_that_starts_at_its_joint_ends_with_the_gap_left_to_its_start() {
+        // MJ5 with a lead-in only: the cut starts with the joint's lead-in
+        // and stops the gap short of where it began.
+        let mut c = jointed_plate();
+        c.points = vec![[100.0, 20.4], [100.0, 50.0], [0.0, 50.0], [0.0, 0.0], [100.0, 0.0]];
+        c.lead_in = [105.0, 20.4];
+        c.lead_path = vec![[105.0, 20.4], [100.0, 20.4]];
+        c.closing = true;
+        c.joints = vec![(299.6, 300.0)];
+        c.joint_leads = vec![(vec![[100.0, 20.0]], vec![[105.0, 20.4], [100.0, 20.4]])];
+        let t = joint_text(&c);
+        assert_eq!(t[..4], ["NEXT_L(105.,20.4,0,2,3)", "G01 G42 X100. Y20.4", "PROFILE", "CORNER"], "{t:?}");
+        assert_eq!(t.last().unwrap(), "LASTLINE(0,0.,0.4,1,100.,0.,100.,20.,0,0)", "{t:?}");
+        assert_eq!(t.iter().filter(|l| l.starts_with("NEXT_L(")).count(), 1, "{t:?}");
+    }
+
+    #[test]
+    fn an_arc_before_a_joint_with_a_lead_in_gives_the_distance_to_the_contours_start() {
+        // BL76, as the shop's real programs have it for an arc.
+        let mut c = jointed_plate();
+        // A quarter round of radius 20 at the plate's second corner.
+        let arc: Vec<P> = (0..=16).map(|k| { let a = std::f64::consts::FRAC_PI_2 * k as f64 / 16.0; [80.0 + 20.0 * a.sin(), 20.0 - 20.0 * a.cos()] }).collect();
+        c.points = [vec![[0.0, 0.0]], arc, vec![[100.0, 50.0], [0.0, 50.0]]].concat();
+        let to_arc_end = 80.0 + 20.0 * std::f64::consts::FRAC_PI_2;
+        // Its chords are a hair shorter than the arc.
+        let per_to: f64 = c.points.windows(2).take(17).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+        assert!((per_to - to_arc_end).abs() < 0.1);
+        c.joints = vec![(per_to, per_to + 0.4)];
+        c.joint_leads = vec![(vec![[100.0, 20.0]], vec![[105.0, 20.4], [100.0, 20.4]])];
+        let t = joint_text(&c);
+        let last = t.iter().find(|l| l.starts_with("LASTLINE(0,0.,")).unwrap_or_else(|| panic!("{t:?}"));
+        // From (100, 20) back to the start at (0, 0).
+        assert!(last.starts_with("LASTLINE(0,0.,101.98,3,80.,0.,100.,20.,"), "{t:?}");
     }
 
     #[test]
