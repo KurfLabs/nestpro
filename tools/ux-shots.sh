@@ -245,6 +245,8 @@ shot files mark --import=../examples/drawings --import-pick=DEMO-BEND-PLATE.dxf 
 shot files unavailable --library
 shot files empty --library --shop-demo=none
 shot files library --library --shop-demo=none --lib-save
+shot files repeat --shop-demo=none --lib-save --part-library
+shot files compare --shop-demo=none --lib-save --part-library --part-compare
 shot files products --library --shop-demo=none --lib-save --library-products --lib-tree-open
 shot files search --library --shop-demo=none --lib-save --library-products --library-search=plate
 shot files database-tube --workspace=tube --db-preview=jobs

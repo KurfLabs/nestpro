@@ -25417,3 +25417,50 @@ fn help_gives_the_topics_and_an_operations_whole_text() {
         }
     }
 }
+
+#[test]
+fn repeat_part_library_reuses_only_published_setups_and_reviews_moved_holes() {
+    let (d, _, mut s) = made_job_on("repeat_order", "DEMO-A.snjob", stock_ctx, json!({}));
+    let drawing = contour_plate(&d);
+    let args = json!({"path":drawing,"name":"DEMO-A","qty":3});
+    call(&mut s, "import-drawing", None, args.clone());
+    call(&mut s, "tech-set", None, json!({"lead_in":4.0}));
+    let history = call(&mut s, "part-library", None, json!({"history":true}));
+    assert_eq!(history["data"]["setups"].as_array().unwrap().len(), 2, "{history}");
+    let publish = call(&mut s, "part-library", None, json!({"mode":"publish","part":1}));
+    let (id, v) = (&publish["data"]["id"], &publish["data"]["setup"]);
+    call(&mut s, "library", None, json!({"mode":"save-job"}));
+    let prior = call(&mut s, "part-library", None, json!({"previous":true}));
+    assert_eq!(prior["data"]["previous"][0]["parts"][0],json!([[id,v],3]));
+    let new_job = |s: &mut Session, name: &str| {
+        call(s, "new", Some(d.join(name).to_str().unwrap()), json!({}));
+    };
+    new_job(&mut s, "DEMO-B.snjob");
+    call(&mut s, "import-drawing", None, json!({"path":drawing,"name":"DEMO-A","qty":57}));
+    let p = &s.job.as_ref().unwrap().parts[0];
+    assert_eq!(p.qty, 57);
+    assert_eq!(p.tech.unwrap().lead_in, 4.0);
+    call(&mut s, "tech-set", None, json!({"lead_in":8.0}));
+    call(&mut s, "part-library", None, json!({"mode":"local","part":1}));
+    new_job(&mut s, "DEMO-C.snjob");
+    call(&mut s, "part-library", None, json!({"mode":"add","items":format!("{id}:{v}:6")}));
+    assert_eq!(s.job.as_ref().unwrap().parts[0].tech.unwrap().lead_in, 4.0);
+    assert_eq!(s.job.as_ref().unwrap().parts[0].qty, 6);
+    new_job(&mut s, "DEMO-ALIAS.snjob");
+    call(&mut s, "import-drawing", None, json!({"path":drawing,"name":"DEMO-RENAMED"}));
+    let job=s.job.as_ref().unwrap();
+    assert_eq!(job.repeats["DEMO-RENAMED"].status,"Similar drawing");
+    assert!(job.parts[0].tech.is_none());
+    new_job(&mut s, "DEMO-D.snjob");
+    let moved = std::fs::read_to_string(&drawing).unwrap().replace("10\n40\n20\n50", "10\n48\n20\n50");
+    std::fs::write(&drawing, moved).unwrap();
+    call(&mut s, "import-drawing", None, args);
+    assert!(s.job.as_ref().unwrap().parts[0].tech.is_none());
+    let diff = call(&mut s, "part-library", None, json!({"mode":"compare","part":1}));
+    assert_eq!(diff["data"]["removed"], json!([1]), "{diff}");
+    assert_eq!(diff["data"]["added"], json!([1]));
+    assert!(err(&mut s, "nest", json!({})).contains("Part Library"));
+    call(&mut s, "part-library", None, json!({"mode":"transfer","part":1}));
+    call(&mut s, "part-library", None, json!({"mode":"local","part":1}));
+    call(&mut s, "nest", None, json!({}));
+}

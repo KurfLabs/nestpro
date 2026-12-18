@@ -2162,6 +2162,16 @@ The title bar shows the library folder's name in brackets where the original sho
 database (rule 8), replacing the old fixed "Workshop".
 
 
+## Repeat sheet parts (estimated)
+
+| # | Rule |
+|---|---|
+| RP1 | An imported sheet drawing starts a Library draft when the Library is available. Changes to that draft save automatically. A draft cannot supply automatic programming. Agent work awaiting review only reads the Library. |
+| RP2 | Use a published setup only for an exact reference, drawing, marking text, material, thickness, machine, process and gas match. For order imports also check the provider, item, full reference including revision, customer and instruction signature. Missing mappings and unreadable instructions prevent automatic reuse. The new order supplies quantities and order links. |
+| RP3 | Publishing appends a numbered setup with author and time under the Library revision check. The job keeps its own copy. A job-only decision stops automatic saving of that part. Flag changed drawings and incompatible matches before Nest all. |
+| RP4 | Pick multiple quantities by setup. Validate every selection before adding any. Favorites belong to this PC. Saved jobs can supply quantities for matching published setups. Previous versions remain available in history. |
+| RP5 | Compare contours by position, point sequence, open or closed state, role and machining state. Show additions in green, removals in red and unchanged paths in grey. Explicit transfer on revised drawings moves only matching contour qualities and picked starts, lead edits and joints. Check the result before using it. |
+
 ## Library products: key, picker filter, machining choice
 
 | # | Rule |

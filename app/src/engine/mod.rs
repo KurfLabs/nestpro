@@ -33,6 +33,7 @@ pub mod pattern;
 pub mod planmemo;
 pub mod posts;
 pub mod qualityguide;
+pub mod repeats;
 pub mod readback;
 pub mod ready;
 pub mod refresh;
@@ -3241,7 +3242,7 @@ pub fn take_parts_off(sheets: &mut Vec<Vec<Placed>>, formats: &mut Vec<SheetForm
 
 impl JobFile {
     pub fn new_job(name: &str, spec: SheetSpec) -> JobFile {
-        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None }
+        JobFile { program_version: None, format: jobfile::FORMAT.into(), version: jobfile::VERSION, name: name.into(), week: String::new(), parts: vec![], spec, sheets: vec![], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), repeats: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None }
     }
 
     pub fn plans(&self) -> Vec<SheetPlan> {

@@ -61,6 +61,9 @@ fn view(app: &App) -> String {
     if app.libui.open {
         state.push_str("/Library");
     }
+    if app.libui.browser.open {
+        state.push_str("/PartLibrary");
+    }
     if app.importui.open {
         state.push_str("/Import");
     }

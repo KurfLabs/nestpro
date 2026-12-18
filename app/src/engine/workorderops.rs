@@ -167,6 +167,7 @@ fn part_json(job: &JobFile, i: usize) -> Value {
             o
         }).collect::<Vec<_>>(),
     });
+    if let Some(link) = job.repeats.get(&p.name) { v["library_setup"] = json!(link); }
     if job.erp.is_some() && !missing.is_empty() {
         v["papers_it_has_none_of"] = json!(missing);
     }
@@ -240,6 +241,12 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         j.week = made.week.clone();
         j.stale = true;
         j.parts = nj.parts;
+        // AG10: match without publishing drafts while review is outstanding.
+        if let Ok(lib) = super::ops::library(ctx) {
+            let machine = made.machine.as_ref().and_then(|(_,k)| *k).map_or_else(|| ctx.cfg.machine(), |k| ctx.cfg.machines[k].clone());
+            let batch = repeats::Batch {lib:&lib, spec:&j.spec, machine:&machine, job:&j.name, write:false};
+            notes.push(batch.import(&mut j.parts,0,&mut j.repeats,&nj.sources).unwrap_or_else(|e|format!("Library check failed · {e}")));
+        }
         let mut link = nj.link;
         link.step_materials = made.expected.clone();
         link.papers = papers.iter().filter(|p| j.parts.iter().any(|q| q.name == p.part)).cloned().collect();

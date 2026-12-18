@@ -430,7 +430,7 @@ impl Session {
         let listing = op.name == "library" && ops::Args(&args).str("mode").as_deref() == Some("list");
         let early = match op.kind {
             Kind::Write if listing => None,
-            Kind::Write if matches!(op.name, "library" | "stock-book" | "tube-receive" | "tube-issue") => {
+            Kind::Write if matches!(op.name, "library" | "part-library" | "stock-book" | "tube-receive" | "tube-issue") => {
                 let lock = self.lock_job_file()?;
                 // A booked job's change is booked after the call (below): a
                 // stock a newer version changed is refused now, under the
@@ -486,6 +486,25 @@ impl Session {
             let note = job.book_stock(&self.ctx, true);
             if !note.is_empty() {
                 out.message = format!("{} Stock: {note}.", out.message);
+            }
+        }
+        if out.changed && op.kind == Kind::Write && job.review.is_none() && !matches!(op.name,"part-library" | "library" | "import-drawing") {
+            let machine = self.ctx.cfg.machine();
+            let process = repeats::Process::new(&job.spec,&machine);
+            for p in &job.parts {
+                if let Some(link) = job.repeats.get(&p.name) && link.changed(p,&process) {
+                    if link.draft && link.process == process {
+                        let result=ops::library(&self.ctx).and_then(|lib|repeats::save(&lib,&mut job.repeats,p,&job.spec,&machine,&job.name,false));
+                        if let Err(e)=result {out.message.push_str(&format!(" Draft not saved · {e}"));}
+                    } else {
+                        if link.process != process {
+                            let link = job.repeats.get_mut(&p.name).unwrap();
+                            link.review = true;
+                            link.status = "Process changed".into();
+                        }
+                        out.message.push_str(&format!(" {} differs from the Library. Use part-library mode=publish or local.",p.name));
+                    }
+                }
             }
         }
         // A job saved into the Library (LB10) has booked the stock, and its

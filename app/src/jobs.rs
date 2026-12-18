@@ -284,7 +284,7 @@ impl App {
         ribbon_group(ui, "Products", |ui| {
             let r = crate::drawing::dropdown(ui, Icon::AddPart, "Add\nproduct", true, "Add a shape, import a drawing or choose a product from the Library.");
             add_part_menu(self, &r);
-            if ribbon_button(ui, Icon::LibraryAdd, "Parts from\nlibrary", self.libui.open && self.libui.tab == 1, true,
+            if ribbon_button(ui, Icon::LibraryAdd, "Parts from\nlibrary", self.libui.browser.open, true,
                 "Preprogrammed parts kept in the library, with their technology")
                 .clicked()
             {
@@ -410,7 +410,9 @@ impl App {
     /// UX10: a part added before the first sheet sets the modified flag
     /// too. Only ask the programmer to check layouts that actually exist.
     fn job_nest_state(&self, ui: &mut egui::Ui, work: &crate::engine::JobWork) {
-        if work.sheets == 0 {
+        if let Some(why) = crate::engine::repeats::pending(&self.parts, &self.lib_read.repeats) {
+            design::badge(ui, Tone::Warning, "Review parts").on_hover_text(why);
+        } else if work.sheets == 0 {
             if work.sheet_pieces > 0 {
                 design::badge(ui, Tone::Info, "Ready to nest").on_hover_text("Open Sheet nests to choose a size or use the current settings.");
             }

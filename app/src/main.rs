@@ -74,6 +74,7 @@ mod jobs;
 mod barsui;
 mod tubeoutput;
 mod libui;
+mod repeatui;
 mod library;
 mod folders;
 mod libtree;
@@ -775,6 +776,7 @@ pub struct App {
 /// Everything an undo step needs to restore.
 #[derive(Clone)]
 pub struct Snapshot {
+    repeats: engine::repeats::Links,
     parts: Vec<Part>,
     // UX10: transient editor selection for undoing a change in product rows.
     selected_product: Option<usize>,
@@ -1294,7 +1296,7 @@ impl App {
         let name = self.unique_job_name(&j.name).unwrap_or_else(|| j.name.clone());
         self.store_job();
         let tried = 0;
-        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, zoned: j.zoned, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), bar_plan: j.bar_plan.clone(), ..Default::default() });
+        self.jobs.push(Job { week: if j.week.is_empty() { "Opened jobs".into() } else { j.week }, name, parts: j.parts, spec: j.spec.clone(), result: { let mut r = nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried }; r.normalise(&j.spec); r }, stale: j.stale, zoned: j.zoned, held: j.held.clone(), lib_read: libui::LibRead { revision: 0, restore: 0, parts: j.library_parts, repeats: j.repeats }, material_names: engine::material::names_read(j.spec.material, &j.material_name), read_only: self.versions().at(path).newer(written.as_deref()).map(|n| n.message()), tube_parts: j.tube_parts.clone(), bar_plan: j.bar_plan.clone(), ..Default::default() });
         let i = self.jobs.len() - 1;
         self.open_job_then(i, false);
         self.cut_lines = j.cut_lines;
@@ -1765,8 +1767,19 @@ impl App {
         added
     }
 
-    fn finish_import(&mut self, added: usize, notes: Vec<String>) {
+    fn finish_import(&mut self, added: usize, mut notes: Vec<String>) {
         if added > 0 {
+            let first = self.parts.len() - added;
+            match self.library() {
+                Ok(lib) => {
+                    let machine = self.cfg.machine();
+                    let batch = engine::repeats::Batch {lib:&lib, spec:&self.spec,machine:&machine,job:&self.job_name,write:self.review.is_none() && self.read_only().is_none()};
+                    let result = batch.import(&mut self.parts, first,&mut self.lib_read.repeats,&Default::default());
+                    notes.push(format!("Part Library · {}",result.unwrap_or_else(|e| e)));
+                    self.libui.loaded = false;
+                }
+                Err(e) => notes.push(format!("Part Library unavailable · {e}")),
+            }
             self.follow_product(self.parts.len().checked_sub(1));
             self.stale = true;
             self.refresh();
@@ -2124,6 +2137,7 @@ impl App {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            repeats: self.lib_read.repeats.clone(),
             parts: self.parts.clone(),
             selected_product: self.sel_part,
             spec: self.spec.clone(),
@@ -2173,6 +2187,7 @@ impl App {
             }
         }
         let rows_changed = self.parts.len() != s.parts.len();
+        self.lib_read.repeats = s.repeats;
         self.parts = s.parts;
         self.spec = s.spec;
         self.result = result;
@@ -2579,6 +2594,11 @@ impl App {
     }
 
     pub fn run_nesting(&mut self) {
+        if let Some(why) = engine::repeats::pending(&self.parts,&self.lib_read.repeats) {
+            self.status = why;
+            self.open_repeat_library(true);
+            return;
+        }
         self.checkpoint();
         self.anim_pending = true;
         // Groups in their own zones; else from the sheet stock when it has
@@ -3959,6 +3979,7 @@ impl App {
         self.rollback_window(&ctx);
         self.whats_new_window(&ctx);
         self.library_window(&ctx);
+        self.repeat_tick(&ctx);
         // The read-only database is available from Connections in either workspace.
         self.db_browser(&ctx);
         if !self.in_tube() {
@@ -4725,6 +4746,10 @@ fn main() -> eframe::Result {
             // status line (screenshots of what a save says, SV10).
             if std::env::args().any(|a| a == "--lib-save-job") {
                 app.save_job_to_library();
+            }
+            if app.shot.is_some() && flag("--part-library") {
+                if flag("--part-compare") && flag("--lib-save") {app.repeat_demo();}
+                app.open_repeat_library(flag("--part-compare"));
             }
             if flag("--library") {
                 app.screen = Screen::Jobs;

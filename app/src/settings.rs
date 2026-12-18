@@ -173,6 +173,7 @@ pub struct AppSettings {
     pub active_job: String,
     /// Job files opened or saved lately, newest first (the Open job menu).
     pub recent_jobs: Vec<String>,
+    pub favorite_parts: Vec<String>,
     /// Folders part drawings were imported from lately, newest first (the
     /// import window opens in the first, IM10).
     pub import_dirs: Vec<String>,
@@ -377,6 +378,7 @@ impl Default for AppSettings {
             examples: true,
             active_job: String::new(),
             recent_jobs: vec![],
+            favorite_parts: vec![],
             import_dirs: vec![],
             import_preview: true,
             name_format: String::new(),
@@ -510,6 +512,7 @@ impl AppSettings {
             s += "setup_open = true\n";
         }
         s += &format!("ref_prefix = {}\nref_suffix = {}\nactive_job = {}\n", esc(&self.ref_prefix), esc(&self.ref_suffix), esc(&self.active_job));
+        for r in &self.favorite_parts { s += &format!("favorite_part = {}\n", esc(r)); }
         for r in &self.recent_jobs {
             s += &format!("recent_job = {}\n", esc(r));
         }
@@ -639,6 +642,7 @@ impl AppSettings {
                     "ref_prefix" => st.ref_prefix = v,
                     "ref_suffix" => st.ref_suffix = v,
                     "active_job" => st.active_job = v,
+                    "favorite_part" => st.favorite_parts.push(v),
                     "recent_job" => st.recent_jobs.push(v),
                     "import_dir" => st.import_dirs.push(v),
                     "import_preview" => st.import_preview = v != "false",
@@ -1238,6 +1242,7 @@ mod settings_tests {
             name_format: "[Reference]_[Quantity]_*".into(),
             ref_prefix: "J88-".into(),
             active_job: "12".into(),
+            favorite_parts: vec!["DEMO-PLATE".into()],
             recent_jobs: vec![r"C:\Jobs\DEMO-001.snjob".into(), r"\\server\jobs\Acme.snjob".into()],
             import_dirs: vec![r"\\server\dxf\Acme".into(), r"C:\Lantek\Expert\Samples\DXF".into()],
             import_preview: false,

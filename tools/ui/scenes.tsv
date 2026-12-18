@@ -28,6 +28,8 @@ files-mark	dcx	Nesting/Home/Import	0	-	=Sort by Date
 files-measure	dcx	Nesting/Home/Import	0	-	~DEMO-FLANGE-200
 files-missing-folder	dcx	Nesting/Home/Import	0	-	~No drawings in this folder.
 files-open-sketch	dcx	Nesting/Home/Import	0	-	~DEMO-OPEN-SKETCH
+files-compare	dcx	Nesting/Home/PartLibrary	0	-	+This job|~Drawing and setup history|~1 added|~1 removed
+files-repeat	dcx	Nesting/Home/PartLibrary	0	-	+Find parts|=Add to job|~10 results · 0 selected · 0 pieces
 files-products	dcx	Jobs/Home/Library	0	-	~SHP000001
 files-result	dcx	Nesting/Home	0	-	~DEMO-102
 files-search	dcx	Jobs/Home/Library	0	-	~plate
@@ -198,7 +200,7 @@ sheets-first	dcx	Nesting/Home	0	sheet-1	~Drilled strip 1
 sheets-hidden	dcx	Nesting/Home/Folded	0	sheet-1	=810, 4 of 4 placed
 sheets-home	dcx	Nesting/Home	0	sheet-1	=Sheet nests|*Nested 105 parts
 sheets-inches	dcx	Nesting/Home	0	ghost sheet-1	~in|*78.7402 × 39.3701
-sheets-issues	dcx	Nesting/Home	0	sheet-1	*overlaps
+sheets-issues	dcx	Nesting/Home	0	sheet-1	*Collisions off|*overlaps|*off sheet|*Show
 sheets-list	dcx	Nesting/Home	0	sheet-1	~Rotation
 sheets-machining	dcx	Nesting/Machining	0	sheet-1	~CNC
 sheets-manual	dcx	Nesting/Machining	0	manual	~M2

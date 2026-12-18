@@ -129,6 +129,7 @@ pub fn part_from(ip: &ImportPart, text: &str, drawing_units: Units, smooth: &smo
 
 /// One job to make from an import: one material's parts (F35).
 pub struct NewJob {
+    pub sources: BTreeMap<String, repeats::Source>,
     /// Its name, before it is made unique among the jobs there are.
     pub name: String,
     pub parts: Vec<Part>,
@@ -205,6 +206,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
             }
         }
         let mut parts = vec![];
+        let mut sources = BTreeMap::new();
         for &k in &ix {
             let (ip, text) = &im.parts[k];
             let made = text.clone().and_then(|t| part_from(ip, &t, integ.drawing_units, &cfg.smooth, color + parts.len()));
@@ -214,6 +216,13 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
                     if gap {
                         check.push(p.name.clone());
                     }
+                    let mut src = repeats::Source::new(&p, im.work_order.as_ref().map_or(&week, |w| &w.name));
+                    // RP2: keep the full order reference even if the display name was shortened.
+                    src.reference = ip.name.clone();
+                    src.description = ip.description.clone();
+                    src.uncertain |= gap || machine.is_none() || im.notes.iter().any(|n| n.contains("couldn't be read"))
+                        || info.as_ref().is_none_or(|m| erp::pick_material(cfg,m).is_none() || m.thickness_mm.is_none());
+                    sources.insert(p.name.clone(),src);
                     parts.push(p);
                 }
                 Err(e) => notes.push(format!("{} ({}): {e}", ip.name, ip.drawing.file_name)),
@@ -234,7 +243,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
         };
         let link = ErpJob { provider, material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), ..Default::default() };
         have.push((mat.clone(), Some(jobs.len())));
-        jobs.push(NewJob { name: name.trim().to_string(), parts, spec, link });
+        jobs.push(NewJob { sources, name: name.trim().to_string(), parts, spec, link });
     }
     Made { week, jobs, have, expected, notes, check, machine: mapped.map(|m| (m, machine)) }
 }

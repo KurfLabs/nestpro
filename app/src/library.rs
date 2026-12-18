@@ -315,6 +315,9 @@ fn unresolved_name(id: usize, name: &str) -> String {
 /// A product as stored: the part plus its material and thickness.
 #[derive(Serialize, Deserialize)]
 pub struct ProductFile {
+    /// RP1: independent of the save counter and included in normal Library backups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setups: Vec<crate::engine::repeats::Setup>,
     pub format: String,
     pub version: u32,
     pub part: Part,
@@ -688,9 +691,11 @@ impl Library {
                     let e = match kind {
                         Kind::Job => crate::jobfile::load(&p).ok().map(|j| (job_entry(id, &j, written), j.materials())),
                         // MA17, MA31: its material as read (`product_entry`).
-                        Kind::Product => std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<ProductFile>(&t).ok()).map(|pf| product_entry(id, &pf, written)).map(|e| {
-                            let m = e.material;
-                            (e, vec![m])
+                        Kind::Product => std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<ProductFile>(&t).ok()).map(|pf| {
+                            let e = product_entry(id, &pf, written);
+                            let mut materials=vec![e.material];
+                            materials.extend(pf.setups.iter().filter_map(|s|crate::engine::material::find(&s.process.material)));
+                            (e, materials)
                         }),
                     };
                     if let Some(e) = e {
@@ -1048,6 +1053,10 @@ impl Library {
     /// `save_product` with the material's id and the name it was read with
     /// (MA17): kept while the material list doesn't have the id.
     fn store_product(&self, part: &Part, folder: &str, material: (usize, &str), thickness: f64, to: SaveTo) -> Result<Record, Refused> {
+        self.write_product(part, folder, material, thickness, to, None)
+    }
+
+    pub(crate) fn write_product(&self, part: &Part, folder: &str, material: (usize, &str), thickness: f64, to: SaveTo, setup: Option<crate::engine::repeats::Setup>) -> Result<Record, Refused> {
         let (material, read_name) = material;
         // MA31: an unresolved material keeps the name it was read with and
         // the file's own number (the name first: that number may be another
@@ -1059,7 +1068,27 @@ impl Library {
         part.erp.clear();
         self.store(Kind::Product, to, || Ok(part), |part, saved, rec| {
             crate::materials::not_deleted(&self.dir, material, "the library part")?;
-            let pf = ProductFile { format: FORMAT.into(), version: VERSION, part, folder: folder.into(), material, material_name: read_name.clone(), thickness, saved: Some(saved), revision: rec.revision };
+            // Read history inside the same lock as the revision check. A draft
+            // never replaces a released drawing in the quick picker (RP1).
+            let old = if to.id().is_some() && self.path(Kind::Product, rec.id).exists() { Some(self.load_product(rec.id)?) } else { None };
+            let mut setups = old.as_ref().map(crate::engine::repeats::history).unwrap_or_default();
+            let mut pf = ProductFile { setups: vec![], format: FORMAT.into(), version: VERSION, part, folder: folder.into(), material, material_name: read_name.clone(), thickness, saved: Some(saved.clone()), revision: rec.revision };
+            let mut next = setup.unwrap_or_else(|| crate::engine::repeats::Setup::legacy(&pf));
+            next.number = rec.revision;
+            next.saved = Some(saved);
+            if next.state == crate::engine::repeats::State::Draft && let Some(prev) = old {
+                pf.part = prev.part;
+                pf.material = crate::engine::material::file_id(prev.material);
+                pf.material_name = prev.material_name;
+                pf.thickness = prev.thickness;
+                pf.folder = prev.folder;
+            }
+            // Keep an ordinary first manual save in the original compact format.
+            // Its first version is archived when another setup is saved.
+            if next.state != crate::engine::repeats::State::Legacy || !setups.is_empty() {
+                setups.push(next);
+                pf.setups = setups;
+            }
             let text = shared::stamped(&pf, &self.version)?;
             Ok((text, move |id| product_entry(id, &pf, 0)))
         })
@@ -1447,7 +1476,7 @@ mod library_tests {
         assert_eq!((p1, p2), (1, 2));
         assert_eq!(lib.path(Kind::Product, 1234), dir.join("Products").join("1").join("1234.json"));
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let job = JobFile { program_version: None, format: crate::jobfile::FORMAT.into(), version: crate::jobfile::VERSION, name: "Frames".into(), week: "W12".into(), parts: vec![part.clone()], spec, sheets: vec![vec![Placed { part: 0, x: 5.0, y: 5.0, w: 120.0, h: 80.0, turns: 0, mirror: false, spin: Default::default() }]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None };
+        let job = JobFile { program_version: None, format: crate::jobfile::FORMAT.into(), version: crate::jobfile::VERSION, name: "Frames".into(), week: "W12".into(), parts: vec![part.clone()], spec, sheets: vec![vec![Placed { part: 0, x: 5.0, y: 5.0, w: 120.0, h: 80.0, turns: 0, mirror: false, spin: Default::default() }]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), repeats: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None };
         let j = lib.save_job(&job, SaveTo::New).unwrap().id;
         // Saving again over the same number keeps one record.
         lib.save_job(&job, SaveTo::Over(j)).unwrap();
