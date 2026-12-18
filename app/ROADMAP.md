@@ -10,6 +10,10 @@ Priority: ★★★ needed for real daily laser work · ★★ valuable · ★ n
 The item-by-item to-do list (with IDs, estimates to check, and what agents can't reach yet)
 is **`FEATURES.md`** at the top of the repo; keep both in step.
 
+## Repeat sheet parts
+
+**Have** · Part Library in the parts tray and Products. Import drafts, publish a setup, compare drawings and transfer matching picks. Fulcrum imports check the mapped machine, order instructions and actual drawing. The job keeps the version it used. Recent saved jobs can supply quantities. See RP1–RP5 and JOB-116–JOB-118.
+
 ## Controls across the workspaces
 
 **Have** — Settings remembers a separate accent for Light and Dark on this PC.

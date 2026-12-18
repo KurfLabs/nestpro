@@ -203,7 +203,12 @@ impl App {
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
         let what = format!("Fetching work order {}: its parts and drawings…", n.work_order.name);
-        self.erp.import = Some(Task::spawn(what, move || fetch_step(&*Self::connector_for(&integ, &session)?, g, n.work_order, n.op_id)));
+        self.erp.import = Some(Task::spawn(what, move || {
+            let c = Self::connector_for(&integ, &session)?;
+            let mut im = fetch_step(&*c, g, n.work_order, n.op_id)?;
+            crate::engine::workorder::read_order_notes(&*c, &mut im);
+            Ok(im)
+        }));
     }
 
     fn erp_test(&mut self) {
@@ -220,7 +225,12 @@ impl App {
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
         let n = ops.len();
-        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {}…", design::count(n, "job operation")), move || fetch(&*Self::connector_for(&integ, &session)?, g, ops)));
+        self.erp.import = Some(Task::spawn(format!("Fetching the cut list and drawings for {}…", design::count(n, "job operation")), move || {
+            let c = Self::connector_for(&integ, &session)?;
+            let mut im = fetch(&*c, g, ops)?;
+            crate::engine::workorder::read_order_notes(&*c, &mut im);
+            Ok(im)
+        }));
     }
 
     /// Make a job from an import and open it. A work-order step's parts make
@@ -239,10 +249,19 @@ impl App {
         // The jobs already open on the step keep their place; the new ones
         // follow the jobs there are.
         let open_at: Vec<Option<usize>> = made.have.iter().map(|(m, k)| if k.is_some() { None } else { step.as_ref().and_then(|s| self.erp_job_for_step(s, &m.id)) }).collect();
-        for j in made.jobs {
+        let mut summaries = vec![];
+        let machine = mapped.as_ref().and_then(|(_,k)| *k).map_or_else(|| self.cfg.machine(), |k| self.cfg.machines[k].clone());
+        let library = self.library();
+        for mut j in made.jobs {
+            let mut lib_read = crate::libui::LibRead::default();
+            if let Ok(lib) = &library {
+                let batch = crate::engine::repeats::Batch {lib, spec:&j.spec, machine:&machine, job:&j.name, write:true};
+                let summary = batch.import(&mut j.parts,0,&mut lib_read.repeats,&j.sources).unwrap_or_else(|e|format!("Library check failed · {e}"));
+                summaries.push(summary);
+            }
             self.color_seq += j.parts.len();
             let name = self.unique_job_name(&j.name).unwrap_or(j.name);
-            self.jobs.push(Job { stale: true, erp: Some(j.link), ..Job::new(week.clone(), name, j.parts, j.spec, Default::default()) });
+            self.jobs.push(Job { lib_read, stale: true, erp: Some(j.link), ..Job::new(week.clone(), name, j.parts, j.spec, Default::default()) });
         }
         // (material, job index) of every material the step has a job for.
         let have: Vec<(erp::Ref, usize)> = made.have.into_iter().zip(open_at).filter_map(|((m, k), at)| Some((m, k.map(|k| first_new + k).or(at)?))).collect();
@@ -307,8 +326,15 @@ impl App {
         if !check.is_empty() {
             self.erp.msg.push_str(&format!(" Check {} against the drawing: its outline was open and was closed with a straight line (where: see the details).", check.join(", ")));
         }
+        let review = self.jobs[first_new..].iter().any(|j| j.lib_read.repeats.values().any(|l|l.review));
+        if let Err(e) = library { notes.push(format!("Part Library unavailable · {e}")); }
+        if !summaries.is_empty() {
+            self.erp.msg.push_str(&format!(" Part Library · {}", summaries.join(" · ")));
+            self.libui.loaded = false;
+        }
+        if review { self.erp.msg.push_str(" · Check flagged parts in Part Library before nesting."); }
         self.erp.msg_ok = true;
-        self.erp.attention = !check.is_empty() || have.len() < expected.len();
+        self.erp.attention = review || !check.is_empty() || have.len() < expected.len();
         self.erp.notes = notes;
         self.status = self.erp.msg.clone();
     }
@@ -321,7 +347,7 @@ impl App {
         let mat = |id: &str, name: &str, grade: &str, inch: f64| erp::MaterialInfo { shape_id: id.into(), name: name.into(), material_name: name.into(), grade: grade.into(), thickness_mm: Some(inch * 25.4), ..Default::default() };
         let part = |job: &str, item: &str, qty: u32, m: erp::MaterialInfo| {
             let d = erp::Demand { provider: Provider::Fulcrum, job_id: format!("id-{job}"), job_name: job.into(), op_id: format!("op-{item}"), item_to_make_id: String::new(), item_id: item.into(), qty, customer: "Acme".into(), due: String::new(), drawing_id: item.into(), drawing_name: format!("{item}.dxf"), order: Default::default() };
-            (ImportPart { name: item.into(), drawing: erp::DrawingRef { id: item.into(), file_name: format!("{item}.dxf"), op_specific: false }, demands: vec![d], material: Some(m) }, Ok(plate.to_string()))
+            (ImportPart { description: String::new(), name: item.into(), drawing: erp::DrawingRef { id: item.into(), file_name: format!("{item}.dxf"), op_specific: false }, demands: vec![d], material: Some(m) }, Ok(plate.to_string()))
         };
         let al = mat("AL-5052-125", "Aluminum 5052-H32 Sheet 1/8\"", "5052", 0.125);
         let al11 = mat("AL-5052-11GA", "Aluminum 5052-H32 Sheet 11GA (0.09\")", "5052", 0.09);
@@ -1462,7 +1488,58 @@ mod tests {
 
     fn demo_part() -> ImportPart {
         let d = erp::Demand { provider: Provider::Fulcrum, job_id: "j1".into(), job_name: "j1".into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty: 1, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into(), order: Default::default() };
-        ImportPart { name: "DEMO-001".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d], material: None }
+        ImportPart { description: String::new(), name: "DEMO-001".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d], material: None }
+    }
+
+    #[test]
+    fn repeat_fulcrum_work_keeps_the_new_order_and_checks_the_item_drawing_and_process() {
+        use crate::engine::repeats::{self, Batch, Links};
+        let dir = crate::libui::libui_tests::new_library("fulcrum_repeat");
+        let app = crate::libui::libui_tests::window(&dir, "sam", "DEMO", &crate::shared::Clock::at(42));
+        let lib = app.library().unwrap();
+        let machine = app.cfg.machine();
+        let batch = Batch {lib:&lib, machine:&machine, spec:&app.spec, job:"DEMO-1", write:true};
+        let mut links=Links::new();
+        let mut ip=demo_part();
+        ip.name="DEMO-001 rev B".into();
+        let make=|ip:&ImportPart|part_from(ip,PLATE_IN,Units::Millimeter,&Default::default(),0).unwrap().0;
+        let mut original=make(&ip);
+        batch.import(std::slice::from_mut(&mut original),0,&mut links,&Default::default()).unwrap();
+        original.tech=Some(crate::nest::PartTech{lead_in:7.0,..Default::default()});
+        repeats::save(&lib,&mut links,&original,&app.spec,&machine,"DEMO-1",true).unwrap();
+        let saved=lib.load_product(links[&ip.name].record.unwrap().id).unwrap();
+        assert!(saved.setups.iter().all(|s|s.part.erp.is_empty()));
+        let mut stale=links.clone();
+        repeats::save(&lib,&mut links,&original,&app.spec,&machine,"DEMO-1",true).unwrap();
+        assert!(repeats::save(&lib,&mut stale,&original,&app.spec,&machine,"DEMO-1",true).is_err());
+        ip.demands[0].qty=54;
+        ip.demands[0].job_id="j2".into();
+        ip.demands[0].drawing_name="DEMO-RENAMED.dxf".into();
+        let check=|part:&mut crate::nest::Part, machine:&crate::settings::Machine| {
+            let mut links=Links::new();
+            Batch {lib:&lib, machine, spec:&app.spec, job:"DEMO-2",write:false}
+                .import(std::slice::from_mut(part),0,&mut links,&Default::default()).unwrap();
+            links.remove(&part.name).unwrap()
+        };
+        let mut repeat=make(&ip);
+        assert!(!check(&mut repeat,&machine).review);
+        assert_eq!(repeat.tech.unwrap().lead_in,7.0);
+        assert_eq!(repeat.qty,54);
+        assert_eq!(repeat.erp,ip.demands);
+        let mut other=machine.clone();
+        other.name.push_str(" B");
+        assert!(check(&mut make(&ip),&other).review);
+        let mut revised=make(&ip);
+        revised.name="DEMO-001 rev C".into();
+        assert!(check(&mut revised,&machine).review);
+        assert!(revised.tech.is_none());
+        let mut changed=make(&ip);
+        changed.erp[0].order.job_notes="Mark order number".into();
+        assert!(check(&mut changed,&machine).review);
+        assert!(changed.tech.is_none());
+        let mut another=make(&ip);
+        another.erp[0].item_id="different".into();
+        assert!(check(&mut another,&machine).review);
     }
 
     #[test]
@@ -1868,7 +1945,7 @@ mod tests {
         // A 4 × 2 inch plate, units stated in the header.
         let dxf = PLATE_IN;
         let d = |job: &str, qty: u32| erp::Demand { provider: Provider::Fulcrum, job_id: job.into(), job_name: job.into(), op_id: "o".into(), item_to_make_id: String::new(), item_id: "i".into(), qty, customer: String::new(), due: String::new(), drawing_id: "a".into(), drawing_name: "p.dxf".into(), order: Default::default() };
-        let ip = ImportPart { name: "PLT-1".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d("j1", 3), d("j2", 4)], material: None };
+        let ip = ImportPart { description: String::new(), name: "PLT-1".into(), drawing: erp::DrawingRef { id: "a".into(), file_name: "p.dxf".into(), op_specific: false }, demands: vec![d("j1", 3), d("j2", 4)], material: None };
         let (p, notes, _) = part_from(&ip, dxf, Units::Millimeter, &Default::default(), 0).unwrap();
         assert!((p.w - 101.6).abs() < 1e-6 && (p.h - 50.8).abs() < 1e-6, "{} × {}", p.w, p.h);
         assert_eq!((p.qty, p.erp.len(), p.name.as_str()), (7, 2, "PLT-1"));

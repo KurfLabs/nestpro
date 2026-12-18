@@ -67,6 +67,33 @@ saves progress in the current stage. **Save job**
 (Ctrl+S) writes a separate job file. Local work should be saved before you
 close the app. Moving a job never sends a nest to the order system.
 
+## Repeat sheet parts
+
+Open **Part Library** in the parts tray or **Jobs → Parts from library**.
+Imported drawings start as drafts in the connected Library. Under **This job**,
+select a drawing, check its programming and choose **Use for repeats** to
+publish a setup. Later edits stay in the job until published. Choose **This
+job only** to leave the published setup alone. Saving a job and publishing
+a setup are separate actions. Job undo leaves the Library history intact.
+
+For a repeat Fulcrum order, Nestpro checks the current DXF and order
+instructions against the published setup for that item, revision, stock and
+machine. Check flagged parts before nesting. Red paths were removed and
+green paths were added. **Transfer matching technology** replaces picked
+settings on matching contours. Check the changed geometry and any order
+markings before using the result. Earlier jobs keep their original setup.
+
+In **Find parts**, search by reference, description, customer, job or machine.
+Set quantities on several rows, then choose **Add to job**. **Recent jobs**
+can fill in quantities from a saved job. Check the count of omitted parts.
+**Include history** shows older programming. Older Library parts without
+a known machine need a setup check before automatic reuse.
+
+Agents can use `part-library` with `mode=list history=true previous=true`,
+`mode=add items=1:3:12,2:1:6` (part ID, setup, quantity), or select a job
+part with `part=1` for `compare`, `transfer`, `draft`, `publish` and `local`.
+Jobs awaiting programmer review cannot publish setups.
+
 ## Tube cutting
 
 In **Jobs**, choose **Tube parts**. Open **Part 3D** to draw or check a design.

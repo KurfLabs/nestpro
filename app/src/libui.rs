@@ -14,6 +14,7 @@ use egui::RichText;
 
 #[derive(Default)]
 pub struct LibUi {
+    pub browser: crate::repeatui::Browser,
     pub open: bool,
     /// 0 jobs, 1 products.
     pub tab: usize,
@@ -135,6 +136,7 @@ pub struct LibRead {
     /// BK12: the shop's restore generation the job was read or saved in.
     pub restore: u64,
     pub parts: std::collections::BTreeMap<String, Record>,
+    pub repeats: crate::engine::repeats::Links,
 }
 
 /// One of the decisions available for a specific Library conflict.
@@ -416,6 +418,7 @@ impl App {
             library: self.job_lib_id.map(|id| Record { id, revision: self.lib_read.revision, restore: self.lib_read.restore }),
             // The library parts it read, and at which revision (LB7).
             library_parts: self.lib_read.parts.clone(),
+            repeats: self.lib_read.repeats.clone(),
             material_name: crate::engine::material::read_name(self.spec.material, &self.job_material_names),
             tube_parts: self.jobs.get(self.cur_job).map_or_else(Vec::new, |j| j.tube_parts.clone()),
             bar_plan: self.jobs.get(self.cur_job).and_then(|j| j.bar_plan.clone()),
@@ -1010,11 +1013,9 @@ impl App {
         self.save_part_over(&lib, i, SaveTo::New);
     }
 
-    /// Open the Library window on its products.
+    /// RP4: both product pickers open the quantity and setup workspace.
     pub fn open_library_products(&mut self) {
-        self.libui.open = true;
-        self.libui.tab = 1;
-        self.lib_refresh();
+        self.open_repeat_library(false);
     }
 
     /// Where library job `id` sits: its folder in the Library's job folders
@@ -1063,7 +1064,9 @@ impl App {
         let generation = self.library().map_or(0, |l| l.restore_generation());
         match self.library().and_then(|l| l.load_product(id)) {
             Ok(pf) => {
-                let mut p = pf.part;
+                let process=crate::engine::repeats::Process::new(&self.spec,&self.cfg.machine());
+                let record=Record{id,revision:pf.revision,restore:generation};
+                let mut p=crate::engine::repeats::quick(&pf,record,&process,&mut self.lib_read.repeats);
                 p.color = self.color_seq_next();
                 let name = p.name.clone();
                 // Saved back later, it goes over that part as read here (LB7).
@@ -1680,7 +1683,7 @@ pub(crate) fn place_in(tree: &crate::folders::Tree, id: u64) -> (u64, String) {
 /// the Open jobs folder it sits in (JX15).
 /// `newer`: why it is read-only here, when a newer version saved it (UP9).
 pub(crate) fn job_from_library(id: u64, name: String, j: crate::jobfile::JobFile, place: (u64, String), newer: Option<crate::shared::Newer>) -> crate::Job {
-    let lib_read = LibRead { revision: j.library.map_or(0, |r| r.revision), restore: j.library.map_or(0, |r| r.restore), parts: j.library_parts };
+    let lib_read = LibRead { revision: j.library.map_or(0, |r| r.revision), restore: j.library.map_or(0, |r| r.restore), parts: j.library_parts, repeats: j.repeats };
     let mut result = crate::nest::NestResult { sheets: j.sheets, formats: j.formats, method: j.method, tried: 0 };
     result.normalise(&j.spec);
     let (folder, week) = place;

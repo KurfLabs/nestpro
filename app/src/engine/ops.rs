@@ -329,6 +329,15 @@ pub static OPS: &[Op] = &[
         c("units", &["mm", "inch"], "The drawing's unit when the file doesn't say ($INSUNITS); default mm"),
     ] },
     Op { name: "export-part-dxf", group: "Parts", kind: Kind::Read, help: "Save a part as DXF (outline and holes on CUT, marking on MARK).", args: &[PART, r("out", Ty::Path, "DXF file to write")] },
+    Op { name: "part-library", group: "Parts", kind: Kind::Write, help: "Look up repeat parts, compare a job drawing with a saved version, publish a reviewed setup or keep edits on this job. Add several quantities in one call.", args: &[
+        c("mode", &["list","compare","add","draft","publish","local","transfer"], "Default list. Compare or transfer uses the suggested setup unless id and setup are given. Transfer replaces picked technology and needs review."),
+        a("find", Ty::Str, "Part, revision, previous job, customer, material, machine or state"),
+        a("history", Ty::Bool, "Include superseded versions"),
+        a("previous", Ty::Bool, "List saved jobs and their reusable [part,setup,quantity] triples, newest first"),
+        a("part", Ty::Parts, "One job part for compare, draft, publish, local or transfer"),
+        a("id", Ty::Int, "Library part number"), a("setup", Ty::Int, "Setup number from list"),
+        a("items", Ty::Str, "Add quantities as part:setup:quantity, separated by commas, e.g. 1:2:8,3:1:5"),
+    ] },
     Op { name: "library", group: "Parts", kind: Kind::Write, help: "The product/job library: list it (each record with who last saved it and when: saved_by, e.g. \"sam on PROG-2 (agent)\", and saved_at in this PC's local time), open a library job into this job file, add a library product to the job, save parts / the job into it (recorded as saved by this PC's user, marked (agent)), or delete a job or part from it. A job opened from the library, or saved into it, saves over its own record; saving it books its sheets and remnants against the stock as the window's save does, and the reply says what was booked. A save over a job or library part someone else saved since this job file read it is refused, saying who and when, and takes nothing from stock (LB7, LB8, LB10). A job someone has in use can't be saved over or deleted (CU12, LB17).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do. open: this job file becomes the library job (its own changes are dropped; it holds what the record holds, and leaves the stock alone until it's saved). save-job: over the job's own record, or a new record, booking the stock as the window's save does (its sheets taken, the ones it no longer uses given back, remnants stored under their automatic names; LB10); a job file booked with stock-book hands its booking to the record, nothing taken twice, and no longer follows the stock by itself; job names are unique across the Library, whatever their capitals; list marks old jobs that share a name (same_name_as). delete: a library job or part (kind=, with id or name); the stock is left as it is, as in the window (LB17)", choices: &["list", "open", "add", "save-part", "save-job", "delete"] },
         a("find", Ty::Str, "list: text to look for"), a("id", Ty::Int, "add: the product's record number; open: the job's; delete: the record's"), a("name", Ty::Str, "add: the product's name; open: the job's; delete: the record's"),
@@ -2612,7 +2621,7 @@ pub(super) fn refuse_protected(ctx: &Ctx, out: &Path) -> Result<(), String> {
 }
 
 /// The Library, as the agent's user (LB5).
-fn library(ctx: &Ctx) -> Result<crate::library::Library, String> {
+pub(super) fn library(ctx: &Ctx) -> Result<crate::library::Library, String> {
     reach_library(ctx, "Nothing was read from or saved to the Library, and the job is as it was")?;
     Ok(crate::library::Library::open(&ctx.library_dir, &ctx.who, &ctx.clock)?.watching(&ctx.watch).on_version(&ctx.version))
 }
@@ -3634,10 +3643,84 @@ fn tube_bench(a: &Args) -> Result<Outcome, String> {
     Ok(Outcome::read(m, data))
 }
 
+fn repeat_op(job: &mut JobFile, ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
+    let mode = a.str("mode").unwrap_or_else(|| "list".into());
+    let machine = ctx.cfg.machine();
+    let process = repeats::Process::new(&job.spec, &machine);
+    if mode == "local" {
+        let i = one_part(job, a)?;
+        job.repeats.get_mut(&job.parts[i].name).ok_or("No Library setup to review.")?.keep();
+        return Ok(Outcome::msg("Changes kept on this job only."));
+    }
+    let lib = library(ctx)?;
+    if mode == "publish" || mode == "draft" {
+        super::workorderops::review_refusal(job, "saving a part to the Library").map_or(Ok(()), Err)?;
+        let i = one_part(job, a)?;
+        let p = &job.parts[i];
+        refuse_if!(job.parts.iter().filter(|q| q.name == p.name).count() > 1, "Give duplicate parts distinct references before publishing.");
+        if let (Some(id),Some(setup))=(a.int("id")?,a.int("setup")?) {
+            let rows=repeats::catalogue(&lib)?;
+            let row=rows.iter().find(|r|r.key()==(id as u64,setup as u64)).ok_or("Compare the current setup first.")?;
+            repeats::adopt(&mut job.repeats,row,p,&process,&job.name)?;
+        }
+        let (id, setup) = repeats::save(&lib, &mut job.repeats, p, &job.spec, &machine, &job.name, mode == "publish")?;
+        return Ok(Outcome::msg(format!("{} · setup {setup} saved ({mode}).", p.name)).with_data(json!({"id":id,"setup":setup})));
+    }
+    let rows = repeats::catalogue(&lib)?;
+    if mode == "list" {
+        let q = a.str("find").unwrap_or_default();
+        let all = a.bool("history")?.unwrap_or(false);
+        let entries=rows.iter().filter(|r|(all||r.latest) && r.setup.matches(&q)).map(|r|{
+            let s=&r.setup;
+            json!({"id":r.record.id,"setup":s.number,"name":s.part.name,"source":s.source,"state":s.state,"current":r.latest,"process":s.process,"saved":s.saved,"compatible":s.process==process,"favorite":ctx.cfg.favorite_parts.contains(&s.part.name)})
+        }).collect::<Vec<_>>();
+        let previous = if a.bool("previous")?.unwrap_or(false) { repeats::previous(&lib, &rows)? } else { vec![] };
+        return Ok(Outcome::read(
+            format!("{} Library setups.", entries.len()),
+            json!({"setups":entries,"job_setups":job.repeats,"previous":previous}),
+        ));
+    }
+    if mode == "add" {
+        let mut items = BTreeMap::new();
+        for item in a.need_str("items")?.split(',') {
+            let v = item.trim().split(':').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().map_err(|_| "Use id:setup:quantity from list.")?;
+            let &[id, no, qty] = v.as_slice() else { return Err("Use id:setup:quantity from list.".into()) };
+            refuse_if!(!(1..=99999).contains(&qty) || items.insert((id, no), qty as u32).is_some(), "List each setup once with 1–99999 pieces.");
+        }
+        let n = repeats::pick(&rows, &items, &process, &mut job.parts, &mut job.repeats)?;
+        job.stale = true;
+        return Ok(Outcome::msg(format!("Added {n} parts. Review their setups before nesting.")));
+    }
+    let i = one_part(job, a)?;
+    let p = &mut job.parts[i];
+    let key = match (a.int("id")?, a.int("setup")?) {
+        (Some(id), Some(no)) if id > 0 && no >= 0 => (id as u64, no as u64),
+        (None, None) => job.repeats.get(&p.name).and_then(|l| l.compare.or(l.base)).ok_or("Choose id and setup from list.")?,
+        _ => return Err("Give both id and setup from list.".into()),
+    };
+    let row = rows.iter().find(|r| r.key() == key).ok_or("Setup not found. Refresh with mode=list history=true.")?;
+    match mode.as_str() {
+        "compare" => {
+            let diff = repeats::compare(&row.setup.part, p);
+            Ok(Outcome::read(
+                format!("{} added, {} removed, {} unchanged.", diff.added.len(), diff.removed.len(), diff.unchanged.len()),
+                json!({"added":diff.added.iter().map(|i|i+1).collect::<Vec<_>>(),"removed":diff.removed.iter().map(|i|i+1).collect::<Vec<_>>(),"unchanged":diff.unchanged.iter().map(|(a,b)|[a+1,b+1]).collect::<Vec<_>>(),"text_changed":diff.text_changed,"technology_changed":diff.technology_changed}),
+            ))
+        }
+        "transfer" => {
+            repeats::apply(row, p, &process, &mut job.repeats)?;
+            job.stale = true;
+            Ok(Outcome::msg("Transferred matching technology. Check the result, then use publish or local."))
+        }
+        _ => Err("Use list, add, compare, transfer, draft, publish or local.".into()),
+    }
+}
+
 /// Run an operation on a job. The caller saves the job when `changed`.
 pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcome, String> {
     let a = Args(args);
     match op.name {
+        "part-library" => repeat_op(job,ctx,&a),
         "info" => {
             let d = match a.int("sheet")? {
                 Some(_) => Some(sheet_idx(job, &a)?),
@@ -3796,6 +3879,12 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 job.parts.push(p);
             }
             job.stale = true;
+            if replace.is_none() && !added.is_empty() && let Ok(lib) = library(ctx) {
+                let machine=ctx.cfg.machine();
+                let batch=repeats::Batch {lib:&lib,spec:&job.spec,machine:&machine,job:&job.name,write:job.review.is_none()};
+                let first=job.parts.len()-added.len();
+                notes.push(batch.import(&mut job.parts,first,&mut job.repeats,&Default::default()).unwrap_or_else(|e|format!("Library check failed · {e}")));
+            }
             let what = if replace.is_some() { "Read the drawing again in the part's place: its contours are the drawing's now, its quantity and orders are kept.".to_string() } else { format!("Imported {} drawing(s).", added.len()) };
             Ok(Outcome::msg(format!("{what}{}", if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" · ")) })).with_data(json!({ "added": added, "notes": notes, "layers": roles.iter().map(|(k, v)| (k.clone(), v.label())).collect::<BTreeMap<_, _>>() })))
         }
@@ -4126,7 +4215,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                     if !job.parts.iter().any(|q| q.name == pf.part.name) {
                         job.library_parts.insert(pf.part.name.clone(), crate::library::Record { id, revision: pf.revision, restore: generation });
                     }
-                    let mut p = pf.part;
+                    let process=repeats::Process::new(&job.spec,&ctx.cfg.machine());
+                    let rec=crate::library::Record{id,revision:pf.revision,restore:generation};
+                    let mut p=repeats::quick(&pf,rec,&process,&mut job.repeats);
                     p.color = next_color(&job.parts);
                     set(&mut p.qty, a.qty("qty")?);
                     let mut note = String::new();
@@ -4159,7 +4250,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                         .iter()
                         .map(|&i| {
                             let name = &job.parts[i].name;
-                            lib.find_product(name).map_or(SaveTo::New, |id| job.library_parts.get(name).filter(|r| r.id == id).map_or(SaveTo::Unread(id), |r| SaveTo::Read(*r)))
+                            lib.find_product(name).map_or(SaveTo::New, |id| job.repeats.get(name).and_then(|l|l.record).or_else(||job.library_parts.get(name).copied()).filter(|r| r.id == id).map_or(SaveTo::Unread(id), SaveTo::Read))
                         })
                         .collect();
                     // To work on theirs, this job's parts of that reference go
@@ -4199,6 +4290,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                         let saved = lock.renew_if_due().map_err(Refused::Failed).and_then(|_| lib.save_product_in(&job.parts[i], &folder, (job.spec.material, &job.material_name), job.spec.thickness, to, &into));
                         let why = match saved {
                             Ok(rec) => {
+                                job.repeats.remove(&job.parts[i].name);
                                 job.library_parts.insert(job.parts[i].name.clone(), rec);
                                 ids.push(rec.id);
                                 continue;
@@ -4438,6 +4530,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             Ok(if unchanged { Outcome::read(m, Value::Null) } else { Outcome::msg(m) })
         }
         "nest" => {
+            if let Some(why) = repeats::pending(&job.parts,&job.repeats) {return Err(format!("{why} Use part-library mode=compare then publish or local."))}
             refuse_if!(job.parts.is_empty() && !job.tube_parts.is_empty(), "Nest works on sheet parts only. Use tube-info to check the tube parts. Use tube-nest for bars.");
             set(&mut job.spec.level, int_in(&a, "level", 1..=5, "level is 1 to 5")?.map(|l| l as u8));
             refuse_if!(job.parts.is_empty(), "The job has no parts — add some first.");
@@ -7493,7 +7586,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Output/Times and\ncosts", "info"),
     ("Output/Export\nCNC", "export"),
     ("Products/Add\nproduct", "add-shape"),
-    ("Products/Parts from\nlibrary", "library"),
+    ("Products/Parts from\nlibrary", "part-library"),
     ("Products/Delete\nproduct", "remove-part"),
     ("Library/Library", "library"),
     ("Library/Save to\nlibrary", "library"),
@@ -7504,6 +7597,30 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     // --- Nesting screen: Home ---
     ("main.rs/Open folder", "gui: open the output directory in the file manager"),
     ("dbbrowse.rs/Connection…", "gui: edit the local database connection"),
+    ("repeatui.rs/Recent jobs", "part-library"),
+    ("repeatui.rs/Frequently used", "part-library"),
+    ("repeatui.rs/All parts", "part-library"),
+    ("repeatui.rs/Repeat quantities", "part-library"),
+    ("repeatui.rs/Find parts", "part-library"),
+    ("repeatui.rs/This job", "part-library"),
+    ("repeatui.rs/Refresh", "part-library"),
+    ("repeatui.rs/Matching setup", "part-library"),
+    ("repeatui.rs/Favorites", "view: local search and selection preferences"),
+    ("repeatui.rs/Include history", "part-library"),
+    ("repeatui.rs/Clear quantities", "view: local search and selection preferences"),
+    ("repeatui.rs/Add to job", "part-library"),
+    ("repeatui.rs/Needs review", "part-library"),
+    ("repeatui.rs/Use for repeats", "part-library"),
+    ("repeatui.rs/This job only", "part-library"),
+    ("repeatui.rs/Transfer matching technology", "part-library"),
+    ("repeatui.rs/Part, revision, job, customer or machine", "part-library"),
+    ("repeatui.rs/Find a job part", "part-library"),
+    ("repeatui.rs/Quantity", "part-library"),
+    ("repeatui.rs/Compare setup", "part-library"),
+    ("repeatui.rs/Favorite on this PC", "view: local search and selection preferences"),
+    ("ui_parts.rs/Part Library", "part-library"),
+    ("ui_parts.rs/Review setup", "part-library"),
+    ("ui_parts.rs/Review count", "part-library"),
     ("ui_parts.rs/Save part to library", "library"),
     ("ui_parts.rs/Delete part", "remove-part"),
     ("stockui.rs/List", "view: stock in a table"),
@@ -8265,7 +8382,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/Use this machine", "todo: [MAC-127] change this PC’s active machine for the open job"),
     ("settings_ui.rs/Use this connection", "gui: choose this PC’s active database connection"),
     ("main.rs/Nest all again", "nest"),
-    ("ui_parts.rs/Browse library parts", "library"),
+    ("ui_parts.rs/Browse library parts", "part-library"),
     ("ui_parts.rs/Show", "view: zoom to the next overlapping part or part outside the sheet"),
     ("erpui.rs/Material jobs", "view: switch among the open jobs for materials on the same work-order step"),
     ("erpui.rs/Open sheet nests", "view: show sheet setup for the linked job without running nesting"),
@@ -8366,6 +8483,10 @@ mod parity {
     pub fn ribbon_commands() -> Vec<(String, String)> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out = vec![];
+        // RP4: quantities, history and the tray badge have dynamic labels.
+        for label in crate::repeatui::CONTROL_KEYS {
+            out.push((label.to_string(),label.split('/').next().unwrap().into()));
+        }
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
         files.sort();
         for f in files {
@@ -8531,6 +8652,10 @@ mod parity {
         out.push((format!("settings_ui.rs/{}", crate::settings_ui::ACCENT_FIELD), "settings_ui.rs".into()));
         for label in crate::agentsui::link_labels() {
             out.push((format!("agentsui.rs/{label}"), "agentsui.rs".into()));
+        }
+        // RP4: quantities, history and the tray badge have dynamic labels.
+        for label in crate::repeatui::CONTROL_KEYS {
+            out.push((label.to_string(),label.split('/').next().unwrap().into()));
         }
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
         for sub in ["barsui", "tubeoutput", "tubeui"] {

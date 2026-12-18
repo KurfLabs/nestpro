@@ -856,6 +856,7 @@ impl<T: Send + 'static> Task<T> {
 /// same item from the same drawing becomes one part with their total.
 #[derive(Clone, Debug)]
 pub struct ImportPart {
+    pub description: String,
     pub name: String,
     pub drawing: DrawingRef,
     pub demands: Vec<Demand>,
@@ -906,9 +907,9 @@ pub fn plan_import(wp: &WorkPackage, on_step: Option<&str>) -> (Vec<ImportPart>,
         }
         let key_item = cp.item.id.clone();
         let shape = |m: &Option<MaterialInfo>| m.as_ref().map(|m| m.shape_id.clone());
-        match out.iter_mut().find(|p| p.drawing.id == dxf.id && p.demands.first().is_some_and(|f| f.item_id == key_item) && shape(&p.material) == shape(&cp.material)) {
+        match out.iter_mut().find(|p| p.name == cp.part_name() && p.drawing.id == dxf.id && p.demands.first().is_some_and(|f| f.item_id == key_item) && shape(&p.material) == shape(&cp.material)) {
             Some(p) => p.demands.push(d),
-            None => out.push(ImportPart { name: cp.part_name(), drawing: dxf.clone(), demands: vec![d], material: cp.material.clone() }),
+            None => out.push(ImportPart { description: cp.item.name.clone(), name: cp.part_name(), drawing: dxf.clone(), demands: vec![d], material: cp.material.clone() }),
         }
     }
     // Same name, different drawing: keep names unique so parts stay apart.
@@ -1273,7 +1274,7 @@ mod tests {
     fn a_step_cut_from_several_materials_makes_one_job_each_and_one_nest() {
         // F35: the parts of one work-order step, by the material each is cut from.
         let mi = |id: &str, name: &str| Some(MaterialInfo { shape_id: id.into(), name: name.into(), ..Default::default() });
-        let ip = |name: &str, m: Option<MaterialInfo>| ImportPart { name: name.into(), drawing: DrawingRef { id: name.into(), ..Default::default() }, demands: vec![], material: m };
+        let ip = |name: &str, m: Option<MaterialInfo>| ImportPart { description: String::new(), name: name.into(), drawing: DrawingRef { id: name.into(), ..Default::default() }, demands: vec![], material: m };
         let parts = vec![ip("A", mi("AL-11GA", "5052 11GA")), ip("B", mi("AL-125", "5052 1/8")), ip("C", mi("AL-11GA", "5052 11GA")), ip("D", None)];
         let row = Ref { id: "AL-125".into(), name: "5052 1/8".into() };
         let s = split_by_material(&parts, &row);

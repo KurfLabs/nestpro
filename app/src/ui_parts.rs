@@ -3430,7 +3430,9 @@ impl App {
                 .id_salt("job_node")
                 .default_open(true)
                 .show(ui, |ui| {
-                    if self.result.sheets.is_empty() {
+                    if let Some(why) = crate::engine::repeats::pending(&self.parts, &self.lib_read.repeats) {
+                        ui.label(RichText::new("Review library parts").color(th().warn_fg)).on_hover_text(why);
+                    } else if self.result.sheets.is_empty() {
                         ui.label(design::secondary(if self.parts.is_empty() { "No sheets yet" } else { "Ready to nest" }));
                     }
                     for (i, s) in self.result.sheets.iter().enumerate() {
@@ -3526,6 +3528,7 @@ impl App {
         }
     }
 
+    // ui-check files-repeat part_library_review_and_pick
     pub(crate) fn part_editor(&mut self, ui: &mut egui::Ui) {
         let Some(i) = self.sel_part.filter(|&i| i < self.parts.len()) else {
             let next = if self.parts.is_empty() { "Add a sheet part to set its dimensions and quantity." }
@@ -3553,7 +3556,10 @@ impl App {
                 ui.end_row();
             });
         });
-        if action_button(ui, "Save part to library", Icon::LibrarySave)
+        if let Some(link)=self.lib_read.repeats.get(&draft.name) {
+            ui.label(design::secondary(&link.status));
+            if ui.button("Review setup").clicked() { self.open_repeat_library(true); }
+        } else if action_button(ui, "Save part to library", Icon::LibrarySave)
             .on_hover_text("Keep this part, including its shape, technology and texts, ready to add to another job.").clicked() {
             self.save_part_to_library(i);
         }
@@ -3771,6 +3777,7 @@ impl App {
         }
     }
 
+    // ui-check files-repeat part_library_review_and_pick
     fn parts_view(&mut self, ui: &mut egui::Ui, folded: bool, next: &mut bool) {
         design::single_strip(ui, |ui| {
             use crate::controls::view_button;
@@ -3789,6 +3796,9 @@ impl App {
             }
             ui.separator();
             ui.spacing_mut().item_spacing.x = 7.0;
+            if ui.button("Part Library").clicked() { self.open_repeat_library(false); }
+            let count = self.lib_read.repeats.values().filter(|l|l.review).count();
+            if count>0 && ui.button(format!("Review {count}")).clicked() {self.open_repeat_library(true);}
             let old = self.search.clone();
             let enter = self.parts_search_bar(ui);
             if enter { self.inspect_match(); }

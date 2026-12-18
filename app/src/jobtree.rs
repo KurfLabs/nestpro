@@ -322,6 +322,7 @@ impl App {
             booked: true,
             erp: j.erp.clone(),
             review: j.review.clone(),
+            repeats: j.lib_read.repeats.clone(),
             material_name: crate::engine::material::read_name(j.spec.material, &j.material_names),
             tube_parts: j.tube_parts.clone(),
             bar_plan: j.bar_plan.clone(),

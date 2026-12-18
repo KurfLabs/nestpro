@@ -138,6 +138,9 @@ pub fn pieces_short(job: &JobFile) -> (u64, u64) {
 /// the job holds alone (nothing is planned or written for it). None for a
 /// job of tube parts only: `tube-info` has their checks.
 pub fn next_step(job: &JobFile) -> Option<String> {
+    if let Some(why) = super::repeats::pending(&job.parts, &job.repeats) {
+        return Some(format!("{why} Use part-library mode=compare before choosing publish or local."));
+    }
     if job.parts.is_empty() && job.sheets.is_empty() {
         return job.tube_parts.is_empty().then(|| "Add parts: import-drawing (a drawing file) or add-shape (a built-in shape).".to_string());
     }
@@ -261,6 +264,9 @@ fn pc_lines(ctx: &Ctx, k: usize, named: bool, job: Option<&JobFile>) -> Vec<Line
 /// for, or None when that machine can't write them (said on the PC's lines).
 fn job_lines(ctx: &Ctx, job: &JobFile, on: Option<&super::CallMachine>) -> Vec<Line> {
     let mut out = vec![];
+    if let Some(why) = super::repeats::pending(&job.parts, &job.repeats) {
+        out.push(Line::fix("job", "library setup", Who::Person, why, "Compare the drawings in Part Library and check the cut settings."));
+    }
     if let Some(note) = super::material::unknown_note(job.spec.material, &job.material_name) {
         out.push(Line::fix("job", "material", Who::Agent, note, "set-sheet material=… picks one of the list (material mode=list), or material mode=add adds it."));
     } else {
