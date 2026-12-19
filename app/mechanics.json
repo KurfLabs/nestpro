@@ -7653,7 +7653,7 @@
  {
   "name": "LC5 micro-joints",
   "group": "BLM LC5",
-  "value": "plain-gap joints: one piece per beam run; LASTLINE before each gap 0,R,gap (0.09 < gap <= 5 mm) else 1,R,0, R = the tangent lead-in arc's radius as written (rounded centre to rounded end) or 0; next piece NEXT_L at the gap's end, compensation again, PROFILE; joints with leads still refused",
+  "value": "one piece per beam run; LASTLINE before each gap 0,R,d (0.09 < d <= 5 mm) else 1,R,0., d = from that move's end to where the next thing cut ends (a joint's lead-in: the gap; a plain gap: the first move after it), an arc before a joint with a lead-in: d to the contour's first point; R = the tangent lead-in arc's radius as written (rounded centre to rounded end) or 0; after a plain gap NEXT_L at the gap's end, PROFILE, the first straight with the compensation word; a joint's lead-in: NEXT_L at its start, G01 with the word to the gap's end, PROFILE, CORNER; a joint's lead-out refused",
   "source": "BL76"
  },
  {

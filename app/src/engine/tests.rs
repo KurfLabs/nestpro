@@ -142,19 +142,42 @@ fn an_lc5_export_writes_straight_edges_and_refuses_what_it_cant_carry() {
     call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
     assert!(Path::new(&zip).exists());
     let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
-    let gaps = text.lines().filter(|l| l.starts_with("LASTLINE(0,0,0.8,")).count();
+    // A last move before a gap writes its third value as a number (`0.`
+    // when the cut goes on further than 5 mm away), a contour's end a plain 0.
+    let before_gap = |text: &str| text.lines().filter(|l| l.strip_prefix("LASTLINE(").is_some_and(|v| v.split(',').nth(2).is_some_and(|d| d != "0"))).count();
+    let gaps = before_gap(&text);
     let pierces = text.lines().filter(|l| l.starts_with("NEXT_L(")).count();
     assert!(gaps >= 2 && pierces >= 2 * (gaps / 2 + 1), "{text}");
     // Each piece runs on its compensation again after the gap.
     assert_eq!(text.lines().filter(|l| l.starts_with("NEXT_L(")).count(), text.lines().filter(|l| l.contains(" G41 ") || l.contains(" G42 ")).count(), "{text}");
 
-    // BL39: joints with their own leads still stop the export and the
-    // program, and the set written before is gone, so it can't be run by
-    // mistake.
-    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
+    // BL76: joints with their own lead-in are written too. After each gap
+    // the head pierces off the part and the lead-in cuts in to the gap's
+    // end with the compensation word, then PROFILE; the read-back (BL39)
+    // passes them.
+    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2, "joint_lead_out": 0}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(Path::new(&zip).exists());
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let led: Vec<usize> = (1..lines.len().saturating_sub(3)).filter(|&i| lines[i].starts_with("NEXT_L(") && lines[i - 1].starts_with("LASTLINE(0,") && lines[i + 1].starts_with("G01 G4") && lines[i + 2] == "PROFILE" && lines[i + 3] == "CORNER").collect();
+    assert!(led.len() >= 2, "{text}");
+    for &i in &led {
+        // The gap's length (0.8) before it, and a pierce 2 mm off the part.
+        assert!(lines[i - 1].split(',').nth(2) == Some("0.8"), "{}", lines[i - 1]);
+        let n = |l: &str, c: char| l.split(|ch: char| ch == '(' || ch == ',' || ch == ' ').find_map(|w| w.strip_prefix(c)).and_then(|v| v.parse::<f64>().ok());
+        let at: Vec<f64> = lines[i].trim_start_matches("NEXT_L(").split(',').take(2).map(|v| v.parse().unwrap()).collect();
+        let (x, y) = (n(lines[i + 1], 'X').unwrap(), n(lines[i + 1], 'Y').unwrap());
+        assert!(((at[0] - x).hypot(at[1] - y) - 2.0).abs() < 0.02, "{} / {}", lines[i], lines[i + 1]);
+    }
+
+    // BL39: a joint's lead-out still stops the export and the program, and
+    // the set written before is gone, so it can't be run by mistake.
+    call(&mut s, "tech-set", None, json!({"joint_lead_out": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
     let refused = err(&mut s, "export", json!({"dir": out.to_str().unwrap()}));
-    assert!(refused.contains("micro-joints with leads") && refused.contains("nothing was exported"), "{refused}");
+    assert!(refused.contains("micro-joints with a lead-out") && refused.contains("joint lead-out to 0") && refused.contains("nothing was exported"), "{refused}");
     assert!(!Path::new(&zip).exists());
     assert!(err(&mut s, "program", json!({"sheet": 1})).contains("micro-joints"));
 }
@@ -10510,7 +10533,7 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     assert!(job_in("m1").join("SQUARESX1.CNC").is_file(), "{e}");
     assert!(!job_in("shared").join("SQUARESX1.CNC").exists(), "EXP6: {e}");
     assert_eq!(s.ctx.cfg, cfg);
-    // What the LC5's writer would refuse (micro-joints with leads, BL39)
+    // What the LC5's writer would refuse (a micro-joint's lead-out, BL39)
     // shows before export, as the review's reason, not only when writing.
     call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 50}));
