@@ -6,13 +6,22 @@
 //! a placed part, the header gives sheet, material and thickness, the XML
 //! gives the part names, and a cut-off (FINAL_CUT) becomes a remnant line.
 
-use crate::dxf::{Contour, ContourState, CustomGeo};
+use crate::dxf::{Contour, ContourState, CustomGeo, ProgramJoint, ProgramLead};
 use crate::nest::P;
 
 /// Arcs are rebuilt with a point at least every this many degrees.
 pub const ARC_STEP_DEG: f64 = 5.0;
 /// Path ends closer than this (mm) close the contour.
 pub const CLOSE_TOL: f64 = 0.05;
+/// BL96: the longest micro-joint gap (mm) read back as one: a cut that stops
+/// before a gap and goes on further away than this isn't one contour.
+pub const JOINT_GAP_MAX: f64 = 10.0;
+/// BL96: how far (degrees) a gap's straight may turn from the way the cut
+/// was going where it stopped.
+const JOINT_TURN_MAX: f64 = 10.0;
+/// BL96: how far (mm) a gap's end may be off the circle of the arc the cut
+/// stopped on for the gap to be read as part of that arc.
+const JOINT_ARC_TOL: f64 = 0.01;
 
 /// A nesting read from machine programs.
 #[derive(Debug, Default)]
@@ -149,8 +158,112 @@ pub fn arc_points(a: P, b: P, c: P, ccw: bool) -> Vec<P> {
 /// One part subprogram: closed cut contours, open cut paths, marking paths.
 #[cfg(test)]
 pub fn parse_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>) {
-    let (loops, open, marks, ..) = read_sub(text);
-    (loops, open, marks)
+    let s = read_sub(text).expect("a subprogram the importer reads");
+    (s.loops, s.open, s.marks)
+}
+
+/// What one part subprogram cuts and marks (`read_sub`).
+#[derive(Debug, Default)]
+struct Sub {
+    loops: Vec<Vec<P>>,
+    open: Vec<Vec<P>>,
+    marks: Vec<Vec<P>>,
+    leads: Vec<ProgramLead>,
+    ends: Vec<P>,
+    seq: Vec<Piece>,
+    corners: Vec<P>,
+    end_joints: Vec<P>,
+    splits: Vec<P>,
+    plain: Vec<P>,
+    joints: Vec<ProgramJoint>,
+}
+
+/// A move line (G01 / G02 / G03).
+fn is_move(l: &str) -> bool {
+    l.starts_with("G01") || l.starts_with("G02") || l.starts_with("G03") || l.starts_with("G1 ") || l.starts_with("G2 ") || l.starts_with("G3 ")
+}
+
+fn dist(a: P, b: P) -> f64 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
+}
+
+/// BL96: where the cut that the NEXT_L at line `k` (at `at`) begins goes on
+/// along its contour, where its PROFILE is: at the NEXT_L itself, or at the
+/// end of one straight lead-in (the joint's own).
+fn restart_at(lines: &[&str], k: usize, at: P) -> Result<P, String> {
+    let mut cur = at;
+    let mut moves = 0;
+    for &l in &lines[k + 1..] {
+        if l == "PROFILE" {
+            return Ok(cur);
+        }
+        if l.starts_with("NEXT_L(") || l.starts_with("LASTLINE(") || l == "ENDGEO" {
+            break;
+        }
+        if is_move(l) {
+            let g = l.split_whitespace().next().unwrap_or("");
+            if g.ends_with('2') || g.ends_with('3') {
+                return Err("the cut after it starts with a lead-in arc".into());
+            }
+            moves += 1;
+            if moves > 1 {
+                return Err("the cut after it starts with a lead-in of more than one move".into());
+            }
+            let (x, y, _, _) = words(l);
+            cur = [x.unwrap_or(cur[0]), y.unwrap_or(cur[1])];
+        }
+    }
+    Err("the cut after it doesn't go on along a contour".into())
+}
+
+/// BL96: the gap a cut left from `g0`, where its last move `last` ended, to
+/// `to`, read as part of that contour: along the arc it stopped on when `to`
+/// lies on that circle a quarter turn or less on, else a straight that keeps
+/// within JOINT_TURN_MAX of the way it was going. The points that fill it
+/// (ending at `to`) and the arc's centre and turn; None when `to` isn't on
+/// the cut's way.
+fn gap_fill(last: &Cut1, to: P) -> Option<(Vec<P>, Option<(P, bool)>)> {
+    let (a, g0, arc, _) = *last;
+    let len = dist(g0, to);
+    if len < 1e-9 {
+        return Some((vec![], None));
+    }
+    if len > JOINT_GAP_MAX {
+        return None;
+    }
+    let way = match arc {
+        Some((c, ccw)) => {
+            if (dist(c, to) - dist(c, g0)).abs() <= JOINT_ARC_TOL && sweep(g0, to, c, ccw) <= std::f64::consts::FRAC_PI_2 {
+                return Some((arc_points(g0, to, c, ccw), Some((c, ccw))));
+            }
+            let r = [g0[0] - c[0], g0[1] - c[1]];
+            if ccw { [-r[1], r[0]] } else { [r[1], -r[0]] }
+        }
+        None => [g0[0] - a[0], g0[1] - a[1]],
+    };
+    let wl = way[0].hypot(way[1]);
+    if wl < 1e-9 {
+        return None;
+    }
+    let d = [to[0] - g0[0], to[1] - g0[1]];
+    let cos = (way[0] * d[0] + way[1] * d[1]) / (wl * len);
+    (cos >= JOINT_TURN_MAX.to_radians().cos()).then(|| (vec![to], None))
+}
+
+/// BL96: a cut that stopped before a micro-joint gap and doesn't go on along
+/// its contour: it comes back to where the contour started (`starts`, nearest
+/// first that the gap fills on its way), as when the joint sits where the
+/// contour starts. The point, the points that fill the gap and its arc.
+fn close_fill(last: &Cut1, starts: &[P]) -> Option<(P, Vec<P>, Option<(P, bool)>)> {
+    let g0 = last.1;
+    let mut by: Vec<P> = starts.to_vec();
+    by.sort_by(|a, b| dist(g0, *a).total_cmp(&dist(g0, *b)));
+    by.into_iter().find_map(|s| gap_fill(last, s).map(|(f, arc)| (s, f, arc)))
+}
+
+/// Where a gap is, for a message.
+fn at_text(q: P) -> String {
+    format!("X{} Y{}", (q[0] * 1e3).round() / 1e3, (q[1] * 1e3).round() / 1e3)
 }
 
 /// What a part subprogram makes, in the order it makes it (CO30): its n-th
@@ -176,16 +289,21 @@ fn sub_title(text: &str) -> Option<String> {
 /// and the move ends it marked `CORNER` (BL28); and where the contours start
 /// that it gave the automatic end micro-joint (BL90). A cut that ran on past
 /// its start closes there, its lead-in keeping that overlap and the one move
-/// it left on after (AL19).
-#[allow(clippy::type_complexity)]
-fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dxf::ProgramLead>, Vec<P>, Vec<Piece>, Vec<P>, Vec<P>, Vec<P>, Vec<P>) {
+/// it left on after (AL19). A contour cut in pieces with micro-joint gaps
+/// between them is one contour again, each gap kept as a joint (BL96); a
+/// gap it can't read that way is refused, with where it is.
+fn read_sub(text: &str) -> Result<Sub, String> {
     let (mut loops, mut open, mut marks) = (vec![], vec![], vec![]);
+    // BL96: the micro-joints read, and whether the cut just stopped before
+    // one (its LASTLINE's third value written with a decimal point, BL76).
+    let mut joints: Vec<ProgramJoint> = vec![];
+    let mut gap = false;
     // Where marking strokes ended on a plain move, no LASTLINE (BL95).
     let mut plain: Vec<P> = vec![];
     let mut end_joints = vec![];
     // Where marking strokes switched compensation off inside a straight (BL78).
     let mut splits: Vec<P> = vec![];
-    let mut leads = vec![];
+    let mut leads: Vec<ProgramLead> = vec![];
     let mut seq = vec![];
     let mut ends = vec![];
     let mut corners = vec![];
@@ -277,14 +395,69 @@ fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dx
         }
         path.clear();
     };
-    for raw in text.lines() {
-        let l = raw.trim();
-        if l.is_empty() {
-            continue;
-        }
+    // BL96: a contour that stopped before a gap and goes on no further closes
+    // back where it started, the gap its last joint; else it is refused.
+    let close_gap = |path: &mut Vec<P>, cut_moves: &[Cut1], pierce: P, first_arc: Option<(P, P, P, bool)>, joints: &mut Vec<ProgramJoint>| -> Result<(), String> {
+        let last = cut_moves.last().ok_or("a micro-joint gap with no cut before it")?;
+        let g0 = last.1;
+        let mut starts = vec![pierce];
+        starts.extend(path.first().copied());
+        starts.extend(first_arc.map(|a| a.2));
+        let Some((s, fill, _)) = close_fill(last, &starts) else {
+            let d = starts.iter().map(|&q| dist(g0, q)).fold(f64::INFINITY, f64::min);
+            return Err(format!("the cut stops at {} before a micro-joint gap, and nothing goes on cutting that contour ({:.1} mm from where it started)", at_text(g0), d));
+        };
+        path.extend(fill);
+        joints.push(ProgramJoint { from: g0, to: s, pierce });
+        Ok(())
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    for (k, &l) in lines.iter().enumerate() {
         let lead_out_of = after.take();
         if mark && path.len() >= 2 && (l.starts_with("NEXT_L(") || l == "ENDGEO") {
             plain.extend(path.last().copied());
+        }
+        if gap && (l == "PROFILE" || is_move(l) || l.starts_with("LASTLINE(")) {
+            let g0 = path.last().copied().unwrap_or(cur);
+            return Err(format!("the cut stops at {} before a micro-joint gap and goes on without a new pierce (NEXT_L)", at_text(g0)));
+        }
+        if let Some(a) = inside(l, "NEXT_L(").filter(|_| std::mem::take(&mut gap)) {
+            // BL96: after a micro-joint gap. The cut this begins goes on
+            // along the same contour where the gap ends: the contour carries
+            // on, the gap a joint, pierced again here. Else the contour
+            // closes back where it started across the gap.
+            let v = nums(&a);
+            let at = [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
+            let next_mark = v.get(4).copied() == Some(9.0) && v.len() < 6;
+            let last = *cut_moves.last().ok_or("a micro-joint gap with no cut before it")?;
+            let g0 = last.1;
+            let on = if next_mark || v.len() >= 10 { Err("the next thing made isn't a cut".to_string()) } else { restart_at(&lines, k, at) };
+            let mut starts = vec![pierce];
+            starts.extend(path.first().copied());
+            starts.extend(first_arc.flatten().map(|a| a.2));
+            let back = starts.iter().map(|&q| dist(g0, q)).fold(f64::INFINITY, f64::min);
+            let goes_on = on.as_ref().ok().filter(|&&to| dist(g0, to) <= back).and_then(|&to| gap_fill(&last, to).map(|f| (to, f)));
+            if let Some((to, (fill, arc))) = goes_on {
+                let from_at = path.len() - 1;
+                path.extend(fill);
+                if dist(g0, to) >= 1e-9 {
+                    cut_moves.push((g0, to, arc, from_at));
+                    joints.push(ProgramJoint { from: g0, to, pierce: at });
+                }
+                ends.push(to);
+                cur = at;
+                profile = false;
+                split = None;
+                last_arc = false;
+                continue;
+            }
+            if let Err(e) = close_gap(&mut path, &cut_moves, pierce, first_arc.flatten(), &mut joints) {
+                let why = match on {
+                    Ok(to) => format!("the next cut goes on {:.1} mm away, not along the contour", dist(g0, to)),
+                    Err(e) => e,
+                };
+                return Err(format!("{e}; {why}"));
+            }
         }
         if let Some(a) = inside(l, "NEXT_L(") {
             finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
@@ -318,7 +491,7 @@ fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dx
             }
             // Only inside a straight: the move into it a straight too.
             split = (mark && path.len() >= 2 && !last_arc).then(|| path.len() - 1);
-        } else if l.starts_with("G01") || l.starts_with("G02") || l.starts_with("G03") || l.starts_with("G1 ") || l.starts_with("G2 ") || l.starts_with("G3 ") {
+        } else if is_move(l) {
             if !started {
                 continue;
             }
@@ -392,6 +565,13 @@ fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dx
             if std::mem::take(&mut returned) && path.len() > 2 {
                 path.remove(0);
             }
+            // BL96: the cut stops before a micro-joint gap (BL76) and goes
+            // on with the next NEXT_L.
+            if !mark && profile && !cut_moves.is_empty() && a.split(',').nth(2).is_some_and(|t| t.contains('.')) {
+                gap = true;
+                profile = false;
+                continue;
+            }
             // AL19: a cut that ran on past where it started closes there; the
             // rest was its overlap.
             let over = if mark { None } else { ran_past(&cut_moves) };
@@ -420,6 +600,9 @@ fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dx
             profile = false;
             back = mark;
         } else if l == "ENDGEO" {
+            if std::mem::take(&mut gap) {
+                close_gap(&mut path, &cut_moves, pierce, first_arc.flatten(), &mut joints)?;
+            }
             finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
             cut_moves.clear();
             first_arc = None;
@@ -431,8 +614,11 @@ fn read_sub(text: &str) -> (Vec<Vec<P>>, Vec<Vec<P>>, Vec<Vec<P>>, Vec<crate::dx
     if mark && path.len() >= 2 {
         plain.extend(path.last().copied());
     }
+    if gap {
+        close_gap(&mut path, &cut_moves, pierce, first_arc.flatten(), &mut joints)?;
+    }
     finish(&mut path, &mut split, mark, pierce, first_arc.flatten(), &mut loops, &mut open, &mut marks, &mut leads, &mut seq, &mut splits);
-    (loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain)
+    Ok(Sub { loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain, joints })
 }
 
 /// One move of a cut as written: from, to, its arc's centre and turn, and
@@ -600,7 +786,7 @@ fn part_geo(loops: &[Vec<P>], open: &[Vec<P>], marks: &[Vec<P>], seq: &[Piece]) 
     let fills = crate::dxf::triangulate(&outline);
     let hole_fills = holes.iter().flat_map(|h| crate::dxf::triangulate(h)).collect();
     let marks = marks.iter().map(sh).collect();
-    let mut g = CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: x1 - x0, h: y1 - y0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+    let mut g = CustomGeo { outline, holes, fills, hole_fills, marks, texts: vec![], w: x1 - x0, h: y1 - y0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
     // Contour numbers as the part lists them: holes first, then marks and the
     // outline (CS1); open lines cut through after all of those.
     let mark_no = g.mark_numbers();
@@ -716,7 +902,7 @@ pub fn parse_set(files: &[(String, String)], xml: Option<&str>) -> Result<Import
                 im.notes.push(format!("{sub}: subprogram not in the files"));
                 continue;
             };
-            let (loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain) = read_sub(&f.1);
+            let Sub { loops, open, marks, leads, ends, seq, corners, end_joints, splits, plain, joints } = read_sub(&f.1).map_err(|e| format!("{sub}: {e}. The set can't be opened as an editable nesting with that contour; cut it from the program as it is, or nest the part again from its drawing"))?;
             if loops.is_empty() {
                 // A cut-off / free cut: an open path on the sheet; marks in
                 // it are the sheet's own (BL87).
@@ -770,6 +956,8 @@ pub fn parse_set(files: &[(String, String)], xml: Option<&str>) -> Result<Import
                         g.program_plain_ends = plain.iter().filter(|q| one || gm.iter().any(|m| m.last() == Some(*q))).map(|&q| mv(q)).collect();
                         // BL90: and which contours it gave the end micro-joint.
                         g.program_end_joints = end_joints.iter().filter(|q| mine(q)).map(|&q| mv(q)).collect();
+                        // BL96: and the micro-joints it left in them.
+                        g.program_joints = joints.iter().filter(|j| mine(&j.from)).map(|j| j.map(mv)).collect();
                         // BL93: and where its subprogram's zero is, and where what
                         // it cut starts, when it makes only this part.
                         g.program_origin = one.then(|| {
@@ -1146,5 +1334,75 @@ mod progimport_tests {
             assert_eq!(im.sheet_w, w, "{n}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A made-up 200 × 100 plate's outline as the LC5 cuts it with a plain
+    /// micro-joint gap on the bottom edge (0.5 mm, pierced again on its end)
+    /// and one with a lead-in on the right edge (0.6 mm, pierced 6 mm out in
+    /// the scrap), and a round hole with none.
+    const JOINTED_PLATE: &str = "INITPART(1)\r\nNEXT_L(52.5,50.,0,2,1)\r\nG01 G41 X55. Y50.\r\nPROFILE\r\nG03 X45. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,45.,50.,55.,50.,5.,0.)\r\nNEXT_L(100.,107.,1,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG01 X0. Y100.\r\nG01 X0. Y0.\r\nLASTLINE(1,0.,0.,1,0.,0.,120.,0.,0,0)\r\nNEXT_L(120.5,0.,1,1,3)\r\nPROFILE\r\nG01 G42 X200. Y0.\r\nLASTLINE(0,0.,0.6,1,200.,0.,200.,40.,0,0)\r\nNEXT_L(206.,40.6,1,1,3)\r\nG01 G42 X200. Y40.6\r\nPROFILE\r\nG01 X200. Y100.\r\nLASTLINE(0,0,0,1,200.,100.,100.,100.,0,0)\r\nENDGEO\r\n";
+
+    #[test]
+    fn a_contour_cut_in_pieces_round_micro_joints_is_read_as_one() {
+        // BL96: the pieces between the gaps are one outline again, each gap
+        // a joint: where the cut stopped, where it went on, where it pierced.
+        let s = read_sub(JOINTED_PLATE).unwrap();
+        assert_eq!((s.loops.len(), s.open.len()), (2, 0), "{s:?}");
+        let outline = &s.loops[1];
+        assert_eq!(outline[0], [100.0, 100.0], "it starts where its own lead-in put it");
+        assert!((crate::kerf::signed_area2(outline).abs() / 2.0 - 20000.0).abs() < 1e-6, "the whole plate");
+        let j = |from: P, to: P, pierce: P| ProgramJoint { from, to, pierce };
+        assert_eq!(s.joints, vec![j([120.0, 0.0], [120.5, 0.0], [120.5, 0.0]), j([200.0, 40.0], [200.0, 40.6], [206.0, 40.6])]);
+        assert!(!s.joints[0].has_lead() && s.joints[1].has_lead());
+        // The lead-in is the outline's own, as the program cut it.
+        assert_eq!(s.leads[1].pierce, [100.0, 107.0]);
+        // No end micro-joint: the plain gap's LASTLINE(1,…) isn't one.
+        assert!(s.end_joints.is_empty(), "{:?}", s.end_joints);
+    }
+
+    #[test]
+    fn a_micro_joint_on_an_arc_is_read_along_the_arc() {
+        // BL96: a disc cut as two half circles, stopped 1 mm short on the
+        // second one: the gap goes on round the circle.
+        let r = 50.0f64;
+        let th = std::f64::consts::PI + 1.0 / r; // 1 mm short of the left point
+        let (gx, gy) = (100.0 + r * th.cos(), 50.0 + r * th.sin());
+        let disc = format!("INITPART(1)\r\nNEXT_L(100.,107.,0,1,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nG02 X100. Y0. I0. J-50.\r\nLASTLINE(0,0.,1.,2,100.,0.,{gx:.3},{gy:.3},0.,50.)\r\nNEXT_L(50.,50.,1,1,3)\r\nG01 G42 X50. Y50.\r\nPROFILE\r\nLASTLINE(0,0,0,2,50.,50.,100.,100.,50.,0.)\r\nENDGEO\r\n");
+        let s = read_sub(&disc).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.joints.len()), (1, 0, 1), "{s:?}");
+        // Every point of the rebuilt circle is on it, the gap's too.
+        for q in &s.loops[0] {
+            assert!(((q[0] - 100.0).hypot(q[1] - 50.0) - r).abs() < 0.01, "{q:?} off the circle");
+        }
+        assert_eq!(s.joints[0].to, [50.0, 50.0]);
+    }
+
+    #[test]
+    fn a_contour_whose_last_piece_stops_before_its_start_closes_on_a_joint() {
+        // BL96: the joint where the contour starts (as this app writes it,
+        // MJ5): the contour begins at the gap's end with its lead-in and its
+        // last piece stops 0.6 mm before it.
+        let t = "INITPART(1)\r\nNEXT_L(206.,40.6,0,1,3)\r\nG01 G42 X200. Y40.6\r\nPROFILE\r\nG01 X200. Y100.\r\nG01 X0. Y100.\r\nG01 X0. Y0.\r\nG01 X200. Y0.\r\nLASTLINE(0,0.,0.6,1,200.,0.,200.,40.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len()), (1, 0), "{s:?}");
+        assert_eq!(s.loops[0][0], [200.0, 40.6]);
+        assert_eq!(s.joints, vec![ProgramJoint { from: [200.0, 40.0], to: [200.0, 40.6], pierce: [206.0, 40.6] }]);
+    }
+
+    #[test]
+    fn a_micro_joint_that_cant_be_read_back_is_refused_saying_where() {
+        // BL96: a cut that stops before a gap and goes on 676 mm away, or
+        // round a corner, isn't a joint in one contour: the set is refused
+        // rather than opened with the part in loose pieces.
+        let far = "INITPART(1)\r\nNEXT_L(-5.,0.,0,1,3)\r\nG01 G42 X0. Y0.\r\nPROFILE\r\nG01 X0. Y700.\r\nLASTLINE(1,0.,0.,1,0.,700.,400.,700.,0,0)\r\nNEXT_L(400.,24.,1,1,3)\r\nPROFILE\r\nG01 G42 X400. Y0.\r\nLASTLINE(0,0,0,1,400.,0.,0.,0.,0,0)\r\nENDGEO\r\n";
+        let e = read_sub(far).unwrap_err();
+        assert!(e.contains("X400 Y700") && e.contains("micro-joint") && e.contains("676.0 mm away"), "{e}");
+        let corner = JOINTED_PLATE.replace("NEXT_L(206.,40.6,1,1,3)\r\nG01 G42 X200. Y40.6", "NEXT_L(205.6,46.,1,1,3)\r\nG01 G42 X199.6 Y40.4");
+        let e = read_sub(&corner).unwrap_err();
+        assert!(e.contains("X200 Y40") && e.contains("not along the contour"), "{e}");
+        // Through the whole set: the subprogram is named.
+        let sheet = "INITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOFAR701_spf\"\r\nENDNEST\r\n";
+        let e = parse_set(&[("DEMOFAR.SPF".into(), sheet.into()), ("DEMOFAR701.SPF".into(), far.into())], None).unwrap_err();
+        assert!(e.starts_with("DEMOFAR701: the cut stops at X400 Y700") && e.contains("can't be opened"), "{e}");
     }
 }

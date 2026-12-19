@@ -412,6 +412,10 @@ pub struct PartTech {
     /// LE13: process choices for the outline and holes, independent of the base shapes.
     #[serde(default, skip_serializing_if = "SmoothLeads::is_empty")]
     pub smooth_leads: SmoothLeads,
+    /// The micro-joints of the program the part was opened from were
+    /// deleted (BL96): its contours are cut without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_joints_off: bool,
 }
 
 /// LE13: fixed file bits so adding or reordering machine kinds can't move a setting.
@@ -673,6 +677,7 @@ impl Default for PartTech {
             hole_leads: SideLeads::default(),
             outline_leads: SideLeads::default(),
             smooth_leads: SmoothLeads::default(),
+            program_joints_off: false,
         }
     }
 }
@@ -4887,7 +4892,7 @@ pub(crate) mod geo_demo {
         let b = bbox_of(&outline);
         let m = |v: &Vec<P>| v.iter().map(|q| [q[0] - b[0], q[1] - b[1]]).collect::<Vec<P>>();
         let (w, h) = (b[2] - b[0], b[3] - b[1]);
-        let g = crate::dxf::CustomGeo { outline: m(&outline), holes: holes.iter().map(m).collect(), fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w, h, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+        let g = crate::dxf::CustomGeo { outline: m(&outline), holes: holes.iter().map(m).collect(), fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w, h, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         part(name, Shape::Custom, w, h, Some(g))
     }
 

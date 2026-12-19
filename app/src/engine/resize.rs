@@ -416,7 +416,8 @@ fn nested_inside(parts: &[Part], sheets: &[Vec<Placed>], i: usize, p: &Plan, ord
 
 /// FO8: a part opened from a machine program keeps what the program gave a
 /// resized contour: its move ends, corners and joint go out or in with it,
-/// and so does its lead while the pierce still lands in the scrap.
+/// and so does its lead while the pierce still lands in the scrap, and its
+/// micro-joints (BL96).
 fn program_follows(g: &mut CustomGeo, moved: &[Moved], shift: P) {
     let back = |q: P| [q[0] - shift[0], q[1] - shift[1]];
     let follow = |q: P| back(moved.iter().find(|m| m.held(q)).map_or(q, |m| m.follow(q)));
@@ -445,6 +446,15 @@ fn program_follows(g: &mut CustomGeo, moved: &[Moved], shift: P) {
             (dist(l.pierce, l.at) < 1e-6 || scrap(l.pierce)) && l.out.is_none_or(|x| scrap(x.to))
         })
     });
+    // BL96: and each micro-joint, its re-pierce moving with its gap's end.
+    for j in &mut g.program_joints {
+        let m = moved.iter().find(|m| m.held(j.from));
+        let by = |from: P, q: P| {
+            let to = m.map_or(from, |m| m.follow(from));
+            back([q[0] + to[0] - from[0], q[1] + to[1] - from[1]])
+        };
+        *j = crate::dxf::ProgramJoint { from: by(j.from, j.from), to: by(j.to, j.to), pierce: by(j.to, j.pierce) };
+    }
 }
 
 #[cfg(test)]

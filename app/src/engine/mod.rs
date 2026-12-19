@@ -1619,6 +1619,8 @@ impl TechEdit {
                     x.joint_every_machine = None;
                     x.joint_picks = [None; 12];
                     x.joint_features = Default::default();
+                    // BL96: and the joints the program it was opened from left.
+                    x.program_joints_off = true;
                 }
             }
             TechEdit::Loops(on) => {

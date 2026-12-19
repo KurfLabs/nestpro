@@ -12,9 +12,14 @@ use serde::{Deserialize, Serialize};
 /// What a job file says it is, and the newest layout version this build
 /// reads. Layout 2: a part on a sheet may sit at an angle that isn't a
 /// quarter turn (HM14), which older builds would show and cut at the wrong
-/// angle, so they refuse it ("made by a newer version").
+/// angle, so they refuse it ("made by a newer version"). Layout 3: a part
+/// opened from a machine program keeps the micro-joints the program left
+/// (BL96), which older builds would cut through.
 pub const FORMAT: &str = "nestpro-job";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// A job with a part at a free angle and no program's micro-joints is
+/// written as layout 2.
+pub const VERSION_FREE_ANGLES: u32 = 2;
 /// A job with every part on a quarter turn is written as layout 1, which
 /// older builds still open.
 pub const VERSION_QUARTER_TURNS: u32 = 1;
@@ -129,9 +134,16 @@ pub struct JobFile {
     pub zoned: Option<bool>,
 }
 
-/// The layout a job needs: 2 only when a part sits at a free angle.
+/// The layout a job needs: 3 only when a part keeps a program's
+/// micro-joints, 2 only when a part sits at a free angle.
 pub fn layout_for(job: &JobFile) -> u32 {
-    if job.sheets.iter().flatten().any(|p| !p.spin.is_none()) { VERSION } else { VERSION_QUARTER_TURNS }
+    if job.parts.iter().any(|p| p.custom.as_ref().is_some_and(|c| !c.program_joints.is_empty())) {
+        VERSION
+    } else if job.sheets.iter().flatten().any(|p| !p.spin.is_none()) {
+        VERSION_FREE_ANGLES
+    } else {
+        VERSION_QUARTER_TURNS
+    }
 }
 
 /// The job as written to its file, marked with the layout it needs, with
@@ -325,6 +337,12 @@ mod jobfile_tests {
         assert_eq!(version(&j), Some(1));
         j.sheets[0].push(Placed { x: 300.0, y: 10.0, ..crate::nest::oriented(&part, 0, 30.0, false) });
         assert_eq!(version(&j), Some(2));
+        // BL96: a part that keeps a program's micro-joints needs layout 3,
+        // which older builds refuse rather than cut through the joints.
+        let mut with_joints = j.clone();
+        let geo = crate::dxf::CustomGeo { program_joints: vec![crate::dxf::ProgramJoint { from: [100.0, 10.0], to: [100.0, 10.5], pierce: [105.0, 10.5] }], ..Default::default() };
+        with_joints.parts[0].custom = Some(std::sync::Arc::new(geo));
+        assert_eq!(version(&with_joints), Some(3));
         let d = crate::testdir::TestDir::new("layout");
         std::fs::create_dir_all(&d).unwrap();
         let path = d.join("DEMO-001.snjob");

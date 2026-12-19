@@ -1609,7 +1609,7 @@ mod drawing_tests {
         use crate::dxf::{Contour, ContourState, CustomGeo};
         let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let contours = vec![Contour::new(rect(20.0, 10.0, 60.0, 30.0), true, ContourState::Cut), Contour::new(rect(0.0, 0.0, 100.0, 50.0), true, ContourState::Cut), Contour::new(vec![[30.0, 30.0], [30.0, 45.0]], false, ContourState::NoCut)];
-        let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+        let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         g.apply_states();
         let mut a = crate::App::new(None);
         a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(std::sync::Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
