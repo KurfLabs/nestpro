@@ -8919,6 +8919,18 @@
   "source": "BL95"
  },
  {
+  "name": "Opened micro-joints",
+  "group": "BLM LC5",
+  "value": "an opened program's contour cut in pieces round micro-joint gaps is one contour again, each gap a joint (where the cut stopped, went on and pierced again); written back with its own start and lead-in, each gap and re-pierce, no lead-out, ending as the program ended it; a gap that can't be read that way refuses the set",
+  "source": "BL96"
+ },
+ {
+  "name": "Opened micro-joint gap limits",
+  "group": "import",
+  "value": "a gap read as a joint is at most 10 mm: along the arc the cut stopped on when its end is on that circle within 0.01 mm and a quarter turn or less on, else a straight within 10 degrees of the cut's way",
+  "source": "BL96"
+ },
+ {
   "name": "Opened overlap and lead-out",
   "group": "Leads",
   "value": "a part opened from a program keeps a cut's overlap (run past its start by more than 0.01 mm and less than half its length) and its one-move lead-out; none for a copy mirrored the other way",

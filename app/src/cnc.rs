@@ -1788,8 +1788,16 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 (fixed, false)
             };
             let breaks = element_breaks(&pts);
+            // BL96: a part opened from a program keeps the micro-joints the
+            // program left in each contour while it has its technology of its
+            // own, they weren't deleted and no joint rule is set for that
+            // contour; joints spaced part-wide leave such a contour as it is.
+            let prog: Vec<((f64, f64), Vec<P>)> = match &part.custom {
+                Some(c) if part.tech.is_some() && !tech.program_joints_off && tech.joint_rule(ci).is_none() => program_joint_spans(c, pl, &pts, per),
+                _ => vec![],
+            };
             let mut spans: Vec<((f64, f64), bool)> = vec![];
-            if n_joints > 0 && gap > 0.0 {
+            if n_joints > 0 && gap > 0.0 && prog.is_empty() {
                 if corner_mode {
                     for sp in corner_joint_spans(&pts, n_joints, gap) {
                         spans.push((sp, true));
@@ -1850,6 +1858,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             // refused (rules MJ1, MJ2). The lead point's size is the lead-out length
             // (estimated: the original's field for it isn't known).
             let mut near: Vec<(P, f64)> = if lead_len > 0.0 || tech.lead_in > 0.0 { vec![(pts[0], tech.lead_out.max(0.0))] } else { vec![] };
+            near.extend(prog.iter().map(|((a, b), _)| (point_at(&pts, (a + b) / 2.0), b - a)));
             let spans: Vec<((f64, f64), bool)> = spans
                 .into_iter()
                 .filter(|&((a, b), _)| {
@@ -1886,11 +1895,28 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             } else {
                 vec![]
             };
+            // BL96: the program's joints among them, each gap pierced again
+            // as the program did: on its end, or with its straight lead-in
+            // from the scrap; none has a lead-out.
+            let has_prog = !prog.is_empty();
+            if has_prog {
+                let mut all: Vec<((f64, f64), (Vec<P>, Vec<P>))> = joints.iter().enumerate().map(|(k, &(a, b))| ((a, b), joint_leads.get(k).cloned().unwrap_or_else(|| (vec![point_at(&pts, a)], vec![point_at(&pts, b)])))).collect();
+                all.extend(prog.into_iter().map(|((a, b), back)| ((a, b), (vec![point_at(&pts, a)], back))));
+                all.sort_by(|x, y| x.0 .0.total_cmp(&y.0 .0));
+                joints = all.iter().map(|x| x.0).collect();
+                joint_leads = all.into_iter().map(|x| x.1).collect();
+            }
             // A contour with joints that have leads starts at its first joint's
             // lead-in (rule MJ5):
             // no separate lead-in; the cut ends at that joint's lead-out.
-            let closing = !inner && man.is_none() && picked.is_none() && edit.is_none() && !joint_leads.is_empty();
-            if closing {
+            // BL96: a program's contour keeps its own start: it closes on a
+            // joint only where the program's last joint ends at its start.
+            let closing = if has_prog { joints.last().is_some_and(|j| j.1 >= per - 1e-6) } else { !inner && man.is_none() && picked.is_none() && edit.is_none() && !joint_leads.is_empty() };
+            if closing && has_prog {
+                lead_out = None;
+                lead_out_path.clear();
+                overlap = 0.0;
+            } else if closing {
                 let (ja, jb) = joints[0];
                 let w = jb - ja;
                 let sp = point_at(&pts, jb);
@@ -1954,7 +1980,10 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             // the program wrote one (`LASTLINE(1,…)`, a 0 mm joint); the
             // original classed the part as drawn, which a program written
             // turned no longer shows.
-            let end_micro = if !joints.is_empty() {
+            let end_micro = if has_prog && !closing {
+                // BL96: a program's jointed contour ends as the program ended it.
+                program_joint.and_then(|had| had.then_some(0.0))
+            } else if !joints.is_empty() {
                 None
             } else if let Some(had) = program_joint {
                 had.then_some(0.0)
@@ -2407,6 +2436,34 @@ pub fn corner_joint_spans(pts: &[P], n: u32, w: f64) -> Vec<(f64, f64)> {
     (0..n).map(|k| corners[k * corners.len() / n]).map(|(d, ang)| crate::joints::corner_span(d, ang, w)).collect()
 }
 
+/// BL96: the micro-joints the program a part was opened from left in the
+/// contour `pts` (sheet coordinates, `per` long) of the copy `pl`: each gap's
+/// span along it, the one that ends where it starts ending at `per`, and
+/// where the head pierces again after it: its lead-in from the scrap to the
+/// gap's end, or the gap's end alone. Joints the contour doesn't run through
+/// (edited away) are left out.
+fn program_joint_spans(c: &crate::dxf::CustomGeo, pl: &Placed, pts: &[P], per: f64) -> Vec<((f64, f64), Vec<P>)> {
+    c.program_joints
+        .iter()
+        .filter_map(|j| {
+            let (from, to) = (pl.map(j.from), pl.map(j.to));
+            let (_, qa, a) = project_on(pts, from);
+            let (_, qb, mut b) = project_on(pts, to);
+            if dist(qa, from) > 0.01 || dist(qb, to) > 0.01 {
+                return None;
+            }
+            if b <= a && (b < 1e-6 || per - b < 1e-6) {
+                b = per;
+            }
+            if b <= a + 1e-9 {
+                return None;
+            }
+            let end = point_at(pts, b);
+            Some(((a, b), if j.has_lead() { vec![pl.map(j.pierce), end] } else { vec![end] }))
+        })
+        .collect()
+}
+
 /// A joint's lead-out (from the gap's start out into the scrap) and lead-in
 /// (from the scrap back to the gap's end), see `joints::lead_paths` (AM6):
 /// D off the contour, leaning away from the gap by D / tan(angle) for the
@@ -2757,7 +2814,7 @@ mod kerf_plan_tests {
     }
     /// A drawing part from outline and holes as drawn (direction kept).
     fn drawn(outline: Vec<P>, holes: Vec<Vec<P>>) -> Part {
-        let g = crate::dxf::CustomGeo { w: 100.0, h: 60.0, outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+        let g = crate::dxf::CustomGeo { w: 100.0, h: 60.0, outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         part(Shape::Custom, 100.0, 60.0, Some(g))
     }
     fn sides(p: &SheetPlan) -> Vec<(bool, Side)> {
@@ -2903,7 +2960,7 @@ mod kerf_plan_tests {
             let a = k as f64 * std::f64::consts::TAU / 48.0;
             [100.0 + 3.0 * a.cos(), 50.0 + 3.0 * a.sin()]
         }).collect();
-        part.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { outline: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], holes: vec![hole], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 200.0, h: 100.0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] }));
+        part.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { outline: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], holes: vec![hole], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 200.0, h: 100.0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] }));
         part.shape = Shape::Custom;
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material, thickness, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };

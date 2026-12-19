@@ -1815,13 +1815,19 @@ pub fn cut_settings(part: &Part) -> String {
     let mut text = match part.tech {
         None => "Automatic settings".to_owned(),
         Some(t) => {
+            // BL96: the joints the program it was opened from left, until deleted.
+            let program = part.custom.as_ref().filter(|_| !t.program_joints_off).map_or(0, |c| c.program_joints.len());
+            let s = |n: usize| if n == 1 { "" } else { "s" };
             let mut detail = if t.joint_features.iter().any(Option::is_some) {
                 "Custom settings · Micro-joints by feature".to_owned()
             } else if t.joint_every > 0.0 {
                 "Custom settings · Automatic joint spacing".to_owned()
+            } else if t.micro_joints == 0 && program > 0 {
+                format!("Custom settings · {program} micro-joint{} from the program", s(program))
             } else {
-                format!("Custom settings · {} micro-joint{}", t.micro_joints, if t.micro_joints == 1 { "" } else { "s" })
+                format!("Custom settings · {} micro-joint{}", t.micro_joints, s(t.micro_joints as usize))
             };
+            if program > 0 && !detail.ends_with("from the program") { detail.push_str(&format!(" + {program} from the program")); }
             let picked = t.joint_picks.iter().flatten().count();
             if picked > 0 { detail.push_str(&format!(" + {picked} by hand")); }
             detail
@@ -4424,6 +4430,13 @@ mod part_editor_tests {
         let detail = super::cut_settings(p);
         assert!(detail.contains("Automatic joint spacing") && detail.contains("1 by hand"), "{detail}");
         assert!(!detail.contains("6 micro-joints"));
+        // BL96: a part opened from a program counts the joints it left, until deleted.
+        let joint = crate::dxf::ProgramJoint { from: [10.0, 0.0], to: [10.5, 0.0], pierce: [10.5, 0.0] };
+        p.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { program_joints: vec![joint; 2], ..Default::default() }));
+        p.tech = Some(crate::nest::PartTech::default());
+        assert_eq!(super::cut_settings(p), "Custom settings · 2 micro-joints from the program");
+        p.tech = Some(crate::nest::PartTech { program_joints_off: true, ..Default::default() });
+        assert_eq!(super::cut_settings(p), "Custom settings · 0 micro-joints");
     }
 
     #[test]

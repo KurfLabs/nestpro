@@ -132,6 +132,8 @@ pub fn turn_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, deg: 
     geo.hole_fills.iter_mut().for_each(all);
     geo.marks.iter_mut().for_each(all);
     geo.contours.iter_mut().for_each(|c| all(&mut c.pts));
+    // BL96: the micro-joints of the program it was opened from too.
+    geo.program_joints.iter_mut().for_each(|j| *j = j.map(f));
     let turn_text = |x: &mut crate::nest::PartText| {
         x.at = f(x.at);
         x.angle = crate::nest::norm_angle(x.angle + 90.0 * k as f64);
