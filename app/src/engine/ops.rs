@@ -8667,7 +8667,7 @@ mod parity {
             ("design::count_button(ui, ", false), ("design::danger(ui, ", false), ("design::choice(ui, ", false), ("preset(ui, ", false),
             ("design::menu(ui, ", false), ("design::action_link(ui, ", false), ("design::tab(ui, ", false), ("design::search(ui, ", true),
             ("design::reference_menu(ui, ", false), ("design::filtered_picker(ui, ", false), ("design::search_field(ui, ", true), ("design::search_input(ui, ", true), ("menu_row(ui, ", true), ("action_button(ui, ", false),
-            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("spread_button(ui, ", false), ("mark_button(ui, ", false),
+            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("spread_button(ui, ", false), ("even_button(ui, ", false), ("mark_button(ui, ", false),
             (".button(", false), ("Button::new(", false), (".small_button(", false), (".menu_button(", false),
             (".selectable_value(", true), (".radio_value(", true), (".link(", false),
             (".selectable_label(", true), (".checkbox(", true), ("Checkbox::new(", true), ("wiz_primary(ui, ", false),

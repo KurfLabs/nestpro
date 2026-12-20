@@ -1120,25 +1120,35 @@ impl App {
         let (now, ctrl) = ui.input(|i| (i.time, i.modifiers.command));
         let off = "Select two or more parts on the sheet to spread them.";
         let by = self.len_txt(self.cfg.nesting.step);
+        let u = self.cfg.nesting.units;
         ui.vertical(|ui| {
             ui.add_space(6.0);
+            // The step each press spreads by, the same movement value as the
+            // Move group's. It stays usable with nothing selected, so the
+            // folded group's popup always has a control to Tab to.
             ui.horizontal(|ui| {
-                ui.label(design::caption(ui, "Even"))
-                    .on_hover_text("Spread the selected parts out from their middle, or pull them back in: every gap between neighbouring columns and rows changes by the step");
+                ui.label(design::caption(ui, "Step"))
+                    .on_hover_text("The movement value: each spread widens or narrows every gap between the selected parts' columns and rows this far (Ctrl+R). The same value as the Move group's step.");
+                let r = crate::units::drag_len(ui, &mut self.cfg.nesting.step, u, 1000.0).accessible_name("Spread step");
+                ui.label(design::secondary("Shift + arrow"));
+                if r.changed() {
+                    self.cfg.nesting.step = self.cfg.nesting.step.max(0.001);
+                }
+                if r.drag_stopped() || r.lost_focus() {
+                    self.save_prefs();
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let mut spread_button = |ui: &mut egui::Ui, label: &str, mark: Mark, together: bool, tip: &str| {
+                let mut even_button = |ui: &mut egui::Ui, label: &str, mark: Mark, together: bool, tip: &str| {
                     if mark_button(ui, label, mark, has, 28.0).on_hover_text(tip).on_disabled_hover_text(off).clicked() {
                         self.spread_selected(Spread::Out, together, ctrl, now);
                     }
                 };
-                spread_button(ui, "Explode", Mark::Explode, false, &format!("Explode: every gap between the selected parts' columns and rows grows by {by}, about their middle (Shift + Page Up).\nCtrl + click: as far as there is room."));
-                spread_button(ui, "Pull in", Mark::PullIn, true, &format!("Pull in: every gap shrinks by {by}, down to the part gap (Shift + Page Down).\nCtrl + click: right in to the part gap."));
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(design::caption(ui, "Spread"))
-                    .on_hover_text("Spread the selected parts toward one side: the column or row on the other side stays put and every gap grows by the step");
-                ui.spacing_mut().item_spacing.x = 3.0;
+                even_button(ui, "Explode", Mark::Explode, false, &format!("Explode: every gap between the selected parts' columns and rows grows by {by}, about their middle (Shift + Page Up).\nCtrl + click: as far as there is room."));
+                even_button(ui, "Pull in", Mark::PullIn, true, &format!("Pull in: every gap shrinks by {by}, down to the part gap (Shift + Page Down).\nCtrl + click: right in to the part gap."));
+                ui.add_space(8.0);
                 let mut spread_button = |ui: &mut egui::Ui, label: &str, dir: Dir| {
                     let name = dir.name();
                     let tip = format!("Spread {name}: the parts furthest {} stay, every gap grows by {by} (Shift + {name}).\nCtrl + click: as far as there is room (Ctrl + Shift + {name}).", dir_opposite(dir));
