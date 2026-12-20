@@ -4569,6 +4569,30 @@
   "source": "MECHANICS HM21"
  },
  {
+  "name": "spread a selection",
+  "group": "moving parts by hand",
+  "value": "every gap between neighbouring columns (rows) grows by the distance: explode from the middle (columns then rows; a side at the margin stays, the rest spreads away from it) or toward a side, the far column staying; Shift + arrow / Shift + Page Up by the step, + Ctrl as far as there is room",
+  "source": "MECHANICS HM22"
+ },
+ {
+  "name": "spread columns and rows",
+  "group": "moving parts by hand",
+  "value": "box centres within 1 mm along an axis are one column (row); column k moves k × the distance, from the middle (k − (n − 1) / 2) ×",
+  "source": "MECHANICS HM23"
+ },
+ {
+  "name": "spread stops",
+  "group": "moving parts by hand",
+  "value": "as far as it can: at the sheet margin, a part that stays at the part gap (Collision on), never two selected parts closer than the gap; what was already wrong doesn't hold it back",
+  "source": "MECHANICS HM24"
+ },
+ {
+  "name": "pull in",
+  "group": "moving parts by hand",
+  "value": "every gap shrinks by the distance, columns then rows, down to the part gap; no column passes the next (Shift + Page Down)",
+  "source": "MECHANICS HM25"
+ },
+ {
   "name": "technology table and time file",
   "group": "machining time and speeds",
   "value": "CF A019 (table) / A026 (time file), beside the CF or technology file; else <name>.TT<n> / .TM<n>; xxxxxxxx.xxx = none",

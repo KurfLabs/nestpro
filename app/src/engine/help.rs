@@ -13,6 +13,7 @@ pub const BRIEF_MAX: usize = 300;
 /// Short forms written by hand, for operations whose help doesn't start
 /// with a sentence or two that say what the operation is for.
 pub const BRIEFS: &[(&str, &str)] = &[
+    ("spread", "Spread placed parts apart evenly (from their middle, or toward one side) or pull them together; every gap between their columns and rows changes by the same distance, stopping at the margin or the part gap."),
     ("info", "Job report: the sheet (size, material, thickness, gas), what nest will nest on (the stock or the job's sheet size, and why), every part (ordered, nested, missing), every sheet (usage, cut length, time, remnant) and warnings. sheet=N also lists the parts placed on that sheet."),
     ("import-program", "Open machine programs as a new editable job: a ByStar Fiber laser job (.bvc) or a BLM LC5 program set (.zip, its .XML, or a Lantek .nxp), with its parts, where they sit, the sheet, material and thickness. Each part keeps its leads and cut order as the programs had them."),
     ("work-order", "The open job's work order and review. mode=status (default): whether it waits for a programmer's review, the questions left, every part with its orders and papers, what isn't nested, and what to do next. mode=ask leaves the programmer a question about a part or contours; mode=unask takes one back."),

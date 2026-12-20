@@ -9,6 +9,7 @@ use crate::design::{self, Tone};
 use crate::engine::arrange::{self, Dir};
 use crate::engine::pattern::{self, Over};
 use crate::engine::selection::{Take, Window};
+use crate::engine::spread::{self, Spread};
 use crate::nest::{self, Placed, P};
 use crate::theme::th;
 use crate::App;
@@ -185,6 +186,41 @@ impl App {
         };
     }
 
+    /// Shift + arrow spreads the selection toward that side by the movement
+    /// value, Shift + Page Up / Page Down from its middle (explode) or back
+    /// together; with Ctrl, as far as there is room (HM22–HM25). Presses in a
+    /// row make one undo step.
+    pub fn spread_selected(&mut self, how: Spread, together: bool, to_end: bool, now: f64) {
+        let sel = self.selection();
+        let si = self.cur_sheet;
+        if sel.is_empty() || si >= self.result.sheets.len() {
+            self.status = "Select parts on the sheet first (click, Shift+click or drag a window), then spread them.".into();
+            return;
+        }
+        let f = self.result.format(si, &self.spec);
+        let by = if to_end { f64::INFINITY } else { self.cfg.nesting.step };
+        match spread::spread(&self.parts, &self.result.sheets[si], &sel, how, by, together, &self.spec, &f, self.collision) {
+            Ok(r) => {
+                let before = self.snapshot();
+                for &(i, p) in &r.places {
+                    self.result.sheets[si][i] = p;
+                }
+                self.push_undo_coalesced(before, now);
+                self.refresh();
+                let way = if together { "together" } else { how.name() };
+                let gaps = r.gaps(|v| self.len_txt(v));
+                self.status = match r.stopped {
+                    Some(why) => format!("Spread {} {way}: {gaps} — as far as it goes, {why}.", self.sel_label(&sel)),
+                    None => format!("Spread {} {way}: {gaps}. Again to go further; Ctrl+Z puts them back.", self.sel_label(&sel)),
+                };
+                if together {
+                    self.status = self.status.replacen("Spread", "Pulled", 1);
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     /// Parts are being dragged or turned by hand: the cut plan and overlap
     /// list on screen are from before.
     pub fn moving_parts(&self) -> bool {
@@ -247,6 +283,8 @@ impl App {
         let now = ctx.input(|i| i.time);
         let arrows = [(Key::ArrowLeft, Dir::Left), (Key::ArrowRight, Dir::Right), (Key::ArrowDown, Dir::Down), (Key::ArrowUp, Dir::Up)];
         let mut moves: Vec<(Dir, bool)> = vec![];
+        // Shift (+ Ctrl) + arrow / Page Up / Page Down: spread (HM22).
+        let mut spreads: Vec<(Spread, bool, bool)> = vec![];
         let mut pan = Vec2::ZERO;
         let mut zoom = 0i32;
         let (mut turn, mut mirror, mut all, mut step, mut esc, mut typed, mut copy) = (None::<f64>, None, false, false, false, false, false);
@@ -255,6 +293,21 @@ impl App {
         let fixed = if self.cfg.nesting.keys_clockwise { -1.0 } else { 1.0 };
         let has = self.sel_placed.is_some();
         ctx.input_mut(|i| {
+            // Taken first: the patterns below also match with Shift held.
+            // With nothing selected, Shift + arrows still move the view.
+            for (k, d) in arrows.into_iter().filter(|_| has) {
+                for _ in 0..i.count_and_consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k) {
+                    spreads.push((Spread::Toward(d), false, true));
+                }
+            }
+            for (k, together) in [(Key::PageUp, false), (Key::PageDown, true)].into_iter().filter(|_| has) {
+                for _ in 0..i.count_and_consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k) {
+                    spreads.push((Spread::Out, together, true));
+                }
+                for _ in 0..i.count_and_consume_key(Modifiers::SHIFT, k) {
+                    spreads.push((Spread::Out, together, false));
+                }
+            }
             for (k, d) in arrows {
                 // Every press counts (a held key repeats).
                 for _ in 0..i.count_and_consume_key(Modifiers::ALT, k) {
@@ -262,6 +315,9 @@ impl App {
                 }
                 for _ in 0..i.count_and_consume_key(Modifiers::COMMAND, k) {
                     moves.push((d, true));
+                }
+                for _ in 0..if has { i.count_and_consume_key(Modifiers::SHIFT, k) } else { 0 } {
+                    spreads.push((Spread::Toward(d), false, false));
                 }
                 // Plain arrows look around the sheet (HM13).
                 let n = i.count_and_consume_key(Modifiers::NONE, k) as f32;
@@ -303,9 +359,13 @@ impl App {
         });
         if !has {
             moves.clear();
+            spreads.clear();
         }
         for (d, end) in moves {
             self.nudge(d, end, now);
+        }
+        for (how, together, end) in spreads {
+            self.spread_selected(how, together, end, now);
         }
         self.sheet_pan(pan);
         // About the middle of the view, by the keyboard zoom factor, a
@@ -408,7 +468,7 @@ impl App {
                 self.status = match (n, win.take) {
                     (0, Take::Inside) => "No part lies wholly inside the window — drag to the left to take the parts it touches.".into(),
                     (0, Take::Touching) => "The window touches no part.".into(),
-                    _ => format!("{n} part(s) selected — Alt+arrows move them by the step, Ctrl+arrows slide them to the next part."),
+                    _ => format!("{n} part(s) selected — Alt+arrows move them by the step, Ctrl+arrows slide them to the next part, Shift+arrows spread them."),
                 };
             }
             self.panning = false;
@@ -985,6 +1045,15 @@ impl App {
         if let Some(deg) = arg("--turn-sel=").and_then(|v| v.parse::<f64>().ok()) {
             self.turn_selected_by(deg);
         }
+        // --spread=out,3: three presses of Explode (HM22).
+        if let Some(v) = arg("--spread=") {
+            let (how, n) = v.split_once(',').unwrap_or((v.as_str(), "1"));
+            if let Some(how) = Spread::parse(how) {
+                for k in 0..n.parse::<usize>().unwrap_or(1) {
+                    self.spread_selected(how, false, false, k as f64);
+                }
+            }
+        }
         if let Some(deg) = arg("--turn-drag=").and_then(|v| v.parse::<f64>().ok()) {
             let s = 0.5;
             if let Some((c, h)) = self.turn_handle(s) {
@@ -1039,6 +1108,48 @@ impl App {
                 slide_button(ui, "Slide down", Dir::Down);
                 slide_button(ui, "Slide up", Dir::Up);
                 slide_button(ui, "Slide right", Dir::Right);
+            });
+        });
+    }
+
+    /// The ribbon's Spread group (HM22–HM25): explode the selection from its
+    /// middle or pull it back together, or spread it toward one side; each
+    /// click by the movement value, Ctrl + click as far as there is room.
+    // ui-check sheets-home the_spread_buttons_explode_a_selection_and_spread_it_up
+    pub fn spread_group(&mut self, ui: &mut egui::Ui, has: bool) {
+        let (now, ctrl) = ui.input(|i| (i.time, i.modifiers.command));
+        let off = "Select two or more parts on the sheet to spread them.";
+        let by = self.len_txt(self.cfg.nesting.step);
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(design::caption(ui, "Even"))
+                    .on_hover_text("Spread the selected parts out from their middle, or pull them back in: every gap between neighbouring columns and rows changes by the step");
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let mut spread_button = |ui: &mut egui::Ui, label: &str, mark: Mark, together: bool, tip: &str| {
+                    if mark_button(ui, label, mark, has, 28.0).on_hover_text(tip).on_disabled_hover_text(off).clicked() {
+                        self.spread_selected(Spread::Out, together, ctrl, now);
+                    }
+                };
+                spread_button(ui, "Explode", Mark::Explode, false, &format!("Explode: every gap between the selected parts' columns and rows grows by {by}, about their middle (Shift + Page Up).\nCtrl + click: as far as there is room."));
+                spread_button(ui, "Pull in", Mark::PullIn, true, &format!("Pull in: every gap shrinks by {by}, down to the part gap (Shift + Page Down).\nCtrl + click: right in to the part gap."));
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(design::caption(ui, "Spread"))
+                    .on_hover_text("Spread the selected parts toward one side: the column or row on the other side stays put and every gap grows by the step");
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let mut spread_button = |ui: &mut egui::Ui, label: &str, dir: Dir| {
+                    let name = dir.name();
+                    let tip = format!("Spread {name}: the parts furthest {} stay, every gap grows by {by} (Shift + {name}).\nCtrl + click: as far as there is room (Ctrl + Shift + {name}).", dir_opposite(dir));
+                    if mark_button(ui, label, Mark::Spread(dir), has, 28.0).on_hover_text(tip).on_disabled_hover_text(off).clicked() {
+                        self.spread_selected(Spread::Toward(dir), false, ctrl, now);
+                    }
+                };
+                spread_button(ui, "Spread left", Dir::Left);
+                spread_button(ui, "Spread down", Dir::Down);
+                spread_button(ui, "Spread up", Dir::Up);
+                spread_button(ui, "Spread right", Dir::Right);
             });
         });
     }
@@ -1440,5 +1551,98 @@ mod pattern_tests {
         a.set_selection(vec![]);
         a.start_pattern(None);
         assert!(!a.pattern_on() && a.status.contains("Select the parts"), "{}", a.status);
+    }
+}
+
+/// The side opposite `d`, for help texts ("left" for right).
+fn dir_opposite(d: Dir) -> &'static str {
+    match d {
+        Dir::Left => "right",
+        Dir::Right => "left",
+        Dir::Down => "up",
+        Dir::Up => "down",
+    }
+}
+
+#[cfg(test)]
+mod spread_ui_tests {
+    use crate::App;
+    use crate::nest::Placed;
+    use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// The ribbon's Spread group, drawn as the window draws it, with the
+    /// accessibility tree on so the icon buttons are found by their names.
+    struct Group {
+        ctx: egui::Context,
+        t: f64,
+        out: Option<egui::FullOutput>,
+    }
+
+    impl Group {
+        fn frame(&mut self, app: &mut App, events: Vec<Event>, modifiers: Modifiers) {
+            self.t += 0.05;
+            let mut ev = vec![Event::ModifiersChanged(modifiers)];
+            ev.extend(events);
+            let raw = RawInput { events: ev, time: Some(self.t), ..Default::default() };
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                ui.horizontal(|ui| app.spread_group(ui, true));
+            });
+            out.textures_delta.clear();
+            self.out = Some(out);
+        }
+
+        fn at(&self, label: &str) -> Pos2 {
+            let tree = self.out.as_ref().and_then(|o| o.platform_output.accesskit_update.as_ref()).expect("accessibility tree");
+            let b = tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("no {label}"));
+            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        }
+
+        fn click(&mut self, app: &mut App, label: &str, modifiers: Modifiers) {
+            let pos = self.at(label);
+            self.t += 1.0;
+            self.frame(app, vec![Event::PointerMoved(pos)], modifiers);
+            for pressed in [true, false] {
+                self.frame(app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }], modifiers);
+            }
+            self.frame(app, vec![], Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn the_spread_buttons_explode_a_selection_and_spread_it_up() {
+        // HM22: a 2 × 2 group in the middle of a clear sheet.
+        let mut app = App::new(Some("demo.png".into()));
+        app.cfg.nesting.step = 10.0;
+        app.cur_sheet = 0;
+        let (w, h) = app.parts[0].bbox();
+        let g = app.spec.gap;
+        let (x0, y0) = (app.spec.w / 2.0 - w - g, app.spec.h / 2.0 - h - g);
+        let at = |c: f64, r: f64| Placed { part: 0, x: x0 + c * (w + g), y: y0 + r * (h + g), w, h, turns: 0, mirror: false, spin: Default::default() };
+        if app.result.sheets.is_empty() {
+            app.result.sheets.push(vec![]);
+        }
+        app.result.sheets[0] = vec![at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)];
+        app.set_selection(vec![0, 1, 2, 3]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut grp = Group { ctx, t: 0.0, out: None };
+        for _ in 0..3 {
+            grp.frame(&mut app, vec![], Modifiers::NONE);
+        }
+        let s = |app: &App| app.result.sheets[0].clone();
+        let close = |a: f64, b: f64| (a - b).abs() < 0.01;
+        // Explode: each gap 10 wider, about the middle.
+        grp.click(&mut app, "Explode", Modifiers::NONE);
+        let p = s(&app);
+        assert!(close(p[0].x, x0 - 5.0) && close(p[1].x, x0 + w + g + 5.0) && close(p[0].y, y0 - 5.0) && close(p[2].y, y0 + h + g + 5.0), "{p:?}\n{}", app.status);
+        // Spread up: the bottom row stays, the top row goes up 10 more.
+        grp.click(&mut app, "Spread up", Modifiers::NONE);
+        let q = s(&app);
+        assert!(close(q[0].y, p[0].y) && close(q[2].y, p[2].y + 10.0) && close(q[1].x, p[1].x), "{q:?}\n{}", app.status);
+        // Pull in, Ctrl + click: back to the part gap.
+        grp.click(&mut app, "Pull in", Modifiers::COMMAND);
+        let r = s(&app);
+        assert!(close(r[1].x - r[0].x, w + g) && close(r[2].y - r[0].y, h + g), "{r:?}\n{}", app.status);
+        assert!(app.status.starts_with("Pulled 4 parts together"), "{}", app.status);
     }
 }
