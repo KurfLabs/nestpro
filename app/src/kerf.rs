@@ -911,6 +911,14 @@ pub fn compensate(c: &mut crate::cnc::Contour, comp: &ContourComp, o: &SystemOpt
         if joints[k].1 <= joints[k].0 {
             joints[k].1 = (joints[k].0 + (b - a)).min(pl);
         }
+        // A gap with no lead of its own on a side (BL96): that end sits on
+        // the offset path.
+        if out.len() == 1 {
+            out[0] = crate::cnc::point_at(&l, joints[k].0);
+        }
+        if back.len() == 1 {
+            back[0] = crate::cnc::point_at(&l, joints[k].1);
+        }
     }
     c.joint_leads = leads;
     c.joints = joints;

@@ -232,7 +232,7 @@ pub static OPS: &[Op] = &[
     Op { name: "import-xml", group: "Job", kind: Kind::Global, help: "Import a Lantek import XML (DXF Import / Parts Import): one new job file per material and thickness, each product's drawing (Fich) or its library product, with its quantity and rotations.", args: &[
         r("path", Ty::Path, "The XML file"), a("dir", Ty::Path, "Folder for the new job files (default: next to the XML)"), a("force", Ty::Bool, "Overwrite job files that exist"),
     ] },
-    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open machine programs as a new editable job. A ByStar Fiber laser job (.bvc): its parts with each contour's cut quality (from its operation mode; engraving as Mark), cut starts and micro-joints, the ordered quantities, material and thickness, and every nest as a sheet cut as often as the nest is run, with its parts at their positions and rotations and its cut-offs as remnant lines; its gas is a new job's (the machine's); inch files open in mm. Or a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp): its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three.", args: &[
+    Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open machine programs as a new editable job. A ByStar Fiber laser job (.bvc): its parts with each contour's cut quality (from its operation mode; engraving as Mark), cut starts and micro-joints, the ordered quantities, material and thickness, and every nest as a sheet cut as often as the nest is run, with its parts at their positions and rotations and its cut-offs as remnant lines; its gas is a new job's (the machine's); inch files open in mm. Or a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp): its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three. A contour the program cut in pieces round micro-joints comes back whole with those joints (part-info shows them; joints mode=delete removes them), each written again with its gap and its pierce as the program had them; a gap that can't be read as part of its contour refuses the whole set, naming the subprogram and where the cut stopped.", args: &[
         r("path", Ty::Path, "The program set (.zip / .XML / .nxp) or ByStar Fiber job (.bvc)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
     ] },
     Op { name: "work-orders", group: "Work orders", kind: Kind::Global, help: "List the planner's work orders in the shop's order system (Settings → ERP / MES) that this shop cuts: each step, its operation and machine, the materials its parts are cut from and whether a nest is stored on it already. Needs the system's API token remembered on this PC (or its environment variable).", args: &[
@@ -791,6 +791,12 @@ pub static OPS: &[Op] = &[
         SHEET, ITEM_ONE, ITEMS,
         Arg { name: "dir", ty: Ty::Str, required: true, help: "Direction", choices: &["left", "right", "up", "down"] },
         a("by", Ty::Num, "Distance in mm (omit = to the end)"),
+    ] },
+    Op { name: "spread", group: "Nesting", kind: Kind::Write, help: "Spread placed parts apart, or pull them together: every gap between neighbouring columns (and rows) of the parts changes by the same distance. how=out explodes them evenly from their middle (wide = sideways only, tall = up and down only); left/right/up/down spreads them toward that side, the column or row on the other side staying put. Stops where a part would meet the sheet margin or another part at the part gap — the Spread buttons and Shift + arrow keys on the sheet.", args: &[
+        SHEET, ITEM_ONE, ITEMS,
+        Arg { name: "how", ty: Ty::Str, required: false, help: "out (default: explode evenly), wide, tall, left, right, up or down", choices: &["out", "wide", "tall", "left", "right", "up", "down"] },
+        a("by", Ty::Num, "How much each gap grows (or shrinks with together), mm (omit = as far as there is room)"),
+        a("together", Ty::Bool, "Pull the parts together instead (each gap shrinks, down to the part gap)"),
     ] },
     Op { name: "rotate", group: "Nesting", kind: Kind::Write, help: "Turn a placed part to its next allowed quarter turn (counter-clockwise), or with back=true to its previous one (clockwise), where there is room.", args: &[
         SHEET, ITEM, a("back", Ty::Bool, "Turn to the previous allowed turn (clockwise) instead of the next"),
@@ -5005,6 +5011,29 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 if by.is_none() || short { " — it now meets the next part at the gap, or the margin" } else { "" }
             )))
         }
+        "spread" => {
+            let s = sheet_idx(job, &a)?;
+            let sel = items_idx(job, s, &a)?;
+            let how = match a.str("how") {
+                None => spread::Spread::Out,
+                Some(h) => spread::Spread::parse(&h).ok_or("how: out, wide, tall, left, right, up or down")?,
+            };
+            let by = a.num("by")?;
+            refuse_if!(by.is_some_and(|b| b.is_nan() || b <= 0.0), "by: give a distance above 0 (or leave it out to go as far as there is room).");
+            let together = a.bool("together")?.unwrap_or(false);
+            let f = job.format(s);
+            let r = spread::spread(&job.parts, &job.sheets[s], &sel, how, by.unwrap_or(f64::INFINITY), together, &job.spec, &f, true)?;
+            for &(i, p) in &r.places {
+                job.sheets[s][i] = p;
+            }
+            job.sheet_changed(s);
+            let way = if together { "together".to_string() } else { how.name().to_string() };
+            let gaps = r.gaps(|v| format!("{v:.2} mm"));
+            Ok(Outcome::msg(match r.stopped {
+                Some(why) => format!("{} {} {way}: {gaps} — as far as it goes, {why}.", if together { "Pulled" } else { "Spread" }, names(&sel)),
+                None => format!("{} {} {way}: {gaps}.", if together { "Pulled" } else { "Spread" }, names(&sel)),
+            }))
+        }
         "rotate" => {
             let s = sheet_idx(job, &a)?;
             let i = item_idx(job, s, &a)?;
@@ -7744,6 +7773,12 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("arrange_ui.rs/Slide down", "slide"),
     ("arrange_ui.rs/Slide up", "slide"),
     ("arrange_ui.rs/Slide right", "slide"),
+    ("arrange_ui.rs/Explode", "spread"),
+    ("arrange_ui.rs/Pull in", "spread"),
+    ("arrange_ui.rs/Spread left", "spread"),
+    ("arrange_ui.rs/Spread down", "spread"),
+    ("arrange_ui.rs/Spread up", "spread"),
+    ("arrange_ui.rs/Spread right", "spread"),
     ("Job/New job", "new"),
     ("erpui.rs/Refresh", "view: reload work orders from the configured integration"),
     ("importui.rs/Refresh drawings", "view: read the folder again"),
@@ -8744,7 +8779,7 @@ mod parity {
             ("design::count_button(ui, ", false), ("design::danger(ui, ", false), ("design::choice(ui, ", false), ("preset(ui, ", false),
             ("design::menu(ui, ", false), ("design::action_link(ui, ", false), ("design::tab(ui, ", false), ("design::search(ui, ", true),
             ("design::reference_menu(ui, ", false), ("design::filtered_picker(ui, ", false), ("design::search_field(ui, ", true), ("design::search_input(ui, ", true), ("menu_row(ui, ", true), ("action_button(ui, ", false),
-            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false),
+            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("spread_button(ui, ", false), ("even_button(ui, ", false), ("mark_button(ui, ", false),
             (".button(", false), ("Button::new(", false), (".small_button(", false), (".menu_button(", false),
             (".selectable_value(", true), (".radio_value(", true), (".link(", false),
             (".selectable_label(", true), (".checkbox(", true), ("Checkbox::new(", true), ("wiz_primary(ui, ", false),

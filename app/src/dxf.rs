@@ -102,6 +102,12 @@ pub struct CustomGeo {
     /// Empty for a drawing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_plain_ends: Vec<P>,
+    /// The micro-joints the program it came from left in its contours
+    /// (BL96): each gap and where the head pierced again after it, so the
+    /// contour is cut with the same gaps when it is written again. Empty for
+    /// a drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_joints: Vec<ProgramJoint>,
 }
 
 /// The lead-in one cut had in the machine program its part was opened from
@@ -132,6 +138,29 @@ pub struct ProgramLeadOut {
     pub to: P,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<(P, bool)>,
+}
+
+/// A micro-joint a program left in a contour (BL96): the uncut gap from
+/// where one piece stopped (`from`) to where the next went on (`to`), along
+/// the contour, and where the head pierced again for it: at `to` itself for
+/// a plain gap, else in the scrap, a straight lead-in to `to`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProgramJoint {
+    pub from: P,
+    pub to: P,
+    pub pierce: P,
+}
+
+impl ProgramJoint {
+    /// Moved by `f` (a turn, a shift, an edge moved), each point on its own.
+    pub fn map(self, f: impl Fn(P) -> P) -> ProgramJoint {
+        ProgramJoint { from: f(self.from), to: f(self.to), pierce: f(self.pierce) }
+    }
+
+    /// Whether it restarts with a lead-in of its own (not on the gap's end).
+    pub fn has_lead(&self) -> bool {
+        (self.pierce[0] - self.to[0]).hypot(self.pierce[1] - self.to[1]) > 1e-3
+    }
 }
 
 impl ProgramLeadOut {
@@ -1720,7 +1749,7 @@ pub fn build_shifted(d: &Drawing, roles: &BTreeMap<String, LayerRole>) -> Result
             Some(crate::nest::PartText { text: text.clone(), at: [at[0] - ox, at[1] - oy], height: *height, angle: *angle, curve: 0.0, kind })
         })
         .collect();
-    let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts, w: mx - ox, h: my - oy, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+    let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts, w: mx - ox, h: my - oy, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
     g.apply_states();
     Ok((g, report, [ox, oy]))
 }

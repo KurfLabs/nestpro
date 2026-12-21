@@ -2328,6 +2328,34 @@ fn an_agent_arranges_parts_by_hand() {
 }
 
 #[test]
+fn an_agent_spreads_parts_apart_and_pulls_them_together() {
+    // HM22–HM25 through `spread`: explode a 2 × 2 group, spread it toward a
+    // side, stop at a part that stays, pull it back in to the part gap.
+    let (_d, jp, mut s) = made_job("spread", "s.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    let jp = jp.to_str().unwrap();
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 5}));
+    for (x, y) in [(200, 100), (305, 100), (200, 145), (305, 145), (600, 100)] {
+        call(&mut s, "place", None, json!({"part": 1, "x": x, "y": y}));
+    }
+    let at = |n: usize| jobfile::load(Path::new(jp)).unwrap().sheets[0][n];
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "by": 10}));
+    assert!(r["message"].as_str().unwrap().contains("10.00 mm wider"), "{r}");
+    assert!((at(0).x - 195.0).abs() < 0.01 && (at(1).x - 310.0).abs() < 0.01 && (at(0).y - 95.0).abs() < 0.01 && (at(2).y - 150.0).abs() < 0.01, "{:?}", at(0));
+    // Toward the right: the left column stays; #5 stops it one gap short.
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "how": "right"}));
+    assert!(r["message"].as_str().unwrap().contains("#5"), "{r}");
+    assert!((at(0).x - 195.0).abs() < 0.01 && (at(1).x + 100.0 - 595.0).abs() < 0.01, "{:?}", at(1));
+    // Pull together: the columns and the rows each back to the part gap.
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "together": true}));
+    assert!(r["message"].as_str().unwrap().contains("between rows 10.00 mm smaller"), "{r}");
+    assert!((at(1).x - at(0).x - 105.0).abs() < 0.01 && (at(2).y - at(0).y - 45.0).abs() < 0.01, "{:?} {:?}", at(0), at(1));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "together": true})).contains("part gap"));
+    assert!(err(&mut s, "spread", json!({"items": "1,3", "how": "wide"})).contains("one line"));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "how": "sideways-ish"})).contains("how:"));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "by": 0})).contains("above 0"));
+}
+
+#[test]
 fn an_agent_repeats_a_pattern_using_the_pieces_left() {
     // HM18–HM20 through `repeat`: copies of a pair take the pieces still to
     // place; a short copy is refused until extras says what to do.
@@ -8130,6 +8158,77 @@ fn a_part_opened_from_a_program_keeps_its_end_micro_joints() {
     // The job file keeps it, so agents see it too.
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert_eq!(v["parts"][0]["custom"]["program_end_joints"].as_array().map(Vec::len), Some(1), "{v}");
+}
+
+/// A made-up 200 × 100 plate's subprogram whose outline the LC5 cut in
+/// three pieces round two micro-joints (BL76): a plain 0.5 mm gap on the
+/// bottom edge, pierced again where it ends, and a 0.6 mm one on the right
+/// edge with a 6 mm lead-in from the scrap; and a round hole with none.
+const LC5_JOINTED_PLATE: &str = "INITPART(1)\r\nNEXT_L(52.5,50.,0,2,3)\r\nG01 G41 X55. Y50.\r\nPROFILE\r\nG03 X45. Y50. I-5. J0.\r\nLASTLINE(0,0,0,3,45.,50.,55.,50.,5.,0.)\r\nNEXT_L(100.,107.,1,2,3)\r\nG01 G42 X100. Y100.\r\nPROFILE\r\nCORNER\r\nG01 X0. Y100.\r\nCORNER\r\nG01 X0. Y0.\r\nCORNER\r\nLASTLINE(1,0.,0.,1,0.,0.,120.,0.,0,0)\r\nNEXT_L(120.5,0.,1,2,3)\r\nPROFILE\r\nG01 G42 X200. Y0.\r\nCORNER\r\nLASTLINE(0,0.,0.6,1,200.,0.,200.,40.,0,0)\r\nNEXT_L(206.,40.6,1,2,3)\r\nG01 G42 X200. Y40.6\r\nPROFILE\r\nCORNER\r\nG01 X200. Y100.\r\nCORNER\r\nLASTLINE(0,0,0,1,200.,100.,100.,100.,0,0)\r\nENDGEO\r\n";
+
+/// The lines of a subprogram from INITPART to ENDGEO.
+fn sub_body(text: &str) -> Vec<&str> {
+    text.lines().map(str::trim).skip_while(|l| !l.starts_with("INITPART")).take_while(|l| *l != "ENDGEO").filter(|l| !l.is_empty() && !l.starts_with(';')).collect()
+}
+
+#[test]
+fn a_part_opened_from_a_program_keeps_its_micro_joints() {
+    // BL96: the plate's outline comes back as one contour, not three open
+    // cuts, with its two joints as the program left them; written again,
+    // its pieces, gaps and lead-ins are the program's, line for line.
+    let d = dir("lc5_kept_micro_joints");
+    let calls = "ORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOJOINTS701_spf\"\r\n";
+    let (mut s, job, text) = lc5_opened(&d, "JOINTS", calls, &[LC5_JOINTED_PLATE]);
+    let j = jobfile::load(&job).unwrap();
+    assert_eq!((j.parts.len(), j.cut_lines.iter().flatten().count()), (1, 0), "one part, no loose cut lines");
+    let geo = j.parts[0].custom.as_ref().unwrap();
+    assert_eq!((geo.w, geo.h, geo.holes.len()), (200.0, 100.0, 1));
+    assert!(geo.contours.iter().all(|c| c.closed), "no open cuts: {:?}", geo.contours);
+    let joint = |from: P, to: P, pierce: P| crate::dxf::ProgramJoint { from, to, pierce };
+    assert_eq!(geo.program_joints, vec![joint([120.0, 0.0], [120.5, 0.0], [120.5, 0.0]), joint([200.0, 40.0], [200.0, 40.6], [206.0, 40.6])]);
+    // Agents see them in the job file, which older builds refuse (layout 3)
+    // rather than cut through the joints.
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+    assert_eq!(v["parts"][0]["custom"]["program_joints"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!(v["version"].as_u64(), Some(u64::from(jobfile::VERSION)));
+    let sub = text.split("; ==== ").find(|f| f.starts_with("DEMOJOINTSX1701") || f.contains("INITPART")).unwrap();
+    assert_eq!(sub_body(sub), sub_body(LC5_JOINTED_PLATE), "written back as the program had it:\n{sub}");
+    let planned = |s: &mut Session| {
+        let info = call(s, "part-info", None, json!({"part": 1}));
+        info["data"]["contours"].as_array().unwrap().iter().map(|c| (c["kind"].as_str().unwrap_or("").to_string(), c["planned_joints"].as_u64())).collect::<Vec<_>>()
+    };
+    assert!(planned(&mut s).contains(&("outside".to_string(), Some(2))), "{:?}", planned(&mut s));
+    // A copy placed turned 90° keeps them too, where they are on the part.
+    call(&mut s, "place", None, json!({"part": 1, "x": 400, "y": 50, "angle": 90}));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let subs = text.matches("INITPART").count();
+    assert_eq!((text.matches("LASTLINE(0,0.,0.6,1,").count(), text.matches("LASTLINE(1,0.,0.,1,").count()), (subs, subs), "{text}");
+    // Delete micro-joints: the outline is cut in one go.
+    call(&mut s, "joints", None, json!({"mode": "delete"}));
+    assert!(planned(&mut s).contains(&("outside".to_string(), Some(0))), "{:?}", planned(&mut s));
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let sub = text.split("INITPART").nth(1).unwrap();
+    assert!(!sub.contains("0.6,1,") && !sub.contains("LASTLINE(1,0.,0.,") && sub.matches("NEXT_L(").count() == 2, "{sub}");
+}
+
+#[test]
+fn a_program_set_whose_micro_joint_cant_be_read_back_is_refused() {
+    // BL96: the outline stops before a gap and the next cut goes on 676 mm
+    // away: not one contour. Refused, naming the subprogram and the place,
+    // instead of opening the part as loose cuts.
+    let d = dir("lc5_unread_joint");
+    let far = "INITPART(1)\r\nNEXT_L(-5.,0.,0,2,3)\r\nG01 G42 X0. Y0.\r\nPROFILE\r\nG01 X0. Y700.\r\nLASTLINE(1,0.,0.,1,0.,700.,400.,700.,0,0)\r\nNEXT_L(400.,24.,1,2,3)\r\nPROFILE\r\nG01 G42 X400. Y0.\r\nLASTLINE(0,0,0,1,400.,0.,0.,0.,0,0)\r\nENDGEO\r\n";
+    let sheet = ";ADILAS\r\n;STEEL,1000,800,3\r\nINITNEST\r\nORIG(10,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_DEMOFAR701_spf\"\r\nENDNEST\r\nRET\r\n";
+    let set = d.join("DEMOFAR.zip");
+    std::fs::write(&set, crate::blm::zip(&[("DEMOFAR.SPF".to_string(), sheet.to_string()), ("DEMOFAR701.SPF".to_string(), far.to_string())])).unwrap();
+    let mut s = Session::new(blm_ctx(true));
+    let job = d.join("DEMO-FAR.snjob");
+    let e = match s.call("import-program", Some(job.to_str().unwrap()), &json!({"path": set.to_str().unwrap()})) {
+        Ok(r) => panic!("should be refused, gave {}", r.json),
+        Err(e) => e,
+    };
+    assert!(e.contains("DEMOFAR701: the cut stops at X400 Y700 before a micro-joint gap") && e.contains("676.0 mm away"), "{e}");
+    assert!(!job.exists(), "no job written");
 }
 
 #[test]

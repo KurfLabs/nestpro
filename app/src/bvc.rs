@@ -971,7 +971,7 @@ pub fn sub_part(sub: &Sub) -> Option<SubPart> {
         hi = [hi[0].max(q[0]), hi[1].max(q[1])];
     }
     let sh = |q: P| [q[0] - lo[0], q[1] - lo[1]];
-    let empty = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 0.0, h: 0.0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![] };
+    let empty = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 0.0, h: 0.0, contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
     let mut out = SubPart { geo: empty, origin: lo, starts: vec![], joints: vec![], open_cuts: 0, unknown_modes: vec![], paths: vec![] };
     // Contours in the app's numbering (CS1): closed ones inside the outline,
     // the outline, then the open lines; each with the cut it came from.
