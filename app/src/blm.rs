@@ -2064,8 +2064,8 @@ mod blm_tests {
         let placed = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }];
         let mut plan = crate::cnc::plan(&parts, &placed, &spec);
         // BL85: a slit before the outline, then a two-move open line.
-        plan.paths.push(OpenPath { part_no: 1, pts: vec![[30.0, 40.0], [42.7, 40.0]], cut: Some((3, 5000.0)), ends: vec![], corners: vec![], plain_end: false });
-        plan.paths.push(OpenPath { part_no: 1, pts: vec![[42.7, 60.0], [30.0, 60.0], [30.0, 70.0]], cut: Some((3, 5000.0)), ends: vec![], corners: vec![], plain_end: false });
+        plan.paths.push(OpenPath { part_no: 1, pts: vec![[30.0, 40.0], [42.7, 40.0]], cut: Some((3, 5000.0)), ends: vec![], corners: vec![], plain_end: false, shred: false });
+        plan.paths.push(OpenPath { part_no: 1, pts: vec![[42.7, 60.0], [30.0, 60.0], [30.0, 70.0]], cut: Some((3, 5000.0)), ends: vec![], corners: vec![], plain_end: false, shred: false });
         plan.path_before = vec![0, 0];
         let set = sheet_set(1, &parts, &placed, &spec, &plan, &[], &[], &Default::default(), &BlmSettings::for_spec(&spec, "LC5", "J"), 1);
         let sub = &set.spf.iter().find(|f| f.0.contains("701")).unwrap().1;

@@ -722,6 +722,9 @@ pub struct SheetPlan {
     pub paths: Vec<OpenPath>,
     /// Per open path: how many contours are cut before it (program order).
     pub path_before: Vec<usize>,
+    /// Cutouts left whole because another part sits in them on this sheet
+    /// (HD11): (placed part from 1, its cut contour, the parts in it from 1).
+    pub shred_held: Vec<(usize, usize, Vec<usize>)>,
     pub mark_len: f64,
     pub cut_len: f64,
     pub rapid_len: f64,
@@ -762,12 +765,14 @@ pub struct OpenPath {
     /// That program ended this marking stroke on a plain move, not a
     /// LASTLINE (BL95).
     pub plain_end: bool,
+    /// A shred line through a cutout's scrap (HD1), cut just before the cutout.
+    pub shred: bool,
 }
 
 impl OpenPath {
     /// A marking line of part `part_no`.
     pub fn mark(part_no: usize, pts: Vec<P>) -> OpenPath {
-        OpenPath { part_no, pts, cut: None, ends: vec![], corners: vec![], plain_end: false }
+        OpenPath { part_no, pts, cut: None, ends: vec![], corners: vec![], plain_end: false, shred: false }
     }
 }
 
@@ -1428,6 +1433,10 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     let cutter_r = crate::kerf::cutter_radius(&mt);
     let sys_opts = crate::kerf::SystemOpts { corners: mt.comp.corners(), lead_mode: mt.comp.lead_mode, joint_mode: mt.comp.joint_mode, tol: tol.clamp(1e-4, 0.01) };
     let mut kerf_issues: Vec<(usize, bool, String)> = vec![];
+    // HD1: each part type's shred lines, made once, in part mm, one kerf
+    // clear of its edges (HD6).
+    let shreds: Vec<std::cell::OnceCell<Vec<crate::engine::shred::CutoutLines>>> = parts.iter().map(|_| Default::default()).collect();
+    let mut shred_held: Vec<(usize, usize, Vec<usize>)> = vec![];
     // Every placed part's contours (holes first, outline last), for the leads' collision test.
     let obst: Vec<([f64; 4], Vec<(Vec<P>, bool)>)> = placed.iter().map(|pl| (pl.bbox4(), sheet_contours(&parts[pl.part], pl))).collect();
     // The edge boxes of each of those contours, so a lead is tested against
@@ -1518,7 +1527,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 }
                 pos = *pts.last().unwrap();
                 path_before.push(contours.len());
-                paths.push(OpenPath { part_no: i + 1, pts, cut, ends, corners, plain_end });
+                paths.push(OpenPath { part_no: i + 1, pts, cut, ends, corners, plain_end, shred: false });
             }
         }
         // Marking and special texts are marked with the marking technology;
@@ -1538,6 +1547,37 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     path_before.push(contours.len());
                     paths.push(OpenPath::mark(i + 1, pts));
                 }
+            }
+        }
+        // HD1, HD9: a shredded cutout's lines are cut just before it, at its
+        // quality and speed, while its scrap is still held all round. A
+        // cutout that is punched has no scrap to shred.
+        let shred_lines = (inner && part.tech.is_some_and(|t| t.shred.any()))
+            .then(|| shreds[pl.part].get_or_init(|| crate::engine::shred::part_lines(part, 2.0 * cutter_r)).iter().find(|c| c.contour == ci))
+            .flatten()
+            .filter(|_| crate::machine::punch_for(spec.machine, &pts, inner).is_none());
+        let mut shred_now = None;
+        if let Some(cl) = shred_lines {
+            // HD11: never through a part sitting in the cutout, or (moved
+            // there with collision off) reaching into it or lying over it. A
+            // part this one sits in, in its window, holds nothing.
+            let hb = bbox_of(&pts);
+            let held: Vec<usize> = (0..placed.len())
+                .filter(|&j| j != i)
+                .filter(|&j| {
+                    let Some((o, holes)) = obst[j].1.split_last() else { return false };
+                    let b = bbox_of(&o.0);
+                    b[0] < hb[2] && hb[0] < b[2] && b[1] < hb[3] && hb[1] < b[3]
+                        && (crate::nest::point_in_poly(&pts, o.0[0])
+                            || crate::nest::contours_within(&o.0, &pts, 1e-6)
+                            || crate::nest::inside_clash(&pts, &(o.0.clone(), holes.iter().map(|h| h.0.clone()).collect()), 1e-6))
+                })
+                .map(|j| j + 1)
+                .collect();
+            if held.is_empty() {
+                shred_now = Some(cl);
+            } else {
+                shred_held.push((i + 1, ci, held));
             }
         }
         {
@@ -1978,6 +2018,17 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 Ok(Some(t)) => kerf_issues.push((i + 1, inner, t.describe(2.0 * comp.radius))),
                 Ok(None) => {}
             }
+            // HD1: the shred lines, once the cutout itself is to be cut.
+            for line in shred_now.iter().flat_map(|cl| &cl.lines) {
+                let lp: Vec<P> = line.iter().map(|&q| pl.map(q)).collect();
+                rapid_len += dist(pos, lp[0]);
+                times.rapid += timing.rapid(pos, lp[0]);
+                cut_len += lp.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+                times += timing.open_cut(&lp, qn, feed);
+                pos = *lp.last().unwrap();
+                path_before.push(contours.len());
+                paths.push(OpenPath { part_no: i + 1, pts: lp, cut: Some((qn, feed)), ends: vec![], corners: vec![], plain_end: false, shred: true });
+            }
             let open_leads = con.joint_leads.len() - usize::from(con.closing);
             for (o, b) in con.joint_leads.iter().take(open_leads) {
                 rapid_len += dist(*o.last().unwrap(), b[0]);
@@ -2001,7 +2052,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     }
     // Every beam-on is a pierce, joint re-pierces and open lines cut through
     // included (CTM10, CS9).
-    let mut plan = SheetPlan { contours, kerf_issues, paths, path_before, mark_len, cut_len, rapid_len, pierces: 0, seconds: times.total(), times, timing };
+    let mut plan = SheetPlan { contours, kerf_issues, paths, path_before, shred_held, mark_len, cut_len, rapid_len, pierces: 0, seconds: times.total(), times, timing };
     plan.pierces = plan.contours.iter().map(|c| c.pierces).sum::<usize>() + plan.open_pierces();
     (plan, made, cutter_r)
 }
@@ -2156,6 +2207,8 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
             // CS9: an open line is pierced at its start and cut to its end,
             // with no lead and no compensation.
             let (on, off, feed) = match plan.paths[j].cut {
+                // HD12: a shred line says so.
+                Some((_, feed)) if plan.paths[j].shred => ("M07 ( PIERCE SHRED LINE )", "M08", feed),
                 Some((_, feed)) => ("M07 ( PIERCE OPEN LINE )", "M08", feed),
                 None => ("M10 ( MARK ON )", "M11 ( MARK OFF )", plan.timing.speeds.mark),
             };
@@ -3482,5 +3535,93 @@ mod same_answer_tests {
         // The head goes on from where each contour's beam stopped.
         let rapid: f64 = plan.contours.iter().scan([0.0, 0.0], |at, c| Some(dist(std::mem::replace(at, beam_end(c)), c.lead_in))).sum();
         assert!((rapid - plan.rapid_len).abs() < 1e-6 * rapid.max(1.0), "{rapid} against {}", plan.rapid_len);
+    }
+}
+
+#[cfg(test)]
+mod shred_tests {
+    use super::*;
+    use crate::nest::{Shape, Shred};
+
+    fn plate(tech: Option<PartTech>) -> Part {
+        Part { name: "DEMO-SHRED".into(), shape: Shape::PlateHole, w: 300.0, h: 300.0, qty: 1, rotate: false, color: 0, tech, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+    }
+
+    fn spec() -> SheetSpec {
+        SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
+    }
+
+    fn shredding() -> Option<PartTech> {
+        Some(PartTech { shred: Shred { auto: true, ..Shred::default() }, ..auto_tech() })
+    }
+
+    fn at(part: usize, x: f64, y: f64, w: f64, h: f64) -> Placed {
+        Placed { part, x, y, w, h, turns: 0, mirror: false, spin: Default::default() }
+    }
+
+    #[test]
+    fn shred_lines_are_cut_just_before_their_cutout() {
+        // HD1, HD9: the 120 mm hole's scrap is cut up first, at the hole's
+        // quality, every line inside the hole; then the hole, then the outline.
+        let parts = vec![plate(shredding())];
+        let placed = [at(0, 100.0, 100.0, 300.0, 300.0)];
+        let p = plan(&parts, &placed, &spec());
+        let plain = plan(&[plate(None)], &placed, &spec());
+        let shred: Vec<usize> = (0..p.paths.len()).filter(|&j| p.paths[j].shred).collect();
+        assert_eq!(shred.len(), 8, "a grid of 25.4 mm pieces over 120 mm: four lines each way");
+        let hole = p.contours.iter().position(|c| c.inner).unwrap();
+        for &j in &shred {
+            let m = &p.paths[j];
+            assert_eq!(p.path_before[j], hole, "cut before the hole");
+            assert_eq!(m.cut.map(|c| c.0), Some(p.contours[hole].quality), "at the hole's quality");
+            assert!(m.pts.iter().all(|&q| crate::nest::point_in_poly(&p.contours[hole].points, q)), "inside the hole: {:?}", m.pts);
+        }
+        assert_eq!(p.part_order(1), shred.iter().map(|&j| Made::Path(j)).chain([Made::Contour(0), Made::Contour(1)]).collect::<Vec<_>>());
+        // Each line is a pierce and its length is cut.
+        assert_eq!(p.pierces, plain.pierces + 8);
+        assert!(p.cut_len > plain.cut_len + 8.0 * 80.0, "{} vs {}", p.cut_len, plain.cut_len);
+        assert!(p.seconds > plain.seconds);
+        // HD12: the G-code post names them.
+        let g = program(1, &parts, &placed, &spec(), &p);
+        assert_eq!(g.matches("PIERCE SHRED LINE").count(), 8);
+    }
+
+    #[test]
+    fn a_cutout_holding_a_part_is_left_whole() {
+        // HD11: a part sitting in the hole would be cut by the shred lines.
+        let small = Part { name: "DEMO-SMALL".into(), shape: Shape::Rectangle, w: 40.0, h: 40.0, ..plate(None) };
+        let parts = vec![plate(shredding()), small];
+        let placed = [at(0, 100.0, 100.0, 300.0, 300.0), at(1, 230.0, 230.0, 40.0, 40.0)];
+        let p = plan(&parts, &placed, &spec());
+        assert!(!p.paths.iter().any(|m| m.shred));
+        assert_eq!(p.shred_held, vec![(1, 0, vec![2])]);
+        assert!(crate::drawing::verify_machining(&p).iter().any(|m| m.contains("holds part(s) 2")), "{:?}", crate::drawing::verify_machining(&p));
+        assert!(crate::engine::overlapping(&parts, &placed, &spec()).is_empty(), "cut whole, the hole holds it clear");
+        // Reaching only partly in (moved with collision off), it is held too.
+        let p = plan(&parts, &[at(0, 100.0, 100.0, 300.0, 300.0), at(1, 170.0, 230.0, 40.0, 40.0)], &spec());
+        assert!(!p.paths.iter().any(|m| m.shred) && p.shred_held.len() == 1);
+        // Lying over the whole hole, it is held too.
+        let cover = Part { w: 140.0, h: 140.0, ..parts[1].clone() };
+        let p = plan(&[parts[0].clone(), cover], &[at(0, 100.0, 100.0, 300.0, 300.0), at(1, 180.0, 180.0, 140.0, 140.0)], &spec());
+        assert!(!p.paths.iter().any(|m| m.shred) && p.shred_held.len() == 1);
+        // Beside it instead, the hole is shredded.
+        let placed = [at(0, 100.0, 100.0, 300.0, 300.0), at(1, 500.0, 100.0, 40.0, 40.0)];
+        let p = plan(&parts, &placed, &spec());
+        assert!(p.paths.iter().any(|m| m.shred) && p.shred_held.is_empty());
+        // And with the plate nested in a frame's window.
+        let frame = Part { name: "DEMO-FRAME".into(), w: 1200.0, h: 1200.0, ..plate(None) };
+        let p = plan(&[parts[0].clone(), frame], &[at(0, 450.0, 450.0, 300.0, 300.0), at(1, 0.0, 0.0, 1200.0, 1200.0)], &spec());
+        assert!(p.paths.iter().any(|m| m.shred) && p.shred_held.is_empty());
+    }
+
+    #[test]
+    fn a_turned_part_takes_its_lines_with_it() {
+        // HD4: the pattern is the part's own, turned with it.
+        let parts = vec![plate(shredding())];
+        let p = plan(&parts, &[at(0, 100.0, 100.0, 300.0, 300.0)], &spec());
+        let t = plan(&parts, &[Placed { turns: 1, ..at(0, 100.0, 100.0, 300.0, 300.0) }], &spec());
+        assert_eq!(p.paths.iter().filter(|m| m.shred).count(), t.paths.iter().filter(|m| m.shred).count());
+        let hole = t.contours.iter().find(|c| c.inner).unwrap();
+        assert!(t.paths.iter().filter(|m| m.shred).all(|m| m.pts.iter().all(|&q| crate::nest::point_in_poly(&hole.points, q))));
     }
 }

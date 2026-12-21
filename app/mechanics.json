@@ -18527,6 +18527,90 @@
   "group": "Repeat sheet parts",
   "value": "Compare contours by position, point sequence, open or closed state, role and machining state. Show additions in green, removals in red and unchanged paths in grey. Explicit transfer on revised drawings moves only matching contour qualities and picked starts, lead edits and joints. Check the result before using it.",
   "source": "RP5"
+ },
+ {
+  "name": "shredded cutouts",
+  "group": "shred cutouts",
+  "value": "Every closed cut contour inside the outline: round holes, slots, letters and signage",
+  "source": "HD1"
+ },
+ {
+  "name": "automatic shred size",
+  "group": "shred cutouts",
+  "value": "cutouts whose box is longer than 25.4 mm either way (Bigger than)",
+  "source": "HD2"
+ },
+ {
+  "name": "cutouts set by hand",
+  "group": "shred cutouts",
+  "value": "at most 32 per part; shredded or kept whole whatever their size",
+  "source": "HD3"
+ },
+ {
+  "name": "pattern",
+  "group": "shred cutouts",
+  "value": "Grid (lines both ways, the default) or Cross (across the longer way only)",
+  "source": "HD4"
+ },
+ {
+  "name": "piece size",
+  "group": "shred cutouts",
+  "value": "25.4 mm default, 5-1000 mm; ceil(span / piece) - 1 lines, evenly",
+  "source": "HD5"
+ },
+ {
+  "name": "clearance",
+  "group": "shred cutouts",
+  "value": "every point at least one kerf from every edge, ends exactly one kerf away; islands left alone",
+  "source": "HD6"
+ },
+ {
+  "name": "shortest line",
+  "group": "shred cutouts",
+  "value": 2.0,
+  "source": "HD7"
+ },
+ {
+  "name": "lead",
+  "group": "shred cutouts",
+  "value": "3 mm at 45 degrees into the scrap, 0-25 mm; half, then none, where it does not fit",
+  "source": "HD8"
+ },
+ {
+  "name": "order",
+  "group": "shred cutouts",
+  "value": "just before the cutout, back and forth, at the cutout's quality and speed",
+  "source": "HD9"
+ },
+ {
+  "name": "nesting",
+  "group": "shred cutouts",
+  "value": "no parts in a shredded cutout, automatic or by hand",
+  "source": "HD10"
+ },
+ {
+  "name": "cutout holding a part",
+  "group": "shred cutouts",
+  "value": "cut whole on that sheet; Verify the Machining names it",
+  "source": "HD11"
+ },
+ {
+  "name": "output",
+  "group": "shred cutouts",
+  "value": "open lines cut through: G-code M07 ( PIERCE SHRED LINE ); ByStar refuses",
+  "source": "HD12"
+ },
+ {
+  "name": "delete",
+  "group": "shred cutouts",
+  "value": "Automatic off, cutouts by hand cleared, settings back to the defaults; no own technology left when there was none",
+  "source": "HD13"
+ },
+ {
+  "name": "line colour",
+  "group": "shred cutouts",
+  "value": "249 168 212",
+  "source": "HD14"
  }
 ]
 }

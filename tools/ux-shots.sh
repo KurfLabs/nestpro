@@ -185,6 +185,7 @@ shot part inspect --part --part-tab=machining --order-menu
 shot part manual --part --part-tab=machining --order-pick
 shot part technology-detail --part --part-tab=technology --paint-contours --demo-qualities
 shot part lead-type --part --lead-menu=corner
+shot part shred --part --part-tab=technology --shred=cross '--ribbon-group=Shred cutouts'
 shot part lead-position --part --lead-pick=0 --lead-shape=arc
 shot part measure --part '--part-measure=distance:0,0;190,190'
 shot part break --part --modify=break --modify-hover=0,100

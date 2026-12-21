@@ -44,6 +44,7 @@ pub mod selection;
 pub mod session;
 pub mod setup;
 pub mod shop;
+pub mod shred;
 pub mod updates;
 pub mod answers;
 pub mod markproof;
@@ -1498,6 +1499,13 @@ pub enum TechEdit {
     AutoJoints { dist: [[f64; 4]; 12], gap: f64, every: Option<f64>, gap_wins: bool },
     DeleteJoints,
     Loops(bool),
+    /// HD2: shred cutouts with these settings, Automatic on; the cutouts set
+    /// by hand stay as they are. A part without its own technology keeps
+    /// the machine's automatic leads.
+    AutoShred(nest::Shred),
+    /// HD13: no shred lines: Automatic off, the cutouts set by hand cleared
+    /// and the settings back to the defaults.
+    DeleteShred,
     /// The part's own technology with the defaults.
     Own,
     /// Back to the sheet's automatic technology.
@@ -1521,8 +1529,8 @@ impl TechEdit {
                 // LE13: switching on smooth joins alone must not turn
                 // the sheet's placeholder lengths into a disabled exit
                 // when Auto is later used on a part with no other settings.
-                if !x.smooth_leads.is_empty() && *x == (PartTech { smooth_leads: x.smooth_leads, ..cnc::auto_tech() }) {
-                    *x = PartTech { smooth_leads: x.smooth_leads, ..PartTech::default() };
+                if !(x.smooth_leads.is_empty() && x.shred.is_default()) && only_process_choices(x) {
+                    *x = PartTech { smooth_leads: x.smooth_leads, shred: x.shred, ..PartTech::default() };
                 }
                 x.corner_start = true;
                 x.lead_type = *lead_type;
@@ -1628,10 +1636,30 @@ impl TechEdit {
                     x.loops = false;
                 }
             }
+            TechEdit::AutoShred(s) => {
+                let x = t.get_or_insert_with(cnc::auto_tech);
+                x.shred = nest::Shred { auto: true, picks: x.shred.picks, ..*s };
+            }
+            TechEdit::DeleteShred => {
+                if let Some(x) = t.as_mut() {
+                    x.shred = nest::Shred::default();
+                    // A part that had no technology of its own before goes back to none.
+                    if *x == (PartTech { shred: x.shred, ..cnc::auto_tech() }) {
+                        *t = None;
+                    }
+                }
+            }
             TechEdit::Own => _ = t.get_or_insert_with(PartTech::default),
             TechEdit::Delete => *t = None,
         }
     }
+}
+
+/// The machine's automatic technology with no setting of the part's own
+/// but process choices: smooth joins (LE13) and shred cutouts (HD1). Its
+/// zero lengths and joint width are the sheet's placeholders, not settings.
+fn only_process_choices(x: &PartTech) -> bool {
+    *x == PartTech { smooth_leads: x.smooth_leads, shred: x.shred, ..cnc::auto_tech() }
 }
 
 /// The spacing Automatic micro-joints give a part (BN4): the machine's
@@ -2383,7 +2411,7 @@ pub fn feature_joints(part: &Part, picks: &[usize], rule: Option<nest::JointRule
         // AM7, LE13: automatic leads carry a placeholder zero gap, even
         // when Smooth joins was enabled before the first feature edit.
         let x = t.get_or_insert_with(cnc::auto_tech);
-        if rule.is_some() && *x == (PartTech { smooth_leads: x.smooth_leads, ..cnc::auto_tech() }) {
+        if rule.is_some() && only_process_choices(x) {
             x.joint_width = PartTech::default().joint_width;
         }
         if let Some(row) = x.joint_features.iter_mut().find(|r| r.is_some_and(|r| r.0 == ci)) {
@@ -2407,9 +2435,34 @@ pub fn feature_joints(part: &Part, picks: &[usize], rule: Option<nest::JointRule
     Ok(t)
 }
 
+/// HD3: shred the listed cutouts (`on` = Some(true)), keep them whole
+/// (Some(false)) or put them back to Automatic (None), whatever Automatic
+/// would do. `picks` are contour numbers from 0 (part-info's, less one);
+/// each must be a cut hole, not the outline. A part without its own
+/// technology keeps the machine's automatic leads.
+pub fn shred_cutouts(part: &Part, picks: &[usize], on: Option<bool>) -> Result<Option<PartTech>, String> {
+    let list = contours::list(part);
+    let cuts = dxf::cut_order(&list);
+    let holes = cut_holes(part);
+    let mut t = part.tech;
+    for &k in picks {
+        let Some(ci) = cuts.iter().position(|&n| n == k).filter(|&ci| ci < holes) else {
+            return Err(format!("Contour {} isn't a cutout. Pick a closed cut inside the outline in part-info (the outline itself can't be shredded).", k + 1));
+        };
+        if on.is_none() && t.is_none() {
+            continue;
+        }
+        t.get_or_insert_with(cnc::auto_tech).shred.set_pick(ci, on)?;
+    }
+    Ok(t)
+}
+
 /// A micro-joint in the middle of each element listed; returns how many fitted.
 pub fn joints_on_elements(part: &mut Part, picks: &[(usize, P)]) -> usize {
     let t = part.tech.get_or_insert_with(PartTech::default);
+    if only_process_choices(t) {
+        t.joint_width = PartTech::default().joint_width;
+    }
     let mut placed = 0;
     for &(ci, mid) in picks {
         if let Some(slot) = t.joint_picks.iter_mut().find(|s| s.is_none()) {
@@ -2808,7 +2861,7 @@ pub fn overlapping(parts: &[Part], sheet: &[Placed], spec: &SheetSpec) -> Vec<(u
     let mut out = vec![];
     for i in 0..sheet.len() {
         for j in i + 1..sheet.len() {
-            if near(&boxes[i], &boxes[j]) && nest::clash_contours(parts, &sheet[i], &sheet[j], need) {
+            if near(&boxes[i], &boxes[j]) && nest::clash_contours(parts, &sheet[i], &sheet[j], need, false) {
                 out.push((i, j));
             }
         }

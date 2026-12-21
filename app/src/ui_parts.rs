@@ -84,6 +84,10 @@ pub enum Icon {
     LeadIn,
     Joint,
     Loop,
+    /// A cutout with lines across its scrap (shred cutouts, HD1).
+    Shred,
+    /// The same, with a pointer: shred the picked cutouts (HD3).
+    PlaceShred,
     CutTech,
     /// A brush (paint contours with the cut technology panel).
     Brush,
@@ -812,6 +816,22 @@ fn icon_paths(p: &egui::Painter, c: Pos2, icon: Icon, ink: Color32, accent: Colo
             p.rect_filled(Rect::from_center_size(v(0.0, -8.0), Vec2::new(5.0, 4.0)), CornerRadius::ZERO, accent);
             p.rect_filled(Rect::from_center_size(v(0.0, 8.0), Vec2::new(5.0, 4.0)), CornerRadius::ZERO, accent);
         }
+        Icon::Shred => {
+            // A cutout, its scrap cut up by a grid of short lines.
+            rr(Rect::from_center_size(c, Vec2::new(20.0, 18.0)), s);
+            for d in [-3.5, 3.5] {
+                p.line_segment([v(d, -6.0), v(d, 6.0)], a);
+                p.line_segment([v(-7.0, d), v(7.0, d)], a);
+            }
+        }
+        Icon::PlaceShred => {
+            // A cutout with lines across it, and the pointer that picks it.
+            rr(Rect::from_min_max(v(-10.0, -9.0), v(6.0, 5.0)), s);
+            for x in [-5.5, -0.5] {
+                p.line_segment([v(x, -6.0), v(x, 2.0)], a);
+            }
+            poly(vec![v(3.0, 1.0), v(3.0, 11.0), v(5.6, 8.6), v(7.6, 12.0), v(9.2, 11.0), v(7.4, 7.8), v(10.8, 7.4), v(3.0, 1.0)], Stroke::new(1.3, ink));
+        }
         Icon::Loop => {
             // Corner with a loop outside it.
             poly(vec![v(-4.0, 10.0), v(-4.0, -3.0), v(10.0, -3.0)], s);
@@ -1414,6 +1434,7 @@ pub(crate) fn command_help(resp: egui::Response, icon: Icon, label: &str, help: 
             Icon::Undo => "There are no changes to undo.",
             Icon::Redo => "There are no undone changes to restore.",
             Icon::PlaceLead | Icon::PlaceJoint => "Select an edge on the drawing first.",
+            Icon::PlaceShred => "Select an edge of a cutout on the drawing first.",
             Icon::SkipStart | Icon::SkipEnd | Icon::Play => "Prepare a cut path first.",
             Icon::Stop => "Start playback first.",
             Icon::EditText => "Select one text on the drawing.",

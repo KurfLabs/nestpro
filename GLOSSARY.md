@@ -122,6 +122,14 @@ _Avoid_: assist gas, cutting gas, gas type
 The order the machine cuts things in: a part's cut order is the order of its contours, a sheet's cut order the order of its parts. The programmer can set any part of it by hand; the rest follows the machine's automatic order. The outline is always cut last.
 _Avoid_: machining order, cut sequence, cut pattern
 
+**Cutout**:
+A hole as the scrap it leaves: what falls out of the part when the hole is cut. Round holes, slots and letters cut out of a sign are all cutouts.
+_Avoid_: slug (for the setting), knock-out
+
+**Shred cutouts**:
+Part technology that cuts lines through a cutout's scrap just before the cutout, so the scrap drops out in small pieces instead of one slug that can tip up into the head. Each line is a **shred line**. The original calls it hole destruction.
+_Avoid_: hole destruction, slug destruct, scrap chop, cross-hatch (for the setting)
+
 **Rapid**:
 The head moving from the end of one cut to the start of the next without cutting.
 _Avoid_: travel, jump, idle move

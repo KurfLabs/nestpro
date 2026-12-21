@@ -104,7 +104,8 @@ explains how to add scenes, reproduce a failure and review a visual change.
 |---|---|---|
 | Machine All / Automatic / Regenerate | Have (automatic cut order + program) | |
 | Manual contours, two points, between micro-joints, continuous contours | Part — manual contour picking | ★★ |
-| **Common-cut / continuous cut**, flying cut in holes, hole destruction | Missing | ★★ |
+| **Common-cut / continuous cut**, flying cut in holes | Missing | ★★ |
+| Hole destruction (manual, automatic; semi-automatic) | Have — Technology → Shred cutouts: Grid or Cross lines through any cutout's scrap, letters included, by size or picked, cut before the cutout (HD1–HD14; agents: `shred`). Semi-automatic missing (TEC-51) | ★ |
 | **Order machining**, change cutting direction, contour ordering | Part — manual order, reverse; a part's own cut order set by hand, kept with the part and its library product (agents: `part-cut-order`, CO3–CO7; every sheet and machine program follows it, CO8–CO10; set and shown on the part screen, Machining → Contours: click, sweep or box, numbers and rapids, CO11–CO13; on the sheet, Manual cutting sweeps or boxes whole parts, MM8, MM9; MAC-5); the holes nobody ordered by hand follow the machine's hole order (None, By proximity, By direction, Cut small holes first) where each copy sits on the sheet (CO14, CO15); the sheet order (start corner, columns or rows, zig-zag, zones) and the hole order are seen and changed per machine in Settings → Machines (CO16, CO17, MAC-62) | ★★ |
 | Delete instructions (current, by selection, from-to) | Part — undo pick / clear | ★ |
 | **Component extraction** (stop, trap, lift; assign boxes) | Missing | ★ |

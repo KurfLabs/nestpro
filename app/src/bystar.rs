@@ -1819,7 +1819,12 @@ pub fn unsupported(s: &SheetIn, post: &Post) -> Vec<String> {
     // end micro-joint (BL68) and marks on the sheet itself (its texts and
     // remnant marks, BL87, ST15) aren't written yet.
     for p in s.plan.paths.iter().filter(|p| p.cut.is_some()) {
-        add(format!("part {} has open lines cut through (slits), which the ByStar Fiber laser's programs don't carry yet; set them to Mark or No cut for this machine", name(p.part_no)));
+        if p.shred {
+            // HD12: shred lines are open lines cut through too.
+            add(format!("part {} has shred lines through its cutouts, which the ByStar Fiber laser's programs don't carry yet; take them off (Technology → Delete shred) for this machine", name(p.part_no)));
+        } else {
+            add(format!("part {} has open lines cut through (slits), which the ByStar Fiber laser's programs don't carry yet; set them to Mark or No cut for this machine", name(p.part_no)));
+        }
     }
     for c in s.plan.contours.iter().filter(|c| c.end_micro.is_some_and(|l| l > 0.0)) {
         add(format!("part {} gets the machine's automatic end micro-joint, which the ByStar Fiber laser's programs don't carry yet; turn it off in this machine's technology file", name(c.part_no)));

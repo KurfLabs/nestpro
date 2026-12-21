@@ -108,6 +108,39 @@ impl App {
         self.edit_tech("Automatic micro-joints", |t, h| e.apply(t, h));
     }
 
+    /// HD3: shred the cutouts of the selected edges, or keep them whole when
+    /// they are all shredded already. A part without shred settings takes
+    /// the tab's.
+    pub fn shred_on_elements(&mut self) {
+        let Some(i) = self.shown_part() else { return };
+        let holes = crate::engine::cut_holes(&self.parts[i]);
+        let mut cis: Vec<usize> = self.sel_elem_info.iter().map(|e| e.0).filter(|&ci| ci < holes).collect();
+        cis.sort_unstable();
+        cis.dedup();
+        if cis.is_empty() {
+            self.status = "Select an edge of a cutout first: the outline itself can't be shredded.".into();
+            return;
+        }
+        let now = crate::engine::shred::shredded(&self.parts[i]);
+        let on = !cis.iter().all(|&ci| now.get(ci).copied().unwrap_or(false));
+        // All the picks or none, like the agents' `shred`.
+        let mut shred = self.parts[i].tech.map_or_else(crate::nest::Shred::default, |t| t.shred);
+        if shred.is_default() {
+            shred = crate::nest::Shred { auto: false, picks: shred.picks, ..self.shred_draft };
+        }
+        for &ci in &cis {
+            if let Err(e) = shred.set_pick(ci, Some(on)) {
+                self.status = e;
+                return;
+            }
+        }
+        self.checkpoint();
+        self.parts[i].tech.get_or_insert_with(crate::cnc::auto_tech).shred = shred;
+        self.refresh();
+        let n = crate::design::count(cis.len(), "cutout");
+        self.status = if on { format!("Shredding {n}.") } else { format!("{n} kept whole.") };
+    }
+
     /// Loops at sharp outer corners (toggles them).
     pub fn auto_loops(&mut self) {
         let on = self.tech_targets().first().and_then(|&i| self.parts[i].tech).is_some_and(|t| t.loops);
@@ -140,6 +173,84 @@ impl App {
         };
         let who = if targets.len() == 1 { format!("'{}'", self.parts[targets[0]].name) } else { format!("{} parts", targets.len()) };
         self.status = format!("{what} for {who}.");
+    }
+
+    /// HD1–HD8, HD14: the Technology tab's Shred cutouts group.
+    // ui-check part-shred shred_cutouts_from_the_ribbon
+    pub(crate) fn shred_cutouts_group(&mut self, ui: &mut egui::Ui, note: Option<&str>, has: bool) {
+        let in_part = self.screen == crate::Screen::Part;
+        let picked = in_part && !self.sel_elem_info.is_empty();
+        let scope = self.scope_line();
+        let tip = |main: &str| format!("{main}\n\n{scope}");
+        ribbon_group_noted(ui, "Shred cutouts", note, |ui| {
+            // HD14: the fields show the shown part's own settings once it has
+            // any, again whenever they change (another job, undo, an agent).
+            if let Some(i) = self.shown_part() {
+                let own = self.parts[i].tech.map(|t| t.shred).filter(|s| !s.is_default());
+                if self.shred_seen != Some((i, own)) {
+                    self.shred_seen = Some((i, own));
+                    if let Some(s) = own {
+                        self.shred_draft = crate::nest::Shred { auto: false, picks: [None; crate::nest::SHRED_PICKS], ..s };
+                    }
+                }
+            }
+            let u = self.unit();
+            let d = self.shred_draft;
+            let pieces = match d.pattern {
+                crate::nest::ShredPattern::Grid => format!("pieces about {} square", u.len(d.piece, 2)),
+                crate::nest::ShredPattern::Cross => format!("strips about {} wide", u.len(d.piece, 2)),
+            };
+            if ribbon_button(ui, Icon::Shred, "Auto\nshred", false, has,
+                tip(&format!("Cut lines through the scrap of every cutout bigger than {} (holes, slots, letters), just before the cutout itself, so the scrap falls out as {pieces} instead of one slug that can tip up into the head. No part is nested in a shredded cutout. Cutouts set by hand stay as they are.", u.len(d.larger_than, 2))))
+                .clicked()
+            {
+                let e = TechEdit::AutoShred(self.shred_draft);
+                self.edit_tech("Shred cutouts on", |t, h| e.apply(t, h));
+            }
+            if ribbon_button(ui, Icon::Remove, "Delete\nshred", false, has, tip("Take every shred line off, cutouts set by hand included.")).clicked() {
+                self.edit_tech("Shred lines removed", |t, h| TechEdit::DeleteShred.apply(t, h));
+            }
+            if in_part
+                && ribbon_button(ui, Icon::PlaceShred, "Shred\npicked", false, picked,
+                    "Shred the cutouts of the selected edges, whatever their size. When they are all shredded already, keep them whole instead.")
+                    .clicked()
+            {
+                self.shred_on_elements();
+            }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                // Three compact rows, like the Lead-ins group.
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.spacing_mut().button_padding.y = 1.0;
+                let units = self.cfg.nesting.units;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    use crate::nest::ShredPattern;
+                    let on = self.shred_draft.pattern;
+                    if ui.selectable_label(on == ShredPattern::Grid, "Grid").on_hover_text("Auto shred cuts lines both ways: the scrap falls as small squares.").clicked() {
+                        self.shred_draft.pattern = ShredPattern::Grid;
+                    }
+                    if ui.selectable_label(on == ShredPattern::Cross, "Cross").on_hover_text("Auto shred cuts lines across the cutout's longer way only: fewer pierces, the scrap falls as strips.").clicked() {
+                        self.shred_draft.pattern = ShredPattern::Cross;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(crate::design::caption(ui, "Lead"));
+                    crate::units::drag_len_in(ui, &mut self.shred_draft.lead, units, 0.0, crate::nest::SHRED_LEAD_MAX).accessible_name("Shred lead")
+                        .on_hover_text("How far into the scrap each shred line is pierced, so the pierce stays off the part's edge. 0 pierces at the line's end.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::design::caption(ui, "Pieces"));
+                    crate::units::drag_len_in(ui, &mut self.shred_draft.piece, units, crate::nest::SHRED_PIECE_MIN, crate::nest::SHRED_PIECE_MAX).accessible_name("Shred piece size")
+                        .on_hover_text("The largest piece Auto shred cuts the scrap into: lines no further apart than this.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::design::caption(ui, "Bigger than"));
+                    crate::units::drag_len_in(ui, &mut self.shred_draft.larger_than, units, 0.0, 100_000.0).accessible_name("Shred cutouts bigger than")
+                        .on_hover_text("Auto shred takes the cutouts longer than this either way; smaller ones fall out whole.");
+                });
+            });
+        });
     }
 
     // ui-check part-lead-type smooth_joins_follow_the_selected_cuts_and_process
@@ -302,6 +413,7 @@ impl App {
                 self.show_joint_sizes = !self.show_joint_sizes;
             }
         });
+        self.shred_cutouts_group(ui, note, has);
         ribbon_group_noted(ui, "Loops", note, |ui| {
             if ribbon_button(ui, Icon::Loop, "Auto\nloops", false, has,
                 tip("Add a small loop outside every sharp outside corner (90° or tighter), so the corner comes out crisp instead of burnt round. Click again to take them off."))
@@ -321,7 +433,7 @@ impl App {
                 self.edit_tech("Own cut technology", |t, h| TechEdit::Own.apply(t, h));
             }
             if ribbon_button(ui, Icon::Remove, "Remove own\ntechnology", false, has,
-                tip("Drop the part's own settings: it goes back to the machine's automatic leads and no joints."))
+                tip("Drop the part's own settings: it goes back to the machine's automatic leads, no joints and no shred lines."))
                 .clicked()
             {
                 self.edit_tech("Technology removed (automatic again)", |t, h| TechEdit::Delete.apply(t, h));
@@ -1246,6 +1358,46 @@ mod picker_tests {
             assert!(!setting.enabled(MachineKind::Laser, false));
             assert!(!setting.enabled(MachineKind::Plasma, true));
         }
+    }
+
+    #[test]
+    fn shred_cutouts_from_the_ribbon() {
+        // HD2, HD4, HD13: Cross, Auto shred, then Delete shred, clicked.
+        use crate::nest::ShredPattern;
+        use egui::{Event, PointerButton};
+        let mut app = crate::App::new(Some("demo.png".into()));
+        let i = app.parts.iter().position(|p| p.name == "Square hole").unwrap();
+        app.sel_part = Some(i);
+        app.tech_all = false;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut click = |app: &mut crate::App, label: &str| {
+            let mut pos = None;
+            for k in 0..5 {
+                time += 0.1;
+                let events = match (k, pos) {
+                    (2, Some(p)) => vec![Event::PointerMoved(p)],
+                    (3 | 4, Some(p)) => vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: k == 3, modifiers: Default::default() }],
+                    _ => vec![],
+                };
+                let mut out = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| app.shred_cutouts_group(ui, None, true));
+                out.textures_delta.clear();
+                if k == 1 {
+                    pos = Some(crate::ui_parts::text_center(&out, label).unwrap_or_else(|| panic!("Missing {label}: {}", crate::ui_parts::shown_text(&out))));
+                }
+            }
+        };
+        let shredded = |app: &crate::App| crate::engine::shred::shredded(&app.parts[i]).into_iter().filter(|&s| s).count();
+        click(&mut app, "Cross");
+        assert_eq!(app.shred_draft.pattern, ShredPattern::Cross);
+        assert_eq!(shredded(&app), 0, "picking the pattern alone changes no part");
+        click(&mut app, "Auto\nshred");
+        let t = app.parts[i].tech.unwrap();
+        assert!(t.shred.auto && t.shred.pattern == ShredPattern::Cross, "{:?}", t.shred);
+        assert_eq!(shredded(&app), 1, "the square hole is shredded");
+        click(&mut app, "Delete\nshred");
+        assert!(app.parts[i].tech.is_none_or(|t| t.shred.is_default()));
+        assert_eq!(shredded(&app), 0);
     }
 
     #[test]
