@@ -558,6 +558,7 @@ fn transfer(old: &Part, new: &mut Part, exact: bool) -> Result<(), String> {
         next.starts = t.starts.map(follow);
         next.joint_picks = t.joint_picks.map(follow);
         next.joint_features = t.joint_features;
+        next.shred.picks = t.shred.picks;
         next.move_joint_features(&moved);
         next.lead_edits =
             t.lead_edits.map(|e| e.and_then(|e| Some(crate::nest::LeadEdit { contour: index(e.contour)?, same: false, ..e })));

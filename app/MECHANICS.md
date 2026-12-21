@@ -876,6 +876,32 @@ How the rebuild uses them:
   kept between 0 and 90°; outside −90…90 it falls back to 0, as in the original.
 - Not imitated: micro-off and nano-joint attributes (J9) and the real-gap recalculation (J6).
 
+## Shred cutouts (hole destruction)
+
+A cutout's scrap that falls out as one slug can tip up on the slats and catch the head. Shred
+cutouts cuts lines through the scrap first, so it drops out in small pieces. The original calls
+this hole destruction (Machining → Contours: manual, automatic and semi-automatic hole
+destruction). Its menu entries, an error about too many pieces in one destruction and the
+macro texts its LC5 post reads around destroy cuts are all that is known of it; its own rules
+weren't studied, so the rules below are ours (FEATURES TEC-50).
+
+| # | Rule | Source |
+|---|------|--------|
+| HD1 | **What it is.** Part technology: lines cut through the scrap inside the part's cutouts, each cutout's lines just before the cutout itself. A **cutout** is any closed cut contour inside the outline: round holes, slots, letters and signage alike. The settings are saved with the job and with a library product. | estimated (the original's hole destruction, known by name only) |
+| HD2 | **Automatic** (*Auto shred*, `shred mode=auto`) shreds every cutout whose box, in the part's own axes, is longer than **Bigger than** either way (default **25.4 mm**, 1 in); smaller cutouts fall out whole. Cutouts set by hand keep their setting. A part with no technology of its own keeps the machine's automatic leads. | own design |
+| HD3 | **By hand.** A cutout can be set shredded or kept whole, whatever its size: *Shred picked* on the Part view sets the cutouts of the selected edges (kept whole when all of them are shredded already); agents give `mode=on`, `off` or `reset` (back to Automatic) with `contours`. At most **32** cutouts per part are set by hand. The settings follow their cutouts when the drawing's contours are renumbered, and go with a cutout that is removed. The outline can't be shredded. | own design |
+| HD4 | **Patterns.** **Grid** (the default): lines both ways, so the scrap falls as small squares. **Cross**: lines across the cutout's longer way only, so it falls as short strips, with fewer pierces. The lines run along the part's own axes and turn and mirror with the part on the sheet. | estimated |
+| HD5 | **Spacing.** The lines are spread evenly across the cutout's box, as few as keep every piece no bigger than the **piece size**: a span *s* takes ⌈*s* ÷ piece⌉ − 1 lines, none when it is no more than one piece. Piece size **5–1000 mm**, default **25.4 mm** (1 in); at most 4000 lines one way. | own design |
+| HD6 | **Following the shape.** Each line is cut only where it is in the scrap: inside the cutout and outside the cut contours directly inside it (islands, such as the middle of an O cut out of a sign, which are cut and shredded on their own). Every point of a line, lead included, stays at least **one kerf** from every edge (twice the machine's cutter radius, 0.3 mm without one), and a line ends exactly one kerf from the edge it runs to. The cutout's own cut, a kerf wide on the scrap side, then reaches each line and frees the pieces. A line across a letter is one cut per stroke it crosses, and one passing close to a corner stops a kerf short of it on both sides. | estimated (the one-kerf distance) |
+| HD7 | A piece of line shorter than **2 mm** isn't cut. | own design |
+| HD8 | **Pierced in the scrap.** Each line is pierced **lead** (default **3 mm**, 0–25 mm) from its start, at 45° to it, on whichever side leaves the pierce farther from the edges; the lead keeps one kerf clear like the line. Where neither side fits, half the lead is tried, then the line is pierced at its start. A lead of 0 pierces at the line's start, one kerf from the part's edge. | own design (the shop chose piercing in the scrap) |
+| HD9 | **Order and time.** A cutout's lines are cut just before the cutout, while its scrap is still held all round, at the cutout's cut quality and speed; row by row, back and forth, each line starting at the end the last one finished (Grid: every line one way, then the other). Each line is a pierce and its length is cut length, timed as an open line cut through (CS9); a cutout that is punched isn't shredded. | estimated |
+| HD10 | **No parts in a shredded cutout.** Automatic nesting doesn't nest parts in it, and a part moved or placed in it by hand clashes, as if the cutout were solid: its shred lines would cut the part. | observed (the original's nesting skips a hole marked as destroyed); own design (by hand) |
+| HD11 | **A cutout that holds a part anyway** (nested before it was set to shred) is cut whole on that sheet, never through the part. *Verify the Machining* names it with the parts sitting in it. | own design |
+| HD12 | **Output.** A shred line is an open line cut through (CS9) on every post: on the G-code post `M07 ( PIERCE SHRED LINE )`, its moves at the feed, then `M08`; on the OMAX its moves at its quality; on the LC5 an open line inside the part's subprogram (BL85). The ByStar Fiber post refuses it, as it refuses every open line cut through (BV73): take the shred lines off for that machine. | estimated (the original marks destroy cuts with macro texts its LC5 post reads, BL36; not written) |
+| HD13 | **Delete shred** (`shred mode=delete`) takes every shred line off: Automatic off, the cutouts set by hand cleared and the part's shred settings back to the defaults. A part that had no technology of its own before goes back to none. *Remove own technology* drops shredding with the rest. | own design |
+| HD14 | **On screen and for agents.** The Technology tab's **Shred cutouts** group: *Auto shred*, *Delete shred*, *Shred picked* (Part view), **Grid** / **Cross**, **Lead**, **Pieces** and **Bigger than** (what Auto shred puts on; they show the opened part's own settings once it has any). The Part view draws each line in pink (249 168 212) with its lead white and its pierce red; the sheet draws the lines with their part. `shred` answers each part's shredded cutouts and line counts; `part-info` gives `shred`, `shred_by_hand` and `shred_lines` per cutout once the part has shred settings. | own design |
+
 ## Automatic nesting (levels, rotations, modules)
 
 The original's automatic nesting is driven by the level files `LevelSys.nst` / `LevelUsr.nst` /

@@ -334,6 +334,127 @@ fn no_joint_features(rows: &JointFeatures) -> bool {
     rows.iter().all(Option::is_none)
 }
 
+/// HD4: how a cutout's scrap is cut up before the cutout itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShredPattern {
+    /// Parallel lines across the cutout's longer way: the scrap falls as strips.
+    Cross,
+    /// Lines both ways: the scrap falls as small squares.
+    #[default]
+    Grid,
+}
+
+impl ShredPattern {
+    pub const ALL: [ShredPattern; 2] = [ShredPattern::Cross, ShredPattern::Grid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShredPattern::Cross => "Cross",
+            ShredPattern::Grid => "Grid",
+        }
+    }
+
+    /// The name agents give it.
+    pub fn key(self) -> &'static str {
+        match self {
+            ShredPattern::Cross => "cross",
+            ShredPattern::Grid => "grid",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<ShredPattern> {
+        ShredPattern::ALL.into_iter().find(|p| p.key() == s)
+    }
+}
+
+/// HD3: how many cutouts of one part can be set by hand.
+pub const SHRED_PICKS: usize = 32;
+/// HD5: the piece size Automatic starts at, and the smallest cutout it
+/// shreds (1 in), mm.
+pub const SHRED_PIECE: f64 = 25.4;
+/// HD8: the lead from a shred line's pierce to the line, mm.
+pub const SHRED_LEAD: f64 = 3.0;
+/// HD5: the piece size's limits, mm.
+pub const SHRED_PIECE_MIN: f64 = 5.0;
+pub const SHRED_PIECE_MAX: f64 = 1000.0;
+/// HD8: the lead's limit, mm.
+pub const SHRED_LEAD_MAX: f64 = 25.0;
+
+type ShredPicks = [Option<(usize, bool)>; SHRED_PICKS];
+
+fn no_shred_picks(rows: &ShredPicks) -> bool {
+    rows.iter().all(Option::is_none)
+}
+
+/// Shred cutouts (HD1–HD12): lines cut through the scrap inside a part's
+/// cutouts before each cutout is cut, so the scrap falls out in pieces
+/// instead of one slug that can tip up into the head's path.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Shred {
+    /// Shred every cutout bigger than `larger_than` (HD2).
+    pub auto: bool,
+    pub pattern: ShredPattern,
+    /// The largest piece: lines no further apart than this, mm (HD5).
+    pub piece: f64,
+    /// Automatic shreds a cutout whose box is longer than this either way, mm (HD2).
+    pub larger_than: f64,
+    /// From the pierce to the line, mm; 0 = pierce at the line's end (HD8).
+    pub lead: f64,
+    /// Cutouts set by hand: (cut contour, shredded or not), whatever
+    /// Automatic would do (HD3). Indexed like `PartTech::joint_features`.
+    #[serde(skip_serializing_if = "no_shred_picks")]
+    pub picks: ShredPicks,
+}
+
+impl Default for Shred {
+    fn default() -> Self {
+        Shred { auto: false, pattern: ShredPattern::default(), piece: SHRED_PIECE, larger_than: SHRED_PIECE, lead: SHRED_LEAD, picks: [None; SHRED_PICKS] }
+    }
+}
+
+impl Shred {
+    pub fn is_default(&self) -> bool {
+        *self == Shred::default()
+    }
+
+    /// Does the part shred anything: Automatic on, or a cutout picked on?
+    pub fn any(&self) -> bool {
+        self.auto || self.picks.iter().flatten().any(|p| p.1)
+    }
+
+    /// Cutout `ci` set by hand: shredded or not; None = as Automatic says.
+    pub fn pick(&self, ci: usize) -> Option<bool> {
+        self.picks.iter().flatten().find(|p| p.0 == ci).map(|p| p.1)
+    }
+
+    /// Is cutout `ci`, its box `w` × `h`, shredded (HD2, HD3)?
+    pub fn wants(&self, ci: usize, w: f64, h: f64) -> bool {
+        self.pick(ci).unwrap_or(self.auto && w.max(h) > self.larger_than)
+    }
+
+    /// Set cutout `ci` by hand (`Some`) or back to Automatic (`None`) (HD3).
+    pub fn set_pick(&mut self, ci: usize, on: Option<bool>) -> Result<(), String> {
+        if let Some(row) = self.picks.iter_mut().find(|r| r.is_some_and(|r| r.0 == ci)) {
+            *row = None;
+        }
+        if let Some(on) = on {
+            let slot = self.picks.iter_mut().find(|s| s.is_none())
+                .ok_or_else(|| format!("At most {SHRED_PICKS} cutouts per part can be set by hand. Set the size so Automatic takes them, or put another cutout back to Automatic first."))?;
+            *slot = Some((ci, on));
+        }
+        Ok(())
+    }
+
+    /// HD3: follow cut contours through drawing edits, dropping removed cuts.
+    pub fn move_picks(&mut self, moved: &[Option<usize>]) {
+        for row in &mut self.picks {
+            *row = row.and_then(|(ci, on)| Some((moved.get(ci).copied().flatten()?, on)));
+        }
+    }
+}
+
 /// Technology applied to one part: lead-in/lead-out, micro-joints (small
 /// uncut bridges that hold the part in the sheet) and cut quality.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -412,6 +533,9 @@ pub struct PartTech {
     /// LE13: process choices for the outline and holes, independent of the base shapes.
     #[serde(default, skip_serializing_if = "SmoothLeads::is_empty")]
     pub smooth_leads: SmoothLeads,
+    /// HD1: lines cut through its cutouts' scrap so it falls in pieces.
+    #[serde(default, skip_serializing_if = "Shred::is_default")]
+    pub shred: Shred,
     /// The micro-joints of the program the part was opened from were
     /// deleted (BL96): its contours are cut without them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -677,6 +801,7 @@ impl Default for PartTech {
             hole_leads: SideLeads::default(),
             outline_leads: SideLeads::default(),
             smooth_leads: SmoothLeads::default(),
+            shred: Shred::default(),
             program_joints_off: false,
         }
     }
@@ -1030,11 +1155,13 @@ impl PartTech {
         self.joint_features.iter().flatten().find(|r| r.0 == ci).map(|r| r.1)
     }
 
-    /// AM8: follow cut contours through drawing edits, dropping removed cuts.
+    /// AM8, HD3: follow cut contours through drawing edits, dropping removed
+    /// cuts: the joint settings by feature and the cutouts shredded by hand.
     pub fn move_joint_features(&mut self, moved: &[Option<usize>]) {
         for row in &mut self.joint_features {
             *row = row.and_then(|(ci, rule)| Some((moved.get(ci).copied().flatten()?, rule)));
         }
+        self.shred.move_picks(moved);
     }
 
     /// How many technology items the part carries (shown in the warning, like the
@@ -1047,6 +1174,8 @@ impl PartTech {
             + self.joint_features.iter().flatten().count() as u32
             + self.joint_picks.iter().flatten().count() as u32
             + self.lead_edits.iter().flatten().count() as u32
+            + u32::from(self.shred.auto)
+            + self.shred.picks.iter().flatten().count() as u32
     }
 
     /// Is the joint gap still the one Automatic micro-joints took from the
@@ -1450,6 +1579,23 @@ pub fn placed_shape(parts: &[Part], pl: &Placed) -> (Vec<P>, Vec<Vec<P>>) {
     (g.outline.iter().map(|&q| pl.map(q)).collect(), g.holes.iter().map(|h| h.iter().map(|&q| pl.map(q)).collect()).collect())
 }
 
+/// A placed part's outline and the holes another part may sit in, on the
+/// sheet: a shredded cutout isn't one (HD10), since its shred lines would
+/// cut through the part. Collisions are tested with it.
+pub fn placed_solid_shape(parts: &[Part], pl: &Placed) -> PlacedShape {
+    let (o, mut holes) = placed_shape(parts, pl);
+    let p = &parts[pl.part];
+    if p.tech.is_some_and(|t| t.shred.any()) {
+        let shredded = crate::engine::shred::shredded(p);
+        let mut k = 0;
+        holes.retain(|_| {
+            k += 1;
+            !shredded.get(k - 1).copied().unwrap_or(false)
+        });
+    }
+    (o, holes)
+}
+
 /// A placed part's outline alone, on the sheet (`placed_shape(..).0`).
 fn placed_outline(parts: &[Part], pl: &Placed) -> Vec<P> {
     let p = &parts[pl.part];
@@ -1507,7 +1653,7 @@ impl<'a> ShapeMemo<'a> {
         Some((pl.map(c), r))
     }
 
-    /// `placed_shape(parts, pl)` of the part at index `k` on the sheet.
+    /// `placed_solid_shape(parts, pl)` of the part at index `k` on the sheet.
     pub fn shape(&mut self, k: usize, pl: &Placed) -> &PlacedShape {
         &self.kept(k, pl).shape
     }
@@ -1517,7 +1663,7 @@ impl<'a> ShapeMemo<'a> {
             self.shapes.resize_with(k + 1, || None);
         }
         if !self.shapes[k].as_ref().is_some_and(|e| same_place(&e.at, pl)) {
-            self.shapes[k] = Some(Kept { at: *pl, shape: placed_shape(self.parts, pl), filed: [None, None] });
+            self.shapes[k] = Some(Kept { at: *pl, shape: placed_solid_shape(self.parts, pl), filed: [None, None] });
         }
         self.shapes[k].as_mut().expect("just filled")
     }
@@ -1550,7 +1696,7 @@ impl<'a> ShapeMemo<'a> {
             return r;
         }
         let parts = self.parts;
-        let sa = mv.shape.get_or_insert_with(|| placed_shape(parts, &mv.pl));
+        let sa = mv.shape.get_or_insert_with(|| placed_solid_shape(parts, &mv.pl));
         shapes_clash(sa, self.shape(k, o), gap)
     }
 }
@@ -1773,7 +1919,7 @@ fn contours_within_all(a: &[P], b: &[P], gap: f64) -> bool {
 
 /// `inner` lies inside `outer`'s outline: allowed only when it sits wholly in
 /// one of `outer`'s holes with the gap all round (parts nested in holes).
-fn inside_clash(inner: &[P], outer: &(Vec<P>, Vec<Vec<P>>), gap: f64) -> bool {
+pub fn inside_clash(inner: &[P], outer: &(Vec<P>, Vec<Vec<P>>), gap: f64) -> bool {
     let Some(&p0) = inner.first() else { return false };
     if !point_in_poly(&outer.0, p0) {
         return false;
@@ -1789,15 +1935,18 @@ fn inside_clash(inner: &[P], outer: &(Vec<P>, Vec<Vec<P>>), gap: f64) -> bool {
 /// rule T-S1). The boxes are only a quick first
 /// check; round parts use their exact circle; a part may sit in another's hole.
 pub fn clash_exact(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
-    a.clashes(b, gap) && clash_contours(parts, a, b, gap)
+    a.clashes(b, gap) && clash_contours(parts, a, b, gap, true)
 }
 
-/// `clash_exact` without the quick test of the stored boxes.
-pub fn clash_contours(parts: &[Part], a: &Placed, b: &Placed, gap: f64) -> bool {
+/// `clash_exact` without the quick test of the stored boxes. `solid`: a
+/// shredded cutout takes no part (HD10); without it the parts are taken as
+/// cut, where a part in a shredded cutout is clear of it (HD11).
+pub fn clash_contours(parts: &[Part], a: &Placed, b: &Placed, gap: f64, solid: bool) -> bool {
     if let Some(r) = circles_clash(placed_circle(parts, a), placed_circle(parts, b), gap) {
         return r;
     }
-    let (sa, sb) = (placed_shape(parts, a), placed_shape(parts, b));
+    let shape = if solid { placed_solid_shape } else { placed_shape };
+    let (sa, sb) = (shape(parts, a), shape(parts, b));
     shapes_clash(&sa, &sb, gap)
 }
 
@@ -3082,6 +3231,8 @@ struct Engine<'a> {
     band: i32,
     band_mm: f64,
     min_hole: f64,
+    /// Per part, per cut hole: shredded, so it takes no parts (HD10).
+    shredded: Vec<Vec<bool>>,
     fit_border: bool,
     grow: Vec<f64>,
     outline_area: Vec<f64>,
@@ -3139,6 +3290,7 @@ impl<'a> Engine<'a> {
             band,
             band_mm: band as f64 / crate::bands::UNITS,
             min_hole: mt.min_hole_area,
+            shredded: parts.iter().map(crate::engine::shred::shredded).collect(),
             fit_border: mt.fit_border,
             grow,
             outline_area: parts.iter().map(|p| area(&p.geometry().outline)).collect(),
@@ -3187,7 +3339,9 @@ impl<'a> Engine<'a> {
             let g = self.parts[m.part].geometry();
             let pl = Placed { part: m.part, x: m.dx, y: m.dy, w: m.w, h: m.h, turns: m.turns, mirror: m.mirror, spin: Default::default() };
             polys.push(g.outline.iter().map(|&q| pl.map(q)).collect());
-            for hole in g.holes.iter().filter(|h| area(h) > self.min_hole) {
+            // HD10: a shredded cutout takes no parts.
+            let shredded = &self.shredded[m.part];
+            for (_, hole) in g.holes.iter().enumerate().filter(|&(k, h)| area(h) > self.min_hole && !shredded.get(k).copied().unwrap_or(false)) {
                 polys.push(hole.iter().map(|&q| pl.map(q)).collect());
             }
         }
@@ -4161,6 +4315,23 @@ mod level_tests {
         assert!(r.sheets[0].iter().any(|p| p.part == 1 && plate.contains([p.x, p.y]) && plate.contains([p.x + p.w, p.y + p.h])));
         check_no_overlap(&parts, &r, &spec(3));
         assert!((area(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]) - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_shredded_cutout_takes_no_parts() {
+        // HD10: the shred lines would cut a part nested in the hole, so
+        // the hole counts as solid; by hand too.
+        let mut plate = part("Plate", Shape::PlateHole, 900.0, 900.0, 1);
+        plate.tech = Some(PartTech { shred: Shred { auto: true, ..Shred::default() }, ..crate::cnc::auto_tech() });
+        let parts = vec![plate, part("Tab", Shape::Rectangle, 60.0, 60.0, 40)];
+        let r = nest(&parts, &spec(3));
+        let at = r.sheets[0].iter().find(|p| p.part == 0).copied().unwrap();
+        assert!(!r.sheets.iter().flatten().any(|p| p.part == 1 && at.contains([p.x, p.y]) && at.contains([p.x + p.w, p.y + p.h])), "no tab in the shredded hole");
+        check_no_overlap(&parts, &r, &spec(3));
+        let tab = Placed { part: 1, x: at.x + 420.0, y: at.y + 420.0, w: 60.0, h: 60.0, turns: 0, mirror: false, spin: Default::default() };
+        assert!(clash_exact(&parts, &tab, &at, 5.0), "a tab put in the hole by hand clashes");
+        let plain = vec![part("Plate", Shape::PlateHole, 900.0, 900.0, 1), parts[1].clone()];
+        assert!(!clash_exact(&plain, &tab, &at, 5.0), "without shredding it sits in the hole");
     }
 
     #[test]

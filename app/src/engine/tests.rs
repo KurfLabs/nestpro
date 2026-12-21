@@ -1465,17 +1465,83 @@ fn the_middle_lead_position_uses_the_part_or_sheet_origin() {
     assert_eq!(info["data"]["technology"]["position"], 5);
 }
 
+/// A sign-like plate for shred cutouts (HD1): a U-shaped letter cut out
+/// (x 20–80), a 90 mm hole (x 135–225) and a 16 mm hole (x 252–268).
+fn shred_plate(d: &Path) -> PathBuf {
+    let poly = |pts: &[[f64; 2]]| format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n1\n", pts.len()) + &pts.iter().map(|p| format!("10\n{}\n20\n{}\n", p[0], p[1])).collect::<String>();
+    let circle = |x: f64, y: f64, r: f64| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{r}\n");
+    let u = [[20.0, 30.0], [80.0, 30.0], [80.0, 170.0], [65.0, 170.0], [65.0, 50.0], [35.0, 50.0], [35.0, 170.0], [20.0, 170.0]];
+    let body = [poly(&[[0.0, 0.0], [300.0, 0.0], [300.0, 200.0], [0.0, 200.0]]), poly(&u), circle(180.0, 100.0, 45.0), circle(260.0, 50.0, 8.0)].concat();
+    write_dxf(d, "DEMO-SIGN.dxf", &body)
+}
+
+#[test]
+fn shred_cutouts_like_an_agent() {
+    // HD1–HD3, HD11, HD12 through the operation, as an agent calls it.
+    let (d, _, mut s) = made_job("shred", "sign.snjob", json!({"w": 1000, "h": 500, "thickness": 3}));
+    call(&mut s, "import-drawing", None, json!({"path": shred_plate(&d), "qty": 1}));
+    let rows = |s: &mut Session| call(s, "part-info", None, json!({"part": 1}))["data"]["contours"].as_array().unwrap().clone();
+    let find = |rows: &[Value], x0: f64| rows.iter().find(|r| r["box"][0].as_f64().is_some_and(|b| (b - x0).abs() < 0.5)).cloned().unwrap_or_else(|| panic!("no contour at x {x0}: {rows:?}"));
+    let n = |r: &Value| r["contour"].as_u64().unwrap().to_string();
+    // Automatic: every cutout bigger than 1 in, the letter too, not the small hole.
+    let r = call(&mut s, "shred", None, json!({"mode": "auto", "parts": 1}));
+    assert_eq!(r["data"]["parts"][0]["cutouts"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["data"]["parts"][0]["pattern"], "grid");
+    let now = rows(&mut s);
+    let (u, big, small) = (find(&now, 20.0), find(&now, 135.0), find(&now, 252.0));
+    assert_eq!((u["shred"].clone(), big["shred"].clone(), small["shred"].clone()), (json!(true), json!(true), json!(false)));
+    assert!(u["shred_lines"].as_u64().unwrap() > 4 && big["shred_lines"].as_u64().unwrap() > 4, "{now:?}");
+    assert_eq!(small["shred_lines"], 0);
+    // By hand: the big hole kept whole, the small one shredded finer.
+    call(&mut s, "shred", None, json!({"mode": "off", "parts": 1, "contours": n(&big)}));
+    call(&mut s, "shred", None, json!({"mode": "on", "parts": 1, "contours": n(&small), "piece": 6}));
+    let now = rows(&mut s);
+    let (big, small) = (find(&now, 135.0), find(&now, 252.0));
+    assert_eq!((big["shred"].clone(), big["shred_by_hand"].clone(), big["shred_lines"].clone()), (json!(false), json!(true), json!(0)));
+    assert!(small["shred"] == true && small["shred_lines"].as_u64().unwrap() > 0, "{small}");
+    call(&mut s, "shred", None, json!({"mode": "reset", "parts": 1, "contours": n(&big)}));
+    assert_eq!(find(&rows(&mut s), 135.0)["shred"], true, "back to Automatic");
+    // Refusals say what to do instead.
+    let outline = now.iter().find(|r| r["kind"] == "outside").unwrap().clone();
+    assert!(err(&mut s, "shred", json!({"mode": "on", "parts": 1, "contours": n(&outline)})).contains("isn't a cutout"));
+    assert!(err(&mut s, "shred", json!({"mode": "auto", "piece": 2})).contains("piece is"));
+    assert!(err(&mut s, "shred", json!({"mode": "on", "parts": 1})).contains("contours="));
+    assert!(err(&mut s, "shred", json!({"mode": "delete", "piece": 10})).contains("takes no settings"));
+    assert!(err(&mut s, "shred", json!({"mode": "auto", "pattern": "spiral"})).contains("grid or cross"));
+    // HD12: the program cuts every line, each pierced once.
+    call(&mut s, "place", None, json!({"part": 1, "x": 50, "y": 50}));
+    let program = |s: &mut Session| call(s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let lines: u64 = rows(&mut s).iter().filter_map(|r| r["shred_lines"].as_u64()).sum();
+    assert!(lines > 8);
+    assert_eq!(program(&mut s).matches("PIERCE SHRED LINE").count() as u64, lines);
+    // Cross cuts: fewer lines.
+    call(&mut s, "shred", None, json!({"mode": "auto", "parts": 1, "pattern": "cross"}));
+    let cross: u64 = rows(&mut s).iter().filter_map(|r| r["shred_lines"].as_u64()).sum();
+    assert!(cross < lines, "{cross} vs {lines}");
+    // Delete: none, and the part is back to the machine's automatic technology.
+    call(&mut s, "shred", None, json!({"mode": "delete", "parts": 1}));
+    assert!(!program(&mut s).contains("SHRED"));
+    assert!(rows(&mut s).iter().all(|r| r.get("shred").is_none()), "no shred settings left");
+    // HD13: one cutout picked and put back leaves no technology of its own.
+    call(&mut s, "shred", None, json!({"mode": "on", "parts": 1, "contours": n(&small)}));
+    call(&mut s, "shred", None, json!({"mode": "reset", "parts": 1, "contours": n(&small)}));
+    assert!(call(&mut s, "part-info", None, json!({"part": 1}))["data"]["technology"].is_string(), "automatic again");
+}
+
 #[test]
 fn feature_joints_and_smooth_leads_work_in_either_order() {
     let (_d, _, mut s) = made_job("feature_joint_leads", "plate.snjob", json!({"machine": "laser", "thickness": 5}));
-    for part in 1..=2 {
+    for part in 1..=3 {
         call(&mut s, "add-shape", None, json!({"name": format!("DEMO-{part}"), "shape": "plate-hole", "w": 200, "h": 150, "qty": 1}));
     }
     let tabs = |s: &mut Session, part: usize| call(s, "joints", None, json!({"mode": "auto", "parts": part, "contours": "1", "count": 3}));
     tabs(&mut s, 1);
+    // HD1: shredding first is a process choice too, like smooth joins.
+    call(&mut s, "shred", None, json!({"mode": "auto", "parts": 3}));
     call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": true, "on": "holes"}));
     tabs(&mut s, 2);
-    for part in 1..=2 {
+    tabs(&mut s, 3);
+    for part in 1..=3 {
         let info = call(&mut s, "part-info", None, json!({"part": part}));
         assert_eq!(info["data"]["technology"]["joint_width"], 0.5);
         assert_eq!(info["data"]["contours"][0]["smooth_join"], true);

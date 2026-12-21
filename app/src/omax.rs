@@ -548,6 +548,7 @@ mod tests {
             kerf_issues: vec![],
             paths: vec![],
             path_before: vec![],
+            shred_held: vec![],
             mark_len: 0.0,
             cut_len: 0.0,
             rapid_len: 0.0,

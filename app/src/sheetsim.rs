@@ -65,14 +65,15 @@ pub fn ops(plan: &SheetPlan, part_names: &[String]) -> Vec<Op> {
     let mut next_mark = 0;
     let mut marks_upto = |k: usize, out: &mut Vec<Op>, pos: &mut P| {
         while next_mark < plan.paths.len() && plan.path_before.get(next_mark).is_none_or(|&b| b <= k) {
-            let crate::cnc::OpenPath { part_no: no, pts: m, cut, .. } = &plan.paths[next_mark];
+            let crate::cnc::OpenPath { part_no: no, pts: m, cut, shred, .. } = &plan.paths[next_mark];
             if let Some(&s) = m.first() {
                 out.push(rapid(*pos, s, None));
                 match cut {
                     Some((q, feed)) => {
                         // Pierced at its start, then cut along the line.
                         let t = tm.open_cut(m, *q, *feed);
-                        let what = format!("open line of part {no} ({})", name_of(*no));
+                        let kind = if *shred { "shred line" } else { "open line" };
+                        let what = format!("{kind} of part {no} ({})", name_of(*no));
                         out.push(Op { kind: OpKind::Pierce, label: format!("Pierce {what}"), path: vec![s], secs: t.pierce, contour: None });
                         out.push(Op { kind: OpKind::Cut, label: format!("Cut {what}"), path: m.clone(), secs: t.cut + t.head, contour: None });
                     }

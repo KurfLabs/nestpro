@@ -855,6 +855,14 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "joint-at", group: "Technology", kind: Kind::Write, help: "A micro-joint in the middle of each listed element of a part (see part-info).", args: &[PART, r("elements", Ty::Str, "Element numbers, e.g. \"2,5\"")] },
     Op { name: "loops", group: "Technology", kind: Kind::Write, help: "Loops at sharp outer corners on or off.", args: &[r("on", Ty::Bool, "true = add loops, false = remove"), PARTS, a("size", Ty::Num, "Loop size, mm")] },
+    Op { name: "shred", group: "Technology", kind: Kind::Write, help: "Shred cutouts: cut lines through the scrap inside a part's cutouts (holes, slots, letters, any closed cut inside the outline) just before each cutout, so the scrap falls out in pieces instead of one slug that can tip up into the head. Lines follow the cutout's own shape, stay one kerf clear of every edge and end one kerf from it, so the cutout's cut frees the pieces. Each is pierced in the scrap with a short lead. A shredded cutout takes no nested parts; one that already holds a part on a sheet is left whole there (verify says so). auto: shred every cutout bigger than larger (keeps cutouts set by hand). delete: no shred lines at all. on/off/reset with contours: shred these cutouts, keep them whole, or back to auto. The answer lists each part's shredded cutouts (part-info contour numbers) and line counts; part-info shows shred, shred_by_hand and shred_lines per cutout.", args: &[
+        Arg { name: "mode", ty: Ty::Str, required: true, help: "auto, delete, or with contours on, off or reset", choices: &["auto", "delete", "on", "off", "reset"] }, PARTS,
+        a("contours", Ty::Str, "on/off/reset: cutouts from part-info, e.g. 1,3 or 2-4. Give one part with parts=. Up to 32 set by hand per part"),
+        c("pattern", &["grid", "cross"], "grid = lines both ways (small square pieces, the default); cross = lines across the cutout's longer way (strips)"),
+        a("piece", Ty::Num, "Largest piece: lines no further apart than this, mm (5–1000, default 25.4 = 1 in)"),
+        a("larger", Ty::Num, "auto: shred cutouts whose box is longer than this either way, mm (default 25.4 = 1 in; 0 = every cutout bigger than a piece)"),
+        a("lead", Ty::Num, "Lead from each line's pierce to the line, mm (0–25, default 3; 0 = pierce at the line's end, one kerf from the part's edge)"),
+    ] },
     Op { name: "cut-tech", group: "Technology", kind: Kind::Write, help: "Own technology with the defaults (own), back to the sheet's automatic technology (delete), or cut quality by contour size (ranges).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "own, delete or ranges", choices: &["own", "delete", "ranges"] }, PARTS,
         a("ranges", Ty::Str, "ranges: up to 3 \"from-to:quality\" by equivalent radius in mm, quality 1-12, e.g. \"0-5:1,5-20:2\" (empty = off). Upper limits are excluded. The first matching row wins. Check warnings for gaps below the first start, empty ranges and overlaps."),
@@ -1638,6 +1646,7 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
     // hand; the holes not set by hand in the machine's hole order where the
     // part is drawn (CO14).
     let order = cutorder::order(p);
+    let shredded = shred::shredded(p);
     let contours: Vec<Value> = list
         .iter()
         .enumerate()
@@ -1676,6 +1685,13 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
             if let Some(pc) = numbers.iter().position(|&x| x == k).and_then(|ci| plan.contours.iter().find(|pc| pc.contour == ci)) {
                 v["joint_rule"] = tech.joint_rule(pc.contour).map_or(json!("part"), |r| json!(r));
                 v["planned_joints"] = json!(pc.joints.len());
+                // HD1–HD3: a cutout's shred lines, once the part has shred settings.
+                if pc.inner && !tech.shred.is_default() {
+                    let mine = |j: usize| plan.path_before.get(j).and_then(|&b| plan.contours.get(b)).is_some_and(|c| std::ptr::eq(c, pc));
+                    v["shred"] = json!(shredded.get(pc.contour).copied().unwrap_or(false));
+                    v["shred_by_hand"] = json!(tech.shred.pick(pc.contour).is_some());
+                    v["shred_lines"] = json!(plan.paths.iter().enumerate().filter(|&(j, m)| m.shred && mine(j)).count());
+                }
                 let e = lead_ends(pc);
                 let end = |x: Option<(f64, f64)>, ang: (f64, f64)| x.map_or(Value::Null, |(l, a)| json!({"length_mm": r1(l), "angle_deg": r1(a) + 0.0, "angles_deg": [r1(ang.0), r1(ang.1)]}));
                 v["lead_in"] = end(e.lead_in, e.in_angles);
@@ -2696,6 +2712,96 @@ fn joints_op(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
         "delete" => edit_tech(job, a, TechEdit::DeleteJoints, "Micro-joints removed"),
         m => Err(format!("joints mode '{m}'?")),
     }
+}
+
+/// shred (HD1–HD12): Automatic, delete, or cutouts set by hand, with the
+/// settings given; the answer says what each part now shreds.
+fn shred_op(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
+    let mode = a.need_str("mode")?;
+    let pattern = match a.str("pattern") {
+        Some(k) => Some(nest::ShredPattern::from_key(&k).ok_or_else(|| format!("pattern '{k}'? Use grid or cross."))?),
+        None => None,
+    };
+    let piece = a.num("piece")?;
+    refuse_if!(piece.is_some_and(|v| !(nest::SHRED_PIECE_MIN..=nest::SHRED_PIECE_MAX).contains(&v)), format!("piece is {}–{} mm: the largest piece the scrap is cut into.", nest::SHRED_PIECE_MIN, nest::SHRED_PIECE_MAX));
+    let larger = a.num("larger")?;
+    refuse_if!(larger.is_some_and(|v| !(0.0..=100_000.0).contains(&v)), "larger is 0 mm or more: the size a cutout must pass to be shredded.");
+    let lead = a.num("lead")?;
+    refuse_if!(lead.is_some_and(|v| !(0.0..=nest::SHRED_LEAD_MAX).contains(&v)), format!("lead is 0–{} mm (0 = pierce at the line's end).", nest::SHRED_LEAD_MAX));
+    refuse_if!(mode == "delete" && (pattern.is_some() || piece.is_some() || larger.is_some() || lead.is_some()), "mode=delete takes no settings: it removes every shred line. Use mode=auto to change them.");
+    refuse_if!(larger.is_some() && mode != "auto", "larger is the size Automatic shreds from: give it with mode=auto.");
+    let settings = |base: nest::Shred| nest::Shred {
+        pattern: pattern.unwrap_or(base.pattern),
+        piece: piece.unwrap_or(base.piece),
+        larger_than: larger.unwrap_or(base.larger_than),
+        lead: lead.unwrap_or(base.lead),
+        ..base
+    };
+    let targets = parts_sel(&job.parts, a.get("parts"), true)?;
+    let what = match (mode.as_str(), a.str("contours")) {
+        ("auto", None) => {
+            for &i in &targets {
+                let base = job.parts[i].tech.map(|t| t.shred).unwrap_or_default();
+                let holes = cut_holes(&job.parts[i]);
+                TechEdit::AutoShred(settings(base)).apply(&mut job.parts[i].tech, holes);
+            }
+            "Shred cutouts on"
+        }
+        ("delete", None) => {
+            for &i in &targets {
+                let holes = cut_holes(&job.parts[i]);
+                TechEdit::DeleteShred.apply(&mut job.parts[i].tech, holes);
+            }
+            "Shred lines removed"
+        }
+        ("on" | "off" | "reset", Some(numbers)) => {
+            refuse_if!(targets.len() != 1, "Choose one part with parts= for these cutouts.");
+            let i = targets[0];
+            let picks = contours::parse_numbers(&numbers, contours::list(&job.parts[i]).len())?;
+            let on = match mode.as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let mut t = shred_cutouts(&job.parts[i], &picks, on)?;
+            if let Some(x) = t.as_mut().filter(|_| pattern.is_some() || piece.is_some() || lead.is_some()) {
+                x.shred = settings(x.shred);
+            }
+            // Its last pick put back: no technology of its own again (HD13).
+            if t == Some(crate::cnc::auto_tech()) {
+                t = None;
+            }
+            job.parts[i].tech = t;
+            match on {
+                Some(true) => "Cutouts shredded",
+                Some(false) => "Cutouts kept whole",
+                None => "Cutouts back to Automatic",
+            }
+        }
+        ("on" | "off" | "reset", None) => return Err("Give the cutouts with contours= (part-info's numbers) for on, off or reset.".into()),
+        (_, Some(_)) => return Err("contours goes with mode=on, off or reset; auto and delete work on whole parts.".into()),
+        (m, None) => return Err(format!("shred mode '{m}'? Use auto, delete, on, off or reset.")),
+    };
+    // What each part now shreds, by part-info's numbers.
+    let kerf = crate::kerf::kerf_mm(&job.spec);
+    let rows: Vec<Value> = targets
+        .iter()
+        .map(|&i| {
+            let p = &job.parts[i];
+            let cuts = dxf::cut_order(&contours::list(p));
+            let s = p.tech.map(|t| t.shred).unwrap_or_default();
+            // A hole the job's machine punches has no scrap to shred.
+            let holes = p.geometry().holes;
+            let lines: Vec<_> = shred::part_lines(p, kerf).into_iter().filter(|c| holes.get(c.contour).is_none_or(|h| crate::machine::punch_for(job.spec.machine, h, true).is_none())).collect();
+            let cutouts: Vec<Value> = lines.iter().map(|c| json!({"contour": cuts.get(c.contour).map_or(0, |n| n + 1), "lines": c.lines.len()})).collect();
+            json!({"part": p.name, "auto": s.auto, "pattern": s.pattern.key(), "piece_mm": r1(s.piece), "larger_mm": r1(s.larger_than), "lead_mm": r1(s.lead), "cutouts": cutouts, "lines": lines.iter().map(|c| c.lines.len()).sum::<usize>()})
+        })
+        .collect();
+    let total: usize = rows.iter().map(|r| r["lines"].as_u64().unwrap_or(0) as usize).sum();
+    let cutouts: usize = rows.iter().map(|r| r["cutouts"].as_array().map_or(0, Vec::len)).sum();
+    let mut o = Outcome::msg(format!("{what} for {}: {} shredded with {}.", who(job, &targets), crate::design::count(cutouts, "cutout"), crate::design::count(total, "line")));
+    o.data = json!({ "parts": rows });
+    Ok(o)
 }
 
 fn edit_tech(job: &mut JobFile, args: &Args, e: TechEdit, what: &str) -> Result<Outcome, String> {
@@ -5155,6 +5261,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             }
         }
         "joints" => joints_op(job, &a),
+        "shred" => shred_op(job, &a),
         "machine-tech" => {
             let spec = looked_at(job, ctx, &a)?;
             let (msg, data) = machine_tech_report(&spec, &job.spec, &ctx.blm);
@@ -7725,6 +7832,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Micro-joints/Delete\njoints", "joints"),
     ("Micro-joints/Place\nmicro-joint", "joint-at"),
     ("Micro-joints/Joint\nsettings", "tech-set"),
+    ("Shred cutouts/Auto\nshred", "shred"),
+    ("Shred cutouts/Delete\nshred", "shred"),
+    ("Shred cutouts/Shred\npicked", "shred"),
     ("Loops/Auto\nloops", "loops"),
     ("Loops/Delete\nloops", "loops"),
     ("Cut technology/Own\ntechnology", "cut-tech"),
@@ -8260,6 +8370,8 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("barsui.rs/Find piece by reference", "view: select one position on a nested bar"),
     ("drawing.rs/Close list", "view: close the list of planned drawing commands"),
     ("drawing.rs/Show unavailable drawing commands on the ribbon", "view: show planned drawing tools in a disabled state"),
+    ("techui.rs/Grid", "shred"),
+    ("techui.rs/Cross", "shred"),
     ("techui.rs/This part", "view: limit the next technology commands to the selected part type"),
     ("techui.rs/All parts", "view: apply the next technology commands to every part type"),
     ("techui.rs/Joint", "tech-set"),

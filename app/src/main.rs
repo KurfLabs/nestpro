@@ -597,6 +597,10 @@ pub struct App {
     /// Screenshots only (--lead-menu=<type>): the Type picker shown open on that type.
     pub lead_menu_demo: Option<nest::LeadType>,
     pub lead_pos: u8,
+    /// Technology tab: the shred settings Auto shred puts on (HD2, HD4–HD8).
+    pub shred_draft: nest::Shred,
+    /// The part whose shred settings the fields last loaded (HD14).
+    pub shred_seen: Option<(usize, Option<nest::Shred>)>,
     /// Which cuts Auto lead-ins and Delete lead-ins act on (LE12).
     pub lead_scope: nest::LeadScope,
     pub tech_all: bool,
@@ -880,6 +884,8 @@ impl App {
             last_edit: -10.0,
             warn_tech: true,
             lead_pos: 1,
+            shred_draft: nest::Shred::default(),
+            shred_seen: None,
             group_nest: crate::ct1::active().group_parts,
             disk_poll: -10.0,
             who: shared::Who::this_pc(),
@@ -3382,6 +3388,20 @@ impl App {
             } else {
                 vec![]
             };
+            // HD1: each placed part's shred lines in the plan.
+            let shreds_of: Vec<Vec<usize>> = if !self.moving_parts() {
+                let mut by_part = vec![vec![]; sheet.len()];
+                if let Some(plan) = self.plans.get(sheet_idx) {
+                    for (j, m) in plan.paths.iter().enumerate().filter(|(_, m)| m.shred) {
+                        if let Some(v) = m.part_no.checked_sub(1).and_then(|k| by_part.get_mut(k)) {
+                            v.push(j);
+                        }
+                    }
+                }
+                by_part
+            } else {
+                vec![]
+            };
             // Curves drawn round (DR12) stay within the arc fit's tolerance
             // of their points: the box reaches that much further.
             let reach = f64::from(PART_PAINT_REACH_PX) + if crate::engine::arcview::writes_arcs() { crate::blm::ARC_SPAN_TOL * map.ppm() } else { 0.0 };
@@ -3461,6 +3481,13 @@ impl App {
                             lifted.line(&painter, &drawn.stretch(mid - half, mid + half, Some(&win)), false, Stroke::new(3.0, th().sheet));
                             painter.circle_filled(lifted.pt(drawn.point(mid)), 2.2, Color32::from_rgb(250, 204, 21));
                         }
+                    }
+                }
+                // HD1: the lines that cut up a cutout's scrap, with the part.
+                if let (Some(js), Some(plan), true) = (shreds_of.get(i), self.plans.get(sheet_idx), shown) {
+                    for &j in js {
+                        let pts = &plan.paths[j].pts;
+                        lifted.line(&painter, &pts[pts.len().saturating_sub(2)..], false, Stroke::new(1.0, crate::partview::SHRED_LINE));
                     }
                 }
                 if self.show_numbers {
@@ -4553,6 +4580,14 @@ fn main() -> eframe::Result {
                     }
                 }
             }
+            // --shred=grid|cross (screenshots): Auto shred on the opened part (HD2).
+            if let Some(pattern) = arg("--shred=").and_then(|v| nest::ShredPattern::from_key(&v))
+                && let Some(i) = app.shown_part()
+            {
+                let holes = engine::cut_holes(&app.parts[i]);
+                engine::TechEdit::AutoShred(nest::Shred { pattern, ..Default::default() }).apply(&mut app.parts[i].tech, holes);
+                app.refresh();
+            }
             if let Some(t) = &part_tab {
                 app.tab = match t.as_str() {
                     "technology" => Tab::Technology,
@@ -4625,6 +4660,20 @@ fn main() -> eframe::Result {
                 // With --part, the opened job's first part in the Drawing module.
                 if want_part {
                     app.open_part(0);
+                    // Its tab and simulation point, set above for the demo
+                    // part, again for this one (--part-tab=technology|simulation,
+                    // --part-sim-at=<share>).
+                    match part_tab.as_deref() {
+                        Some("technology") => app.tab = Tab::Technology,
+                        Some("simulation") => {
+                            let total: f64 = app.part_sim_ops().0.iter().map(|o| o.secs).sum();
+                            let f = arg("--part-sim-at=").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                            app.dv.sim = Some(total * f.clamp(0.0, 1.0));
+                            app.dv.sim_follow = true;
+                            app.tab = Tab::Simulation;
+                        }
+                        _ => {}
+                    }
                 }
             }
             // Another program hands parts over the way it would to Expert: a Lantek

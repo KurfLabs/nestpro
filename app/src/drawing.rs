@@ -283,7 +283,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
     ("Technology", "Punch Technology", &["Punches, nibbling, shear (punch machines)"]),
     ("Technology", "Texts", &["Written text", "QR codes", "Templates", "Vectorize text"]),
     ("Machining", "Machining", &["Initialize", "Postprocess", "Rapids (dry run)", "Goto"]),
-    ("Machining", "Contours", &["All Drill Cycles", "Automatic Cycles", "Flying cut in holes", "Manual / automatic / semi-automatic hole destruction", "Hatch pattern machining"]),
+    ("Machining", "Contours", &["All Drill Cycles", "Automatic Cycles", "Flying cut in holes", "Semi-automatic hole destruction", "Hatch pattern machining"]),
     ("Machining", "Cycles", &["Simple, circular, linear, grid and irregular cycles", "Milling pockets and nibbling"]),
     ("Machining", "Modify", &["Order machining", "Micro-joints at the end of the contour", "Regenerate", "Modify lead-in/outs", "Avoid holes already cut", "Continuous cut", "Copy / transform machining", "Modify compensation"]),
     ("Machining", "Options", &["Optimize", "Speed rates", "Postprocessor words", "Contour attributes"]),
@@ -298,7 +298,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
 /// What the rebuild already has in the Drawing module.
 pub const BUILT: &[(&str, &str)] = &[
     ("Home", "Back/previous/next part, Access to points (picked, end, mid, centre, near), Smooth (Fitting → Smooth), Resize (holes and contours bigger or smaller), Break elements (the Fix lines group: Split at point, Trim overhang, Trim several, Make corner, Add bridge), Verify Part, Time and cost, View Geometry, Distance and Angle, Angle between three points, Orthogonal"),
-    ("Technology", "Lead-ins (4 types, keypad position, on element), micro-joints (gap, leads, corner; edit leads), loops, cut quality, marking / special / note texts (curved), apply to selected or all parts"),
+    ("Technology", "Lead-ins (4 types, keypad position, on element), micro-joints (gap, leads, corner; edit leads), shred cutouts (the original's automatic and manual hole destruction: grid or cross lines through any cutout's scrap, by size or picked), loops, cut quality, marking / special / note texts (curved), apply to selected or all parts"),
     ("Machining", "Automatic, Delete instructions, Contours (Manual Contours by click, box or sweep, Automatic, Parts, All Marks, All Cut, All Contours of one Quality), cut order numbers and rapids, CN and system (kerf) compensation, Current status, Verify the Machining"),
     ("View", "Axis, Color Display, Machining Window, Restore Panels, Full Screen, Show Parts, Zoom All / Window / Previous / In / Out"),
     ("Simulation", "Beginning, Previous, Run/Pause, Next, End, Stop"),
@@ -650,6 +650,15 @@ pub fn verify_machining(plan: &cnc::SheetPlan) -> Vec<String> {
             let list = late.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
             out.push(format!("contour {} (a hole of part {}) is cut before the part(s) sitting in it ({list}) — they may drop first", k + 1, c.part_no));
         }
+    }
+    // HD11: a shredded cutout left whole because parts sit in it.
+    for (part, ci, held) in &plan.shred_held {
+        let list = held.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        let which = match plan.contours.iter().position(|c| c.part_no == *part && c.inner && c.contour == *ci) {
+            Some(k) => format!("contour {} (a cutout of part {part})", k + 1),
+            None => format!("a cutout of part {part}"),
+        };
+        out.push(format!("{which} is set to shred but holds part(s) {list}, so it is cut whole (its shred lines would cut them) — nest them elsewhere to shred it"));
     }
     // KC18 (our check): what system compensation can't cut.
     for (part, inner, what) in &plan.kerf_issues {
@@ -1072,7 +1081,7 @@ impl App {
                     pick = pick.or(q.map(C::Quality));
                 }
                 if m.show_unbuilt {
-                    for name in ["Automatic Cycles", "Flying cut in holes", "Manual hole destruction", "Automatic hole destruction", "Semi-automatic hole destruction", "Hatch pattern machining"] {
+                    for name in ["Automatic Cycles", "Flying cut in holes", "Semi-automatic hole destruction", "Hatch pattern machining"] {
                         ui.add_enabled(false, egui::Button::new(name).frame(false)).on_disabled_hover_text(soon(name));
                     }
                 }

@@ -34,6 +34,10 @@ pub const PART_VIEW_PAUSE_S: f64 = 0.4;
 /// exactly to the old zoom (like the original's f and 1/f).
 /// Colour of the beam's centre path under system compensation.
 pub const KERF_PATH: Color32 = Color32::from_rgb(56, 220, 230);
+/// HD14: a shred line through a cutout's scrap, on the part and the sheet,
+/// and its lead.
+pub const SHRED_LINE: Color32 = Color32::from_rgb(249, 168, 212); // ui-style Drawing colour like the kerf path
+pub const SHRED_LEAD: Color32 = Color32::WHITE; // ui-style Drawing colour like the lead-ins
 
 /// The Part view's technology card (top left), screen px.
 const INFO_CARD: Vec2 = Vec2::new(408.0, 110.0);
@@ -1168,6 +1172,18 @@ impl App {
             painter.circle_filled(pierce, 4.0, Color32::WHITE);
             painter.circle_filled(pierce, 2.0, pierce_col);
         }
+        // HD1: the shred lines through the cutouts' scrap: each line in its
+        // own colour, its lead white and its pierce marked like a contour's.
+        if !modifying {
+            for m in plan.paths.iter().filter(|m| m.shred && m.pts.len() >= 2) {
+                let n = m.pts.len();
+                map.line(&painter, &m.pts[n - 2..], false, Stroke::new(1.8, SHRED_LINE));
+                if n > 2 {
+                    map.line(&painter, &m.pts[..n - 1], false, Stroke::new(1.4, SHRED_LEAD));
+                }
+                painter.circle_filled(to_s(m.pts[0]), 2.0, pierce_col);
+            }
+        }
         // The cut order (CO13): each contour's number where it starts and
         // the rapids between them, from the engine's order; while sweeping,
         // as it would be were the sweep let go.
@@ -1312,6 +1328,9 @@ impl App {
         };
         if !modifying && plan.contours.iter().any(|c| c.comp.system) {
             items.push(("kerf path", KERF_PATH));
+        }
+        if !modifying && plan.paths.iter().any(|m| m.shred) {
+            items.push(("shred line", SHRED_LINE));
         }
         let order = self.dv.machining && !modifying;
         let room = rect.width() - 26.0;
