@@ -792,6 +792,12 @@ pub static OPS: &[Op] = &[
         Arg { name: "dir", ty: Ty::Str, required: true, help: "Direction", choices: &["left", "right", "up", "down"] },
         a("by", Ty::Num, "Distance in mm (omit = to the end)"),
     ] },
+    Op { name: "spread", group: "Nesting", kind: Kind::Write, help: "Spread placed parts apart, or pull them together: every gap between neighbouring columns (and rows) of the parts changes by the same distance. how=out explodes them evenly from their middle (wide = sideways only, tall = up and down only); left/right/up/down spreads them toward that side, the column or row on the other side staying put. Stops where a part would meet the sheet margin or another part at the part gap — the Spread buttons and Shift + arrow keys on the sheet.", args: &[
+        SHEET, ITEM_ONE, ITEMS,
+        Arg { name: "how", ty: Ty::Str, required: false, help: "out (default: explode evenly), wide, tall, left, right, up or down", choices: &["out", "wide", "tall", "left", "right", "up", "down"] },
+        a("by", Ty::Num, "How much each gap grows (or shrinks with together), mm (omit = as far as there is room)"),
+        a("together", Ty::Bool, "Pull the parts together instead (each gap shrinks, down to the part gap)"),
+    ] },
     Op { name: "rotate", group: "Nesting", kind: Kind::Write, help: "Turn a placed part to its next allowed quarter turn (counter-clockwise), or with back=true to its previous one (clockwise), where there is room.", args: &[
         SHEET, ITEM, a("back", Ty::Bool, "Turn to the previous allowed turn (clockwise) instead of the next"),
     ] },
@@ -4899,6 +4905,29 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 if by.is_none() || short { " — it now meets the next part at the gap, or the margin" } else { "" }
             )))
         }
+        "spread" => {
+            let s = sheet_idx(job, &a)?;
+            let sel = items_idx(job, s, &a)?;
+            let how = match a.str("how") {
+                None => spread::Spread::Out,
+                Some(h) => spread::Spread::parse(&h).ok_or("how: out, wide, tall, left, right, up or down")?,
+            };
+            let by = a.num("by")?;
+            refuse_if!(by.is_some_and(|b| b.is_nan() || b <= 0.0), "by: give a distance above 0 (or leave it out to go as far as there is room).");
+            let together = a.bool("together")?.unwrap_or(false);
+            let f = job.format(s);
+            let r = spread::spread(&job.parts, &job.sheets[s], &sel, how, by.unwrap_or(f64::INFINITY), together, &job.spec, &f, true)?;
+            for &(i, p) in &r.places {
+                job.sheets[s][i] = p;
+            }
+            job.sheet_changed(s);
+            let way = if together { "together".to_string() } else { how.name().to_string() };
+            let gaps = r.gaps(|v| format!("{v:.2} mm"));
+            Ok(Outcome::msg(match r.stopped {
+                Some(why) => format!("{} {} {way}: {gaps} — as far as it goes, {why}.", if together { "Pulled" } else { "Spread" }, names(&sel)),
+                None => format!("{} {} {way}: {gaps}.", if together { "Pulled" } else { "Spread" }, names(&sel)),
+            }))
+        }
         "rotate" => {
             let s = sheet_idx(job, &a)?;
             let i = item_idx(job, s, &a)?;
@@ -7637,6 +7666,12 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("arrange_ui.rs/Slide down", "slide"),
     ("arrange_ui.rs/Slide up", "slide"),
     ("arrange_ui.rs/Slide right", "slide"),
+    ("arrange_ui.rs/Explode", "spread"),
+    ("arrange_ui.rs/Pull in", "spread"),
+    ("arrange_ui.rs/Spread left", "spread"),
+    ("arrange_ui.rs/Spread down", "spread"),
+    ("arrange_ui.rs/Spread up", "spread"),
+    ("arrange_ui.rs/Spread right", "spread"),
     ("Job/New job", "new"),
     ("erpui.rs/Refresh", "view: reload work orders from the configured integration"),
     ("importui.rs/Refresh drawings", "view: read the folder again"),
@@ -8632,7 +8667,7 @@ mod parity {
             ("design::count_button(ui, ", false), ("design::danger(ui, ", false), ("design::choice(ui, ", false), ("preset(ui, ", false),
             ("design::menu(ui, ", false), ("design::action_link(ui, ", false), ("design::tab(ui, ", false), ("design::search(ui, ", true),
             ("design::reference_menu(ui, ", false), ("design::filtered_picker(ui, ", false), ("design::search_field(ui, ", true), ("design::search_input(ui, ", true), ("menu_row(ui, ", true), ("action_button(ui, ", false),
-            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("mark_button(ui, ", false),
+            ("view_button(ui, ", false), ("slide_button(ui, ", false), ("spread_button(ui, ", false), ("even_button(ui, ", false), ("mark_button(ui, ", false),
             (".button(", false), ("Button::new(", false), (".small_button(", false), (".menu_button(", false),
             (".selectable_value(", true), (".radio_value(", true), (".link(", false),
             (".selectable_label(", true), (".checkbox(", true), ("Checkbox::new(", true), ("wiz_primary(ui, ", false),

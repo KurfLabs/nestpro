@@ -2955,6 +2955,7 @@ impl App {
         // right-click ring, so Home keeps room for its commands.
         let has = self.sel_placed.is_some();
         ribbon_group(ui, "Move", |ui| self.move_group(ui, has));
+        ribbon_group(ui, "Spread", |ui| self.spread_group(ui, has));
     }
 
     /// GS15: the job's gas pick, the five gases by name. A job without a gas

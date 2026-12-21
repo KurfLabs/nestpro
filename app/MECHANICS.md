@@ -754,6 +754,10 @@ Nesting screen. Code: `engine/arrange.rs` (rules), `arrange_ui.rs` (mouse and ke
 | HM19 | **A pattern's copies use the pieces still to place**: the order grows only for pieces beyond it. Beside the pointer a label says what one copy uses, how many are left and how many whole copies that makes ("2 × Gusset per copy · 16 left · 8 copies to go"); it turns amber when the next copy is short. | rebuild |
 | HM20 | **A copy short of pieces asks before it drops**: *Place just the N left* (only that many go down — the piece held first, then the nearest to it; the order stays; while held, the pieces that won't go down are drawn faint), *Add N extras* (the whole copy; the order grows by the pieces beyond it) or *Cancel* (not dropped, still on the pointer). Enter takes the first choice, Esc cancels. The answer holds until the pattern is put away. Agents' `repeat` refuses a short copy unless `extras` says which. | rebuild |
 | HM21 | **A pattern is put away when none of its parts has a piece left** after a drop (Shift + click keeps it on the pointer). Until then it goes along to another sheet or a new one and through undo and other changes to the sheet; another screen, another tool (dropping from the parts list, cut lines, manual cutting) or a job with other parts ends it. While it is held, R, Del and Ctrl+D wait (they would act on the copy dropped last). | rebuild |
+| HM22 | **Spreading a selection** (the original's Expand, its own way): every gap between neighbouring columns of the selected parts, and between rows, grows by the same distance. **Explode** spreads from the middle of the group, columns first and then rows, each as far as it has room, so a side with no room doesn't hold the other back; a side that meets the sheet margin (as a freshly nested group does) stays there and the rest goes on spreading away from it. **Toward a side** (left, right, up, down) keeps the column or row on the far side where it is and spreads the others toward that side. Shift + arrow spreads toward that side by the movement value; Shift + Page Up explodes by it; with Ctrl as well, as far as there is room. The ribbon's **Spread** group has the same (Ctrl + click = as far as there is room). Presses in a row make one undo step. Agents: `spread how= by=`. | the original has Expand (a circle dragged to spread parts, right click = to the sheet edge); how it spreads wasn't traced: rebuild |
+| HM23 | **Columns and rows** are found from the parts' box centres: centres within 1 mm along X are one column (along Y one row), and a column moves as one. Column *k* (counted from 0 on the side that stays) moves *k* × the distance; from the middle, by (*k* − (*n* − 1) / 2) × the distance, so the group's middle stays. | estimate |
+| HM24 | **A spread goes as far as it can, then stops**: a part meeting the sheet margin stops it and, with Collision on, a part that stays meeting a moving one at the part gap; the selected parts never come closer than the part gap to each other. The status line says what stopped it. Nothing able to move at all is refused with the reason. A part already off the sheet, or two parts already closer than the gap, don't hold a spread back. | rebuild |
+| HM25 | **Pull in** (Shift + Page Down, the Explode button's partner) is a spread backwards: every gap shrinks by the distance, columns then rows, down to the part gap (with Ctrl, right in to it). No column passes the next. Agents: `spread together=true`. | rebuild |
 
 How the rebuild uses them:
 
@@ -770,13 +774,16 @@ How the rebuild uses them:
   the original; Ctrl+S saves here). Del removes the selection, Ctrl+D copies it (in the
   original Ctrl+D flips the turn direction). Ctrl+C puts it on the pointer as a pattern that
   drops a copy per click, using the pieces still to place (HM18–HM21).
+- **Spread** (HM22–HM25): Shift + arrows spread the selection toward that side by the step, Shift +
+  Page Up explodes it from its middle and Shift + Page Down pulls it back in; with Ctrl as well,
+  as far as there is room. The ribbon's Spread group has the same.
 - **Drag** (HM8–HM11): the selection moves together; with **Snap** on (ribbon) it snaps to the
   gap near a part or the margin; when blocked it slides along; red outline = can't stay there
   (moved back on release). Ctrl + drag drags a copy.
 - **Turn** (HM14–HM17): the turn bar under the selection turns it by the step or to a typed
   angle; the round handle above it turns it by dragging, snapping to the step.
 - Not imitated yet: the minimum-rectangle turn (Ctrl+G / Ctrl+F), + / − and Ctrl+E for the step,
-  Ctrl+D flipping the fixed-angle keys (FEATURES NST-22), Place Near, Expand, Fit and Advanced
+  Ctrl+D flipping the fixed-angle keys (FEATURES NST-22), Place Near, Expand's drag circle (NST-32), Fit and Advanced
   Copy (NST-4), snap points and Distance & Angle on the sheet (NST-6), orthogonal mode.
 
 ## Manual machining (cutting picked contours by hand)

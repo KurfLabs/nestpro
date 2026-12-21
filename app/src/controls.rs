@@ -9,6 +9,11 @@ pub enum Mark {
     Arrow(Dir),
     Slide(Dir),
     Chevron(Dir),
+    /// Spread toward a side: the side that stays, then a double arrow (HM22).
+    Spread(Dir),
+    /// Explode from the middle / pull back in (HM22, HM25).
+    Explode,
+    PullIn,
     List,
     Tiles,
     Settings,
@@ -57,6 +62,30 @@ impl Mark {
                     p.line_segment([at(-7.5, 0.0), at(tip, 0.0)], s);
                 }
                 line(&[at(tip - 5.0, -5.0), at(tip, 0.0), at(tip - 5.0, 5.0)], s);
+            }
+            Self::Spread(d) => {
+                let [x, y] = d.u();
+                let along = vec2(x as f32, -y as f32) * scale;
+                let across = along.rot90();
+                let at = |u: f32, w: f32| center + along * u + across * w;
+                // The column that stays, then the others moving off.
+                p.line_segment([at(-8.0, -7.0), at(-8.0, 7.0)], a);
+                p.line_segment([at(-4.5, 0.0), at(7.5, 0.0)], s);
+                line(&[at(-1.0, -4.5), at(3.5, 0.0), at(-1.0, 4.5)], s);
+                line(&[at(3.0, -4.5), at(7.5, 0.0), at(3.0, 4.5)], s);
+            }
+            Self::Explode | Self::PullIn => {
+                p.rect_filled(Rect::from_center_size(center, Vec2::splat(3.6 * scale)), 1, accent);
+                for d in [Dir::Left, Dir::Right, Dir::Down, Dir::Up] {
+                    let [x, y] = d.u();
+                    let along = vec2(x as f32, -y as f32) * scale;
+                    let across = along.rot90();
+                    let at = |u: f32, w: f32| center + along * u + across * w;
+                    p.line_segment([at(4.0, 0.0), at(9.0, 0.0)], s);
+                    let tip = if matches!(self, Self::Explode) { 9.0 } else { 4.0 };
+                    let back = if matches!(self, Self::Explode) { -2.8 } else { 2.8 };
+                    line(&[at(tip + back, -2.8), at(tip, 0.0), at(tip + back, 2.8)], s);
+                }
             }
             Self::Sheet => {
                 p.rect_stroke(Rect::from_min_max(v(-8.0, -7.0), v(8.0, 7.0)), 2, s, egui::StrokeKind::Middle);

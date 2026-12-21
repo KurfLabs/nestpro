@@ -2262,6 +2262,34 @@ fn an_agent_arranges_parts_by_hand() {
 }
 
 #[test]
+fn an_agent_spreads_parts_apart_and_pulls_them_together() {
+    // HM22–HM25 through `spread`: explode a 2 × 2 group, spread it toward a
+    // side, stop at a part that stays, pull it back in to the part gap.
+    let (_d, jp, mut s) = made_job("spread", "s.snjob", json!({"w": 1000, "h": 500, "margin": 10, "gap": 5}));
+    let jp = jp.to_str().unwrap();
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 40, "qty": 5}));
+    for (x, y) in [(200, 100), (305, 100), (200, 145), (305, 145), (600, 100)] {
+        call(&mut s, "place", None, json!({"part": 1, "x": x, "y": y}));
+    }
+    let at = |n: usize| jobfile::load(Path::new(jp)).unwrap().sheets[0][n];
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "by": 10}));
+    assert!(r["message"].as_str().unwrap().contains("10.00 mm wider"), "{r}");
+    assert!((at(0).x - 195.0).abs() < 0.01 && (at(1).x - 310.0).abs() < 0.01 && (at(0).y - 95.0).abs() < 0.01 && (at(2).y - 150.0).abs() < 0.01, "{:?}", at(0));
+    // Toward the right: the left column stays; #5 stops it one gap short.
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "how": "right"}));
+    assert!(r["message"].as_str().unwrap().contains("#5"), "{r}");
+    assert!((at(0).x - 195.0).abs() < 0.01 && (at(1).x + 100.0 - 595.0).abs() < 0.01, "{:?}", at(1));
+    // Pull together: the columns and the rows each back to the part gap.
+    let r = call(&mut s, "spread", None, json!({"items": "1-4", "together": true}));
+    assert!(r["message"].as_str().unwrap().contains("between rows 10.00 mm smaller"), "{r}");
+    assert!((at(1).x - at(0).x - 105.0).abs() < 0.01 && (at(2).y - at(0).y - 45.0).abs() < 0.01, "{:?} {:?}", at(0), at(1));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "together": true})).contains("part gap"));
+    assert!(err(&mut s, "spread", json!({"items": "1,3", "how": "wide"})).contains("one line"));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "how": "sideways-ish"})).contains("how:"));
+    assert!(err(&mut s, "spread", json!({"items": "1-4", "by": 0})).contains("above 0"));
+}
+
+#[test]
 fn an_agent_repeats_a_pattern_using_the_pieces_left() {
     // HM18–HM20 through `repeat`: copies of a pair take the pieces still to
     // place; a short copy is refused until extras says what to do.
