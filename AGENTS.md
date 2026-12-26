@@ -69,12 +69,21 @@ and fails when a `research/` is there without it. Add to it when you meet a new 
 ## Commands
 
 ```bash
-tools/check.sh            # after every change: public check + Linux tests + Windows type-check
+tools/check.sh            # once, before pushing: public check + Linux tests + Windows type-check
 tools/check.sh --boat     # the same, but the Linux tests + Windows check run on a boat.dev cloud machine (needs `boat login`; tools/boat-check.sh --make-base once)
 tools/shot.sh out.png     # build + screenshot (its own headless Xvfb display); add app flags e.g. --jobs, --part-tab=machining
 tools/install-hooks.sh    # once per clone: pre-commit public check
 cd app && cargo run       # run it (needs a display)
+cd app && cargo test --bin nestpro <name>     # while working: only the tests whose name matches
+cd app && cargo test --test library_check     # after changing the Library's locks or file writing
 ```
+
+Run the full check once, when the work is ready to push, and again only if files changed after
+it. While working, run the tests for what you are changing. Keep `--bin nestpro`: without it
+cargo compiles the whole app twice, the second time only for `tests/library_check.rs`, which
+CI runs on every pull request that changes code.
+
+Leave `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` unset when you are the only agent building.
 
 `cargo` is in `~/.cargo/bin`, which may not be on PATH. The scripts add it. The Windows
 `.exe` (linking, icon resource) can only be built on Windows.
@@ -149,7 +158,8 @@ Settings for running a spec's tickets with agents (`babysit-tickets`):
 - **Check:** `tools/check.sh`. Pass = exit 0 and a last line `== All checks passed`; any failed
   step exits 1 and names it on a `== FAILED:` line. A second check in the same checkout waits
   for the first.
-- **Max implementers:** 2, with `CARGO_BUILD_JOBS=2` each (the build machine has 4 cores).
+- **Max implementers:** 2, with `CARGO_BUILD_JOBS=6` each (the build machine has 12 cores).
+  One implementer alone: leave it unset.
 - **Idle limit:** 45 minutes.
 - **Risky paths:** anything that changes a machine program (`app/src/cnc.rs`, `app/src/post.rs`,
   `app/src/blm.rs`, `app/src/lt8.rs`, `app/src/lt8calc.rs`, `app/src/kerf.rs`, `app/src/leads.rs`,

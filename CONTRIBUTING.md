@@ -29,8 +29,9 @@ The repository and its issues are **public**. Before you attach anything:
    keeping the public repository clean. They apply to people too.
 2. Run `tools/install-hooks.sh` once after cloning. It checks every commit for
    shop data before it leaves your PC.
-3. Run `tools/check.sh` before opening a pull request. It runs the same checks,
-   Linux tests and Windows type-check as CI.
+3. Run `tools/check.sh` before opening a pull request. It runs the public and
+   desktop checks, the app's Linux tests and a Windows type-check. CI also runs the tests on
+   Windows and `app/tests/library_check.rs`.
 4. Open a pull request against `main`. Describe the change in shop terms
    (sheets, parts, cuts) first.
 

@@ -91,7 +91,7 @@ if [ "${1:-}" = "--make-base" ]; then
   echo "== Making the base image $BASE on a $TYPE boat machine"
   start "$BASE-build" || { echo "== FAILED: could not start a boat machine"; exit 1; }
   send || exit 1
-  run "$box" "set -o pipefail; $SETUP && cd nestpro/app && cargo test --no-run 2>&1 | tail -1 &&
+  run "$box" "set -o pipefail; $SETUP && cd nestpro/app && cargo test --bin nestpro --no-run 2>&1 | tail -1 &&
       cargo check --target x86_64-pc-windows-gnu 2>&1 | tail -1 &&
       sha256sum Cargo.lock > ~/base-lock.sha" \
     || { echo "== FAILED: the base build"; exit 1; }
@@ -117,7 +117,7 @@ run "$box" "$prep || { echo '== Machine setup failed'; exit 1; }
   [ ! -f ~/base-lock.sha ] || sha256sum --status -c ~/base-lock.sha ||
     echo '== Note: Cargo.lock changed since the base image; changed crates rebuild (tools/boat-check.sh --make-base refreshes it)'
   failed=()
-  echo '== Linux tests';   cargo test 2>&1 | grep -E '^test result|FAILED|panicked|^error'
+  echo '== Linux tests';   cargo test --bin nestpro 2>&1 | grep -E '^test result|FAILED|panicked|^error'
   [ \"\${PIPESTATUS[0]}\" = 0 ] || failed+=('Linux tests')
   echo '== Windows check'; cargo check --target x86_64-pc-windows-gnu 2>&1 | grep -E '^(warning|error)|Finished'
   [ \"\${PIPESTATUS[0]}\" = 0 ] || failed+=('Windows check')
