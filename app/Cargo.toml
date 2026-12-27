@@ -57,6 +57,12 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # Tests build lightly optimised. Most of their time is the nesting engine
 # (every window a test opens nests the five sample jobs), which runs about 7x
 # faster than unoptimised; rebuilding after an edit takes about as long.
-# Debug assertions, overflow checks and debug info stay as in dev.
+# Debug assertions and overflow checks stay as in dev.
 [profile.test]
 opt-level = 1
+# At opt-level 1 rustc also optimises across the app's own parts, and one edited
+# function then recompiles most of the app: 141 s after an engine edit, 30 s
+# with these two settings (12 cores, 2026-12-26). Line numbers in a panic stay;
+# a debugger can't show variables in a test build.
+lto = "off"
+debug = "line-tables-only"

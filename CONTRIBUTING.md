@@ -33,7 +33,8 @@ The repository and its issues are **public**. Before you attach anything:
    desktop checks, the app's Linux tests and a Windows type-check. CI also runs the tests on
    Windows and `app/tests/library_check.rs`.
 4. Open a pull request against `main`. Describe the change in shop terms
-   (sheets, parts, cuts) first.
+   (sheets, parts, cuts) first. It can be merged once `test-linux`, `test-windows`,
+   `public-check` and `Desktop verification` pass.
 
 The app is used on Windows first. Don't break the Windows build to make
 something work elsewhere.
