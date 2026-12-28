@@ -828,9 +828,7 @@ fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -
                 }
                 let mut p = if lead { c.lead_path.clone() } else { vec![] };
                 p.extend(body);
-                if c.overlap > 0.0 {
-                    p.push(crate::cnc::point_at(&c.points, c.overlap));
-                }
+                p.extend(crate::cnc::overlap_run(&c.points, c.overlap));
                 p.extend(c.lead_out_path.iter().skip(1).copied());
                 p.dedup_by(|a, b| same(a, b));
                 let mut order: Vec<&(f64, f64)> = c.joints.iter().collect();

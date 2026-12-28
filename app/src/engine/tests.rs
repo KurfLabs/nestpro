@@ -25652,3 +25652,45 @@ fn repeat_part_library_reuses_only_published_setups_and_reviews_moved_holes() {
     call(&mut s, "part-library", None, json!({"mode":"local","part":1}));
     call(&mut s, "nest", None, json!({}));
 }
+
+#[test]
+fn an_overlap_longer_than_the_first_side_follows_the_contour_round_its_corner() {
+    // OX19, BV57: the cut runs on past its start along the contour. Written
+    // as one straight move to where it ends, it cut across the corner, into
+    // the part. The plate's 3 mm chamfer is 4.24 mm long, the overlap 6.
+    use crate::machine::MachineKind;
+    use crate::settings::Output;
+    let d = dir("overlap_round_a_corner");
+    let mach = |name: &str, output, kind| crate::settings::Machine { name: name.into(), output, kind, programs_dir: d.join("programs").to_str().unwrap().into(), ..Default::default() };
+    let machines = vec![mach("Demo laser", Output::Iso, MachineKind::Laser), mach("Demo ByStar", Output::ByStar, MachineKind::Laser), mach("Demo waterjet", Output::Omax, MachineKind::Waterjet)];
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = shop_settings(&d.join("Lantek"), "# Demo laser\n", machines);
+    use_machine(&mut s, 0);
+    let job = d.join("chamfer.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 400, "h": 300, "material": "mild steel", "thickness": 6}));
+    let plate = "0\nLWPOLYLINE\n8\n0\n90\n5\n70\n1\n10\n0\n20\n3\n10\n3\n20\n0\n10\n100\n20\n0\n10\n100\n20\n60\n10\n0\n20\n60\n";
+    call(&mut s, "import-drawing", None, json!({"path": write_dxf(&d, "DEMO-CHAMFER.dxf", plate).to_str().unwrap(), "qty": 1}));
+    call(&mut s, "place", None, json!({"part": 1, "x": 100, "y": 100}));
+    call(&mut s, "cut-tech", None, json!({"mode": "own", "parts": "all"}));
+    call(&mut s, "tech-set", None, json!({"parts": "all", "overlap": 6}));
+    // From the start at (0, 3) down the chamfer to its corner (3, 0), then on
+    // along the bottom for the rest of the 6 mm.
+    let end = 3.0 + 6.0 - 18f64.sqrt();
+    let near = |q: P, x: f64, y: f64| (q[0] - x).hypot(q[1] - y) < 1e-6;
+    let iso = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let over: Vec<&str> = iso.lines().filter(|l| l.ends_with("( OVERLAP )")).map(|l| l.split_once(' ').unwrap().1).collect();
+    assert_eq!(over, ["G1 X103.00 Y100.00 ( OVERLAP )", "G1 X104.76 Y100.00 ( OVERLAP )"], "{iso}");
+    // ByStar Fiber: the first moves of the lead-out bracket, about the part's corner.
+    let ccp = call(&mut s, "program", None, json!({"sheet": 1, "machine": 2}))["data"].as_str().unwrap().to_string();
+    let cmds = ccp_commands(&ccp);
+    let at = cmds.iter().position(|c| c.0 == "BeginLeadOut").unwrap();
+    let to = |k: usize| -> P { ["X", "Y"].map(|a| attr(&cmds[at + k], a).unwrap().parse().unwrap()) };
+    assert!(near(to(1), 3.0, 0.0) && near(to(2), end, 0.0) && cmds[at + 4].0 == "EndLeadOut", "{ccp}");
+    // Its export passes the read-back against the plan (BV63).
+    call(&mut s, "export", None, json!({"machine": 2}));
+    call(&mut s, "set-sheet", None, json!({"machine": "waterjet"}));
+    let omx = call(&mut s, "program", None, json!({"sheet": 1, "machine": 3}))["data"].as_str().unwrap().to_string();
+    let recs = crate::omax::read(&omx);
+    let out = recs.iter().rposition(|r| r.q == crate::omax::Q_LEAD).unwrap();
+    assert!(near(recs[out - 2].at, 100.0, 103.0) && near(recs[out - 1].at, 103.0, 100.0) && near(recs[out].at, 100.0 + end, 100.0), "{recs:?}");
+}
