@@ -3,9 +3,15 @@ name: CI
 # The Linux and Windows test builds. Docs-only changes skip them; the public
 # check (public-check.yml) still runs on those. FEATURES.md is compiled into
 # the tests, so a change to it does run them. Later patterns override earlier ones.
+#
+# main requires test-linux and test-windows, so on a pull request this workflow
+# always starts and the `changes` job decides whether they run: GitHub counts a
+# skipped job as passed, but waits forever for a workflow that never started.
 on:
   # A PR tests the proposed merge. Branches without a PR can run CI by hand.
   workflow_dispatch:
+  # A release runs these tests before it publishes (release.yml).
+  workflow_call:
   push:
     branches: [main]
     paths:
@@ -17,14 +23,9 @@ on:
       - '!.github/workflows/public-check.yml'
       - 'FEATURES.md'
   pull_request:
-    paths:
-      - '**'
-      - '!**.md'
-      - '!LICENSE'
-      - '!docs/**'
-      - '!.github/workflows/cla.yml'
-      - '!.github/workflows/public-check.yml'
-      - 'FEATURES.md'
+
+permissions:
+  contents: read
 
 # A newer revision of the same PR supersedes the previous one.
 # Each main push and manual run gets its own group.
@@ -33,7 +34,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Does this pull request change anything the tests depend on? The same files
+  # as the push filter above. Every other event runs the tests.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          # The proposed merge and its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for changes outside the docs
+        id: files
+        if: github.event_name == 'pull_request'
+        run: |
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          if grep -qxF 'FEATURES.md' <<<"$files" ||
+             grep -qvE '\.md$|^LICENSE$|^docs/|^\.github/workflows/(cla|public-check)\.yml$' <<<"$files"; then
+            code=true
+          else
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # Skipped only when `changes` says there is nothing to test. If that job
+  # fails, the tests run.
   test-windows:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,6 +77,8 @@ jobs:
         run: cargo test --locked --config 'profile.test.package.nestpro.debug=0'
 
   test-linux:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

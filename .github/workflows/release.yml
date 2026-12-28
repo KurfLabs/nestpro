@@ -154,9 +154,18 @@ jobs:
       contents: read
     uses: ./.github/workflows/desktop.yml
 
+  # The app's own tests on Linux and Windows, on the tagged commit. Pull
+  # requests already run them alongside the dry run.
+  tests:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   # Publishing, for a release tag only; the dry run stops above.
   publish:
-    needs: [version, windows, desktop]
+    needs: [version, windows, desktop, tests]
     if: github.event_name == 'push' && github.ref_type == 'tag' && needs.version.outputs.publish == 'true'
     # On Windows, so vpk reads the Windows release files it packed.
     runs-on: windows-latest

@@ -136,7 +136,8 @@ Releases are made only when the user asks; no agent pushes a release tag.
    package version, `MAJOR.MINOR.PATCH`).
 3. Tag that commit on main `v0.2.0` and push the tag. `.github/workflows/release.yml` checks the
    tag again, builds on Windows and packs `Setup.exe` with the release notes. Publication
-   also requires the full [desktop checks](desktop-checks.md) for that tag.
+   also requires the app's tests on Linux and Windows (`ci.yml`) and the full
+   [desktop checks](desktop-checks.md) for that tag.
 
 The release build links the C runtime into the program (`-C target-feature=+crt-static`), so it
 starts on a PC without the Visual C++ runtime; the workflow fails if `nestpro.exe` still imports
