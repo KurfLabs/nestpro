@@ -2384,8 +2384,8 @@ fn program_mm(sheet_no: usize, parts: &[Part], placed: &[Placed], spec: &SheetSp
             prev = d;
         }
         }
-        if c.overlap > 0.0 {
-            let q = point_at(&c.points, c.overlap);
+        // The overlap follows the contour round its corners and curves.
+        for q in overlap_run(&c.points, c.overlap) {
             line(&mut s, format!("G1 X{:.2} Y{:.2} ( OVERLAP )", q[0], q[1]));
         }
         for (k, q) in c.lead_out_path.iter().enumerate().skip(1) {

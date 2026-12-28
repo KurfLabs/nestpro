@@ -266,9 +266,8 @@ fn contour(p: &mut Path, c: &Contour, q: i32) {
         prev = d;
     }
     if !ended {
-        if c.overlap > 0.0 {
-            run.push(crate::cnc::point_at(&c.points, c.overlap));
-        }
+        // The overlap follows the contour round its corners and curves.
+        run.extend(crate::cnc::overlap_run(&c.points, c.overlap));
         p.cut(&run, q, side);
         if c.lead_out_path.len() >= 2 {
             p.cut(&c.lead_out_path[1..], Q_LEAD, side);
@@ -585,6 +584,25 @@ mod tests {
         // Read back, it cuts what the plan cuts.
         assert_eq!(read(&text).len(), recs.len());
         assert!(check(&text, &p, &[]).is_empty(), "{:?}", check(&text, &p, &[]));
+    }
+
+    #[test]
+    fn the_overlap_runs_on_round_a_curve_as_an_arc() {
+        // OX19: a slot started where its straight meets its end. The 6 mm
+        // past the start go round the R5 end, not straight across it.
+        let mut pts: Vec<P> = (0..=12).map(|i| -PI / 2.0 + PI * i as f64 / 12.0).map(|a| [40.0 + 5.0 * a.cos(), 5.0 * a.sin()]).collect();
+        pts.extend((0..=12).map(|i| PI / 2.0 + PI * i as f64 / 12.0).map(|a| [5.0 * a.cos(), 5.0 * a.sin()]));
+        let mut c = contour(pts, true, vec![[40.0, 0.0], [40.0, -5.0]], 3);
+        c.overlap = 6.0;
+        let recs = records(&plan(vec![c]), &[]);
+        let n = recs.len();
+        // The last move at the contour's quality ends 6 mm on.
+        let (from, to) = (&recs[n - 2], recs[n - 1].at);
+        assert!(from.q == 3 && dist(from.at, [40.0, -5.0]) > 1e-3, "{recs:?}");
+        // Every cut point past the start stays on the curve.
+        let past: Vec<&Record> = recs.iter().skip_while(|r| !(r.q == 3 && dist(r.at, [40.0, -5.0]) < 1e-6)).skip(1).skip_while(|r| dist(r.at, [40.0, -5.0]) > 1e-6).collect();
+        assert!(past.len() >= 2 && past[0].bow > 0.2, "{recs:?}");
+        assert!(past.iter().all(|r| (dist(r.at, [40.0, 0.0]) - 5.0).abs() < 0.05) && (dist(to, [40.0, 0.0]) - 5.0).abs() < 0.05, "{recs:?}");
     }
 
     #[test]

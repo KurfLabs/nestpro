@@ -1202,10 +1202,8 @@ fn part_commands(plan: &SheetPlan, part_no: usize, f: &Frame, post: &Post, w: f6
                 if c.punch.is_some() {
                     continue;
                 }
-                let mut tail = vec![];
-                if c.overlap > 0.0 {
-                    tail.push(crate::cnc::point_at(&c.points, c.overlap));
-                }
+                // BV57: the overlap follows the contour round its corners and curves.
+                let mut tail = crate::cnc::overlap_run(&c.points, c.overlap);
                 tail.extend(c.lead_out_path.iter().skip(1).copied());
                 let left = c.comp.word().is_some_and(|w| w.0 == crate::kerf::Side::Left);
                 (c.quality, false, c.inner, if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![] }, c.points.clone(), true, tail, left, c.joints.clone())

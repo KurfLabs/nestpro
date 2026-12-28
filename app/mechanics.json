@@ -7720,7 +7720,7 @@
  {
   "name": "OMAX contour",
   "group": "OMAX output",
-  "value": "traverse, lead-in 9, contour, lead-out 9; joints are traverses",
+  "value": "traverse, lead-in 9, contour with its overlap along it, lead-out 9; joints are traverses",
   "source": "OX19"
  },
  {
@@ -10067,7 +10067,7 @@
  {
   "name": "overlap and lead-out",
   "group": "ByStar Fiber writer",
-  "value": "inside BeginLeadOut ... EndLeadOut, before EndCutOut",
+  "value": "along the contour, inside BeginLeadOut ... EndLeadOut, before EndCutOut",
   "source": "MECHANICS BV57"
  },
  {
