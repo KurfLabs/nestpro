@@ -1123,17 +1123,39 @@ impl Library {
         (1..).map(|k| format!("{base} ({k})")).find(|n| !used.contains(&n.trim().to_lowercase()) && !taken(n)).unwrap_or_else(|| base.to_string())
     }
 
-    /// Delete a record. A job someone else has in use (an agent: anyone) is
-    /// refused, naming who and since when (CU11); a deleted job's holds go
-    /// with it (CU2).
-    pub fn delete(&self, kind: Kind, id: u64) -> Result<(), String> {
-        let lock = self.lock()?;
+    /// JX26: the index timestamp alone cannot distinguish two saves
+    /// in one second. Read the revision before presenting the question.
+    pub fn deletion_record(&self, entry: &Entry) -> Result<Record, String> {
+        let (kind, id) = (entry.kind, entry.id);
+        self.may_delete(kind, id)?;
+        let restore = self.restore_generation();
+        let bytes = std::fs::read(self.path(kind, id))
+            .map_err(|e| format!("Cannot read {} ({e}). Refresh the Library and try again.", entry.name))?;
+        let disk: OnDisk = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Cannot verify {} ({e}). Nothing was deleted.", entry.name))?;
+        if !self.read_index()?.contains(entry) {
+            return Err(format!("{} changed. Refresh the Library and review it again. Nothing was deleted.", entry.name));
+        }
+        Ok(Record { id, revision: disk.revision(), restore })
+    }
+
+    /// CU11: give the reason before asking, then check again under the lock.
+    fn may_delete(&self, kind: Kind, id: u64) -> Result<(), String> {
         if kind == Kind::Job {
             crate::engine::inuse::may_change(self, id).map_err(|u| match u.unreadable {
                 Some(_) => format!("{} Nothing was deleted.", u.said(&self.clock)),
                 None => format!("{} It can't be deleted while it's in use: try again when it's closed. Nothing was deleted.", u.said(&self.clock)),
             })?;
         }
+        Ok(())
+    }
+
+    /// Delete a record. A job someone else has in use (an agent: anyone) is
+    /// refused, naming who and since when (CU11); a deleted job's holds go
+    /// with it (CU2).
+    pub fn delete(&self, kind: Kind, id: u64) -> Result<(), String> {
+        let lock = self.lock()?;
+        self.may_delete(kind, id)?;
         // UP7: not a record, or the list, a newer version wrote; nor one
         // that can't be read just now.
         self.may_store(kind, Some(id)).map_err(|e| e.replace("Nothing was saved.", "Nothing was deleted."))?;

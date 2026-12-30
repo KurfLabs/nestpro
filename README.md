@@ -67,6 +67,23 @@ saves progress in the current stage. **Save job**
 (Ctrl+S) writes a separate job file. Local work should be saved before you
 close the app. Moving a job never sends a nest to the order system.
 
+### Removing jobs and parts
+
+Open **…** beside a job or right-click its row. **Delete** removes a local
+draft. **Remove from WIP** closes a job file and leaves it on disk. For
+shared jobs, **Close** or **Discard changes** leaves the saved job in place.
+**Delete from Library** removes it for everyone after confirmation. Booked
+sheets stay booked and remnants stay in stock. Closing the last job opens a
+blank draft. To stop sample jobs returning at startup, turn off **Start with
+the example jobs** in Settings → General.
+
+In **Sheet parts**, click a row and use **Up** or **Down** to move, **Shift**
+to extend the selection or **Ctrl+A** to select all. **Delete** or **Remove
+selected** removes the designs and their nested copies. In **Tube parts**,
+select a row and choose **Remove tube part**. **Ctrl+Z** restores the parts.
+To take just one copy off a sheet, select it in **Sheet nests** and press
+**Delete** there.
+
 ## Repeat sheet parts
 
 Open **Part Library** in the parts tray or **Jobs → Parts from library**.

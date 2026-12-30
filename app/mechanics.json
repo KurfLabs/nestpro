@@ -6663,6 +6663,34 @@
   "source": "JX24"
  },
  {
+  "name": "remove an open job",
+  "group": "job explorer",
+  "value": "keep separate files and shared records on close or discard, start a blank draft after the last job and preserve undo when removing a different job",
+  "estimated": true,
+  "source": "JX25"
+ },
+ {
+  "name": "delete from Library",
+  "group": "job explorer",
+  "value": "confirm the shared record and any local edits, recheck the record and close that job on success without changing stock",
+  "estimated": true,
+  "source": "JX26"
+ },
+ {
+  "name": "Jobs part selection",
+  "group": "product list",
+  "value": "click a sheet part, use Up or Down, Shift for a range, Ctrl+A for all and Delete once per press. Sheet and tube list actions support undo",
+  "estimated": true,
+  "source": "PL4"
+ },
+ {
+  "name": "repeat setup after removal",
+  "group": "product list",
+  "value": "drop the job setup link with the last design under that reference and restore it on undo",
+  "estimated": true,
+  "source": "PL5"
+ },
+ {
   "name": "product row right-click menu",
   "group": "product list",
   "value": "Open part, Delete product; Delete products when the row is one of several picked",
