@@ -10470,6 +10470,57 @@ fn an_omax_waterjet_gets_omax_path_files() {
 }
 
 #[test]
+fn an_agent_sees_a_sheets_run_in_3d_with_the_head_leaning_on_a_bevel() {
+    // SM5–SM9: view=3d draws the sheet's run at a moment and says where the
+    // head is, how far it leans and what is cut and free by then.
+    let d = dir("run_3d");
+    let m = crate::settings::Machine { name: "Demo waterjet".into(), output: crate::settings::Output::Omax, kind: crate::machine::MachineKind::Waterjet, head_tilt: 59.0, ..Default::default() };
+    let cfg = shop_settings(&d.join("Lantek"), "# Demo waterjet\n", vec![m]);
+    let mut s = squares_job(&d, cfg);
+    let _m = apply_machine(&mut s);
+    // The squares beveled all round.
+    for p in &mut s.job.as_mut().unwrap().parts {
+        crate::engine::bevel::set(p, 0, None, 30.0, crate::engine::bevel::Wider::Top).unwrap();
+    }
+    let out = d.join("run.png");
+    let shot = |s: &mut Session, more: Value| {
+        let mut args = json!({"sheet": 1, "view": "3d", "size": 500, "out": out.to_str().unwrap()});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = call(s, "render", None, args);
+        assert_eq!(&std::fs::read(&out).unwrap()[1..4], b"PNG");
+        (r["message"].as_str().unwrap().to_string(), r["data"].clone())
+    };
+    let (text, end) = shot(&mut s, json!({}));
+    assert_eq!((end["contours_cut"].clone(), end["parts_free"].clone(), end["beveled"].clone()), (json!(4), json!(4), json!(true)), "{end}");
+    assert!(text.contains("4 of 4 parts free"), "{text}");
+    let total = end["total_seconds"].as_f64().unwrap();
+    // Somewhere along the first square's edges the head leans 30°.
+    let leans: Vec<f64> = (1..20).map(|k| shot(&mut s, json!({"run": total * f64::from(k) / 80.0}))).map(|(t, v)| {
+        let lean = v["lean_deg"].as_f64().unwrap();
+        assert_eq!(t.contains("head leaning"), lean > 0.05, "{t}");
+        lean
+    }).collect();
+    assert!(leans.iter().any(|l| (l - 30.0).abs() < 0.1) && leans.iter().all(|&l| l < 40.0), "{leans:?}");
+    shot(&mut s, json!({"run": total / 2.0, "across": 200, "turn": -90, "above": 15, "lift": false, "see_through": true}));
+    let svg = d.join("run.svg");
+    call(&mut s, "render", None, json!({"view": "3d", "size": 500, "out": svg.to_str().unwrap()}));
+    assert!(std::fs::read_to_string(&svg).unwrap().starts_with("<svg"));
+    // What it refuses says what to do instead.
+    for (args, why) in [
+        (json!({"view": "3d", "part": 1}), "sheet="),
+        (json!({"view": "3d", "run": -1}), "0 to"),
+        (json!({"view": "3d", "above": 2}), "8 to 90"),
+        (json!({"view": "3d", "across": 0}), "1 or more"),
+        (json!({"view": "3d", "sheet": 9}), "no sheet 9"),
+        (json!({"sheet": 1, "across": 300}), "view=3d"),
+        (json!({"sheet": 1, "run": 30}), "view=3d"),
+    ] {
+        let e = err(&mut s, "render", args);
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+#[test]
 fn an_agent_reads_the_posts_and_a_post_this_version_lacks_writes_nothing() {
     // PO1–PO5 as an agent calls them: `posts` lists each post, whether it
     // is on and the machines on it; a machine saved by a newer version with

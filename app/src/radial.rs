@@ -273,7 +273,7 @@ impl App {
                     // Like the zoom bar's Fit: the view before is kept (V3).
                     self.zoom_part(None);
                 } else {
-                    self.sheet_view = crate::view::ViewState::Fit;
+                    self.sheet_fit();
                 }
             }
         }

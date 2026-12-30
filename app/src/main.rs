@@ -63,6 +63,7 @@ mod settings_ui;
 mod setupui;
 mod sheetlistui;
 mod sheetsim;
+mod sheetsim3d;
 mod textedit;
 mod dxf;
 mod formats;
@@ -709,6 +710,8 @@ pub struct App {
     pub order_pick: orderpick::OrderPick,
     /// Simulation of the current sheet's program (Nesting → Simulation tab).
     pub ssim: Option<sheetsim::SheetSim>,
+    /// How the simulation is looked at in 3D (SM5–SM9).
+    pub sim3d: sheetsim3d::Sim3d,
     /// Saved settings (connections, machines, materials, folders), what was
     /// last saved, the Settings window, and the machine last applied.
     pub cfg: settings::AppSettings,
@@ -2888,11 +2891,14 @@ impl App {
             if !self.pattern_on() {
                 self.carry = None;
             }
+            // SM5: played in 3D, the next sheet is shown in 3D, at its start.
+            let solid = self.ssim.take().filter(|_| self.sim3d.on);
             self.cur_sheet = i;
-            self.ssim = None;
             self.sel_placed = None;
             self.refresh();
             self.fit_sheet_view_if_off();
+            self.sim3d.fit |= solid.is_some();
+            self.ssim = solid.map(|s| sheetsim::SheetSim { t: 0.0, running: false, ..s });
         }
     }
 
@@ -2907,8 +2913,20 @@ impl App {
         }
     }
 
+    /// The whole sheet in view, flat or in 3D.
+    pub fn sheet_fit(&mut self) {
+        if self.sim3d_shown() {
+            self.sim3d.fit = true;
+        } else {
+            self.sheet_view = view::ViewState::Fit;
+        }
+    }
+
     /// Move the sheet view by `d` screen points.
     pub fn sheet_pan(&mut self, d: Vec2) {
+        if self.sim3d_shown() {
+            return self.sim3d_pan(d);
+        }
         if let (Some(f), true) = (self.sheet_frame.as_mut(), d != Vec2::ZERO) {
             f.view.pan(d);
             self.sheet_view = view::ViewState::At(f.view);
@@ -2918,6 +2936,9 @@ impl App {
     /// Zoom the sheet view by `f` about the screen point `at` (the view's
     /// middle when none), V1; V2 may refuse it.
     pub fn sheet_zoom(&mut self, at: Option<Pos2>, f: f64) {
+        if self.sim3d_shown() {
+            return self.sim3d_zoom(f);
+        }
         if let Some(fr) = self.sheet_frame.as_mut() {
             if let Some(v) = fr.zoomed(at, f) {
                 fr.view = v;
@@ -3254,6 +3275,12 @@ impl App {
         }
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         crate::theme::paint_gradient(&ui.painter_at(canvas), canvas, [th().canvas_a, th().canvas_b, th().canvas_b, th().canvas_a]);
+        // SM5: the cutting run on a solid plate, in place of the drawing.
+        if self.sim3d_shown() {
+            self.sheet_sim_3d(ui, canvas, rect, &resp);
+            self.canvas_overlays(ui, rect, now);
+            return;
+        }
         let painter = ui.painter_at(rect);
 
         // UX10: fit the whole sheet alongside the zoom controls. A panned
@@ -3759,11 +3786,12 @@ impl App {
         let painter = ui.painter_at(rect);
         let n = self.result.sheets.len();
         use controls::ViewAction;
-        let zoom = self.sheet_frame.map_or_else(String::new, |f| view::zoom_label(f.ratio()));
+        let ratio = if self.sim3d_shown() { Some(self.sim3d_ratio()) } else { self.sheet_frame.map(|f| f.ratio()) };
+        let zoom = ratio.map_or_else(String::new, view::zoom_label);
         match controls::view_bar(ui, rect, zoom, Some((self.cur_sheet, n))) {
             Some(ViewAction::In) => self.sheet_zoom(None, 1.25),
             Some(ViewAction::Out) => self.sheet_zoom(None, 1.0 / 1.25),
-            Some(ViewAction::Fit) => self.sheet_view = view::ViewState::Fit,
+            Some(ViewAction::Fit) => self.sheet_fit(),
             Some(ViewAction::PrevSheet) => self.select_sheet(self.cur_sheet - 1),
             Some(ViewAction::NextSheet) => self.select_sheet(self.cur_sheet + 1),
             _ => {}
@@ -5073,6 +5101,23 @@ fn main() -> eframe::Result {
                     app.spec.machine = k;
                     app.dv.std_shapes = true;
                     app.refresh();
+                }
+            }
+            // --bevels (screenshots): a waterjet cutting beveled parts.
+            if app.shot.is_some() && flag("--bevels") {
+                app.demo_bevels();
+            }
+            // --sim3d[=iso|top|front|side]: the first sheet's run in 3D;
+            // --sim-at=<share>, --sim-run=<speed> (playing),
+            // --sim3d-across=<mm round the head>, --sim3d-glass,
+            // --sim3d-flat (parts not lifted).
+            if flag("--sim3d") || arg("--sim3d=").is_some() {
+                let number = |name: &str| arg(name).and_then(|v| v.parse::<f64>().ok());
+                app.demo_sim3d(&arg("--sim3d=").unwrap_or_default(), number("--sim-at=").unwrap_or(0.45), number("--sim3d-across="));
+                app.sim3d.glass = flag("--sim3d-glass");
+                app.sim3d.lift = !flag("--sim3d-flat");
+                if let (Some(speed), Some(s)) = (number("--sim-run="), app.ssim.as_mut()) {
+                    (s.running, s.speed) = (true, speed);
                 }
             }
             if flag("--part-pan") {

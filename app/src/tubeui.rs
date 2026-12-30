@@ -747,7 +747,7 @@ fn feature_tip(response: egui::Response, feature: usize, part: &TubePart) {
 }
 
 /// A floating card over the solid.
-fn card() -> egui::Frame {
+pub(crate) fn card() -> egui::Frame {
     design::surface()
         .inner_margin(egui::Margin::symmetric(8, 6))
         .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(50) })
@@ -778,7 +778,7 @@ fn tube_row(ui: &mut egui::Ui, p: &TubePart, selected: bool) -> egui::Response {
 }
 
 /// Compare both angles. Dragging away from a preset clears the selection.
-fn preset(ui: &mut egui::Ui, label: &str, cam: &Camera, direction: (f64, f64)) -> egui::Response {
+pub(crate) fn preset(ui: &mut egui::Ui, label: &str, cam: &Camera, direction: (f64, f64)) -> egui::Response {
     let on = wrap180(cam.yaw - direction.0).abs() < 0.1 && (cam.pitch - direction.1).abs() < 0.1;
     ui.selectable_label(on, label)
 }

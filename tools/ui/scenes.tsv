@@ -226,6 +226,7 @@ sheets-search	dcx	Nesting/Home	0	sheet-1	=Square, 2 of 2 placed|=Clear search
 sheets-sheet	dcx	Nesting/Sheet	0	sheet-1	~Material & machine
 sheets-sheet-ring	dcx	Nesting/Home	0	ring	~Cut off
 sheets-simulation	dcx	Nesting/Simulation	0	sheet-1	=Follow head
+sheets-simulation-3d	dcx	Nesting/Simulation	0	sheet-1	~Z|*Cut contour 6
 sheets-sweep	dcx	Nesting/Machining	0	manual sheet-1	~Manual cuts|*Drag across parts
 sheets-technique	dcx	Nesting/Technology	0	sheet-1	=Apply to all 10 part types
 sheets-technology	dcx	Nesting/Technology	0	sheet-1	~Apply to

@@ -104,6 +104,7 @@ shot sheets technology --part-tab=technology
 shot sheets machining --part-tab=machining
 shot sheets view --part-tab=view
 shot sheets simulation --sim
+shot sheets simulation-3d --bevels --sim3d --sim-at=0.6
 shot sheets hidden --hide-ribbon
 shot sheets cutoff --cutoff
 shot sheets remnant-tools --cutoff '--ribbon-group=Remnants & cut lines'

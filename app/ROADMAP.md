@@ -120,7 +120,7 @@ explains how to add scenes, reproduce a failure and review a visual change.
 
 | Original | Rebuild | Pri |
 |---|---|---|
-| **Simulation** (run / step / next tool / reposition / extraction) | Part — the Simulation tab plays the program in the machine's own times (accelerations, corners, pierces, head); next tool / reposition / extraction not yet | ★ |
+| **Simulation** (run / step / next tool / reposition / extraction) | Part — the Simulation tab plays the program in the machine's own times (accelerations, corners, pierces, head); 3D view of the sheet's run on a solid plate, with the head leaning on bevels (SM5–SM9); next tool / reposition / extraction not yet | ★ |
 | Panels: explorer, viewers, lists, machining window, restore panels | Have (dockable panes) | |
 | Zoom all / window / previous / scale, full screen | Part — zoom (only V2's limit, as the original), fit; zoom window and previous on the part screen | ★ |
 | Part drawing (Drafting): lines, arcs, circles, slots, polygons, fillets, offset, trim, union/subtract, dimension notes | Part — the Drawing module's tabs, look, Verify Part, measuring, machining check, simulation and resizing holes and contours are in; drafting commands are shown greyed out | ★★ |

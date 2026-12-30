@@ -14,6 +14,7 @@ pub mod bpf;
 pub mod breakelems;
 pub mod catalogue;
 pub mod contours;
+pub mod cut3d;
 pub mod cutorder;
 pub mod drops;
 pub mod feedback;
