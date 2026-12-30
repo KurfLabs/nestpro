@@ -735,30 +735,32 @@ pub fn part_from_read(cfg: &AppSettings, spec: &SheetSpec, file: &str, name: &st
     Ok((Part::from_geo(reference, g, qty, color), notes))
 }
 
-/// Take part `idx` out of the job; placed copies go with it and later parts
-/// keep their placements.
-pub fn remove_part(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: usize) {
-    parts.remove(idx);
-    for s in sheets.iter_mut() {
-        s.retain(|p| p.part != idx);
-        for p in s.iter_mut() {
-            if p.part > idx {
-                p.part -= 1;
-            }
-        }
+/// PL3, PL5: renumber once even for a whole order. A new design using
+/// an old name must neither inherit its setup nor overwrite its Library part.
+pub fn remove_parts(
+    parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], links: &mut repeats::Links,
+    reads: &mut std::collections::BTreeMap<String, crate::library::Record>, idx: &[usize],
+) {
+    let mut new_index = vec![Some(0); parts.len()];
+    for &i in idx {
+        if let Some(slot) = new_index.get_mut(i) { *slot = None; }
     }
-}
-
-/// Take several parts out of the job at once (PL3), each with its placed
-/// copies; the parts left keep their placements. `idx` may be in any order;
-/// repeats and numbers past the end are ignored.
-pub fn remove_parts(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], idx: &[usize]) {
-    let mut gone: Vec<usize> = idx.iter().copied().filter(|&i| i < parts.len()).collect();
-    gone.sort_unstable();
-    gone.dedup();
-    // From the last one back, so the numbers still to go don't move.
-    for &i in gone.iter().rev() {
-        remove_part(parts, sheets, i);
+    for (next, slot) in new_index.iter_mut().flatten().enumerate() {
+        *slot = next;
+    }
+    let mut keep = new_index.iter();
+    parts.retain(|_| keep.next().unwrap().is_some());
+    for sheet in sheets {
+        sheet.retain_mut(|p| {
+            let Some(&Some(i)) = new_index.get(p.part) else { return false };
+            p.part = i;
+            true
+        });
+    }
+    if !links.is_empty() || !reads.is_empty() {
+        let remaining: std::collections::HashSet<_> = parts.iter().map(|p| p.name.as_str()).collect();
+        links.retain(|name, _| remaining.contains(name.as_str()));
+        reads.retain(|name, _| remaining.contains(name.as_str()));
     }
 }
 

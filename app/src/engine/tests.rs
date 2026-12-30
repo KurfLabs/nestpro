@@ -1347,7 +1347,7 @@ fn removing_parts_keeps_the_placements_of_the_rest() {
     let mut parts: Vec<Part> = (0..4).map(|k| shape_part(nest::Shape::Rectangle, k + 1, k)).collect();
     let at = |part: usize| nest::Placed { x: part as f64, ..nest::oriented(&parts[part], part, 0.0, false) };
     let mut sheets = vec![vec![at(0), at(1), at(2)], vec![at(3), at(1)]];
-    remove_parts(&mut parts, &mut sheets, &[2, 0, 2, 9]);
+    remove_parts(&mut parts, &mut sheets, &mut Default::default(), &mut Default::default(), &[2, 0, 2, 9]);
     assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Rectangle 2", "Rectangle 4"]);
     // Each copy left: (its part now, where it stood: the part it was).
     let left: Vec<Vec<(usize, f64)>> = sheets.iter().map(|s| s.iter().map(|p| (p.part, p.x)).collect()).collect();
@@ -25698,6 +25698,38 @@ fn help_gives_the_topics_and_an_operations_whole_text() {
             assert!(ops::find(w).is_some() || known.contains(&w), "topic {} names '{w}', which is no operation", t.name);
         }
     }
+}
+
+#[test]
+fn replacement_part_cannot_silently_overwrite_a_removed_library_part() {
+    let (_d, _, mut s) = made_job_on("remove_read", "DEMO-A.snjob", stock_ctx, json!({}));
+    let shape = |w: usize| json!({"shape":"rectangle", "w":w, "h":100, "name":"DEMO-A"});
+    let save = json!({"mode":"save-part", "parts":[1]});
+    call(&mut s, "add-shape", None, shape(200));
+    call(&mut s, "library", None, save.clone());
+    let read = s.job.as_ref().unwrap().library_parts["DEMO-A"];
+    call(&mut s, "remove-part", None, json!({"part":1}));
+    call(&mut s, "undo", None, json!({}));
+    assert_eq!(s.job.as_ref().unwrap().library_parts["DEMO-A"], read);
+    call(&mut s, "remove-part", None, json!({"part":1}));
+    call(&mut s, "add-shape", None, shape(350));
+    let reason = err(&mut s, "library", save);
+    assert!(reason.contains("didn't come from it"), "{reason}");
+}
+
+#[test]
+fn removing_a_design_releases_its_repeat_setup_and_undo_restores_it() {
+    let (d, _, mut s) = made_job_on("remove_repeat", "DEMO-A.snjob", stock_ctx, json!({}));
+    let drawing = contour_plate(&d);
+    call(&mut s, "import-drawing", None, json!({"path":drawing,"name":"DEMO-A"}));
+    let before = call(&mut s, "part-library", None, json!({"history":true}));
+    assert!(before["data"]["job_setups"]["DEMO-A"].is_object());
+    call(&mut s, "remove-part", None, json!({"part":1}));
+    let after = call(&mut s, "part-library", None, json!({"history":true}));
+    assert_eq!(after["data"]["job_setups"], json!({}));
+    assert_eq!(after["data"]["setups"], before["data"]["setups"]);
+    call(&mut s, "undo", None, json!({}));
+    assert!(s.job.as_ref().unwrap().repeats.contains_key("DEMO-A"));
 }
 
 #[test]

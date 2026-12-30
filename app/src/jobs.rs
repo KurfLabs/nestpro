@@ -134,6 +134,7 @@ pub(crate) enum Act {
     SaveToLib(usize, Option<Stage>),
     CloseJob(usize),
     DeleteJob(usize),
+    DeleteLibrary(u64),
     CommitFolder(String, String),
     CommitJob(usize, String),
     CancelEdit,
@@ -152,6 +153,8 @@ pub struct ProductPicks {
     count: usize,
     /// The product the list left selected.
     sel: Option<usize>,
+    /// PL4: a highlighted default row alone never arms the Delete key.
+    pub keys: bool,
     /// Screenshots (--product-menu): the row whose right-click menu is open.
     shot_menu: Option<usize>,
 }
@@ -172,7 +175,7 @@ impl ProductPicks {
     /// Screenshots: `rows` picked (from 0) and the last one's menu open.
     pub fn for_shot(rows: &[usize], count: usize) -> Self {
         let last = rows.last().copied();
-        ProductPicks { rows: rows.iter().copied().collect(), anchor: last.unwrap_or(0), count, sel: last, shot_menu: last }
+        ProductPicks { rows: rows.iter().copied().collect(), anchor: last.unwrap_or(0), count, sel: last, keys: false, shot_menu: last }
     }
 }
 
@@ -470,6 +473,7 @@ impl App {
         self.tab = crate::Tab::Home;
     }
 
+    // ui-check jobs-switch jobs_can_remove_a_tube_design_and_restore_it_in_one_step
     fn tube_jobs(&mut self, ui: &mut egui::Ui, page: Option<bool>) {
         if self.tube_parts().is_empty() {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
@@ -526,7 +530,9 @@ impl App {
                 .show(ui, preview);
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th().panel)).show(ui, |ui| {
-            design::strip(ui, "Tube parts", |ui| {
+            let remove = design::strip(ui, "Tube parts", |ui| {
+                let remove = design::danger(ui, "Remove tube part")
+                    .on_hover_text(format!("Remove {} and all its features from this job. Ctrl+Z to undo.", self.tube_parts()[selected].name)).clicked();
                 let review = self.tube.job_checks.iter().filter(|(_, issues)| !issues.is_empty()).count();
                 if review == 0 {
                     design::badge(ui, Tone::Good, "Drawings checked");
@@ -534,7 +540,12 @@ impl App {
                     design::badge(ui, Tone::Warning, &format!("{review} to review"));
                 }
                 if ui.available_rect_before_wrap().width() > 245.0 { ui.label(design::secondary("Double-click a row to open Part 3D.")); }
+                remove
             });
+            if remove {
+                self.remove_tube_part(selected);
+                return;
+            }
             self.tube_order_table(ui);
         });
     }
@@ -703,6 +714,7 @@ impl App {
 
     /// A single full-width hit target with the same layout for drafts,
     /// open records and jobs that haven't been loaded into the window.
+    // ui-check jobs-explorer job_actions_cancel_then_remove_the_only_local_job_and_keep_its_file
     pub(crate) fn explorer_row(&self, ui: &mut egui::Ui, index: Option<usize>, entry: Option<&crate::library::Entry>, path: Option<&str>) -> Option<Act> {
         let active = index == Some(self.cur_job);
         let mut act = None;
@@ -756,7 +768,9 @@ impl App {
             detail.push_str("  ·  File");
         }
         let cut = entry.is_some_and(|e| self.libui.jobs.cut == Some(LibItem::Job(e.id)));
-        let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 38.0));
+        let id = ui.scope_id().with(("job_row", entry.map(|e| e.id), index, name));
+        let r = ui.interact(rect, id, Sense::click_and_drag());
         let hot = r.hovered() || r.has_focus() || r.context_menu_opened();
         let p = ui.painter();
         if active || hot {
@@ -765,11 +779,12 @@ impl App {
         if active {
             p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 5.0), Vec2::new(3.0, 28.0)), 2.0, th().accent);
         }
-        let show_button = (active || ui.rect_contains_pointer(rect)) && rect.width() >= 142.0;
-        let button_width = if dest == Stage::Saved { 72.0 } else { 60.0 };
+        let show_button = (active || ui.rect_contains_pointer(rect)) && rect.width() >= 174.0;
+        let button_width = if dest == Stage::Saved { 66.0 } else { 58.0 };
         let mut text_rect = rect.shrink2(Vec2::new(8.0, 2.0));
+        text_rect.max.x -= 27.0;
         if show_button {
-            text_rect.max.x -= button_width + 6.0;
+            text_rect.max.x -= button_width + 3.0;
         }
         let mut labels = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         labels.spacing_mut().item_spacing.y = 0.0;
@@ -803,7 +818,7 @@ impl App {
             r.dnd_set_drag_payload(JobDrag { row: row.clone(), from: self.job_stage, name: name.into() });
         }
         if show_button {
-            let at = Rect::from_center_size(Pos2::new(rect.right() - 6.0 - button_width * 0.5, rect.center().y), Vec2::new(button_width, 24.0));
+            let at = Rect::from_center_size(Pos2::new(rect.right() - 34.0 - button_width * 0.5, rect.center().y), Vec2::new(button_width, 24.0));
             let b = match dest {
                 Stage::Saved => job_button("To Saved"),
                 Stage::Wip => job_button("To WIP"),
@@ -815,7 +830,7 @@ impl App {
         if (active && self.reveal_job) || entry.is_some_and(|e| Some(e.id) == self.libui.jobs.focus) {
             r.scroll_to_me(None);
         }
-        r.on_hover_ui(|ui| {
+        r.clone().on_hover_ui(|ui| {
             if let Some(i) = index {
                 ui.label(self.job_tip(i));
             } else {
@@ -826,9 +841,10 @@ impl App {
                 ui.label(format!("{}  ·  {}", crate::library::auto_ref(Kind::Job, e.id), e.saved_note(&self.clock)));
             }
             ui.label(format!("Drag to {} or right-click for actions.", dest.label()));
-        }).context_menu(|ui| {
+        });
+        let mut actions = |ui: &mut egui::Ui| {
             design::menu_header(ui, name);
-            menu_pick(action_button(ui, "Open", Icon::Folder).clicked(), ui, &mut act, || open);
+            menu_pick(action_button(ui, "Open", Icon::Folder).clicked(), ui, &mut act, || open.clone());
             let move_to = match dest {
                 Stage::Saved => action_button(ui, "Move to Saved", Icon::LibrarySave),
                 Stage::Wip => action_button(ui, "Move to WIP", Icon::Undo),
@@ -849,14 +865,24 @@ impl App {
                 if self.job_record(i).is_some() {
                     menu_pick(action_button(ui, "Close", Icon::Close).on_hover_text("Close here and leave the Library record in its current stage").clicked(), ui, &mut act, || Act::CloseJob(i));
                     menu_pick(action_button(ui, "Discard changes…", Icon::Remove).on_hover_text("Close without saving edits. The Library record stays in place.").clicked(), ui, &mut act, || Act::DeleteJob(i));
+                } else if self.jobs[i].file.is_some() {
+                    menu_pick(action_button(ui, "Remove from WIP…", Icon::Remove).on_hover_text("Leave the saved job file on disk").clicked(), ui, &mut act, || Act::DeleteJob(i));
                 } else {
-                    menu_pick(action_button(ui, "Delete…", Icon::Remove).clicked(), ui, &mut act, || Act::DeleteJob(i));
+                    menu_pick(action_button(ui, "Delete…", Icon::Remove).on_hover_text("Remove this local job from WIP").clicked(), ui, &mut act, || Act::DeleteJob(i));
                 }
             }
             if let Some(e) = entry {
                 menu_pick(action_button(ui, "Cut", Icon::Cut).on_hover_text("Paste into another Library folder").clicked(), ui, &mut act, || Act::Cut(e.id));
+                ui.separator();
+                menu_pick(action_button(ui, "Delete from Library…", Icon::Remove).on_hover_text("Review deleting this job for everyone sharing the Library").clicked(), ui, &mut act, || Act::DeleteLibrary(e.id));
             }
-        });
+        };
+        r.context_menu(&mut actions);
+        let at = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(27.0));
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(at));
+        let more = slot.add_sized(at.size(), egui::Button::new(RichText::new("…").strong().color(th().accent_fg)).frame(false))
+            .accessible_name(format!("Actions for {name}")).on_hover_text(format!("Job actions for {name}"));
+        design::command_menu(&more, actions);
         if let Some(note) = entry.and_then(|e| self.in_use_note(e.id)) {
             crate::inuseui::in_use_chip(ui, &note);
         }
@@ -946,6 +972,7 @@ impl App {
             .min_scrolled_height(1.0).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if !pinned { controls(self, ui, &mut act); }
+            if !self.libui.open { self.removal_notice(ui); }
             if self.job_stage == Stage::Wip {
                 self.local_jobs(ui, &list, &mut act);
             }
@@ -1040,6 +1067,10 @@ impl App {
                 self.copy_job();
             }
             Some(Act::DeleteJob(i)) => self.confirm_delete_job = Some(i),
+            Some(Act::DeleteLibrary(id)) => {
+                self.review_removal(Kind::Job, id, false);
+                ui.ctx().request_repaint();
+            }
             Some(Act::CloseJob(i)) => self.close_job(i),
             Some(Act::SaveToLib(i, stage)) => {
                 self.switch_to_job(i);
@@ -1068,14 +1099,20 @@ impl App {
                 return;
             };
             let linked = self.job_record(i).is_some();
-            let title = if linked { "Discard unsaved changes?" } else { "Delete this job?" };
+            let file = self.jobs[i].file.is_some();
+            let title = if linked { "Discard unsaved changes?" } else if file { "Remove this job from WIP?" } else { "Delete this job?" };
             let message = if linked {
                 "Close this job and lose its unsaved edits. The shared Library record stays in place."
+            } else if file {
+                "This closes the job and discards unsaved edits. The job file stays on disk."
             } else {
-                "This removes the job from this PC’s work in progress, including all sheet parts, nests and tube parts."
+                "This deletes the local job, including its sheet parts, nests and tube parts. You cannot undo this."
             };
-            let answer = design::removal(ui.ctx(), "confirm_job_removal", title, &self.open_name(i), "", message, |ui| {
-                if linked { design::danger(ui, "Discard changes") } else { design::danger(ui, "Delete job") }
+            let detail = if self.jobs.len() == 1 { "A blank job will open in WIP." } else { "" };
+            let answer = design::removal(ui.ctx(), "confirm_job_removal", title, self.open_name(i), detail, message, |ui| {
+                if linked { design::danger(ui, "Discard changes") }
+                else if file { design::danger(ui, "Remove from WIP") }
+                else { design::danger(ui, "Delete job") }
             });
             if answer == Some(true) { self.delete_job(i); }
             if answer.is_some() { self.confirm_delete_job = None; }
@@ -1380,6 +1417,41 @@ impl App {
         });
     }
 
+    /// PL4: act only on a selection made in the visible part list.
+    /// Holding Delete must not work down the rows that move up.
+    pub(crate) fn product_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key, Modifiers};
+        let n = self.parts.len();
+        if !self.prod_picks.keys || self.jobs_pick_sheet || n == 0 || self.prod_picks.count != n { return; }
+        let key = ctx.input(|i| i.events.iter().find_map(|e| {
+            let Event::Key { key, pressed: true, repeat, modifiers: m, .. } = e else { return None };
+            match key {
+                Key::Delete if !repeat && m.is_none() => Some((*key, *m)),
+                Key::A if m.command && !m.alt && !m.shift => Some((*key, *m)),
+                Key::ArrowUp | Key::ArrowDown if !m.command && !m.alt => Some((*key, *m)),
+                _ => None,
+            }
+        }));
+        let Some((key, modifiers)) = key else { return };
+        match key {
+            Key::Delete => {
+                self.remove_parts(&self.picked_products());
+                if let Some(i) = self.sel_part {
+                    self.pick_product(i, Modifiers::NONE);
+                }
+            }
+            Key::A => {
+                self.pick_product(0, Modifiers::NONE);
+                self.pick_product(n - 1, Modifiers::SHIFT);
+            }
+            _ => {
+                let i = self.sel_part.map_or(0, |i| if key == Key::ArrowUp { i.saturating_sub(1) } else { (i + 1).min(n - 1) });
+                self.pick_product(i, modifiers);
+            }
+        }
+    }
+
+    // ui-check jobs-products jobs_delete_follows_clicked_rows_and_undo_restores_the_nests
     fn product_list(&mut self, ui: &mut egui::Ui) {
         let compact = ui.available_width() < 1040.0;
         let picks = self.picked_products();
@@ -1387,17 +1459,26 @@ impl App {
         let material = crate::engine::material::name_or(self.spec.material, "?");
         let thk = self.unit().thickness(self.spec.thickness);
         let stock = format!("{machine}  ·  {material} {thk}");
-        design::strip(ui, "Sheet parts", |ui| {
-            if picks.len() > 1 { design::badge(ui, Tone::Info, &format!("{} selected", picks.len())); }
-            if !self.parts.is_empty() {
-                let help = "Double-click to edit   ·   Ctrl or Shift to select several";
-                if compact {
-                    ui.add(egui::Label::new(design::secondary(&stock)).truncate().show_tooltip_when_elided(false)).on_hover_text(format!("{stock}\n{help}"));
-                } else {
-                    ui.label(design::secondary(help));
-                }
+        let remove = design::strip(ui, "Sheet parts", |ui| {
+            if self.parts.is_empty() { return false; }
+            let help = "Double-click to edit  ·  Ctrl or Shift to select several  ·  Del to remove";
+            let mut remove = false;
+            if !picks.is_empty() {
+                design::badge(ui, Tone::Info, &format!("{} selected", picks.len()));
+                remove = design::danger(ui, "Remove selected")
+                    .on_hover_text("Remove the selected designs and all their nested copies from this job. Ctrl+Z to undo.").clicked();
             }
+            if ui.available_rect_before_wrap().width() > 145.0 {
+                let label = if compact { stock.as_str() } else { help };
+                ui.add(egui::Label::new(design::secondary(label)).truncate().show_tooltip_when_elided(false))
+                    .on_hover_text(format!("{stock}\n{help}"));
+            }
+            remove
         });
+        if remove {
+            self.remove_parts(&picks);
+            return;
+        }
         if self.parts.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -1526,7 +1607,7 @@ impl App {
             anchor = i;
         }
         self.sel_part = focus;
-        self.prod_picks = ProductPicks { rows, anchor, count: n, sel: focus, shot_menu: self.prod_picks.shot_menu };
+        self.prod_picks = ProductPicks { rows, anchor, count: n, sel: focus, keys: true, shot_menu: self.prod_picks.shot_menu };
         self.jobs_pick_sheet = false;
     }
 
@@ -3693,6 +3774,135 @@ mod product_list_tests {
 
     fn names(a: &App) -> Vec<String> {
         a.parts.iter().map(|p| p.name.clone()).collect()
+    }
+
+    fn key(l: &mut List, a: &mut App, key: egui::Key, modifiers: Modifiers) {
+        let events = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        l.frame(a, events.into(), modifiers);
+    }
+
+    #[test]
+    fn jobs_delete_follows_clicked_rows_and_undo_restores_the_nests() {
+        use egui::Key;
+        let (dir, mut a) = explorer("delete_keys");
+        a.shot = Some(dir.join("demo.png"));
+        a.screen = Screen::Jobs;
+        a.set_selection(vec![0]);
+        let before = names(&a);
+        let sheets = a.result.sheets.clone();
+        let mut l = List::with(&mut a, App::frame_ui);
+        key(&mut l, &mut a, Key::Delete, Modifiers::NONE);
+        assert_eq!(a.result.sheets, sheets, "a placement left selected in Nesting is never the target");
+        assert_eq!(names(&a), before);
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        key(&mut l, &mut a, Key::ArrowDown, Modifiers::NONE);
+        key(&mut l, &mut a, Key::ArrowUp, Modifiers::SHIFT);
+        assert_eq!(a.picked_products(), [1, 2]);
+        // egui derives repeat from consecutive presses before the release.
+        let delete = |pressed| Event::Key { key: Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        l.frame(&mut a, vec![delete(true)], Modifiers::NONE);
+        let mut after = before.clone();
+        after.drain(1..3);
+        assert_eq!(names(&a), after);
+        l.frame(&mut a, vec![delete(true), delete(false)], Modifiers::NONE);
+        assert_eq!(names(&a), after);
+        key(&mut l, &mut a, Key::Z, Modifiers::COMMAND);
+        assert_eq!(names(&a), before);
+        assert_eq!(a.result.sheets, sheets);
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        key(&mut l, &mut a, Key::A, Modifiers::COMMAND);
+        assert_eq!(a.picked_products().len(), before.len());
+        l.click(&mut a, "Remove selected", Modifiers::NONE);
+        assert!(a.parts.is_empty());
+        key(&mut l, &mut a, Key::Z, Modifiers::COMMAND);
+        assert_eq!(a.result.sheets, sheets);
+        assert_eq!(names(&a), before);
+    }
+
+    #[test]
+    fn jobs_delete_leaves_parts_alone_in_search_and_menus() {
+        let (dir, mut a) = explorer("delete_focus");
+        a.shot = Some(dir.join("demo.png"));
+        a.screen = Screen::Jobs;
+        let before = names(&a);
+        let mut l = List::with(&mut a, App::frame_ui);
+        l.click(&mut a, &before[1], Modifiers::NONE);
+        l.click(&mut a, "Find job or folder…", Modifiers::NONE);
+        key(&mut l, &mut a, egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(names(&a), before);
+        l.right_click(&mut a, &before[1]);
+        assert!(l.shows("Delete product"));
+        key(&mut l, &mut a, egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(names(&a), before);
+    }
+
+    #[test]
+    fn job_actions_cancel_then_remove_the_only_local_job_and_keep_its_file() {
+        let (dir, mut a) = explorer("delete_only");
+        let mut l = List::with(&mut a, App::job_tree_body);
+        l.click(&mut a, "…", Modifiers::NONE);
+        l.click(&mut a, "Delete…", Modifiers::NONE);
+        assert!(l.shows("Delete this job?"));
+        l.click(&mut a, "Cancel", Modifiers::NONE);
+        assert!(!a.parts.is_empty());
+        let path = dir.join("DEMO-11.snjob");
+        a.save_job_to(&path);
+        let saved = std::fs::read(&path).unwrap();
+        a.parts[0].qty += 3;
+        l.right_click(&mut a, "DEMO-11");
+        l.click(&mut a, "Remove from WIP…", Modifiers::NONE);
+        l.click(&mut a, "Remove from WIP", Modifiers::NONE);
+        assert_eq!(a.jobs.len(), 1);
+        assert_eq!(a.job_name, "New job");
+        assert!(a.parts.is_empty() && a.result.sheets.is_empty() && a.job_path.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        a.add_part(crate::nest::Shape::Strip);
+        l.right_click(&mut a, "New job");
+        l.click(&mut a, "Delete…", Modifiers::NONE);
+        l.click(&mut a, "Delete job", Modifiers::NONE);
+        assert!(a.parts.is_empty() && a.undo.is_empty());
+    }
+
+    #[test]
+    fn shared_delete_closes_only_the_reviewed_job_and_never_resurrects_it_in_wip() {
+        let (_dir, mut a) = explorer("delete_shared");
+        a.save_library_job(Some(Stage::Wip));
+        let id = a.job_lib_id.unwrap();
+        a.new_job();
+        a.add_part(crate::nest::Shape::Strip);
+        let mut l = List::with(&mut a, |a, ui| {
+            a.library_window(ui.ctx());
+            a.job_tree_body(ui);
+        });
+        l.right_click(&mut a, "DEMO-11");
+        l.click(&mut a, "Delete from Library…", Modifiers::NONE);
+        l.frame(&mut a, vec![], Modifiers::NONE);
+        assert!(l.shows("Delete this job from the Library?"), "{}", a.status);
+        l.click(&mut a, "Delete from the library", Modifiers::NONE);
+        assert!(a.library().unwrap().load_job(id).is_err(), "{}", a.status);
+        assert_eq!((a.jobs.len(), a.cur_job, a.parts.len()), (1, 0, 1));
+        a.undo();
+        assert!(a.parts.is_empty(), "closing another row must preserve undo");
+        a.save_job_to_library();
+        let id = a.job_lib_id.unwrap();
+        a.close_job(0);
+        assert!(a.job_lib_id.is_none() && a.library().unwrap().load_job(id).is_ok());
+        a.open_library_job(id);
+        assert!(a.delete_from_library(Kind::Job, id), "{}", a.status);
+        assert!(a.job_lib_id.is_none() && a.lib_jobs().is_empty());
+        assert_eq!(JobList::new(&a).local, [0]);
+    }
+
+    #[test]
+    fn jobs_can_remove_a_tube_design_and_restore_it_in_one_step() {
+        let (mut a, mut l, _dir) = tube_window("delete_tube");
+        let tubes = a.tube_parts().to_vec();
+        let sheets = a.result.sheets.clone();
+        l.click(&mut a, "Remove tube part", Modifiers::NONE);
+        assert_eq!(a.tube_parts().len(), tubes.len() - 1);
+        assert_eq!(a.result.sheets, sheets);
+        a.undo();
+        assert_eq!(a.tube_parts(), tubes);
     }
 
     #[test]

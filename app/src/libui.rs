@@ -12,6 +12,15 @@ use crate::App;
 use eframe::egui;
 use egui::RichText;
 
+struct Removal {
+    dir: std::path::PathBuf,
+    entry: Entry,
+    record: Record,
+    from_window: bool,
+    // Signature and edit state of the open job, if any, at review time.
+    open: Option<(u64, bool)>,
+}
+
 #[derive(Default)]
 pub struct LibUi {
     pub browser: crate::repeatui::Browser,
@@ -21,7 +30,8 @@ pub struct LibUi {
     pub search: String,
     pub entries: Vec<Entry>,
     /// The exact record and Library shown when the operator chose Delete.
-    removal: Option<(std::path::PathBuf, Entry)>,
+    removal: Option<Removal>,
+    removal_error: Option<String>,
     pub loaded: bool,
     /// Library products with their parts, for the Add product menu.
     pub products: Vec<(Entry, crate::nest::Part)>,
@@ -585,6 +595,11 @@ impl App {
         self.pending_job_move = None;
         self.reveal_job = true;
         self.lib_read = Default::default();
+        // Undo may bring back a design, never a link to the previous Library.
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.library_parts.clear();
+            step.repeats.clear();
+        }
         self.libui.question = None;
         self.libui.overwrite = None;
         // What auto-refresh saw was the old Library's (LB14).
@@ -1064,6 +1079,8 @@ impl App {
         let generation = self.library().map_or(0, |l| l.restore_generation());
         match self.library().and_then(|l| l.load_product(id)) {
             Ok(pf) => {
+                // PL5: undo this add separately from any earlier removal of the same reference.
+                self.checkpoint();
                 let process=crate::engine::repeats::Process::new(&self.spec,&self.cfg.machine());
                 let record=Record{id,revision:pf.revision,restore:generation};
                 let mut p=crate::engine::repeats::quick(&pf,record,&process,&mut self.lib_read.repeats);
@@ -1106,7 +1123,7 @@ impl App {
 
     pub fn library_window(&mut self, ctx: &egui::Context) {
         if !self.libui.open {
-            self.libui.removal = None;
+            self.library_removal(ctx);
             return;
         }
         if !self.libui.loaded {
@@ -1188,6 +1205,7 @@ impl App {
                     }
                 }
             });
+            self.removal_notice(ui);
             let kind = if self.libui.tab == 0 { Kind::Job } else { Kind::Product };
             let needle = self.libui.search.trim().to_lowercase();
             let un = self.unit();
@@ -1296,57 +1314,124 @@ impl App {
             Some((Kind::Job, TreeAct::Open(id))) => self.open_library_job(id),
             Some((Kind::Product, TreeAct::Open(id))) => self.add_library_product(id),
             Some((kind, TreeAct::Remove(id))) => {
-                self.libui.removal = self.libui.entries.iter().find(|e| e.kind == kind && e.id == id).cloned().map(|e| (dir, e));
+                self.review_removal(kind, id, true);
             }
             _ => {}
         }
         self.library_removal(ctx);
     }
 
-    /// Keep Delete separate from opening a record or adding one to the job.
-    /// If the folder changes, or a refresh replaces the row, ask again on it.
+    fn removal_failed(&mut self, reason: String) {
+        self.libui.removal_error = Some(reason.clone());
+        self.status = reason;
+    }
+
+    /// Show the full refusal beside the list, even on a short status bar.
+    pub(crate) fn removal_notice(&self, ui: &mut egui::Ui) {
+        if self.libui.removal_error.as_ref() == Some(&self.status) {
+            design::message(ui, Tone::Warning, &self.status);
+        }
+    }
+
+    fn removal_job(&self, kind: Kind, id: u64) -> Option<usize> {
+        if kind != Kind::Job { return None; }
+        (0..self.jobs.len()).find(|&i| self.job_record(i) == Some(id))
+    }
+
+    fn removal_state(&mut self, kind: Kind, id: u64) -> Option<(u64, bool)> {
+        let i = self.removal_job(kind, id)?;
+        let sig = crate::engine::imports::job_sig(&self.job_file_at(i));
+        Some((sig, self.jobs[i].library_sig != Some(sig)))
+    }
+
+    /// JX26: Job Explorer and Library review the same saved record.
+    pub(crate) fn review_removal(&mut self, kind: Kind, id: u64, from_window: bool) {
+        self.libui.removal = None;
+        self.libui.removal_error = None;
+        let Some(entry) = self.libui.entries.iter().find(|e| e.kind == kind && e.id == id).cloned() else { return };
+        let record = match self.library().and_then(|lib| lib.deletion_record(&entry)) {
+            Ok(r) => r,
+            Err(e) => {
+                self.lib_refresh();
+                self.removal_failed(e);
+                return;
+            }
+        };
+        let open = self.removal_state(kind, id);
+        if let Some(i) = self.removal_job(kind, id) {
+            let read = &self.jobs[i].lib_read;
+            if (read.revision, read.restore) != (record.revision, record.restore) {
+                self.lib_refresh();
+                self.removal_failed(format!("{} changed in the Library. Close this copy and review the saved job before deleting it.", entry.name));
+                return;
+            }
+        }
+        self.libui.removal = Some(Removal { dir: self.library_dir(), entry, record, from_window, open });
+    }
+
     fn library_removal(&mut self, ctx: &egui::Context) {
-        let Some((dir, entry)) = self.libui.removal.take() else { return };
-        if !self.libui.open || dir != self.library_dir() || !self.libui.entries.contains(&entry) {
+        let Some(review) = self.libui.removal.take() else { return };
+        if review.from_window && !self.libui.open { return; }
+        let entry = &review.entry;
+        if review.dir != self.library_dir() || !self.libui.entries.contains(entry) {
+            self.removal_failed("The Library changed. Review the record again. Nothing was deleted.".into());
             return;
         }
         let (kind, id) = (entry.kind, entry.id);
         let noun = if kind == Kind::Job { "job" } else { "product" };
+        let consequence = match review.open {
+            Some((_, true)) => "This closes the job, discards your unsaved edits and deletes it for every PC sharing this Library.",
+            Some(_) => "This closes the job and deletes it for every PC sharing this Library.",
+            None if kind == Kind::Job => "This deletes the job for every PC sharing this Library.",
+            None => "This deletes the product for every PC sharing this Library. Parts already in jobs stay there.",
+        };
+        let extra = if kind == Kind::Job { " Stock and separate job files stay unchanged." } else { "" };
+        let mut detail = crate::library::auto_ref(kind, id);
+        if kind == Kind::Job {
+            detail.push_str(&format!("  ·  {}  ·  {}", design::count(entry.count_a, "sheet part"), design::count(entry.count_b, "sheet")));
+            if let Some(n) = entry.tube_parts.filter(|&n| n > 0) {
+                detail.push_str(&format!("  ·  {}", design::count(n, "tube part")));
+            }
+        }
         let answer = design::removal(ctx, "delete_library_record",
-            &format!("Delete this {noun} from the Library?"), &entry.name, &crate::library::auto_ref(kind, id),
-            "This removes the record for every PC sharing this Library. You cannot undo this here.",
+            &format!("Delete this {noun} from the Library?"), &entry.name, &detail,
+            &format!("{consequence}{extra} You cannot undo this here."),
             |ui| design::danger(ui, "Delete from the library"));
         if answer == Some(true) {
-            // CU11 still applies when another PC holds the job.
-            if self.delete_from_library(kind, id) {
-                let v = self.libui.view(kind);
-                if v.cut == Some(LibItem::record(kind, id)) {
-                    v.cut = None;
-                }
-                self.status = format!("Deleted {} from the Library.", entry.name);
-            }
+            self.finish_removal(review);
         } else if answer.is_none() {
-            self.libui.removal = Some((dir, entry));
+            self.libui.removal = Some(review);
         }
     }
 
-    /// Delete a record from the Library. A job someone else has in use
-    /// is refused, naming who and since when (CU11). Deleted or not.
-    pub fn delete_from_library(&mut self, k: Kind, id: u64) -> bool {
-        let done = match self.library().and_then(|l| l.delete(k, id)) {
-            Err(e) => {
-                self.status = e;
-                false
-            }
-            Ok(()) => {
-                if k == Kind::Job && self.job_lib_id == Some(id) {
-                    self.job_lib_id = None;
-                }
-                true
-            }
-        };
+    fn finish_removal(&mut self, review: Removal) -> bool {
+        let entry = review.entry;
+        let (kind, id) = (entry.kind, entry.id);
+        if review.dir != self.library_dir() || review.open != self.removal_state(kind, id) {
+            self.removal_failed("The job or Library changed. Review it again. Nothing was deleted.".into());
+            return false;
+        }
+        if let Err(e) = self.library().and_then(|lib| crate::engine::folderops::delete_reviewed(&lib, &entry, review.record)) {
+            self.lib_refresh_kept(&[]);
+            self.removal_failed(e);
+            return false;
+        }
+        if let Some(i) = self.removal_job(kind, id) {
+            self.remove_open_job(i);
+        }
+        let v = self.libui.view(kind);
+        if v.cut == Some(LibItem::record(kind, id)) {
+            v.cut = None;
+        }
         self.lib_refresh_kept(&[]);
-        done
+        self.status = format!("Deleted {} from the Library.", entry.name);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn delete_from_library(&mut self, kind: Kind, id: u64) -> bool {
+        self.review_removal(kind, id, false);
+        self.libui.removal.take().is_some_and(|review| self.finish_removal(review))
     }
 
     /// The question a save asks when someone else saved the job or library
@@ -1836,6 +1921,111 @@ pub(crate) mod libui_tests {
     /// remnant sheets aside).
     pub(crate) fn holds(a: &App) -> i32 {
         a.held.get("S3000").copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn removed_part_forgets_its_library_revision_until_undo() {
+        let dir = new_library("remove_read");
+        let mut a = window(&dir, "sam", "PROG-1", &Clock::at(NOV_9_0920));
+        a.open_job(0);
+        a.save_part_to_library(0);
+        let name = a.parts[0].name.clone();
+        let read = a.lib_read.parts[&name];
+        let other = a.parts[1].name.clone();
+        a.save_part_to_library(1);
+        a.remove_part(0);
+        assert!(!a.lib_read.parts.contains_key(&name));
+        a.save_part_to_library(0);
+        let latest = a.lib_read.parts[&other];
+        a.undo();
+        assert_eq!(a.lib_read.parts[&name], read);
+        assert_eq!(a.lib_read.parts[&other], latest);
+        a.redo();
+        assert!(!a.lib_read.parts.contains_key(&name));
+        assert_eq!(a.lib_read.parts[&other], latest);
+        let next = new_library("remove_read_other");
+        a.cfg.library_dir = next.display().to_string();
+        a.library_folder_changed();
+        a.undo();
+        assert!(a.lib_read.parts.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_library_replacement_restores_the_old_revision_with_the_drawing() {
+        let dir = new_library("undo_replacement");
+        let clock = Clock::at(NOV_9_0920);
+        let mut a = window(&dir, "sam", "PROG-1", &clock);
+        let mut b = window(&dir, "kim", "PROG-2", &clock);
+        a.open_job(0);
+        b.open_job(0);
+        a.parts[0].name = "DEMO-A".into();
+        a.save_part_to_library(0);
+        let id = a.lib_read.parts["DEMO-A"].id;
+        b.add_library_product(id);
+        let i = b.parts.len() - 1;
+        b.remove_part(i);
+        a.parts[0].w += 10.0;
+        a.save_part_to_library(0);
+        b.add_library_product(id);
+        b.undo();
+        assert_eq!(b.parts.len(), i);
+        b.undo();
+        assert_ne!(b.parts[i].w, a.parts[0].w);
+        b.save_part_to_library(i);
+        assert!(matches!(b.libui.question, Some(SaveQuestion::Part { added: true, .. })), "{}", b.status);
+        assert_eq!(a.library().unwrap().load_product(id).unwrap().part.w, a.parts[0].w);
+    }
+
+    #[test]
+    fn a_product_listed_by_rescan_can_still_be_deleted() {
+        let dir = new_library("delete_rescanned");
+        let mut a = window(&dir, "sam", "PROG-1", &Clock::at(NOV_9_0920));
+        a.open_job(0);
+        a.save_part_to_library(0);
+        let id = a.lib_read.parts[&a.parts[0].name].id;
+        std::fs::write(dir.join(library::INDEX), "{").unwrap();
+        a.lib_refresh();
+        assert!(a.delete_from_library(Kind::Product, id), "{}", a.status);
+        assert!(a.library().unwrap().load_product(id).is_err());
+    }
+
+    #[test]
+    fn a_delete_review_cannot_remove_a_newer_save_or_new_local_edits() {
+        let dir = new_library("delete_review");
+        let clock = Clock::at(NOV_9_0920);
+        let mut a = demo7(&dir, &clock);
+        let id = a.job_lib_id.unwrap();
+        a.review_removal(Kind::Job, id, false);
+        let first = a.libui.removal.take().unwrap();
+        a.parts[0].qty += 1;
+        assert!(!a.finish_removal(first));
+        assert_eq!(a.job_lib_id, Some(id));
+        a.review_removal(Kind::Job, id, false);
+        let second = a.libui.removal.take().unwrap();
+        assert!(second.open.unwrap().1);
+        let lib = a.library().unwrap();
+        let mut job = lib.load_job(id).unwrap();
+        job.parts[0].qty += 2;
+        lib.save_job(&job, library::SaveTo::Over(id)).unwrap();
+        assert!(lib.entries().contains(&second.entry), "same name, counts, writer and second");
+        assert!(!a.finish_removal(second));
+        assert!(a.status.contains("Nothing was deleted"), "{}", a.status);
+        assert_eq!(lib.load_job(id).unwrap().parts[0].qty, 22);
+        assert_eq!(a.parts[0].qty, 21);
+    }
+
+    #[test]
+    fn deleting_the_last_shared_job_leaves_stock_and_opens_a_blank_draft() {
+        let dir = new_library("delete_last");
+        let mut a = demo7(&dir, &Clock::at(NOV_9_0920));
+        let stock = stock_file(&dir);
+        a.jobs.truncate(1);
+        let id = a.job_lib_id.unwrap();
+        assert!(a.delete_from_library(Kind::Job, id), "{}", a.status);
+        assert_eq!(a.jobs.len(), 1);
+        assert!(a.job_lib_id.is_none() && a.parts.is_empty() && a.held.is_empty());
+        assert_eq!(stock_file(&dir), stock);
+        assert!(a.library().unwrap().load_job(id).is_err());
     }
 
     #[test]

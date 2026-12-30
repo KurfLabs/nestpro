@@ -221,27 +221,42 @@ impl App {
         true
     }
 
-    /// Delete a job (at least one job stays open).
+    /// JX25: removing a different row must leave the current job's
+    /// selections, view and undo stack intact. Always keep a work area.
+    pub(crate) fn remove_open_job(&mut self, i: usize) {
+        self.jobs.remove(i);
+        if self.cur_job != i {
+            if self.cur_job > i { self.cur_job -= 1; }
+            self.jobs_reindexed();
+            self.sync_holds();
+            return;
+        }
+        if self.jobs.is_empty() {
+            let spec = crate::engine::with_prefs(&self.spec, &self.cfg);
+            self.jobs.push(crate::Job::new(String::new(), "New job".into(), vec![], spec, Default::default()));
+        }
+        self.job_search.clear();
+        self.libui.browser = Default::default();
+        self.screen = crate::Screen::Jobs;
+        self.jobs_pick_sheet = false;
+        self.open_job_forced(i.min(self.jobs.len() - 1));
+    }
+
+    /// Delete local work or discard a Library job's unsaved edits.
     pub fn delete_job(&mut self, i: usize) {
-        if i >= self.jobs.len() {
-            return;
-        }
-        if self.jobs.len() == 1 {
-            self.status = "This is the only open job — create another one first.".into();
-            return;
-        }
+        if i >= self.jobs.len() { return; }
         self.store_job();
         let name = self.jobs[i].name.clone();
         let folder = self.jobs[i].week.clone();
-        let linked = self.jobs.remove(i).lib_id.is_some();
-        // Keep the (now maybe empty) folder in the tree.
-        if !linked && !self.job_folders.contains(&folder) {
+        let linked = self.jobs[i].lib_id.is_some();
+        let file = self.jobs[i].file.is_some();
+        if !linked && !folder.is_empty() && !self.job_folders.contains(&folder) {
             self.job_folders.push(folder);
         }
-        let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
-        // Load the job that is now current (open_job skips the current index).
-        self.open_job_forced(next);
-        self.status = if linked { format!("Closed {name} without saving changes.") } else { format!("Job {name} deleted.") };
+        self.remove_open_job(i);
+        self.status = if linked { format!("Closed {name} without saving changes.") }
+            else if file { format!("Removed {name} from WIP. The job file is unchanged.") }
+            else { format!("Job {name} deleted.") };
     }
 
     pub(crate) fn open_job_forced(&mut self, i: usize) {
@@ -271,14 +286,8 @@ impl App {
             self.status = format!("{} has changes that aren't saved. Save first or choose Discard changes.", j.name);
             return;
         }
-        if self.jobs.len() == 1 {
-            self.status = "This is the only open job — open or create another one first.".into();
-            return;
-        }
         let name = j.name.clone();
-        self.jobs.remove(i);
-        let next = if self.cur_job == i { i.min(self.jobs.len() - 1) } else if self.cur_job > i { self.cur_job - 1 } else { self.cur_job };
-        self.open_job_forced(next);
+        self.remove_open_job(i);
         self.status = format!("Closed {name} — it stays in the Library.");
     }
 

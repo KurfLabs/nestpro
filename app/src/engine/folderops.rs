@@ -73,6 +73,16 @@ impl Stage {
     }
 }
 
+/// JX26: keep the check and deletion under one Library lock. A writer
+/// can replace a record while the programmer is reading the question.
+pub fn delete_reviewed(lib: &Library, entry: &Entry, reviewed: crate::library::Record) -> Result<(), String> {
+    let _lock = lib.lock()?;
+    if lib.deletion_record(entry)? != reviewed {
+        return Err(format!("{} changed. Refresh the Library and review it again. Nothing was deleted.", entry.name));
+    }
+    lib.delete(entry.kind, entry.id)
+}
+
 /// What a tree holds, as list names it ("jobs" or "parts"); the argument
 /// naming the record to move (`saved_job` or `library_part`); and the record
 /// in words ("saved job" or "library part").

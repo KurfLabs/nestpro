@@ -789,6 +789,7 @@ pub struct App {
 #[derive(Clone)]
 pub struct Snapshot {
     repeats: engine::repeats::Links,
+    library_parts: std::collections::BTreeMap<String, library::Record>,
     parts: Vec<Part>,
     // UX10: transient editor selection for undoing a change in product rows.
     selected_product: Option<usize>,
@@ -2181,6 +2182,7 @@ impl App {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             repeats: self.lib_read.repeats.clone(),
+            library_parts: self.lib_read.parts.clone(),
             parts: self.parts.clone(),
             selected_product: self.sel_part,
             spec: self.spec.clone(),
@@ -2231,6 +2233,15 @@ impl App {
         }
         let rows_changed = self.parts.len() != s.parts.len();
         self.lib_read.repeats = s.repeats;
+        // PL5: restore the revision only for a returning design. A part
+        // that stayed in the job may have been saved since the checkpoint.
+        if rows_changed && (!self.lib_read.parts.is_empty() || !s.library_parts.is_empty()) {
+            let present: std::collections::HashSet<_> = self.parts.iter().map(|p| &p.name).collect();
+            self.lib_read.parts = s.parts.iter().filter_map(|p| {
+                let reads = if present.contains(&p.name) { &self.lib_read.parts } else { &s.library_parts };
+                reads.get(&p.name).map(|&r| (p.name.clone(), r))
+            }).collect();
+        }
         self.parts = s.parts;
         self.spec = s.spec;
         self.result = result;
@@ -3067,7 +3078,7 @@ impl App {
         gone.sort_unstable();
         gone.dedup();
         let Some(&first) = gone.first() else { return };
-        let nested: usize = gone.iter().map(|&i| self.placed_of(i)).sum();
+        let before = nest::pieces_on(&self.result.sheets, &self.result.formats);
         let what = match gone[..] {
             [i] => format!("product '{}'", self.parts[i].name),
             _ => format!("{} products", gone.len()),
@@ -3077,7 +3088,8 @@ impl App {
         // one now, as after an undo.
         self.drop_question();
         let had: Vec<bool> = self.result.sheets.iter().map(|s| !s.is_empty()).collect();
-        engine::remove_parts(&mut self.parts, &mut self.result.sheets, &gone);
+        engine::remove_parts(&mut self.parts, &mut self.result.sheets, &mut self.lib_read.repeats, &mut self.lib_read.parts, &gone);
+        let nested = before - nest::pieces_on(&self.result.sheets, &self.result.formats);
         // Placements were renumbered: hand picks would land on other parts
         // (as the agents' remove-part does); the part on the pointer may be gone.
         self.manual_cuts.iter_mut().for_each(Vec::clear);
@@ -4209,6 +4221,9 @@ impl App {
             self.sheet_keys(&ctx);
         }
         let typing = covered || ctx.memory(|m| m.focused().is_some());
+        if typing || self.screen != Screen::Jobs || self.in_tube() || ctx.input(|i| i.pointer.any_pressed()) {
+            self.prod_picks.keys = false;
+        }
         if !typing {
             let (undo, redo, dup) = ctx.input_mut(|i| {
                 let redo = i.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -4224,7 +4239,7 @@ impl App {
             // With a pattern on the pointer the keys for the selected parts
             // wait (the selection is the copy dropped last, not what is held).
             let held = self.pattern_on() || self.in_tube();
-            if dup && !held {
+            if dup && !held && self.screen == Screen::Nesting {
                 self.duplicate_selected();
             }
             let (f5, r, del) = ctx.input(|i| (i.key_pressed(Key::F5) && !self.in_tube(), i.key_pressed(Key::R) && i.modifiers.is_none() && !held, i.key_pressed(Key::Delete) && !held));
@@ -4234,11 +4249,11 @@ impl App {
             if f5 {
                 self.run_nesting();
             }
-            if r {
-                self.rotate_selected();
-            }
-            if del {
-                self.remove_selected();
+            if self.screen == Screen::Nesting {
+                if r { self.rotate_selected(); }
+                if del { self.remove_selected(); }
+            } else if self.screen == Screen::Jobs && !held {
+                self.product_keys(&ctx);
             }
         }
         self.remember_sheet_notice(ctx.input(|i| i.time));
