@@ -18647,6 +18647,114 @@
   "group": "shred cutouts",
   "value": "249 168 212",
   "source": "HD14"
+ },
+ {
+  "name": "OMAX tilt columns",
+  "group": "OMAX",
+  "value": "tilt at the start and end of each move, degrees; + leaves more at the bottom, - takes more away, part on the right",
+  "source": "OX41"
+ },
+ {
+  "name": "OMAX bevel read-back",
+  "group": "OMAX",
+  "value": "steepest lean each way equal to the plan's; lean × length each way as the plan's, else export stops",
+  "source": "OM6"
+ },
+ {
+  "name": "bevel",
+  "group": "bevels",
+  "value": "one edge or all round; found by a point and the edge's length; lost when the edge is gone, and the program stops",
+  "source": "BEV1"
+ },
+ {
+  "name": "bevel angle",
+  "group": "bevels",
+  "value": "0–59° from upright; wider on the top or the bottom; the drawing is the top face",
+  "source": "BEV2"
+ },
+ {
+  "name": "tilting head",
+  "group": "bevels",
+  "value": "per OMAX machine, off by default, up to 59°; a bevel on any other machine stops the program",
+  "source": "BEV3"
+ },
+ {
+  "name": "lean sign",
+  "group": "bevels",
+  "value": "- for an outside wider on top or a hole wider on the bottom, + for the others",
+  "source": "BEV4"
+ },
+ {
+  "name": "direction",
+  "group": "bevels",
+  "value": "part on the right: outsides clockwise, holes counter-clockwise; kerf left",
+  "source": "BEV5"
+ },
+ {
+  "name": "corner lean",
+  "group": "bevels",
+  "value": "tan(corner) = tan(angle) / cos(half the turn) for two equal bevels; refused past the head's limit",
+  "source": "BEV6"
+ },
+ {
+  "name": "bevel leads",
+  "group": "bevels",
+  "value": "3.8 (2.5) mm upright, lean over 2.5 mm or round the arc, meet the edge on an arc at the full angle",
+  "source": "BEV7"
+ },
+ {
+  "name": "bottom face",
+  "group": "bevels",
+  "value": "the drawing moved by thickness × tan(angle) at each beveled edge",
+  "source": "BEV8"
+ },
+ {
+  "name": "jet clearance along the leads",
+  "group": "bevels",
+  "value": "half a cut's width (0.5 mm when not set) at 4 depths",
+  "source": "BEV9"
+ },
+ {
+  "name": "clearance below the surface",
+  "group": "bevels",
+  "value": "one cut's width to other contours, parts and the sheet's edge",
+  "source": "BEV10"
+ },
+ {
+  "name": "nesting room",
+  "group": "bevels",
+  "value": "part gap and margin raised to the wider bottoms and the leads",
+  "source": "BEV11"
+ },
+ {
+  "name": "mirrored copies",
+  "group": "bevels",
+  "value": "never",
+  "source": "BEV12"
+ },
+ {
+  "name": "left off beveled contours",
+  "group": "bevels",
+  "value": "micro-joints, corner loops, shred lines",
+  "source": "BEV13"
+ },
+ {
+  "name": "bevel feed",
+  "group": "bevels",
+  "value": "contour feed × cos(angle), for the time estimate (estimated)",
+  "source": "BEV14"
+ },
+ {
+  "name": "job layout with bevels",
+  "group": "bevels",
+  "value": "4",
+  "source": "BEV15"
+ },
+ {
+  "name": "bevel panel click",
+  "group": "bevels",
+  "value": "bevels the edge or its contour; the same bevel again takes it off; one undo step each",
+  "source": "BEV16"
  }
 ]
 }

@@ -147,7 +147,7 @@ mod tests {
 
     fn app(qty: u32) -> App {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 900.0, h: 900.0, qty, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 900.0, h: 900.0, qty, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.cfg.stock.equal_sheets = false;
         a.cfg.stock.use_stock = false;
         a.run_nesting();

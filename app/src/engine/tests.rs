@@ -2433,7 +2433,7 @@ fn an_agent_sees_the_table_speeds_and_the_time_split() {
 fn turning_back_steps_to_the_previous_allowed_turn() {
     // QR3: back from 0° is 270° (a quarter clockwise); with only 0° and 180°
     // allowed, either way goes to 180°.
-    let mut p = Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+    let mut p = Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
     let at = Placed { part: 0, x: 0.0, y: 0.0, w: 100.0, h: 40.0, turns: 0, mirror: false, spin: Default::default() };
     let b = step_turn(&p, at, true).unwrap();
     assert_eq!((b.turns, b.w, b.h), (3, 40.0, 100.0));
@@ -2449,7 +2449,7 @@ fn overlapping_parts_are_reported_and_the_export_warns() {
     // QR6: parts cut through each other are named per sheet; touching counts,
     // a part gap of 0 is meant to touch and isn't reported.
     let d = dir("overlap");
-    let p = Part { name: "Plate".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+    let p = Part { name: "Plate".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
     let at = |x: f64| Placed { part: 0, x, y: 10.0, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
     let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
     let parts = vec![p];
@@ -5136,7 +5136,7 @@ fn an_agent_slides_a_lead_along_its_edge_removes_it_and_adds_one_where_it_wants(
 #[test]
 fn dragging_a_leads_foot_slides_it_along_the_edge_and_snaps_to_corners() {
     // LE10: the Part view's drag, frame by frame.
-    let mut parts = vec![Part { name: "P".into(), shape: Shape::PlateHole, w: 200.0, h: 150.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+    let mut parts = vec![Part { name: "P".into(), shape: Shape::PlateHole, w: 200.0, h: 150.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
     let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
     let outline = |parts: &[Part]| cnc::plan_part(parts, 0, &spec).contours.into_iter().find(|c| c.contour == 1).unwrap();
     // Swing its lead-in by hand first: sliding keeps that length and angle.
@@ -5161,7 +5161,7 @@ fn dragging_a_leads_foot_slides_it_along_the_edge_and_snaps_to_corners() {
 #[test]
 fn dragging_a_lead_end_in_the_part_view_moves_that_lead_only() {
     // A plate with a hole and no technology of its own: the machine's leads.
-    let mut parts = vec![Part { name: "P".into(), shape: Shape::PlateHole, w: 200.0, h: 150.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+    let mut parts = vec![Part { name: "P".into(), shape: Shape::PlateHole, w: 200.0, h: 150.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
     let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
     let before = cnc::plan_part(&parts, 0, &spec);
     let hole0 = before.contours.iter().find(|c| c.contour == 0).unwrap().lead_path.clone();
@@ -5363,7 +5363,7 @@ fn an_agent_puts_one_holes_lead_on_every_hole_of_the_same_shape() {
 #[test]
 fn dragging_with_all_the_same_contours_moves_every_hole_of_that_shape() {
     // A flange plate with no technology of its own: the machine's leads.
-    let mut parts = vec![Part { name: "F".into(), shape: Shape::Flange, w: 300.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+    let mut parts = vec![Part { name: "F".into(), shape: Shape::Flange, w: 300.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
     let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
     assert!(has_same_holes(&parts[0]));
     assert_eq!(same_holes(&parts[0], 0), vec![1, 2, 3]);
@@ -6986,7 +6986,7 @@ fn an_agent_sees_another_pcs_save_at_once() {
     let mut j = JobFile::new_job("DEMO-7", crate::nest::SheetSpec { w: 3000.0, h: 1500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 10.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] });
     let rec = lib.save_job(&j, crate::library::SaveTo::New).unwrap();
     assert_eq!(names(&mut s), ["DEMO-7 (sam on PROG-1)"]);
-    j.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+    j.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
     lib.save_job(&j, crate::library::SaveTo::Read(rec)).unwrap();
     call(&mut s, "library", None, json!({"mode": "open", "name": "DEMO-7"}));
     assert_eq!(jobfile::load(Path::new(jp)).unwrap().parts.iter().map(|p| p.qty).collect::<Vec<_>>(), [4], "opened as saved now");
@@ -8190,7 +8190,7 @@ fn a_part_opened_from_a_program_keeps_its_micro_joints() {
     // rather than cut through the joints.
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
     assert_eq!(v["parts"][0]["custom"]["program_joints"].as_array().map(Vec::len), Some(2), "{v}");
-    assert_eq!(v["version"].as_u64(), Some(u64::from(jobfile::VERSION)));
+    assert_eq!(v["version"].as_u64(), Some(u64::from(jobfile::VERSION_PROGRAM_JOINTS)));
     let sub = text.split("; ==== ").find(|f| f.starts_with("DEMOJOINTSX1701") || f.contains("INITPART")).unwrap();
     assert_eq!(sub_body(sub), sub_body(LC5_JOINTED_PLATE), "written back as the program had it:\n{sub}");
     let planned = |s: &mut Session| {
@@ -25651,6 +25651,114 @@ fn repeat_part_library_reuses_only_published_setups_and_reviews_moved_holes() {
     call(&mut s, "part-library", None, json!({"mode":"transfer","part":1}));
     call(&mut s, "part-library", None, json!({"mode":"local","part":1}));
     call(&mut s, "nest", None, json!({}));
+}
+
+/// A job on an OMAX waterjet whose head tilts up to `tilt`°: 12 mm plate and
+/// one 200 × 150 part with two Ø40 holes and one Ø10 hole.
+fn bevel_job(d: &Path, tilt: f64) -> (Session, OnMachine) {
+    let m = crate::settings::Machine { name: "Demo OMAX waterjet".into(), output: crate::settings::Output::Omax, kind: crate::machine::MachineKind::Waterjet, head_tilt: tilt, ..Default::default() };
+    let mut s = Session::new(Ctx::builtin());
+    s.ctx.cfg = shop_settings(&d.join("Lantek"), "# Demo waterjet\n", vec![m]);
+    let on = apply_machine(&mut s);
+    s.ctx.post = crate::engine::load_post(&s.ctx.cfg.machine());
+    let job = d.join("bevel.snjob");
+    call(&mut s, "new", Some(job.to_str().unwrap()), json!({"w": 1200, "h": 800, "material": "mild steel", "thickness": 12, "gap": 5, "margin": 10}));
+    let circle = |x: i32, y: i32, r: i32| format!("0\nCIRCLE\n8\n0\n10\n{x}\n20\n{y}\n40\n{r}\n");
+    let plate = format!("0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n200\n20\n0\n10\n200\n20\n150\n10\n0\n20\n150\n{}{}{}", circle(50, 75, 20), circle(150, 75, 20), circle(100, 75, 5));
+    call(&mut s, "import-drawing", None, json!({"path": write_dxf(d, "DEMO-BEVEL.dxf", &plate).to_str().unwrap(), "qty": 3}));
+    (s, on)
+}
+
+#[test]
+fn an_agent_bevels_an_edge_and_a_hole_and_the_omax_file_tilts_for_them() {
+    // BEV1–BEV4, BEV8, BEV11, OX41, OM6.
+    let d = dir("bevel_agent");
+    let (mut s, _m) = bevel_job(&d, 59.0);
+    assert_eq!(call(&mut s, "machines", None, json!({}))["data"]["machines"][0]["head_tilt"], json!(59.0));
+    let info = call(&mut s, "part-info", None, json!({"part": 1}))["data"].clone();
+    assert_eq!(info["bevels"], json!([]));
+    // The bottom edge of the outline, by its element number.
+    let edge = info["elements"].as_array().unwrap().iter().position(|e| e["length_mm"] == 200.0).expect("a 200 mm edge") + 1;
+    let hole = info["contours"].as_array().unwrap().iter().find(|c| (c["length_mm"].as_f64().unwrap_or(0.0) - 125.7).abs() < 0.3).expect("a hole of 40")["contour"].clone();
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "elements": edge, "angle": 30}));
+    assert_eq!(r["data"]["issues"], json!([]), "{r}");
+    let b = &r["data"]["bevels"][0];
+    assert_eq!((b["edges"][0]["element"].as_u64(), b["edges"][0]["angle"].as_f64(), b["edges"][0]["wider"].as_str()), (Some(edge as u64), Some(30.0), Some("top")), "{r}");
+    // 12 mm at 30° takes 6.9 mm off the bottom of that one edge.
+    assert_eq!((b["top_mm"].clone(), b["bottom_mm"].clone()), (json!([200.0, 150.0]), json!([200.0, 143.1])), "{r}");
+    // A countersink on a hole and on the one of the same shape.
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "contours": hole, "angle": 45, "wider": "top", "same": true}));
+    assert!(r["message"].as_str().unwrap().contains("45° bevel on 2 holes"), "{r}");
+    assert_eq!(r["data"]["issues"], json!([]), "{r}");
+    assert_eq!(r["data"]["bevels"].as_array().unwrap().len(), 3, "{r}");
+    let now = call(&mut s, "part-info", None, json!({"part": 1}))["data"].clone();
+    assert_eq!(now["bevels"], r["data"]["bevels"]);
+    assert_eq!(now["verify_part"], info["verify_part"], "{now}");
+
+    let n = call(&mut s, "nest", None, json!({}));
+    assert_eq!(n["data"]["sheets"].as_array().map(|v| v.len()).or(n["data"]["sheets"].as_u64().map(|x| x as usize)), Some(1), "{n}");
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let recs = crate::omax::read(&text);
+    let steepest = |sign: f64| recs.iter().flat_map(|r| r.tilt).map(|t| t * sign).fold(0.0, f64::max);
+    // The outline is wider on top (−30), the countersinks too (a hole's sign
+    // is the other way: +45).
+    assert!((steepest(-1.0) - 30.0).abs() < 1e-6 && (steepest(1.0) - 45.0).abs() < 1e-6, "{} {}", steepest(-1.0), steepest(1.0));
+    let out = d.join("out");
+    let e = call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(walk_all(&out).iter().any(|p| p.extension().is_some_and(|x| x == "omx")), "{e}");
+
+    // Taken off again: the edge alone, then the holes.
+    call(&mut s, "bevel", None, json!({"part": 1, "elements": edge, "angle": 0}));
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "contours": hole, "angle": 0, "same": true}));
+    assert_eq!(r["data"]["bevels"], json!([]), "{r}");
+}
+
+#[test]
+fn a_bevel_that_cannot_be_cut_says_why_and_stops_the_program() {
+    // BEV1–BEV3, BEV8: nothing beveled is cut upright instead.
+    let d = dir("bevel_refused");
+    let (mut s, _m) = bevel_job(&d, 0.0);
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "elements": "1", "angle": 20}));
+    let why = r["data"]["issues"][0].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("Settings"), "{r}");
+    call(&mut s, "nest", None, json!({}));
+    for op in ["program", "export"] {
+        let args = if op == "export" { json!({"dir": d.join("out").to_str().unwrap()}) } else { json!({"sheet": 1}) };
+        let e = err(&mut s, op, args);
+        assert!(e.contains("bevel"), "{op}: {e}");
+    }
+    let info = call(&mut s, "part-info", None, json!({"part": 1}))["data"].clone();
+    assert!(info["verify_part"].as_array().unwrap().iter().any(|i| i.as_str().unwrap().contains("bevel")), "{}", info["verify_part"]);
+    // Refusals say what to do.
+    let small = info["contours"].as_array().unwrap().iter().find(|c| (c["length_mm"].as_f64().unwrap_or(0.0) - 31.4).abs() < 0.2).expect("a hole of 10")["contour"].clone();
+    for (args, says) in [
+        (json!({"part": 1, "elements": "1"}), "angle"),
+        (json!({"part": 1, "angle": 30}), "elements"),
+        (json!({"part": 1}), "elements or contours"),
+        (json!({"part": 1, "elements": "1", "contours": "1", "angle": 30}), "not both"),
+        (json!({"part": 1, "elements": "1", "same": true, "angle": 30}), "contours"),
+        (json!({"part": 1, "elements": "99", "angle": 30}), "99"),
+        (json!({"part": 1, "contours": "99", "angle": 30}), "99"),
+        (json!({"part": 1, "elements": "1", "angle": 75}), "59"),
+        (json!({"part": 1, "elements": "1", "angle": -5}), "59"),
+    ] {
+        let e = err(&mut s, "bevel", args.clone());
+        assert!(e.contains(says), "{args}: {e}");
+    }
+    // A steep countersink closes a small hole before the bottom.
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "contours": small, "angle": 45, "wider": "top"}));
+    assert!(r["data"]["bevels"].as_array().unwrap().iter().any(|b| b["issue"].is_string()), "{r}");
+    // A bevel whose edge an edit removed is told, and taken off.
+    call(&mut s, "bevel", None, json!({"part": 1, "lost": true}));
+    let mut job: Value = serde_json::from_str(&std::fs::read_to_string(d.join("bevel.snjob")).unwrap()).unwrap();
+    assert_eq!(job["parts"][0]["bevels"].as_array().map(Vec::len), Some(2), "{}", job["parts"][0]["bevels"]);
+    job["parts"][0]["bevels"][0]["length"] = json!(77.0);
+    let lost = d.join("lost.snjob");
+    std::fs::write(&lost, job.to_string()).unwrap();
+    let info = call(&mut s, "part-info", Some(lost.to_str().unwrap()), json!({"part": 1}))["data"].clone();
+    assert!(info["verify_part"].as_array().unwrap().iter().any(|i| i.as_str().unwrap().contains("lost")), "{}", info["verify_part"]);
+    let r = call(&mut s, "bevel", None, json!({"part": 1, "lost": true}));
+    assert!(r["message"].as_str().unwrap().contains("1 lost bevel"), "{r}");
 }
 
 #[test]

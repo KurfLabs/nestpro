@@ -638,7 +638,7 @@ mod tests {
     fn the_cuts_leave_exactly_the_drops() {
         use crate::nest::{Shape, SheetFormat};
         let k = 0.3;
-        let parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 1000.0, h: 900.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 1000.0, h: 900.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 5.0, y: 5.0, w: 1000.0, h: 900.0, turns: 0, mirror: false, spin: Default::default() }];
         let sizes = clean_sizes(&[[600.0, 600.0], [600.0, 400.0]], 0.1);
         let r = region(3000.0, 1500.0, 1015.0);
@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn what_cut_off_leftover_does_with_drops() {
         let spec = SheetSpec { w: 3000.0, h: 1500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "A".into(), shape: crate::nest::Shape::Rectangle, w: 2500.0, h: 1400.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "A".into(), shape: crate::nest::Shape::Rectangle, w: 2500.0, h: 1400.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 5.0, y: 5.0, w: 2500.0, h: 1400.0, turns: 0, mirror: false, spin: Default::default() }];
         let mut st = crate::stock::StockSettings { line: LineSettings { shape: LineShape::VerticalStrip, ..Default::default() }, ..Default::default() };
         st.drops = DropSettings { on: true, sizes: vec![[600.0, 600.0]], keep_odd: false };
@@ -700,7 +700,7 @@ mod tests {
     }
 
     fn plate(w: f64, h: f64) -> Part {
-        Part { name: "A".into(), shape: crate::nest::Shape::Rectangle, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "A".into(), shape: crate::nest::Shape::Rectangle, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     /// SD5: a layout whose cuts line up and close off an odd piece, or whose

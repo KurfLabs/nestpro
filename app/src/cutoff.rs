@@ -323,7 +323,12 @@ pub fn line_clash(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, pts: &[P])
     if let Some(&p) = pts.iter().find(|p| off(p)) {
         return Some(LineClash::OffSheet(p));
     }
-    path_hits_part(parts, sheet, pts, (line_clearance(spec) - FIT_TOL).max(KERF_MM * 0.5)).map(LineClash::Part)
+    let clear = (line_clearance(spec) - FIT_TOL).max(KERF_MM * 0.5);
+    path_hits_part(parts, sheet, pts, clear).map(LineClash::Part).or_else(|| {
+        // BEV10: a part wider at the bottom reaches out under the surface.
+        let out: Vec<f64> = parts.iter().map(|p| crate::engine::bevel::outreach(p, spec.thickness)).collect();
+        sheet.iter().position(|pl| out[pl.part] > 0.0 && path_hits_part(parts, std::slice::from_ref(pl), pts, clear + out[pl.part]).is_some()).map(LineClash::Part)
+    })
 }
 
 /// Does the path cut into a part? It must stay at least `clear` away from
@@ -973,7 +978,7 @@ mod cutoff_tests {
         SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
     }
     fn rect_part() -> Part {
-        Part { name: "R".into(), shape: Shape::Rectangle, w: 500.0, h: 300.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "R".into(), shape: Shape::Rectangle, w: 500.0, h: 300.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     fn at(x: f64, y: f64) -> Placed {
         Placed { part: 0, x, y, w: 500.0, h: 300.0, turns: 0, mirror: false, spin: Default::default() }

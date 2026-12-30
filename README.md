@@ -204,6 +204,8 @@ nestpro import-dxf jobs/frames.snjob --path="C:\Drawings\BR-100.dxf" --qty=20
 nestpro stock --mode=create --w=3000 --h=1500 --thickness=5 --material=steel --qty=10
 nestpro contour-tech jobs/frames.snjob --part=1 --contours=5 --state=mark   # numbers from part-info
 nestpro contour-tech jobs/frames.snjob --part=1 --contours=2 --quality=1 --same=true   # every equal hole cut at quality 1
+nestpro bevel jobs/frames.snjob --part=1 --elements=2 --angle=30           # one edge at 30°, wider on top (a waterjet whose head tilts)
+nestpro bevel jobs/frames.snjob --part=1 --contours=1 --angle=45 --same=true # countersink every equal hole
 nestpro part-cut-order jobs/frames.snjob --part=1 --mode=add --contours=3,1,2   # these holes first, in this order; the outline last
 nestpro nest jobs/frames.snjob                      # takes sheets from stock (remnants first)
 nestpro cut-order jobs/frames.snjob --sheet=1 --mode=parts --items=4,2,1   # these parts first, each cut whole in its own order

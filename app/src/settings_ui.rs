@@ -98,7 +98,7 @@ impl Section {
                 ("Interface size", "zoom scale larger text"),
             ],
             Self::Machines => &[
-                ("Machine", "gas process"),
+                ("Machine", "gas process tilting head bevel"),
                 ("Programs folder", "program path directory"),
                 ("Program preview", "output file contents g-code spf xml zip"),
                 ("Cut qualities", "quality names notes"),
@@ -1818,6 +1818,20 @@ impl App {
                 }
             });
             if let Some(note) = m.gas_mismatch() { design::message(ui, Tone::Warning, &note); }
+            // BEV3: whether this waterjet's head tilts, and how far.
+            // ui-check settings-tilting-head a_machine_that_cuts_upright_sends_you_to_its_tilting_head
+            if m.output == Output::Omax {
+                row(ui, "Tilting head", |ui| {
+                    let mut on = m.head_tilt > 0.0;
+                    if ui.checkbox(&mut on, "Cuts bevels").on_hover_text("The machine has a head that tilts (OMAX A-Jet). Programs for beveled parts are refused while this is off.").changed() {
+                        m.head_tilt = if on { crate::engine::bevel::HEAD_LEAN } else { 0.0 };
+                    }
+                    if on {
+                        ui.label(design::secondary("up to"));
+                        ui.add(egui::DragValue::new(&mut m.head_tilt).range(1.0..=crate::engine::bevel::HEAD_LEAN).speed(0.25).max_decimals(1).suffix("°")).accessible_name("Most the head tilts");
+                    }
+                });
+            }
             design::actions(ui, |ui| {
                 if active { design::badge(ui, Tone::Good, "In use"); }
                 else {
@@ -3184,6 +3198,8 @@ mod settings_ui_tests {
             ("spf", Section::Machines, "Program preview"),
             ("hole order", Section::Machines, "Hole order"),
             ("small holes", Section::Machines, "Hole order"),
+            ("bevel", Section::Machines, "Machine"),
+            ("tilting head", Section::Machines, "Machine"),
             ("equipment mapping", Section::Integrations, "Work stations"),
             ("reporting", Section::Integrations, "Nest reporting"),
             ("DXF", Section::General, "Part data from the file name"),

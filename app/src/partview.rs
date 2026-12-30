@@ -253,7 +253,7 @@ impl PartPlans {
     }
 }
 
-fn seg_dist(p: P, a: P, b: P) -> f64 {
+pub(crate) fn seg_dist(p: P, a: P, b: P) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let l2 = ab[0] * ab[0] + ab[1] * ab[1];
     let t = if l2 > 0.0 { (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
@@ -491,6 +491,20 @@ impl App {
                 self.cut_panel.row = None;
             }
         }
+        // The Bevel panel (BEV1), in the same place.
+        if self.bevel_panel.open {
+            let mut open = true;
+            egui::Panel::right("bevel_panel")
+                .resizable(true)
+                .default_size(264.0)
+                .size_range(224.0..=(ui.available_width() - 418.0).max(224.0))
+                .frame(egui::Frame::new().fill(th().panel))
+                .show(ui, |ui| open = self.bevel_panel_body(ui));
+            if !open {
+                self.bevel_panel.open = false;
+                self.bevel_panel.picking = false;
+            }
+        }
         if !self.dv.full_screen {
             self.dock_panels(ui);
         }
@@ -559,6 +573,7 @@ impl App {
     /// The opened part, large, with everything its technology does.
     fn part_canvas(&mut self, ui: &mut egui::Ui) {
         let Some(idx) = self.shown_part() else { return };
+        self.bevel_yields();
         let tool_row = self.part_context(ui, idx);
         let (w, h) = self.parts[idx].bbox();
         let plan = self.part_plan(idx);
@@ -691,8 +706,13 @@ impl App {
         // Painting with the cut technology panel (CS6), or picking the cut
         // order (CO11): clicks, boxes and sweeps take contours instead of
         // picking elements.
-        let painting = self.cut_panel.painting() || self.order_pick.on.is_some();
-        if painting && !space {
+        let painting = self.cut_panel.painting() || self.order_pick.on.is_some() || self.bevel_panel.picking;
+        let edges = self.part_elements(idx);
+        self.paint_bevels(&painter, idx, &edges, &plan, &map);
+        if self.bevel_panel.picking && !space {
+            let at = resp.hover_pos().map(|q| (q, to_w(q)));
+            self.bevel_canvas(ui, &resp, &painter, idx, &edges, &map, at, (APERTURE_PX / s) as f64);
+        } else if painting && !space {
             self.cut_panel_canvas(ui, &resp, &painter, idx, &map, &to_w, (APERTURE_PX / s) as f64);
             self.order_pick_canvas(ui, &resp, &painter, idx, &map, &to_w, (APERTURE_PX / s) as f64);
         }
@@ -1679,7 +1699,7 @@ impl App {
     /// Keep the row the same height while dragging a lead and on release.
     fn part_context(&mut self, ui: &mut egui::Ui, idx: usize) -> bool {
         use crate::design;
-        let painting = self.cut_panel.painting() || self.order_pick.on.is_some();
+        let painting = self.cut_panel.painting() || self.order_pick.on.is_some() || self.bevel_panel.picking;
         if self.lead_offer.is_some_and(|(pi, ci, _)| pi != idx || painting || !lead_alone(&self.parts[idx], ci)) {
             self.lead_offer = None;
         }
@@ -2010,7 +2030,7 @@ pub(crate) mod curved_text_tests {
     }
 
     pub(crate) fn part(shape: Shape, w: f64, h: f64) -> Part {
-        Part { name: "P".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "P".into(), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     /// Everything the Part screen shows of a plan, numbers to the bit.

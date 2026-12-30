@@ -2367,7 +2367,7 @@ mod bystar_tests {
     /// (the cut program, the read-back's issues).
     fn demo(disc: bool, set: &[(&str, &str)], cuts: &[CutLine], edit: impl Fn(&mut SheetPlan)) -> (String, Vec<String>) {
         let (shape, w, h) = if disc { (Shape::Disc, 100.0, 100.0) } else { (Shape::Rectangle, 200.0, 100.0) };
-        let parts = vec![Part { name: "DEMO-001".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let placed = vec![Placed { part: 0, x: 100.0, y: 100.0, w, h, turns: 0, mirror: false, spin: Default::default() }];
         let sp = spec();
         let mut plan = crate::cnc::plan(&parts, &placed, &sp);
@@ -2419,7 +2419,7 @@ mod bystar_tests {
             });
             assert_eq!(issues, Vec::<String>::new(), "{what}: {t}");
             let plan = {
-                let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+                let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
                 let placed = vec![Placed { part: 0, x: 100.0, y: 100.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }];
                 crate::cnc::plan(&parts, &placed, &spec())
             };
@@ -2513,7 +2513,7 @@ mod bystar_tests {
         assert!(issues.iter().any(|i| i.contains("automatic end micro-joint")), "{issues:?}");
         let (_, issues) = demo(false, &[], &[], |p: &mut SheetPlan| p.contours.last_mut().unwrap().end_micro = Some(0.0));
         assert!(issues.is_empty(), "a 0 mm end joint is none: {issues:?}");
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let placed = vec![Placed { part: 0, x: 100.0, y: 100.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }];
         let sp = spec();
         let plan = crate::cnc::plan(&parts, &placed, &sp);

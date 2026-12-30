@@ -311,6 +311,14 @@ pub static OPS: &[Op] = &[
         c("snap", &["picked", "end", "mid", "center", "quadrant", "near", "mixed"], "What each point snaps to (default picked: the point as given): end and mid of lines and arcs, center of arcs and circles (also from a point on one), quadrant points at 0/90/180/270°, near = nearest point on the drawing, mixed = the nearest end, mid, center or quadrant"),
         a("reach", Ty::Num, "How far, in mm, a point may be from what it snaps to (default 1)"),
     ] },
+    Op { name: "bevel", group: "Technology", kind: Kind::Write, help: "Cut edges or holes of a part at an angle with a waterjet's tilting head (switched on per machine in Settings → Machines; OMAX files only). The drawing is the top face: wider=top makes the bottom smaller than drawn on an outside and gives a hole a countersink, wider=bottom the other way. Give elements for single edges, or contours for all round (a round hole is one contour); same=true takes every hole of the same shape too. angle=0 takes the bevel off, lost=true takes off bevels whose edge an edit removed. The answer lists what can't be cut as asked (a corner the head can't lean to, an inside corner too tight, a hole that closes, no room to pierce), and those stop `program` and `export`; part-info shows each bevel and the size at the bottom. Beveled contours have their own direction, start and leads, no micro-joints, corner loops or shred lines, and the next nest leaves room for them. A single bevel per edge: no land (Y or K preparation).", args: &[
+        PART, a("elements", Ty::Str, "Single edges: element numbers from part-info, e.g. \"2\" or \"1,3\""),
+        a("contours", Ty::Str, "All round: contour numbers from part-info, e.g. \"1\" or \"1-4\""),
+        a("angle", Ty::Num, "Degrees from upright, up to 59 (0 takes the bevel off)"),
+        c("wider", &["top", "bottom"], "The face the part, or the hole, is wider on (default top)"),
+        a("same", Ty::Bool, "With contours: every hole of the same shape too (default false)"),
+        a("lost", Ty::Bool, "true takes off the bevels that are no longer on an edge of the drawing"),
+    ] },
     Op { name: "contour-tech", group: "Technology", kind: Kind::Write, help: "Set contours of an imported part (numbers from part-info: holes first, the outline, then open lines) to cut, mark (marked on the surface, open or closed), no-cut (kept on the part and shown, never machined), bend-line (a no-cut line in its own colour) or leave-out (not on the part), and/or give cut contours a cut quality by hand (1-12, which wins over the part's size ranges and quality and the machine's size bands; auto gives the choice back to them). same=true also sets every contour equal to one of them (same shape, moved; with only a quality, the equal contours that are cut). The outline is always cut; an open line can be cut only where it lies on the part and meets its outline at one end at most (it is cut through from one end to the other, with no lead and no kerf compensation); a mark always uses the machine's marking quality, with no pierce and no lead-in. On a machine that etches at one fixed quality (an LC5: quality 9; `qualities` shows it as marking) that quality can't be given to a cut contour: set state=mark to etch it.", args: &[
         PART, r("contours", Ty::Str, "Contour numbers from part-info, e.g. \"5\", \"1,3\" or \"2-4\""),
         c("state", CONTOUR_STATES, "What the contours become (state, quality or both)"),
@@ -1628,7 +1636,86 @@ fn marking_refusal(ctx: &Ctx, spec: &SheetSpec, paint: contours::Paint) -> Optio
 fn verify_part_lines(ctx: &Ctx, spec: &SheetSpec, p: &Part) -> Vec<String> {
     let mut v = crate::drawing::verify_part(p);
     v.extend(contours::cut_at_marking(p, &crate::ct1::for_spec(spec), contours::marking_quality(&ctx.cfg.machine())));
+    v.extend(super::bevel::problems(p, spec).into_iter().map(|x| x.1));
     v
+}
+
+/// `bevel` (BEV1): the window's Bevel panel for agents.
+fn bevel_op(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
+    use super::bevel::{self, Pick, Wider};
+    let i = one_part(job, a)?;
+    let mut msg = vec![];
+    if a.bool("lost")?.unwrap_or(false) {
+        let n = bevel::drop_lost(&mut job.parts[i]);
+        msg.push(if n == 0 { format!("Every bevel of '{}' is on an edge of its drawing.", job.parts[i].name) } else { format!("{} taken off '{}'.", crate::design::count(n, "lost bevel"), job.parts[i].name) });
+    }
+    let p = &job.parts[i];
+    let pick = match (a.str("elements"), a.str("contours")) {
+        (Some(_), Some(_)) => return Err("Give elements (single edges) or contours (all round), not both.".into()),
+        (Some(s), None) => {
+            refuse_if!(a.bool("same")?.unwrap_or(false), "same=true goes with contours: every hole of the same shape, all round.");
+            let n = nest::elements_of(&p.geometry()).len();
+            let mut v = super::numbers_in_order(&s, &[',', ' ', ';', '[', ']'], false, n, |t| format!("elements: '{t}' isn't an element number (e.g. 2 or 1,3; see part-info)."), |k| format!("'{}' has {n} elements: there is no element {k} (see part-info).", p.name), "Name the edges, e.g. elements=2 (numbers from part-info).")?;
+            v.sort_unstable();
+            v.dedup();
+            Some(Pick::Edges(v))
+        }
+        (None, Some(s)) => {
+            let list = contours::list(p);
+            let order = dxf::cut_order(&list);
+            // part-info's contour numbers → the part's cut contours (CS1).
+            let picked = contours::parse_numbers(&s, list.len())?.into_iter().map(|k| order.iter().position(|&x| x == k).ok_or_else(|| format!("Contour {} isn't a closed contour the part cuts, so it can't be beveled (see part-info).", k + 1))).collect::<Result<_, _>>()?;
+            Some(Pick::Round { contours: picked, same: a.bool("same")?.unwrap_or(false) })
+        }
+        (None, None) => None,
+    };
+    match (pick, a.num("angle")?) {
+        (Some(pick), Some(angle)) => {
+            let wider = if a.str("wider").as_deref() == Some("bottom") { Wider::Bottom } else { Wider::Top };
+            msg.push(bevel::apply(&mut job.parts[i], &pick, angle, wider)?);
+        }
+        (Some(_), None) => return Err("Give angle: degrees from upright (0 takes the bevel off).".into()),
+        (None, Some(_)) => return Err("Give elements (single edges) or contours (all round) to bevel; part-info numbers them.".into()),
+        (None, None) if msg.is_empty() => return Err("Give elements or contours, and angle; or lost=true.".into()),
+        (None, None) => {}
+    }
+    // The nest was made without room for a new bevel (BEV11).
+    job.stale |= !job.sheets.is_empty() && bevel::nest_note(&job.parts, &job.spec).is_some();
+    let p = &job.parts[i];
+    let issues: Vec<String> = bevel::problems(p, &job.spec).into_iter().map(|x| x.1).collect();
+    if let Some(first) = issues.first() {
+        msg.push(format!("It can't be cut yet: {first}{}.", if issues.len() > 1 { format!(" (+{} more)", issues.len() - 1) } else { String::new() }));
+    }
+    msg.extend(bevel::left_out(p));
+    let bevels = bevels_json(p, job.spec.thickness);
+    Ok(Outcome::msg(msg.join(" ")).with_data(json!({"bevels": bevels, "issues": issues})))
+}
+
+/// A part's beveled contours (BEV1, BEV8), by part-info's contour numbers:
+/// their edges' angles and their size on both faces.
+fn bevels_json(p: &Part, thickness: f64) -> Value {
+    use super::bevel;
+    let elems = nest::elements_of(&p.geometry());
+    let on = bevel::by_element(p);
+    let g = p.geometry();
+    let size = |pts: &[nest::P]| {
+        let b = nest::bbox_of(pts);
+        json!([r1(b[2] - b[0]), r1(b[3] - b[1])])
+    };
+    let list: Vec<Value> = bevel::bottoms(p, thickness)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ci, b)| {
+            let edges: Vec<Value> = elems.iter().enumerate().filter(|(_, e)| e.contour == ci).filter_map(|(k, _)| on[k].map(|(angle, wider)| json!({"element": k + 1, "angle": angle, "wider": wider.label()}))).collect();
+            let mut v = json!({"contour": super::contour_number(p, ci), "edges": edges, "top_mm": size(g.holes.get(ci).unwrap_or(&g.outline))});
+            match b? {
+                Ok(pts) => v["bottom_mm"] = size(&pts),
+                Err(why) => v["issue"] = json!(why),
+            }
+            Some(v)
+        })
+        .collect();
+    json!(list)
 }
 
 fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
@@ -1732,6 +1819,8 @@ fn part_info(job: &JobFile, ctx: &Ctx, i: usize) -> Value {
         "elements": elems.iter().enumerate().map(|(k, e)| json!({
             "element": k + 1, "contour": numbers.get(e.contour).map_or(e.contour, |n| *n) + 1, "kind": e.kind.label().to_lowercase(), "length_mm": r1(e.length), "mid": [r1(e.midpoint()[0]), r1(e.midpoint()[1])],
         })).collect::<Vec<_>>(),
+        // BEV1, BEV8: the beveled contours, and their size on both faces.
+        "bevels": bevels_json(p, job.spec.thickness),
         "texts": p.texts.iter().map(|t| {
             let (lo, hi) = text_box(p, t);
             json!({"text": t.text, "kind": format!("{:?}", t.kind).to_lowercase(), "height": r1(t.height), "at": [r1(t.at[0]), r1(t.at[1])], "box": [r1(lo[0]), r1(lo[1]), r1(hi[0]), r1(hi[1])], "touches": text_touches(p, t, 1.0).into_iter().map(|k| k + 1).collect::<Vec<_>>()})
@@ -2103,6 +2192,10 @@ fn machines(ctx: &Ctx) -> Value {
             // GS17: a saved gas that isn't one of the list's pairs, as Settings shows it.
             if let Some(n) = m.gas_mismatch() {
                 v["gas_note"] = json!(n);
+            }
+            // BEV3: how far this waterjet's head tilts for bevels (0: not at all).
+            if m.output == crate::settings::Output::Omax {
+                v["head_tilt"] = json!(m.tilts());
             }
             v
         }).collect::<Vec<_>>(),
@@ -4149,6 +4242,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let (data, msg) = part_measure(&job.parts[i], &pts, snap, reach);
             Ok(Outcome::read(format!("Part {} '{}': {msg}", i + 1, job.parts[i].name), data))
         }
+        "bevel" => bevel_op(job, &a),
         "contour-tech" => {
             let i = one_part(job, &a)?;
             let state = a.str("state").map(|s| contour_state_from(&s)).transpose()?;
@@ -4721,7 +4815,9 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             if let (Some(o), Value::Object(l)) = (data.as_object_mut(), list_data_as(job, grouped)) {
                 o.extend(l);
             }
-            Ok(Outcome::msg(m + &kept.note() + &unreachable).with_data(data))
+            // BEV11: the parts are further apart than the job's part gap.
+            let room = super::bevel::nest_note(&job.parts, &job.spec).map_or_else(String::new, |n| format!(" {n}"));
+            Ok(Outcome::msg(m + &kept.note() + &room + &unreachable).with_data(data))
         }
         "sheet-list" => sheet_list_op(job, ctx, &a),
         "clear-sheets" => {
@@ -7825,6 +7921,16 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("techui.rs/Outline", "leads"),
     ("techui.rs/Smooth joins", "leads"),
     ("cutpanel.rs/All the same contours", "contour-tech"),
+    ("bevelui.rs/Pick edges", "view: clicks on the part bevel its edges; `bevel` names them by number"),
+    ("bevelui.rs/Clear bevels", "bevel"),
+    ("bevelui.rs/Set the tilting head…", "view: opens Settings on this machine"),
+    ("bevelui.rs/Remove lost bevels", "bevel"),
+    ("bevelui.rs/Top", "bevel"),
+    ("bevelui.rs/Bottom", "bevel"),
+    ("bevelui.rs/One edge", "bevel"),
+    ("bevelui.rs/All round", "bevel"),
+    ("bevelui.rs/Matching holes too", "bevel"),
+    ("settings_ui.rs/Cuts bevels", "todo: [TEC-37] machine settings are changed in the app only; `machines` reports how far the head tilts (BEV3)"),
     ("ui_parts.rs/may turn 90°", "edit-part"),
     // LE11: one lead removed on its card.
     ("partview.rs/Remove lead", "lead-edit"),
@@ -7841,6 +7947,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Cut technology/Remove own\ntechnology", "cut-tech"),
     ("Cut technology/Quality\nby size", "cut-tech"),
     ("Cut technology/Paint\ncontours", "contour-tech"),
+    ("Cut technology/Bevel", "bevel"),
     ("Text/Delete\ntexts", "text"),
     // --- Nesting screen: Machining, CNC, Simulation ---
     ("Manual cutting/Pick\ncontours", "cut-order"),
@@ -7914,7 +8021,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Texts/Texts", "text"),
     ("Texts/Modify", "todo: [DRW-3] move/edit one text (add/delete work through text)"),
     ("View/Texts and\ndimensions", "view: show or hide text and dimensions in the drawing"),
-    ("Utilities/Bevels", "todo: [TEC-7] bevels (greyed out in the app too)"),
+    ("Utilities/Bevels", "todo: [TEC-53] double and triple bevels (greyed out in the app too)"),
     ("Utilities/Contours", "todo: [DRW-4] contour utilities (greyed out in the app too)"),
     ("Utilities/Compare", "todo: [DRW-4] compare parts (greyed out in the app too)"),
     ("Utilities/Lifting", "todo: [DRW-4] lifting (greyed out in the app too)"),

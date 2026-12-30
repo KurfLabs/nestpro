@@ -608,7 +608,7 @@ mod v44_tests {
     use crate::nest::Shape;
 
     fn part(name: &str) -> Part {
-        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     #[test]

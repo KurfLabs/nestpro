@@ -278,7 +278,7 @@ pub const MISSING: &[(&str, &str, &[&str])] = &[
     ("Technology", "Lead-in/Lead-outs", &["12 more lead types (16 in all)", "Dynamic lead-in/outs", "Custom lead-in/outs", "Move point of lead-in or lead-out", "Lead-out like the lead-in", "Add element", "Tangent arc by 2 segments", "Lead-in/out in bisector"]),
     ("Technology", "Micro-Joints", &["Nano-joints", "Move point of a micro-joint lead", "Transform to geometry"]),
     ("Technology", "Loops", &["Second loop type", "Round angles"]),
-    ("Technology", "Bevel", &["Standard bevel", "Bevel on contour", "3D bevel (lower face, connections)"]),
+    ("Technology", "Bevel", &["3D bevel (lower face, connections)"]),
     ("Technology", "Cut Technology", &["Marking", "No cut", "Clean cut", "Cutting (per contour)", "Micro-joint", "Dynamic", "Auxiliary geometry", "Hatch pattern", "Bending geometry", "Colour per technology type"]),
     ("Technology", "Punch Technology", &["Punches, nibbling, shear (punch machines)"]),
     ("Technology", "Texts", &["Written text", "QR codes", "Templates", "Vectorize text"]),
@@ -488,7 +488,7 @@ pub fn verify_part(part: &Part) -> Vec<String> {
 /// A crossing that closes off a loop of under GLITCH_AREA doesn't count
 /// (VP1): a glitch in the drawing narrower than any kerf, which the beam
 /// cuts away and the original's posts write as drawn.
-fn crosses_itself(poly: &[P]) -> bool {
+pub(crate) fn crosses_itself(poly: &[P]) -> bool {
     let n = poly.len();
     let mut segs: Vec<(f64, f64, usize)> = (0..n).map(|i| (poly[i][0].min(poly[(i + 1) % n][0]), poly[i][0].max(poly[(i + 1) % n][0]), i)).collect();
     segs.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1448,7 +1448,7 @@ mod drawing_tests {
     use crate::nest::Shape;
 
     fn part(shape: Shape) -> Part {
-        Part { name: "P".into(), shape, w: 200.0, h: 120.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "P".into(), shape, w: 200.0, h: 120.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     /// The hole check as it was before the outline's edges were filed by
@@ -1621,7 +1621,7 @@ mod drawing_tests {
         let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         g.apply_states();
         let mut a = crate::App::new(None);
-        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(std::sync::Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(std::sync::Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.result = Default::default();
         a.manual_cuts.clear();
         a.open_set = vec![0];

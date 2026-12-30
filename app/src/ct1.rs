@@ -121,6 +121,9 @@ pub struct MachineTech {
     /// A018: burn the sheet's film off before cutting, 0 no, 1 the lead-ins,
     /// 2 everything (BL19); a technology table record's S001 wins.
     pub vaporize: u32,
+    /// How far the machine's head tilts for bevels, degrees (BEV3, Settings →
+    /// Machines); 0 = it doesn't.
+    pub head_tilt: f64,
     /// The machine's time settings and technology table (`.TM1` / `.TT1`, TT1).
     pub speed_files: Arc<crate::techtable::SpeedFiles>,
     /// A093: the machine marks one section per material and thickness as the
@@ -282,6 +285,7 @@ impl Default for MachineTech {
             rapid_speed: None,
             mark_speed: None,
             vaporize: 0,
+            head_tilt: 0.0,
             speed_files: Arc::new(Default::default()),
             default_rule: false,
             file: Arc::new(MachineFile::default()),
@@ -980,6 +984,7 @@ impl MachineTech {
             rapid_speed: num("A051"),
             mark_speed: num("A063"),
             vaporize: num("A018").map_or(0, |v| v.clamp(0.0, 2.0).round() as u32),
+            head_tilt: 0.0,
             speed_files: d.speed_files.clone(),
             default_rule: m.get("A093").is_some_and(|v| v == "ON"),
             file: d.file.clone(),
@@ -1025,6 +1030,7 @@ impl MachineTech {
         t.qualities = Arc::new(t.qualities.as_ref().clone().with_colours_in(Path::new(&dir)).with_shop(&m.qualities));
         // The shop's own "pick quality by size" rows (CQ9).
         t.size_rules = Arc::new(m.sizes.clone());
+        t.head_tilt = m.tilts();
         // The machine's CF file names its technology table and time settings
         // (TT1): the BLM post's .CF1, else a .CF<n> post library.
         let cf = bystar.iter().copied().chain([&m.blm_cf1, &m.post_lib]).filter(|p| !p.is_empty()).map(PathBuf::from).find(|p| {
@@ -1280,7 +1286,7 @@ mod ct1_tests {
     fn a_column_of_parts_is_cut_bottom_up_like_the_real_program() {
         use crate::nest::{Part, Placed, Shape, SheetSpec};
         // 1234X38THXSAMPLE: ORIG(10,10) (10,93.2) … (10,1091.6), in that order.
-        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 1180.0, h: 73.2, qty: 14, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 1180.0, h: 73.2, qty: 14, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let mut placed: Vec<Placed> = (0..14).map(|k| Placed { part: 0, x: 10.0, y: 10.0 + 83.2 * k as f64, w: 1180.0, h: 73.2, turns: 0, mirror: false, spin: Default::default() }).collect();
         placed.reverse();
         let spec = SheetSpec { w: 1200.15, h: 1219.2, margin: 10.0, gap: 10.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };

@@ -1758,7 +1758,7 @@ pub(crate) mod libui_tests {
         a.spec.thickness = 10.0;
         a.spec.w = 3000.0;
         a.spec.h = 1500.0;
-        a.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 20, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 20, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.held.clear();
         a.cut_lines.clear();
         a.run_nesting();
@@ -2895,7 +2895,7 @@ pub(crate) mod libui_tests {
         a.spec.thickness = 10.0;
         a.spec.w = 3000.0;
         a.spec.h = 1500.0;
-        a.parts = vec![Part { name: "DEMO-P1".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "DEMO-P1".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.group_nest = false;
         a.held.clear();
         a

@@ -17,6 +17,7 @@ from verify import FLOWS, PROFILES, QUESTIONS, interactions, inventory, registry
 # Each entry expands to every applicable case for the affected area.
 AREAS = {
     "agentsui": "settings", "arrange_ui": "sheets", "barsui": "tube",
+    "bevelui": "part sheets",
     "cyclesui": "sheets part", "dbui": "files", "dropsui": "stock",
     "erpui": "erp", "feedbackui": "jobs", "grainui": "sheets part",
     "importui": "files", "inuseui": "recovery", "jobs": "jobs",

@@ -390,7 +390,7 @@ mod ghost_tests {
         SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
     }
     fn part() -> Part {
-        Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     fn at(x: f64, y: f64) -> Placed {
         Placed { part: 0, x, y, w: 100.0, h: 40.0, turns: 0, mirror: false, spin: Default::default() }

@@ -1040,7 +1040,7 @@ mod libtree_tests {
         // tree is there (as the job folders made it), the parts' isn't.
         let dir = scratch("old_parts");
         let clock = Clock::at(NOV_9_0920);
-        let part = |name: &str| crate::nest::Part { name: name.into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = |name: &str| crate::nest::Part { name: name.into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let old = [("DEMO-P1", "Acme"), ("DEMO-P2", "W12"), ("DEMO-P3", "acme"), ("DEMO-P4", ""), ("DEMO-P5", "ACME ")];
         let mut entries = vec![];
         let file = |id: u64| dir.join("Products").join("0").join(format!("{id}.json"));

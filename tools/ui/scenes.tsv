@@ -50,6 +50,8 @@ jobs-recent	dcx	Jobs/Home	0	job-1	~Recent jobs|~today|~yesterday|~Ctrl + O
 jobs-saved	dcx	Jobs/Home	0	job-1	=To WIP
 jobs-switch	dcx	Jobs/Home/Tube	0	tube-1	=Open DEMO-TUBE-1 in Part 3D
 jobs-wip	dcx	Jobs/Home	0	job-1	@Library
+part-bevel	dcx	Part/Technology	0	part-10	=Bevel angle|+30°|+One edge
+part-bevel-refused	dc	Part/Technology	0	part-10	~On this part|*where the edge runs smoothly on
 part-break	dcx	Part/Home	0	modify-Break part-4	~Esc or right-click puts the tool down
 part-bridge	dcx	Part/Home	0	modify-Bridge part-4	*bridge width
 part-check	dcx	Part/Home	0	part-4	~✔ Verify machining
@@ -174,6 +176,7 @@ settings-shortcuts	dcx	Nesting/Home/Settings:Shortcuts	0	-	~Undo / redo
 settings-sizes	dcx	Nesting/Home/Settings:Machines	0	-	=Move row up|=Move row down
 settings-switches	dcx	Nesting/Home/Settings:Machines	0	-	=Post codes
 settings-table	dcx	Nesting/Home/Settings:Machines	0	-	~B000
+settings-tilting-head	dc	Nesting/Home/Settings:Machines	0	-	=Cuts bevels|=Most the head tilts
 settings-unrecorded	dcx	Nesting/Home/Settings:Shop	0	-	~PC-A
 setup-backups	dcx	Nesting/Home/Setup:Backups	0	-	~Daily backup
 setup-finish	dcx	Nesting/Home/Setup:Finish	0	-	~Machines

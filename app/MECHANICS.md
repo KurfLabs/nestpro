@@ -1872,27 +1872,58 @@ speeds, pierces and the kerf offset itself from each move's OMAX cut quality, so
 the path only: no speeds, pressures, abrasive or dwells. A machine gets it by picking the **OMAX
 waterjet** post in Settings → Machines (PO3); the agents' `program` and
 `export` write it the same way. The original ships a flat and a 3D (bevel) OMAX post; the rebuild
-writes the flat file, with the corrections marked below.
+writes one file for both, with the corrections marked below. Beveled contours are the section
+"Bevels on a waterjet's tilting head".
 
 | # | Rule | Source |
 |---|------|--------|
 | OX1 | **File layout**: OMAX's banner line, `2` (tool path data), the file version, the date, six `[Reserved]` lines, a `[COMMENT]` … `[END]` block, an empty `[VARIABLES]` / `[END]` block, then one record per line. Lines end CR LF. One file per sheet, `<JOB>X<sheet>.omx`. | observed |
-| OX6 | **One record per move, written at the point the move starts**: `[0], X, Y, Z, tilt start, tilt end, bow, quality, side, R, R, R, 0, 0, 0,[END]`. The first record is the sheet's corner (0, 0); the last is where the last cut ends, at quality 0. Flat cutting writes Z and both tilts as 0. | observed |
+| OX6 | **One record per move, written at the point the move starts**: `[0], X, Y, Z, tilt start, tilt end, bow, quality, side, R, R, R, 0, 0, 0,[END]`. The first record is the sheet's corner (0, 0); the last is where the last cut ends, at quality 0. Flat cutting writes Z and both tilts as 0; bevels fill the tilts (OX41). | observed |
 | OX7 | **Numbers**: X and Y in inches, X, Y and bow with exactly 9 decimals and never `-0.000000000`; quality and side as whole numbers. | observed (inches are the original's default) |
 | OX8 | **Arcs**: bow = tan(sweep / 4), counter-clockwise positive, 0 for a straight move. An arc longer than a half circle is split into equal pieces of at most a half circle, so a whole circle is two half circles (bow ±1). | observed |
 | OX12 | **Qualities**: a contour's cut quality 1–5 is written as OMAX quality 1–5 (OMAX counts 1 fastest … 5 finest, so name the machine's qualities in that order); quality 6 as 11 (minimum taper) and 7 as 8 (water only). Lead-ins, lead-outs and micro-joint leads are 9. Marking lines and remnant marks are 6 (etch), on the line. | observed; etch for every marking line is our estimate |
 | OX13 | **Traverses lift the head**: quality 10 (the original's default; it can keep the head down over short ones, not built). | observed |
 | OX19 | **A contour reads**: traverse to the pierce point, the lead-in (9), the contour at its quality with its loops and overlap, the lead-out (9). A micro-joint is a traverse over the gap and the cut starts again after it (OMAX pierces there by itself); a joint with leads leads out and back in at 9. No pierce, jet-on or dwell records. The overlap runs on along the contour, round its corners and curves, never straight to where it ends. | observed; the overlap's path as the LC5 post's (BL94) |
 | OX21 | **Kerf side**: 1 left, 2 right of the cutting direction, from the contour's scrap side (KC2), so a hole cut clockwise has its kerf on the right and one cut counter-clockwise on the left (outsides the other way round); 0 when the path is already the offset path (system compensation) and on marking and free cut lines. | observed (the original takes the side from its compensation record and cuts every contour clockwise: outsides 1, holes 2) |
+| OX41 | **Tilt columns**: the head's lean at the start and at the end of the move, in degrees, across the direction of travel; it changes evenly along the move. More than 0 leaves more of the part at the bottom, less than 0 takes more away there, with the part on the right of the cut. A file of layout 2 with these columns filled loads and simulates in OMAX's own software; no 3D file is needed. Along an arc the lean is shared over its records. | observed (loaded and simulated in OMAX MAKE) |
 | OM1 | **What stops an OMAX file**: a contour at cut quality 8–12 (no OMAX meaning; 10 would be read as a traverse) or a punched contour. Export and the agents' `program` stop and name the part. | rebuild (the original writes 8–12 unchanged) |
 | OM2 | **Free cut lines** (the remnant line, lines drawn on the sheet) are cut on the line at quality 1, the quality whose speed the G-code program gives them. | estimated |
 | OM3 | **Read back before it is written**: the file is parsed on its own and must pierce exactly as often as the plan and cut within 2 % + 0.5 mm of the plan's length (curves are written as true arcs where the plan holds short straights); otherwise export and `program` stop, and the job's earlier programs are removed (EXP1). | rebuild |
-| OM4 | **Header values**: file version `2`, as files written by OMAX's own layout program carry (the original writes `3`), and the date as days since 30 Dec 1899 plus the fraction of the day (UTC), where the original's date number is wrong. Two comment lines: the sheet with its size, thickness and material; parts, pierces and cut length. | estimated (OMAX accepting either version isn't confirmed on a machine) |
+| OM4 | **Header values**: file version `2`, as files written by OMAX's own layout program carry (the original writes `3`), and the date as days since 30 Dec 1899 plus the fraction of the day (UTC), where the original's date number is wrong. Two comment lines: the sheet with its size, thickness and material; parts, pierces and cut length. | observed (version 2 loads in OMAX MAKE and is cut); the comment lines are ours |
 | OM5 | **Curves are written as arcs**: runs of points on one circle become arcs with the LC5 programs' fit (BL38), so the OMAX doesn't slow at every short straight of a curve. | rebuild |
+| OM6 | **Bevels are read back too**: the file's steepest lean each way must be the plan's, and lean times length each way within 2 % + a little of the plan's; otherwise export and `program` stop (OM3). | rebuild |
 
-Not built (FEATURES MAC-94 – MAC-98): the 3D file (tilt data, bevel lead pieces), common-cut contours
+Not built (FEATURES MAC-95 – MAC-98): common-cut contours
 as slits (quality + 20), head-down traverses over short gaps, `.ord` files and the hand-off to
 OMAX's time calculation. A file not yet loaded on an OMAX: MAC-96.
+
+## Bevels on a waterjet's tilting head (the rebuild's own design)
+
+Edges and holes cut at an angle, for weld preparations and countersinks, on an OMAX waterjet whose
+head tilts. **The drawing is the top face.** A bevel leans the cut so the bottom comes out smaller
+or larger than the drawing. The rules are in `engine/bevel.rs`; the window's Bevel panel and the
+agents' `bevel` set them through the same function.
+
+| # | Rule | Source |
+|---|------|--------|
+| BEV1 | **A bevel is on one edge, or all round a contour.** It is found again by a point on the edge and the edge's length, so it stays put when something else on the part changes, when the drawing is turned, smoothed or moved, and when its hole or outline is resized. When its edge is gone it is *lost*: the part's check says so and its program stops until it is set again or taken off; it is never dropped without a word. A repeat job takes the old setup's bevels along the same way. One edge taken off a contour beveled all round leaves the others beveled. | rebuild |
+| BEV2 | **Angle**: 0° to 59° from upright, 0 takes the bevel off; **wider on** the top or the bottom. | rebuild; the limit as the head's (BEV3) |
+| BEV3 | **The machine's setting**: Settings → Machines → Tilting head, off until it is switched on, for OMAX output only; up to 59° unless set lower. A bevel on any other machine stops the program: nothing beveled is cut upright instead. | rebuild; 59° estimated from OMAX's 60° head |
+| BEV4 | **Sign of the lean**: an outside wider on top and a hole wider on the bottom take material away at the bottom (−); an outside wider on the bottom and a hole wider on top leave more (+). | observed (OX41, simulated in OMAX MAKE) |
+| BEV5 | **Direction**: beveled contours are cut with the part on the right: outsides clockwise, holes counter-clockwise, whatever the machine file says. The kerf is on the machine's side, left. | observed in OMAX's own files |
+| BEV6 | **Corners**: where two beveled edges meet, the head leans along the line their two faces meet in, which is steeper than either: tan(corner) = tan(angle) ÷ cos(half the turn) for two equal bevels. The lean changes along the edges up to the corner's. A corner steeper than the head leans is refused and named by its place. Where a bevel ends at an upright edge the cut turns upright in the corner; one that ends where the drawing runs on smoothly is refused. | geometry; that the head follows it in the corner is estimated |
+| BEV7 | **Start and leads**: a start placed by hand is kept; else the middle of the longest upright edge, else of the longest beveled one. The pierce and the first 3.8 mm (2.5 in tight places) are upright; the head leans over 2.5 mm, or round the lead's arc in a small hole; the cut meets the edge on an arc at the full angle. It leaves the same way back to upright. | the pieces observed in OMAX's own files; the lengths estimated |
+| BEV8 | **The bottom face** is the drawing moved in or out by thickness × tan(angle) at each beveled edge. An outside round smaller than that runs out to a corner below; an inside one that tight, a hole that closes and an edge that disappears are refused. The panel and `part-info` show the size on both faces; the drawing and the sheet show the bottom dashed. | geometry |
+| BEV9 | **The jet stays in the scrap all the way down** along the leads, checked at the top, the bottom and two depths between, half a cut's width clear of every part (0.5 mm when the machine's cut width isn't set). Shorter and tighter leads are tried in turn; when none fits the bevel is refused. | rebuild |
+| BEV10 | **Below the surface** a beveled contour must stay a cut's width clear of the part's other contours, of other parts and of the sheet's edge; cut lines keep clear of a part's wider bottom. | rebuild |
+| BEV11 | **Room on the sheet**: a job with beveled parts is nested with the part gap raised to what the wider bottoms and the leads need, and the margin likewise; the message says how far apart. A bevel set after nesting marks the nest out of date when it needs more room. | rebuild |
+| BEV12 | **Never mirrored**: a mirrored copy would have its bevel on the wrong face, so the nester doesn't mirror a beveled part and a copy mirrored by hand is refused. | geometry |
+| BEV13 | **Left off beveled contours**: micro-joints, corner loops and shred lines. The part's other contours keep theirs. | rebuild |
+| BEV14 | **Speed for the time estimate**: the contour's feed × cos(angle), the jet's longer way through the plate. OMAX works out the real speed itself. | estimated |
+| BEV15 | **Files**: a job with bevels is written as layout 4, which earlier versions refuse to open. A library part with bevels is marked too; versions before this one don't look and would open it upright. | rebuild |
+| BEV16 | **The panel**: while it is out a click bevels the edge under the pointer, or all round its contour with **All round**; a click on one that has this very bevel takes it off. Each click is one undo step. Another pointer tool or Esc ends it. | rebuild |
+
+Not built: TEC-53 – TEC-56, MAC-140 – MAC-141.
 
 ## Posts (rebuild)
 

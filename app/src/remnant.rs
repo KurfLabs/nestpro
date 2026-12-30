@@ -122,7 +122,7 @@ mod tests {
     use crate::nest::Shape;
 
     fn part(w: f64, h: f64) -> Part {
-        Part { name: "A".into(), shape: Shape::Rectangle, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "A".into(), shape: Shape::Rectangle, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     #[test]

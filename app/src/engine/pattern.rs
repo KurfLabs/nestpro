@@ -163,7 +163,7 @@ mod tests {
     use crate::nest::Shape;
 
     fn part(name: &str, qty: u32) -> Part {
-        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     fn at(part: usize, x: f64) -> Placed {
         Placed { part, x, y: 0.0, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }

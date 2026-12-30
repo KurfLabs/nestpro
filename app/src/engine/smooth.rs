@@ -556,6 +556,7 @@ pub fn smooth_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, pic
     if let Some(tech) = p.tech.as_mut() {
         tech.map_points(|q| [q[0] - d[0], q[1] - d[1]]);
     }
+    p.bevels.iter_mut().for_each(|b| mv(&mut b.at));
     (p.w, p.h) = (geo.w, geo.h);
     p.custom = Some(std::sync::Arc::new(geo));
     // Nested copies stay put: the same drawing points land on the same spots.
@@ -806,7 +807,7 @@ mod tests {
         contours.push(Contour::new(outline.clone(), true, ContourState::Cut));
         let mut g = CustomGeo { outline, holes, fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         g.apply_states();
-        let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
+        let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], bevels: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
         let spec = crate::nest::SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         assert_eq!(super::super::same_holes(&parts[0], 0), vec![1]);
         super::super::move_lead_start(&mut parts, 0, &spec, 0, [35.0, 25.0], 0.0, true, crate::units::LenUnit::Mm).unwrap();
@@ -835,7 +836,7 @@ mod tests {
         g.apply_states();
         let hi = g.outline.iter().fold([f64::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         (g.w, g.h) = (hi[0], hi[1]);
-        let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
+        let mut parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], bevels: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }];
         let pl = crate::nest::oriented(&parts[0], 0, 90.0, false);
         let pl = Placed { x: 200.0, y: 300.0, ..pl };
         let mut sheets = vec![vec![pl]];

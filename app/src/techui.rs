@@ -454,9 +454,18 @@ impl App {
                 };
                 if ribbon_button(ui, Icon::Brush, "Paint\ncontours", self.cut_panel.open, custom, tip).clicked() {
                     self.cut_panel.open = !self.cut_panel.open;
+                    self.bevel_panel.open = false;
                     if !self.cut_panel.open {
                         self.cut_panel.row = None;
                     }
+                }
+                // The Bevel panel (BEV1–BEV3): only an OMAX file tilts the head.
+                // ui-check part-bevel bevel_edges_from_the_ribbon_and_take_them_off
+                let omax = self.cfg.machine().output == crate::settings::Output::Omax;
+                let beveled = self.shown_part().is_some_and(|i| !self.parts[i].bevels.is_empty());
+                let tip = if omax { "Cut edges or holes at an angle: weld preparations and countersinks. Set the angle, then click the edges." } else { "Bevels are cut on an OMAX waterjet with a tilting head. Pick that machine on the Sheet tab." };
+                if ribbon_button(ui, Icon::Bevel, "Bevel", self.bevel_panel.open, omax || beveled || self.bevel_panel.open, tip).clicked() {
+                    self.toggle_bevel_panel();
                 }
             }
         });

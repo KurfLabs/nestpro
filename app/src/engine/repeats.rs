@@ -190,7 +190,9 @@ pub struct Link {
 }
 
 fn fingerprint(p: &Part) -> String {
-    digest((&p.tech, &p.custom, &p.texts, p.w, p.h, p.shape))
+    let plain = (&p.tech, &p.custom, &p.texts, p.w, p.h, p.shape);
+    // Without bevels as it always was, so links saved before them still match.
+    if p.bevels.is_empty() { digest(plain) } else { digest((plain, &p.bevels)) }
 }
 
 impl Link {
@@ -494,6 +496,7 @@ pub fn compare(old: &Part, new: &Part) -> Diff {
         unchanged: vec![],
         text_changed: old.texts != new.texts,
         technology_changed: old.tech != new.tech
+            || old.bevels != new.bevels
             || old.custom.as_ref().map_or(&[][..], |g| g.hand_order.as_slice())
                 != new.custom.as_ref().map_or(&[][..], |g| g.hand_order.as_slice()),
     };
@@ -524,6 +527,7 @@ fn transfer(old: &Part, new: &mut Part, exact: bool) -> Result<(), String> {
             return Err("The drawings differ. Compare contours first.".into());
         }
         new.tech = old.tech;
+        new.bevels = old.bevels.clone();
         if let (Some(from), Some(to)) = (&old.custom, &mut new.custom) {
             let g = std::sync::Arc::make_mut(to);
             g.hand_order = from.hand_order.clone();
@@ -550,6 +554,11 @@ fn transfer(old: &Part, new: &mut Part, exact: bool) -> Result<(), String> {
     }
     if let Some(g) = &mut new.custom {
         std::sync::Arc::make_mut(g).contours = b;
+    }
+    // BEV1: one whose edge the new drawing no longer has stops the program
+    // until it is set again; it is never dropped without a word.
+    if new.bevels.is_empty() {
+        new.bevels = old.bevels.clone();
     }
     if let Some(t) = old.tech {
         let mut next = new.tech.unwrap_or_default();
@@ -730,6 +739,31 @@ pub fn previous(lib: &Library, rows: &[Row]) -> Result<Vec<Previous>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeat_job_keeps_its_bevels_and_says_when_an_edge_is_gone() {
+        use crate::engine::bevel::{self, Wider};
+        let geo = |r: f64| crate::dxf::CustomGeo {
+            w: 100.0,
+            h: 50.0,
+            outline: vec![[0., 0.], [100., 0.], [100., 50.], [0., 50.]],
+            holes: vec![crate::nest::circle(50., 25., r, 32)],
+            ..Default::default()
+        };
+        let mut old = Part::from_geo("DEMO-A".into(), geo(10.0), 1, 0);
+        bevel::set(&mut old, 0, None, 45.0, Wider::Top).unwrap();
+        bevel::set(&mut old, 1, None, 30.0, Wider::Top).unwrap();
+        // The same drawing takes them as they are, and counts as changed until then.
+        let mut new = Part::from_geo("DEMO-A".into(), geo(10.0), 1, 0);
+        assert!(compare(&old, &new).technology_changed && fingerprint(&old) != fingerprint(&new));
+        transfer(&old, &mut new, true).unwrap();
+        assert_eq!(new.bevels, old.bevels);
+        // A new revision with a bigger hole: the outside keeps its bevel, the
+        // hole's is told as lost, not dropped.
+        let mut new = Part::from_geo("DEMO-A rev B".into(), geo(12.0), 1, 0);
+        transfer(&old, &mut new, false).unwrap();
+        assert_eq!((new.bevels.len(), bevel::lost(&new)), (2, 1));
+    }
 
     #[test]
     fn carry_only_picks_on_unchanged_contours_even_when_holes_change_order() {

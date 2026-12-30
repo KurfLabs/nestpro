@@ -70,6 +70,9 @@ pub struct Part {
     /// each needs), when it was brought in from one (integrations::Demand).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erp: Vec<crate::integrations::Demand>,
+    /// Edges and holes cut at an angle by a tilting head (BEV1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bevels: Vec<crate::engine::bevel::Bevel>,
 }
 
 impl Part {
@@ -82,7 +85,7 @@ impl Part {
     /// A part read from a drawing: its outline, holes and texts, free to
     /// turn, cut with the sheet's technology.
     pub fn from_geo(name: String, g: crate::dxf::CustomGeo, qty: u32, color: usize) -> Part {
-        Part { name, shape: Shape::Custom, w: g.w, h: g.h, qty, rotate: true, color, tech: None, texts: g.texts.clone(), group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }
+        Part { name, shape: Shape::Custom, w: g.w, h: g.h, qty, rotate: true, color, tech: None, texts: g.texts.clone(), group: String::new(), erp: vec![], bevels: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }
     }
 }
 
@@ -1435,7 +1438,7 @@ pub fn angle_allowed(p: &Part, angle: f64, mirror: bool) -> bool {
 /// May the part (plain or mirrored) take angles other than quarter turns?
 /// Only when it may turn 90° and isn't kept to the grain (HM14, GR1).
 pub fn free_angles_allowed(p: &Part, mirror: bool) -> bool {
-    p.may_turn_90() && (!mirror || p.rots.mirrored.iter().any(|&m| m))
+    p.may_turn_90() && (!mirror || p.bevels.is_empty() && p.rots.mirrored.iter().any(|&m| m))
 }
 
 /// Part `part` (= `p`) at `angle`° counter-clockwise, after the mirror, with
@@ -2727,8 +2730,12 @@ pub const LEVELS: [NestLevel; 5] = [
 
 /// Is turn `k` (x 90°) allowed for the part, plain or mirrored? 90°/270° also
 /// need the part's "may turn 90°" switch, and a part kept to the grain never
-/// takes them (GR1).
+/// takes them (GR1). A beveled part is never mirrored: its bevels would end
+/// up on the other face (BEV12).
 pub fn turn_allowed(p: &Part, k: u8, mirror: bool) -> bool {
+    if mirror && !p.bevels.is_empty() {
+        return false;
+    }
     let k = (k % 4) as usize;
     let set = if mirror { p.rots.mirrored } else { p.rots.plain };
     set[k] && (k % 2 == 0 || p.may_turn_90())
@@ -4034,8 +4041,8 @@ mod tests {
     #[test]
     fn nests_without_overlap() {
         let parts = vec![
-            Part { name: "A".into(), shape: Shape::Rectangle, w: 400.0, h: 300.0, qty: 12, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
-            Part { name: "B".into(), shape: Shape::Disc, w: 250.0, h: 250.0, qty: 9, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
+            Part { name: "A".into(), shape: Shape::Rectangle, w: 400.0, h: 300.0, qty: 12, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
+            Part { name: "B".into(), shape: Shape::Disc, w: 250.0, h: 250.0, qty: 9, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
         ];
         let spec = SheetSpec { w: 1500.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let res = nest(&parts, &spec);
@@ -4057,7 +4064,7 @@ mod tests {
 
     #[test]
     fn a_remnant_is_used_first_and_parts_stay_inside_its_shape() {
-        let parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 30, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 30, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         // An L-shaped remnant: 1000 × 1000 with the top-left 600 × 600 gone.
         let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [600.0, 1000.0], [600.0, 400.0], [0.0, 400.0]], holes: vec![] };
@@ -4080,7 +4087,7 @@ mod tests {
     #[test]
     fn best_combination_takes_a_smaller_format_when_the_next_would_be_poorly_used() {
         // Four 450 squares: 18 % of a 3000 × 1500 sheet, 81 % of a 1000 × 1000 one.
-        let parts = vec![Part { name: "Q".into(), shape: Shape::Rectangle, w: 450.0, h: 450.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "Q".into(), shape: Shape::Rectangle, w: 450.0, h: 450.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 1, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let big = SheetFormat { stock_ref: "BIG".into(), ..SheetFormat::rect(3000.0, 1500.0) };
         let small = SheetFormat { stock_ref: "SMALL".into(), ..SheetFormat::rect(1000.0, 1000.0) };
@@ -4101,7 +4108,7 @@ mod tests {
         // L brackets on the same L-shaped remnant, then a full sheet for the rest:
         // every outline stays inside the remnant's shape, at least the margin from
         // its edge, and the parts keep the gap.
-        let parts = vec![Part { name: "L".into(), shape: Shape::LBracket, w: 220.0, h: 180.0, qty: 25, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "L".into(), shape: Shape::LBracket, w: 220.0, h: 180.0, qty: 25, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 10.0, gap: 8.0, material: 0, thickness: 3.0, level: 1, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let l = crate::stock::Outline { outer: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [600.0, 1000.0], [600.0, 400.0], [0.0, 400.0]], holes: vec![] };
         let rem = SheetFormat { w: 1000.0, h: 1000.0, outline: Some(l.clone()), stock_ref: "R".into(), remnant: true, ..Default::default() };
@@ -4127,7 +4134,7 @@ mod level_tests {
     use super::*;
 
     fn part(name: &str, shape: Shape, w: f64, h: f64, qty: u32) -> Part {
-        Part { name: name.into(), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: name.into(), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     #[test]
@@ -4201,7 +4208,7 @@ mod level_tests {
         assert!(q == 3 && (r - 60.0).abs() < 1e-9);
         assert_eq!(angle_text(32.499), "32.5°");
         assert_eq!(angle_num(-0.001), "0");
-        let mut p = Part { name: "T".into(), shape: Shape::Triangle, w: 100.0, h: 60.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let mut p = Part { name: "T".into(), shape: Shape::Triangle, w: 100.0, h: 60.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         for a in [0.0, 17.5, 90.0, 133.0, 270.0, 301.25] {
             for mirror in [false, true] {
                 let pl = Placed { x: 10.0, y: 20.0, ..oriented(&p, 0, a, mirror) };
@@ -4416,7 +4423,7 @@ mod band_tests {
     use super::*;
 
     fn part(name: &str, shape: Shape, w: f64, h: f64, qty: u32) -> Part {
-        Part { name: name.into(), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: name.into(), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     fn spec(w: f64, h: f64, level: u8) -> SheetSpec {
         SheetSpec { w, h, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] }
@@ -4541,7 +4548,7 @@ mod nesting_bench {
     use super::*;
 
     fn sample() -> Vec<Part> {
-        let p = |name: &str, shape, w, h, qty| Part { name: String::from(name), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = |name: &str, shape, w, h, qty| Part { name: String::from(name), shape, w, h, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let mut v = vec![
             p("810", Shape::Strip, 980.0, 60.0, 4),
             p("1210", Shape::Strip, 1440.0, 60.0, 4),
@@ -4684,7 +4691,7 @@ mod same_nest_tests {
                 let shape = r.pick(&shapes);
                 let (w, h) = if shape == Shape::Strip { (r.mm(150.0, 420.0), r.mm(25.0, 60.0)) } else { (r.mm(30.0, 240.0), r.mm(30.0, 200.0)) };
                 let most = if r.below(4) == 0 { 60 } else { 14 };
-                let mut p = Part { name: format!("DEMO-{i}"), shape, w, h, qty: 1 + r.below(most) as u32, rotate: r.below(5) > 0, color: i, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+                let mut p = Part { name: format!("DEMO-{i}"), shape, w, h, qty: 1 + r.below(most) as u32, rotate: r.below(5) > 0, color: i, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
                 match r.below(6) {
                     0 => p.rots.mirrored = [true; 4],
                     1 => p.rots.plain = [true, false, false, false],
@@ -5055,7 +5062,7 @@ pub(crate) mod geo_demo {
     }
 
     pub fn part(name: &str, shape: Shape, w: f64, h: f64, custom: Option<crate::dxf::CustomGeo>) -> Part {
-        Part { name: name.into(), shape, w, h, qty: 9, rotate: true, color: 0, tech: None, custom: custom.map(std::sync::Arc::new), rots: Rotations { plain: [true; 4], mirrored: [true; 4], grain: false }, texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: name.into(), shape, w, h, qty: 9, rotate: true, color: 0, tech: None, custom: custom.map(std::sync::Arc::new), rots: Rotations { plain: [true; 4], mirrored: [true; 4], grain: false }, texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     /// An imported part from an outline and holes, moved so its box starts at 0, 0.

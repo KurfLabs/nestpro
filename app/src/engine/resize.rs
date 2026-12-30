@@ -384,6 +384,11 @@ pub fn resize(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mut [Vec<
     if let Some(g) = parts[i].custom.as_mut() {
         program_follows(std::sync::Arc::make_mut(g), &p.moved, [o[0], o[1]]);
     }
+    // BEV1: so does a bevel, whatever its edge's length is now.
+    super::bevel::follow(&before, &mut parts[i], true, |ci, q| {
+        let q = p.moved.iter().find(|m| order.get(ci) == Some(&m.contour)).map_or(q, |m| m.follow(q));
+        Some((ci, [q[0] - o[0], q[1] - o[1]]))
+    });
     let copies = sheets.iter().flatten().any(|pl| pl.part == i);
     let mut message = format!("Part {} '{}': {what}.", i + 1, parts[i].name);
     message.push_str(&super::smooth::lost_shared_leads(&before, &parts[i]));

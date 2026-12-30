@@ -1510,7 +1510,7 @@ mod lead_tests {
     fn every_sample_shape_gets_its_machine_leads() {
         use crate::nest::*;
         for sh in Shape::ALL {
-            let parts = vec![Part { name: "P".into(), shape: sh, w: 150.0, h: 120.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+            let parts = vec![Part { name: "P".into(), shape: sh, w: 150.0, h: 120.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
             let pl = Placed { part: 0, x: 10.0, y: 10.0, w: 150.0, h: 120.0, turns: 0, mirror: false, spin: Default::default() };
             let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
             let plan = crate::cnc::plan(&parts, &[pl], &spec);
@@ -1537,7 +1537,7 @@ mod lead_tests {
         assert!((classify(&c, true).1.unwrap().1 - 10.0).abs() < 0.1);
         assert_eq!(classify(&rect(100.0, 50.0), true).0, Class::RectHole);
         assert_eq!(classify(&rect(100.0, 50.0), false).0, Class::RectPart);
-        let slot = crate::nest::Part { name: "S".into(), shape: crate::nest::Shape::SlottedPlate, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }.geometry().holes[0].clone();
+        let slot = crate::nest::Part { name: "S".into(), shape: crate::nest::Shape::SlottedPlate, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }.geometry().holes[0].clone();
         assert_eq!(classify(&slot, true).0, Class::SlotHole);
         // A slot-shaped outer contour goes the general way (AL3).
         assert_eq!(classify(&slot, false).0, Class::General);

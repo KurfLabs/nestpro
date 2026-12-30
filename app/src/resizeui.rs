@@ -243,7 +243,7 @@ mod tests {
         use egui::accesskit::Role;
         let mut a = App::new(Some("demo.png".into()));
         a.cfg.nesting.units = LenUnit::Inch;
-        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         a.open_part(0);
         let mut s = Screen { ctx: egui::Context::default(), nodes: vec![], time: 0.0 };
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn resizing_the_picked_hole_keeps_it_picked_and_is_one_undo_step() {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         a.open_part(0);
         a.dv.resize = Some(ResizeBox { by: 0.254, same: false });

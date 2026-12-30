@@ -1263,7 +1263,7 @@ mod tests {
     }
 
     fn part(name: &str, erp: Vec<Demand>) -> Part {
-        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp }
+        Part { name: name.into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp, bevels: vec![] }
     }
 
     fn at(part: usize, x: f64) -> Placed {

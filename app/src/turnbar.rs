@@ -507,7 +507,7 @@ mod tests {
 
     fn app() -> App {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.spec.gap = 5.0;
         let at = |x| Placed { part: 0, x, y: 200.0, w: 100.0, h: 40.0, turns: 0, mirror: false, spin: Default::default() };
         a.result = NestResult { sheets: vec![vec![at(300.0), at(600.0)]], formats: vec![SheetFormat::rect(2000.0, 1000.0)], method: String::new(), tried: 0 };

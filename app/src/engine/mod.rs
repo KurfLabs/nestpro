@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod arcview;
 pub mod arrange;
+pub mod bevel;
 pub mod bpf;
 pub mod breakelems;
 pub mod catalogue;
@@ -618,7 +619,7 @@ pub fn default_size(shape: Shape) -> (f64, f64) {
 /// A built-in shape part with the GUI's defaults (5 off, may turn 90°).
 pub fn shape_part(shape: Shape, n: usize, color: usize) -> Part {
     let (w, h) = default_size(shape);
-    Part { name: format!("{} {}", shape.label(), n), shape, w, h, qty: 5, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+    Part { name: format!("{} {}", shape.label(), n), shape, w, h, qty: 5, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
 }
 
 /// Next free colour for a new part.
@@ -957,6 +958,8 @@ pub fn numbers_in_order(s: &str, seps: &[char], hash: bool, n: usize, bad: impl 
 /// list was taken in (its line numbers from 0) when it isn't the list's own.
 #[allow(clippy::too_many_arguments)]
 pub fn nest_all(parts: &[Part], spec: &SheetSpec, group_nest: bool, stock: Option<&stockflow::StockUse>, equal: bool, best: bool, fixed: usize) -> (NestResult, Option<Vec<usize>>) {
+    // BEV11: room for the bevels and their leads between the parts.
+    let spec: &SheetSpec = &bevel::nest_spec(parts, spec);
     let mt = crate::ct1::active();
     if group_nest && nest::part_groups(parts).len() > 1 {
         let mut r = nest::nest_grouped(parts, spec, if mt.group_zones { mt.zone_gap } else { 0.0 });
@@ -1211,6 +1214,8 @@ pub fn renest_sheet(parts: &[Part], spec: &SheetSpec, sheet: &[Placed], f: &Shee
     if sheet.is_empty() {
         return Err("That sheet has no parts to nest.".into());
     }
+    // BEV11: room for the bevels and their leads between the parts.
+    let spec: &SheetSpec = &bevel::nest_spec(parts, spec);
     // The job's parts with each quantity = how many of it are on this sheet,
     // so placements keep the job's part numbers.
     let mut only: Vec<Part> = parts.to_vec();
@@ -1453,7 +1458,7 @@ mod usage_tests {
                     let shape = if custom { Shape::Custom } else { Shape::ALL[(next() % 8) as usize] };
                     let w = 10.0 + (next() % 100_000) as f64 / 97.0;
                     let h = 10.0 + (next() % 100_000) as f64 / 89.0;
-                    Part { name: format!("DEMO-{k}"), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+                    Part { name: format!("DEMO-{k}"), shape, w, h, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
                 })
                 .collect();
             let copies = (next() % 400) as usize;
@@ -2805,6 +2810,16 @@ pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &Sh
         if !probs.is_empty() {
             out.push(Issue { code: OWN_PART, text: format!("part '{}': {} (Verify Part; fix the drawing and import it again)", p.name, probs.join("; ")), at: None });
         }
+        // BEV1: a bevel whose edge an edit took away isn't cut anywhere.
+        if let Some(why) = bevel::lost_text(p) {
+            out.push(Issue { code: OWN_PART, text: format!("part '{}': {why}", p.name), at: None });
+        }
+    }
+    // BEV9, BEV10: bevels that can't be cut as they lie on the sheet.
+    for (no, ci, why) in &plan.bevel_issues {
+        let part = sheet.get(no - 1).and_then(|pl| parts.get(pl.part));
+        let what = part.map_or_else(String::new, |p| bevel::contour_name(*ci, p.geometry().holes.len()));
+        out.push(Issue { code: OWN_PART, text: format!("the bevel on {what} of '{}' (#{no}): {why}", part.map_or("?", |p| p.name.as_str())), at: None });
     }
     for (k, i, q) in crate::drawing::pierces_off_sheet(plan, spec.w, spec.h) {
         let name = sheet.get(i).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
@@ -3039,6 +3054,10 @@ pub fn export(base: &Path, job_name: &str, parts: &[Part], sheets: &[Vec<Placed>
         if !issues.is_empty() {
             return Err(format!("{}{}", stop_refusal(k + 1, &issues), remove_programs_note(&dir, job_name, post, blm)));
         }
+    }
+    // BEV3: only an OMAX file can say a tilt.
+    if !post.omax && plans.iter().any(|p| std::borrow::Borrow::<SheetPlan>::borrow(p).contours.iter().any(|c| c.tilt.is_some())) {
+        return Err(format!("Export stopped: the job has beveled parts, and this machine's programs can't tilt a head. Pick the waterjet that tilts, or take the bevels off.{}", remove_programs_note(&dir, job_name, post, blm)));
     }
     // BL39: every LC5 set is read back before anything is written; a set that
     // wouldn't cut the plan stops the whole export, and the job's earlier
