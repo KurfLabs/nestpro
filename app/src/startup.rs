@@ -228,7 +228,7 @@ impl crate::App {
                         });
                     });
                     if fr.folder != before { fr.clear_check(); }
-                    ui.label(design::secondary("Use the full \\\\server\\share path or a mapped drive. Nestpro checks the folder before joining."));
+                    ui.label(design::secondary("Use the full \\\\server\\share path or a mapped drive. Hekate checks the folder before joining."));
                     if let Some(Asked::Leave { name, from }) = fr.asked() {
                         design::message(ui, Tone::Warning, &leave_question(name.as_deref(), from));
                     }

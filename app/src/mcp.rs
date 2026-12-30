@@ -17,7 +17,7 @@ const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// most 2 000 characters (a test holds it there), the rules first: an agent's client
 /// may load only this and the tools' names before it starts, and may cut
 /// what runs past its own limit. The step-by-step text is in `help`.
-pub const INSTRUCTIONS: &str = "Sheet Nesting (nestpro): CAM for sheet cutting machines (laser, plasma, oxyfuel, waterjet) and tube lasers. Use these tools to program cutting jobs: parts from drawings, nesting on sheets and remnants, lead-ins and micro-joints, cut or mark (etch) per contour, machine programs, the sheet stock, and a planner's work orders.\n\
+pub const INSTRUCTIONS: &str = "Hekate (nestpro): CAM for sheet cutting machines (laser, plasma, oxyfuel, waterjet) and tube lasers. Use these tools to program cutting jobs: parts from drawings, nesting on sheets and remnants, lead-ins and micro-joints, cut or mark (etch) per contour, machine programs, the sheet stock, and a planner's work orders.\n\
 Rules:\n\
 - Every job tool takes `job` (the .snjob file's path); after the first call it may be left out. Every change is saved at once; `undo` steps back.\n\
 - Numbers are from 1 (parts, sheets, placed parts, contours, elements). Lengths are mm, X along the sheet, Y up.\n\
@@ -104,7 +104,7 @@ pub fn handle(s: &mut Session, m: &Value) -> Option<Value> {
             ok(json!({
                 "protocolVersion": v,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "nestpro", "title": "Sheet Nesting", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "nestpro", "title": "Hekate", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS,
             }))
         }

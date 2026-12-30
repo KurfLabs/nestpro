@@ -2129,9 +2129,9 @@ mod tests {
 
     #[test]
     fn accent_choices_keep_the_controls_legible_and_the_drawing_independent() {
-        use crate::theme::{ACCENTS, LIGHT, DARK, palette, swatch_ink, TITLE_HOVER};
+        use crate::theme::{ACCENTS, palette, swatch_ink, TITLE_HOVER};
         for dark in [false, true] {
-            let base = if dark { DARK } else { LIGHT };
+            let base = palette(dark, None);
             let levels = [0, 3, 14, 68, 128, 192, 255];
             let sample = levels.into_iter().flat_map(|r| levels.into_iter().flat_map(move |g|
                 levels.into_iter().map(move |b| [r, g, b])));
@@ -2157,8 +2157,8 @@ mod tests {
 
     #[test]
     fn title_controls_stand_out_in_both_workspaces_and_themes() {
-        use crate::theme::{DARK, LIGHT, TITLE_EDGE, TITLE_HOVER, TITLE_MUTED};
-        for t in [LIGHT, DARK] {
+        use crate::theme::{palette, TITLE_EDGE, TITLE_HOVER, TITLE_MUTED};
+        for t in [palette(false, None), palette(true, None)] {
             let (fill, ink) = t.workspace_colors();
             assert!(contrast(fill, t.title) >= 3.0);
             assert!(contrast(ink, fill) >= 4.5);
@@ -2177,7 +2177,7 @@ mod tests {
 
     #[test]
     fn text_states_remain_legible_in_both_themes() {
-        for t in [crate::theme::LIGHT, crate::theme::DARK] {
+        for t in [crate::theme::palette(false, None), crate::theme::palette(true, None)] {
             for (ink, fill) in [
                 (t.icon_detail(), t.chrome), (t.text_dim, t.bg), (t.accent_fg, t.pane_header),
                 (Color32::WHITE, crate::ui_parts::lerp_color(t.accent, Color32::WHITE, 0.10)),

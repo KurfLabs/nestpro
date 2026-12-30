@@ -2384,6 +2384,14 @@ impl App {
         let compact = ui.available_width() < 1020.0;
         let (left, right) = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            // Leave the job and commands their space in narrow windows.
+            if !compact {
+                let show_name = ui.available_width() >= 1260.0;
+                ui.add_space(3.0);
+                ui.add(crate::appicon::toolbar(ui, show_name));
+                let (gap, _) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::hover());
+                ui.painter().vline(gap.center().x, gap.y_range(), Stroke::new(1.0, TITLE_HOVER));
+            }
             let tube = self.in_tube();
             if workspace_button(ui, "2D cutting", Mark::Sheet, !tube).on_hover_text("Work on the sheet parts and nests in this job").clicked() {
                 self.switch_workspace(crate::Workspace::Cutting2D);

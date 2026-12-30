@@ -84,7 +84,9 @@ impl Theme {
     }
 }
 
-pub const LIGHT: Theme = Theme {
+// Preserve the original light palette for the Blue swatch. Orange uses
+// the same contrast adjustments as entering #FF780E in Appearance.
+const LIGHT_BLUE: Theme = Theme {
     dark: false,
     bg: Color32::from_rgb(228, 234, 242),
     panel: Color32::from_rgb(255, 255, 255),
@@ -164,23 +166,28 @@ pub const DARK: Theme = Theme {
 };
 
 // One desktop per UI thread. Replacing a custom palette drops the old one.
-thread_local! { static CURRENT: std::cell::Cell<Theme> = const { std::cell::Cell::new(LIGHT) }; }
+thread_local! { static CURRENT: std::cell::Cell<Theme> = std::cell::Cell::new(palette(false, None)); }
 
 #[inline]
 pub fn th() -> Theme { CURRENT.get() }
 
 pub fn is_dark() -> bool { th().dark }
 
-pub const ACCENTS: [(&str, [u8; 3]); 8] = [
-    ("Copper", [255, 174, 111]), ("Gold", [232, 174, 37]),
+const fn rgb(c: Color32) -> [u8; 3] { [c.r(), c.g(), c.b()] }
+
+const ORANGE: [u8; 3] = [255, 120, 14];
+const COPPER: [u8; 3] = rgb(DARK.accent_fg);
+const BLUE: [u8; 3] = rgb(LIGHT_BLUE.accent);
+
+pub const ACCENTS: [(&str, [u8; 3]); 9] = [
+    ("Orange", ORANGE), ("Copper", COPPER), ("Gold", [232, 174, 37]),
     ("Leaf", [95, 179, 88]), ("Teal", [18, 178, 156]),
-    ("Blue", [20, 94, 208]), ("Violet", [153, 112, 235]),
+    ("Blue", BLUE), ("Violet", [153, 112, 235]),
     ("Rose", [225, 86, 140]), ("Silver", [166, 166, 166]),
 ];
 
 pub fn default_accent(dark: bool) -> [u8; 3] {
-    let c = if dark { DARK.accent_fg } else { LIGHT.accent };
-    [c.r(), c.g(), c.b()]
+    if dark { COPPER } else { ORANGE }
 }
 
 // UX12–UX13: mix towards black or white in linear light. This keeps arbitrary
@@ -200,8 +207,9 @@ fn tone(c: egui::Rgba, target: f32) -> Color32 {
 }
 
 pub fn palette(dark: bool, choice: Option<[u8; 3]>) -> Theme {
-    let mut t = if dark { DARK } else { LIGHT };
-    let Some(rgb) = choice.filter(|c| *c != default_accent(dark)) else { return t };
+    let (mut t, base) = if dark { (DARK, COPPER) } else { (LIGHT_BLUE, BLUE) };
+    let rgb = choice.unwrap_or_else(|| default_accent(dark));
+    if rgb == base { return t; }
     let [r, g, b] = rgb;
     let raw = Color32::from_rgb(r, g, b);
     let c = egui::Rgba::from(raw);

@@ -3,7 +3,7 @@
 // file at 16 × 16 and again at 32 × 32, IC1), sets them small first, then big
 // (IC2), and keeps the default when the file can't be loaded (IC3).
 // Here the file is nestpro.ico (or nestpro.png), looked for next to the
-// program first and then in the working folder; without it the built-in black icon (assets/icon.png) is used.
+// program first and then in the working folder. Hekate is the default.
 
 use crate::engine::bpf::u32_at;
 use std::path::{Path, PathBuf};
@@ -56,25 +56,27 @@ fn u16_at(b: &[u8], i: usize) -> Option<u32> {
 /// The biggest image in an .ico that can be read (PNG, or a 32- or 24-bit
 /// bitmap). Windows scales it for the small and big icons.
 pub fn parse_ico(b: &[u8]) -> Option<Rgba> {
-    // Header: reserved 0, type 1 (icon), count.
-    if u16_at(b, 0)? != 0 || u16_at(b, 2)? != 1 {
-        return None;
-    }
-    let count = u16_at(b, 4)? as usize;
-    let mut entries: Vec<(u32, usize, usize)> = (0..count)
-        .filter_map(|k| {
-            let e = ICO_HEADER + k * ICO_ENTRY;
-            let w = *b.get(e)? as u32;
-            let w = if w == 0 { ICO_ZERO_MEANS } else { w };
-            let size = u32_at(b, e + 8)? as usize;
-            let off = u32_at(b, e + 12)? as usize;
-            (off + size <= b.len()).then_some((w, off, size))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-    entries.into_iter().find_map(|(_, off, size)| {
-        let d = &b[off..off + size];
+    let mut entries: Vec<_> = ico_images(b).collect();
+    entries.sort_by_key(|&(width, _)| std::cmp::Reverse(width));
+    entries.into_iter().find_map(|(_, d)| {
         if d.starts_with(b"\x89PNG") { decode_png(d) } else { decode_dib(d) }
+    })
+}
+
+/// Width and encoded bytes of each complete image, in file order.
+fn ico_images(b: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let count = if u16_at(b, 0) == Some(0) && u16_at(b, 2) == Some(1) {
+        u16_at(b, 4).unwrap_or(0) as usize
+    } else {
+        0
+    };
+    (0..count).filter_map(move |k| {
+        let e = ICO_HEADER + k * ICO_ENTRY;
+        let w = *b.get(e)? as u32;
+        let w = if w == 0 { ICO_ZERO_MEANS } else { w };
+        let size = u32_at(b, e + 8)? as usize;
+        let off = u32_at(b, e + 12)? as usize;
+        Some((w, b.get(off..off.checked_add(size)?)?))
     })
 }
 
@@ -120,9 +122,9 @@ fn decode_dib(d: &[u8]) -> Option<Rgba> {
     Some(Rgba { rgba, width: w, height: h })
 }
 
-/// The app's own icon (assets/icon.png, built into the program).
+/// Keep the original egui icon as a fallback for a damaged built-in ICO.
 pub fn built_in() -> Rgba {
-    decode_png(include_bytes!("../assets/icon.png")).expect("built-in icon")
+    parse_ico(crate::appicon::ICON).or_else(|| decode_png(include_bytes!("../assets/icon.png"))).expect("built-in icon")
 }
 
 /// The window and taskbar icon: the replacement file when there is a usable
@@ -184,14 +186,21 @@ mod tests {
     }
 
     #[test]
-    fn built_in_icon_has_the_sizes() {
-        let im = built_in();
-        assert!(im.width >= 256 && im.width == im.height);
-        assert_eq!(im.rgba.len(), (im.width * im.height * 4) as usize);
-        // The black tile: the middle of the left edge band is dark and opaque.
-        let i = ((im.height / 2 * im.width + im.width / 8) * 4) as usize;
-        assert!(im.rgba[i] < 40 && im.rgba[i + 3] > 200);
-        assert!(crate::appicon::EXE_ICON_SIZES.contains(&crate::appicon::SMALL_ICON_PX));
-        assert!(crate::appicon::EXE_ICON_SIZES.contains(&crate::appicon::BIG_ICON_PX));
+    fn hekate_icon_has_orange_on_white_at_every_windows_size() {
+        let mut sizes = Vec::new();
+        for (side, png) in ico_images(crate::appicon::ICON) {
+            let im = decode_png(png).expect("expected a PNG icon frame");
+            assert_eq!((im.width, im.height), (side, side));
+            assert_eq!(im.rgba[3], 0, "transparent corner at {side}");
+            assert!(im.rgba.chunks_exact(4).any(|p| p == [255, 255, 255, 255]), "white tile at {side}");
+            assert!(im.rgba.chunks_exact(4).any(|p| p[0] > 230 && (65..175).contains(&p[1]) && p[2] < 65 && p[3] == 255), "orange fold at {side}");
+            sizes.push(side);
+        }
+        sizes.sort_unstable();
+        assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]); // IC2, IC5 and intermediate DPI sizes
+        let window = built_in();
+        assert_eq!((window.width, window.height), (256, 256));
+        let (_, largest) = ico_images(crate::appicon::ICON).max_by_key(|&(side, _)| side).unwrap();
+        assert_eq!(window.rgba, decode_png(largest).unwrap().rgba);
     }
 }

@@ -3271,6 +3271,12 @@
    "source": "MECHANICS IC5"
   },
   {
+   "name": "Hekate desktop icon sizes in pixels",
+   "group": "icon",
+   "value": "16, 20, 24, 32, 40, 48, 64, 96, 128, 256",
+   "source": "MECHANICS IC5 (Hekate)"
+  },
+  {
    "name": "replacement icon file in rebuild",
    "group": "icon",
    "value": "nestpro.ico",
@@ -13065,7 +13071,7 @@
  {
   "name": "Desktop accent colors",
   "group": "Controls",
-  "value": "Keep one accent per mode on this PC. Light defaults to blue and Dark to copper with #030303 and #0E0E0E surfaces. Pick one of eight swatches or apply six hex digits with an optional #. Invalid input leaves the current color in place. Reset affects only the active mode. Adjust control and text shades for contrast. Preserve drawing, cut and status colors.",
+  "value": "Keep one accent per mode on this PC. Light defaults to orange (#FF780E) and Dark to copper with #030303 and #0E0E0E surfaces. Pick one of nine swatches or apply six hex digits with an optional #. Invalid input leaves the current color in place. Reset affects only the active mode. Adjust control and text shades for contrast. Preserve drawing, cut and status colors.",
   "source": "UX13"
  },
  {

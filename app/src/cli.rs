@@ -218,7 +218,7 @@ fn parse(op: &ops::Op, rest: &[String]) -> Result<(Option<String>, Value, bool),
 
 fn usage() -> String {
     format!(
-        "Sheet Nesting (nestpro) — window app, command line and MCP server.\n\n\
+        "Hekate (nestpro) — window app, command line and MCP server.\n\n\
          USAGE\n  nestpro                         open the window\n  nestpro <file.snjob>            open a job in the window\n  \
          nestpro <operation> <job.snjob> [--arg=value …] [--text]\n  nestpro mcp                     MCP server on stdin/stdout (for AI agents)\n  \
          nestpro ops [--json|--gui]      list every operation (--gui: the GUI command each stands for)\n  nestpro help <operation>        one operation's arguments\n  \

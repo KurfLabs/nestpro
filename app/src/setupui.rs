@@ -362,7 +362,7 @@ impl App {
     fn page_welcome(&mut self, ui: &mut egui::Ui, w: f32) {
         ui.label(design::heading(ui, "Shop setup", 12.5).color(th().accent_fg));
         ui.add_space(6.0);
-        title(ui, "Welcome to Sheet Nesting", "Set up this PC for sheet and tube work. You can change these choices later in Settings.");
+        title(ui, "Welcome to Hekate", "Set up this PC for sheet and tube work. You can change these choices later in Settings.");
         let items = [
             (Icon::Server, "Shop folder", "Keep jobs, parts and sheet stock in one place for every PC."),
             (Icon::Machine, "Machines & posts", "Choose how to write programs for each machine."),
@@ -988,16 +988,7 @@ fn page_backups(ui: &mut egui::Ui, wz: &mut Wizard) {
 
 fn rail(ui: &mut egui::Ui, wz: &Wizard) {
     let t = th();
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-        draw_icon(ui.painter(), r, Icon::Logo, Color32::WHITE);
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.add_space(1.0);
-            ui.label(design::heading(ui, "Sheet Nesting", 17.0));
-            ui.label(RichText::new("Shop set-up").size(12.0).color(t.text_dim));
-        });
-    });
+    ui.vertical_centered(|ui| ui.add(crate::appicon::logo(ui)));
     ui.add_space(24.0);
     let way = wz.way();
     let steps = setup::steps(way);
@@ -1357,7 +1348,6 @@ fn feature_tile(ui: &mut egui::Ui, size: Vec2, icon: Icon, head: &str, line: &st
 
 #[derive(Clone, Copy)]
 enum Icon {
-    Logo,
     Server,
     Join,
     Pc,
@@ -1377,16 +1367,6 @@ fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
     let at = |x: f32, y: f32| Pos2::new(r.left() + x * r.width(), r.top() + y * r.height());
     let rr = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(at(x0, y0), at(x1, y1));
     match icon {
-        Icon::Logo => {
-            p.rect_filled(r, CornerRadius::same(9), th().accent);
-            // A sheet with parts nested on it.
-            let sheet = r.shrink(r.width() * 0.2);
-            p.rect_stroke(sheet, CornerRadius::same(2), Stroke::new(1.5, col), StrokeKind::Middle);
-            let a = |x: f32, y: f32| Pos2::new(sheet.left() + x * sheet.width(), sheet.top() + y * sheet.height());
-            p.rect_filled(Rect::from_min_max(a(0.12, 0.14), a(0.52, 0.48)), CornerRadius::same(1), col);
-            p.circle_filled(a(0.74, 0.32), sheet.width() * 0.15, col);
-            p.rect_filled(Rect::from_min_max(a(0.12, 0.6), a(0.88, 0.86)), CornerRadius::same(1), col.gamma_multiply(0.75));
-        }
         Icon::Server => {
             for k in 0..3 {
                 let y0 = 0.1 + k as f32 * 0.28;
