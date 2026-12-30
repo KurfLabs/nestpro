@@ -303,7 +303,7 @@ impl App {
     }
 
     /// The job at `i` as it would be saved.
-    fn job_file_at(&mut self, i: usize) -> crate::jobfile::JobFile {
+    pub(crate) fn job_file_at(&mut self, i: usize) -> crate::jobfile::JobFile {
         if i == self.cur_job {
             return self.current_jobfile();
         }

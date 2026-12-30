@@ -332,6 +332,16 @@ impl App {
             if ribbon_button_ex(ui, Icon::Export, "Export\nCNC", false, has, true, crate::export_tip(self)).clicked() {
                 self.export_checked();
             }
+            if let Some(tip) = self.send_nest_tip() {
+                // ui-check sheets-machining after_export_the_nest_is_sent_from_the_card_and_a_later_change_is_said
+                if ribbon_button(ui, Icon::WorkOrders, "Send\nnest", self.erp.card, true, tip).clicked() {
+                    self.send_nest_here();
+                }
+            }
+            // ui-check sheets-machining nest_report_from_machining_and_jobs_saves_the_pdf_and_keeps_the_job
+            if ribbon_button(ui, Icon::BarPrint, "Nest report\nPDF", false, has, crate::NEST_REPORT_TIP).clicked() {
+                self.save_nest_report();
+            }
         });
     }
 

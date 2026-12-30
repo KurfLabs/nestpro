@@ -62,6 +62,8 @@ pub mod stockflow;
 pub mod tube;
 pub mod bars;
 pub mod barpaper;
+pub mod pdf;
+pub mod nestreport;
 pub mod barstock;
 pub mod tubeplan;
 pub mod programstatus;
@@ -2504,10 +2506,7 @@ pub fn sheet_groups(result: &crate::nest::NestResult, spec: &SheetSpec) -> Vec<(
 /// first occurrence's row and quantity so revealing it never reorders
 /// the job. Reports with no selection always use the first copy.
 pub fn sheet_rows(result: &crate::nest::NestResult, spec: &SheetSpec, selected: Option<usize>) -> Vec<(usize, usize)> {
-    let fmt = |i: usize| {
-        let f = result.format(i, spec);
-        ((f.w * 10.0).round() as i64, (f.h * 10.0).round() as i64, f.stock_ref)
-    };
+    let fmt = |i: usize| format_sig(&result.format(i, spec));
     let mut groups: Vec<(usize, usize, Vec<LayoutKey>)> = vec![];
     for (i, s) in result.sheets.iter().enumerate() {
         let g = layout_sig(s);
@@ -2520,6 +2519,12 @@ pub fn sheet_rows(result: &crate::nest::NestResult, spec: &SheetSpec, selected: 
         }
     }
     groups.into_iter().map(|(i, n, _)| (i, n)).collect()
+}
+
+/// What kind of sheet it is, as identical sheets are compared: its size to
+/// 0.1 mm and its stock reference.
+fn format_sig(f: &SheetFormat) -> (i64, i64, String) {
+    ((f.w * 10.0).round() as i64, (f.h * 10.0).round() as i64, f.stock_ref.clone())
 }
 
 /// One part's place on a sheet, as identical sheets are compared: the part,

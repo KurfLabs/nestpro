@@ -15435,6 +15435,7 @@ fn work_order_shop(d: &Path, nested: bool) -> (Ctx, std::sync::Arc<std::sync::Mu
         (leak(format!("/api/attachments/{WO_DXF}/download")), 200, WO_PLATE.into()),
         (leak(format!("/api/attachments/{WO_PDF}/download")), 200, "%PDF-demo".into()),
         (leak(format!("/api/attachments/{WO_STEP}/download")), 200, "ISO-10303-21".into()),
+        ("/api/items/list/v2", 200, r#"[{"id":"s1","number":"SHT","materialDetails":{"materialWidth":60,"materialLength":120,"unit":"inch"}}]"#.into()),
         ("/api/attachments/list", 200, files),
         ("/items-to-make/list", 200, format!(r#"[{{"id":"{WO_ITM}","routingNotes":" Etch clear of the bend "}},{{"id":"itm2","routingNotes":"another line's"}}]"#)),
         // What each operation of the order line is told (before the work order's own steps: the first match answers).
@@ -15451,6 +15452,25 @@ fn work_order_shop(d: &Path, nested: bool) -> (Ctx, std::sync::Arc<std::sync::Mu
     ctx.cfg.machines = vec![crate::settings::Machine { name: "Fiber 1".into(), ..Default::default() }];
     ctx.erp_token = "tok".into();
     (ctx, seen)
+}
+
+/// F43: jobs the order system leaves out of its lists are told to an agent too.
+#[test]
+fn an_agent_is_told_of_jobs_missing_from_the_lists() {
+    let d = dir("wo_missing");
+    let (mut ctx, _) = work_order_shop(&d, false);
+    let mut answers = crate::integrations::fulcrum::tests::unlisted_answers();
+    answers.push(("/api/nesting/nestable-jobs/list", 200, r#"{"data":[],"hasNextPage":false}"#.into()));
+    let (url, seen) = crate::integrations::mock::mock(answers);
+    ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).base_url = url;
+    let mut s = Session::new(ctx);
+    let r = call(&mut s, "work-orders", None, json!({}));
+    let m = &r["data"]["missing"];
+    assert_eq!(m.as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!((m[0]["job"].as_str(), m[0]["item"].as_str(), m[0]["why"].as_str()), (Some("J-1002"), Some("PLT-2"), Some("A36 Plate 1/4 isn't tied to Laser Cut")));
+    assert!(r["message"].as_str().unwrap().contains("2 job step(s) are missing"), "{r}");
+    assert_eq!(call(&mut s, "work-orders", None, json!({"search": "plt-3"}))["data"]["missing"].as_array().map(Vec::len), Some(1));
+    assert!(seen.lock().unwrap().iter().all(|c| c.0.contains("/list")));
 }
 
 #[test]
@@ -15475,6 +15495,27 @@ fn an_agent_lists_the_work_orders_waiting_for_a_nest() {
     assert_eq!(call(&mut s, "work-orders", None, json!({"machine": "fiber 1"}))["data"]["work_orders"].as_array().map(Vec::len), Some(1));
 }
 
+/// F48: an agent sees, searches and names a work order by its number too.
+#[test]
+fn an_agent_names_a_work_order_by_its_number() {
+    let d = dir("wo_number");
+    let (mut ctx, _) = work_order_shop(&d, false);
+    let wo = |step: &str, id: &str, name: &str, nested: bool| format!(r#"{{"workOrderOperationId":"{step}","workOrder":{{"id":"{id}","name":"{name}"}},"status":"scheduled","operationStatus":"Ready","sheetCount":0,"partCount":0,"machineTimeSeconds":0,"isNested":{nested}}}"#);
+    let (a, b) = ("6650dddddddddddddddddd11", "6650dddddddddddddddddd12");
+    let groups = format!(r#"{{"data":[{{"material":{{"id":"m","name":"304 SS"}},"operation":{{"id":"op-laser","name":"Laser Cut"}},"jobOperations":[],"workOrderOperations":[{},{}]}}],"hasNextPage":false}}"#, wo("s1", a, "4311 - Acme covers", true), wo("s2", b, "13675/13671 Acme 3 mm", false));
+    let (url, _) = crate::integrations::mock::mock(vec![("/api/nesting/nestable-jobs/list", 200, groups), ("/api/work-orders/list", 200, format!(r#"[{{"id":"{a}","number":4311,"name":"x"}},{{"id":"{b}","number":4312,"name":"y"}}]"#))]);
+    ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).base_url = url;
+    let mut s = Session::new(ctx);
+    let named = |r: &Value| r["data"]["work_orders"].as_array().unwrap().iter().map(|w| (w["work_order"].as_str().unwrap().to_string(), w["name"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let all = named(&call(&mut s, "work-orders", None, json!({})));
+    assert_eq!(all, [("WO-4312".to_string(), "13675/13671 Acme 3 mm".to_string()), ("WO-4311".into(), "4311 - Acme covers".into())], "the one to nest first");
+    assert_eq!(named(&call(&mut s, "work-orders", None, json!({"search": "WO-4311"}))), all[1..]);
+    for n in ["WO-4312", "4312", "13675/13671 acme 3 mm"] {
+        let e = err(&mut s, "work-order-open", json!({"work_order": n, "step": "Punch", "dir": d.join("x").to_str().unwrap()}));
+        assert!(e.contains("Work order WO-4312 has no step \"Punch\""), "{n}: {e}");
+    }
+}
+
 #[test]
 fn an_agent_opens_a_work_order_with_its_papers_and_it_waits_for_review() {
     let d = dir("wo_open");
@@ -15487,6 +15528,8 @@ fn an_agent_opens_a_work_order_with_its_papers_and_it_waits_for_review() {
     assert_eq!(data["jobs"].as_array().map(Vec::len), Some(1), "one material, one job: {r}");
     let job = data["jobs"][0]["job"].as_str().unwrap().to_string();
     assert!(Path::new(&job).is_file() && r["files"].as_array().is_some_and(|f| f.len() == 1), "{r}");
+    // F47: on a sheet size the system has of the material, mm.
+    assert_eq!((&data["jobs"][0]["sheet"], &data["jobs"][0]["sheet_sizes"]), (&json!([3048.0, 1524.0]), &json!([[3048.0, 1524.0]])), "{r}");
     let p = &data["jobs"][0]["parts"][0];
     assert_eq!((p["name"].as_str(), p["qty"].as_u64()), (Some("BRK-1 rev B"), Some(12)), "{p}");
     // F7: the ETCH layer came in as a mark, the dimension was left out.
@@ -25852,4 +25895,34 @@ fn an_overlap_longer_than_the_first_side_follows_the_contour_round_its_corner() 
     let recs = crate::omax::read(&omx);
     let out = recs.iter().rposition(|r| r.q == crate::omax::Q_LEAD).unwrap();
     assert!(near(recs[out - 2].at, 100.0, 103.0) && near(recs[out - 1].at, 103.0, 100.0) && near(recs[out].at, 100.0 + end, 100.0), "{recs:?}");
+}
+
+/// NP1–NP4: an agent writes the nest report and gets its figures back.
+#[test]
+fn an_agent_writes_the_nest_report() {
+    let d = crate::testdir::TestDir::made("nest_report_op");
+    let job = d.join("DEMO-001.snjob");
+    let jp = job.to_str().unwrap();
+    let mut s = Session::new(Ctx::builtin());
+    call(&mut s, "new", Some(jp), json!({"w": 1000, "h": 500, "material": "steel", "thickness": 3}));
+    call(&mut s, "add-shape", Some(jp), json!({"name": "DEMO-A", "shape": "rectangle", "w": 300, "h": 200, "qty": 12}));
+    let out = d.join("report.pdf");
+    let args = json!({"out": out.to_str().unwrap()});
+    assert!(err(&mut s, "nest-report", args.clone()).contains("nothing nested"));
+    assert!(!out.exists());
+    call(&mut s, "nest", Some(jp), json!({}));
+    let before = std::fs::read(&job).unwrap();
+    let r = call(&mut s, "nest-report", Some(jp), args.clone());
+    let rows: u64 = r["data"]["sheets"].as_array().unwrap().iter().flat_map(|x| x["parts"].as_array().unwrap()).map(|p| p["total"].as_u64().unwrap()).sum();
+    assert_eq!(rows, 12, "{r}");
+    assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(std::fs::read(&job).unwrap(), before, "a report changes nothing in the job");
+    // Written again over the last one; never over the job, nor as another kind of file.
+    call(&mut s, "nest-report", Some(jp), json!({"out": out.to_str().unwrap(), "paper": "letter"}));
+    assert!(err(&mut s, "nest-report", json!({"out": jp})).contains("job file"));
+    assert!(err(&mut s, "nest-report", json!({"out": d.join("report.txt").to_str().unwrap()})).contains(".pdf"));
+    // Ordered pieces that aren't on a sheet are said.
+    call(&mut s, "add-shape", Some(jp), json!({"name": "DEMO-B", "shape": "rectangle", "w": 100, "h": 100, "qty": 5}));
+    let r = call(&mut s, "nest-report", Some(jp), args);
+    assert!(r.to_string().contains("5 of 17 ordered piece(s)"), "{r}");
 }

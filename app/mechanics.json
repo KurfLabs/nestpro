@@ -18797,6 +18797,90 @@
   "group": "bevels",
   "value": "bevels the edge or its contour; the same bevel again takes it off; one undo step each",
   "source": "BEV16"
+ },
+ {
+  "name": "Nest report",
+  "group": "Nest report",
+  "value": "A PDF of the job's nested sheets, for the shop floor and the order system. Each different sheet has its own page: sheets with the same parts in the same places on the same size or stock sheet, cut off along the same lines, are one page with how many times it is cut, every sheet's cycles counted. It names the sheet's size, stock sheet or remnant, the job's material and thickness, and lists each part number with its quantity per sheet and in all. A sheet with no parts is left out.",
+  "source": "NP1"
+ },
+ {
+  "name": "Nest report picture",
+  "group": "Nest report",
+  "value": "The sheet as nested, with its remnants and cut-off lines, without the cutting path. Each part carries the number of its row in that page's list, on the part's own material, never in a hole another part may fill.",
+  "source": "NP2"
+ },
+ {
+  "name": "Nest report names",
+  "group": "Nest report",
+  "value": "A part number too long for one line goes on over more lines and is never cut short. A list too long for the page goes on over more pages.",
+  "source": "NP3"
+ },
+ {
+  "name": "Saving the nest report",
+  "group": "Nest report",
+  "value": "It prints in the unit of Settings → Nesting, on US Letter in inches, else A4; an agent can name the paper. The figures are those of the sheets as they are now: ordered pieces not on a sheet, and parts changed since the last nest, are said when it is saved. The job and the stock are unchanged, and saving it sends nothing (Send nest does, F42).",
+  "source": "NP4"
+ },
+ {
+  "name": "A sheet's stock item is found by its material and size",
+  "group": "ERP / MES integrations",
+  "value": "Sending a nest gives each sheet the system's stock item: the number typed under Sheet stock item, else the item of the sheet's material whose width and length are the sheet's, either way round, within 1 mm. A full sheet takes a full-sheet item and a remnant a remnant's; the other kind only when it is the one item of that size. None, or several alike, is never guessed: the sheet goes without one and the send says which sheet and why. A typed number the system doesn't have is a remark, and the item is looked for by size.",
+  "source": "F40"
+ },
+ {
+  "name": "A nest the system can't use is not reported as simply stored",
+  "group": "ERP / MES integrations",
+  "value": "The system stores a nest even when it finds an error in it, and then can't track or cost it. The send then says so as a warning, with the first error and how many more; the details list them all, ahead of the remarks.",
+  "source": "F41"
+ },
+ {
+  "name": "The nest report goes with the nest",
+  "group": "ERP / MES integrations",
+  "value": "Once a nest is stored, the nest report (NP1) of each job sent is put on the same work-order step as a PDF named after the job. A later send puts the new ones up first and then removes the ones this app put there before, known by their description; no other file is touched. If that fails the nest stays stored, and the send says the report isn't attached and why.",
+  "source": "F42"
+ },
+ {
+  "name": "Work the system leaves out of its lists is named",
+  "group": "ERP / MES integrations",
+  "value": "A job whose material is tied to no cutting step in the system never shows in its waiting work, and on a work order its parts come without a material. Refreshing the lists also looks through the open jobs (approved, scheduled or in progress) for a step on this shop's operations, not cut, cancelled or sent out, that no material is tied to. The window says how many are missing above the lists, and opened, names each job, item, quantity and reason, and what to put right in the system: the item's routing for later jobs, and each job already made from it. The search and the work station narrow it like the lists. If the check itself fails, the lists still show. Nothing is changed in the system.",
+  "source": "F43"
+ },
+ {
+  "name": "Sending the nest is the step after export",
+  "group": "ERP / MES integrations",
+  "value": "When the programs of a job from the order system are written, the message that says so also says whether the system has this nest, with the button that sends it. A failed send says why there and can be tried again. Send nest is also beside Export CNC and beside the nest report, only on such a job, and opens the same step without exporting. Exporting sends by itself only when ticked (F46). A job that is never sent (AG14, AG16) doesn't show it.",
+  "source": "F44"
+ },
+ {
+  "name": "A nest changed since it was sent is said",
+  "group": "ERP / MES integrations",
+  "value": "The job remembers the layout it sent: each sheet's size and count, and each piece's place, turn and mirror. When the layout is no longer that one, the send step and the job's card say it changed since, until it is sent again. Lead-ins, cutting order and conditions don't count, though the nest report shows the cutting time. A job sent before the app remembered this counts as unchanged.",
+  "source": "F45"
+ },
+ {
+  "name": "Export and send in one step",
+  "group": "ERP / MES integrations",
+  "value": "The Export review of a job from the order system has a tick, Also send the nest: on, the nest is sent as soon as the programs are written, and the button says so. It starts ticked, and unticked when the system has these sheets already (F45). It waits, and says what for, while the sheets have overlaps, while another nest is being sent, or while a material of the work-order step isn't nested (F36). When the programs can't be written, nothing is sent. When the send fails, the programs are there and the send step offers it again (F44).",
+  "source": "F46"
+ },
+ {
+  "name": "Work opens on its sheets, at a size the system has",
+  "group": "ERP / MES integrations",
+  "value": "Opening a work order, or importing waiting work, closes the order window and shows the job's sheets, ready to nest; what needs a look first, and a step of several materials, is said in a card there. The job's sheet size is one of the full sheets the system has of its material: the size last sent for that material on this PC, else last sent for any material, else the largest up to 10 × 5 ft, else the smallest, and only one every part fits on. With none, it stays the app's own and the import says so. The shop's own sheet stock still goes first (ST18). The size list shows the system's sizes; they are its stock items, not how many are on hand.",
+  "source": "F47"
+ },
+ {
+  "name": "A work order goes by its number",
+  "group": "ERP / MES integrations",
+  "value": "The lists, its jobs, their folder and their programs call a planner's work order by the number the system gives it (\"WO-4312\", program WO4312X1), not by its name: names are long, repeat, and run together in a file name. Its one job is named by the number alone; a step cut from several materials adds each one's material (F35). What the name says besides the number stays beside it in the list and on the job's folder (\"WO-4312 · 3 mm 304\"), so a job is still found by the customer or order in it. The search takes \"WO-4312\" or \"4312\" and shows that one. A work order whose number can't be read goes by its name. Jobs made before keep their names.",
+  "source": "F48"
+ },
+ {
+  "name": "On to the next work order",
+  "group": "ERP / MES integrations",
+  "value": "Once the system has the nest, the message over the sheets says both in its title and its main button opens the work orders, read again: those to nest first, those with a nest after them, finished ones last. The programs' folder and sending again stay beside it. What the message says doesn't pop up over the sheet as well; what went wrong does.",
+  "source": "F49"
  }
 ]
 }

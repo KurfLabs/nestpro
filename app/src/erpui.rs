@@ -5,7 +5,7 @@
 
 use crate::design::ChoiceList;
 use crate::engine::workorder::{fetch, fetch_step, Imported};
-use crate::integrations::{self as erp, Connector, ErpJob, Group, GroupFilter, ImportPart, Integration, Provider, SendResult, StationInfo, Task, Units, WorkOrderRef, WorkOrders};
+use crate::integrations::{self as erp, Connector, ErpJob, Group, GroupFilter, ImportPart, Integration, Provider, SendResult, StationInfo, Task, Units, Unlisted, WorkOrderRef, WorkOrders};
 use crate::settings_ui::{card, row};
 use crate::design::{self, Tone};
 use crate::theme::th;
@@ -22,6 +22,37 @@ struct SendFor {
     name: String,
     /// The other jobs of the same work-order step sent with it (F36).
     also: Vec<(usize, String)>,
+    /// Each job's sheets as they were sent (F45): this job's, then `also`'s.
+    marks: Vec<String>,
+}
+
+/// The Export review's tick as the control check names it (engine::ops);
+/// the system's name follows it.
+#[cfg(test)]
+pub const SEND_TICK: &str = "main.rs/Also send the nest to";
+
+/// F46: whether an export also sends the nest to its order system.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendOffer {
+    pub on: bool,
+    /// The system's name.
+    pub name: &'static str,
+    /// What the send does, or what it waits for.
+    pub line: String,
+    /// It can't be sent yet.
+    pub waits: bool,
+}
+
+/// F44: where the open job's nest stands with its order system.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NestSent {
+    /// Never sent.
+    No,
+    Sending,
+    /// The system has these sheets.
+    Yes,
+    /// The sheets changed since they were sent (F45).
+    Changed,
 }
 
 /// The window's two lists.
@@ -81,11 +112,20 @@ pub struct ErpUi {
     pub groups: Vec<Group>,
     pub loaded: bool,
     pub load: Option<Task<Vec<Group>>>,
+    /// F43: cutting work the system leaves out of the lists, as last read.
+    pub unlisted: Result<Vec<Unlisted>, String>,
+    pub unlisted_task: Option<Task<Vec<Unlisted>>>,
     pub sel_group: usize,
     /// Job operations ticked in the selected group: (job id, job operation id).
     pub picked: BTreeSet<(String, String)>,
     pub import: Option<Task<Imported>>,
     send: Option<(Task<SendResult>, SendFor)>,
+    /// What the last send of a job said: the job, the message, good or not.
+    said: Option<(String, String, bool)>,
+    /// Send nest was pressed beside the sheets: its card shows there.
+    pub card: bool,
+    /// F49: the window shows its top at the next frame.
+    to_top: bool,
     pub msg: String,
     pub msg_ok: bool,
     /// A successful import or send may still need a drawing check.
@@ -114,10 +154,15 @@ impl Default for ErpUi {
             groups: vec![],
             loaded: false,
             load: None,
+            unlisted: Ok(vec![]),
+            unlisted_task: None,
             sel_group: 0,
             picked: BTreeSet::new(),
             import: None,
             send: None,
+            said: None,
+            card: false,
+            to_top: false,
             msg: String::new(),
             msg_ok: true,
             attention: false,
@@ -153,6 +198,9 @@ impl App {
     pub fn erp_refresh(&mut self) {
         let (integ, session, f) = (self.integ(), self.erp.session_token.clone(), self.erp.filter.clone());
         let name = integ.provider.name();
+        // F43: looked for beside the lists, which don't wait for it.
+        let (i2, s2) = (integ.clone(), session.clone());
+        self.erp.unlisted_task = Some(Task::spawn("unlisted", move || Self::connector_for(&i2, &s2)?.unlisted()));
         self.erp.load = Some(Task::spawn(format!("Asking {name} for work to nest…"), move || Self::connector_for(&integ, &session)?.groups(&f)));
     }
 
@@ -197,15 +245,16 @@ impl App {
         let Some(n) = g.nests.get(nest).cloned() else { return };
         if let Some(i) = self.erp_job_for_step(&n.op_id, &g.material.id) {
             self.open_job(i);
-            self.erp_say(format!("Switched to the open job for work order {}.", n.work_order.name), true);
+            self.erp_say(format!("Switched to the open job for work order {}.", n.step().label()), true);
             self.erp.notes.clear();
+            self.erp_sheet_setup();
             return;
         }
         let (integ, session) = (self.integ(), self.erp.session_token.clone());
-        let what = format!("Fetching work order {}: its parts and drawings…", n.work_order.name);
+        let what = format!("Fetching work order {}: its parts and drawings…", n.step().label());
         self.erp.import = Some(Task::spawn(what, move || {
             let c = Self::connector_for(&integ, &session)?;
-            let mut im = fetch_step(&*c, g, n.work_order, n.op_id)?;
+            let mut im = fetch_step(&*c, g, n.step())?;
             crate::engine::workorder::read_order_notes(&*c, &mut im);
             Ok(im)
         }));
@@ -236,7 +285,8 @@ impl App {
     /// Make a job from an import and open it. A work-order step's parts make
     /// one job per material, in the work order's own folder under the
     /// system's (F35); a material whose job is open already isn't made again.
-    fn erp_make_job(&mut self, im: Imported) {
+    /// True when it made one.
+    fn erp_make_job(&mut self, im: Imported) -> bool {
         let integ = self.integ();
         self.store_job();
         let first_new = self.jobs.len();
@@ -286,7 +336,7 @@ impl App {
                 (None, _) => "Nothing imported: no drawing could be read.".into(),
             }, false);
             self.erp.notes = notes;
-            return;
+            return false;
         }
         let mut machine_note = String::new();
         if let Some((m, machine)) = mapped {
@@ -305,12 +355,12 @@ impl App {
         self.open_job(open);
         self.job_path = None;
         self.erp.picked.clear();
-        let from = im.work_order.as_ref().map_or(String::new(), |w| format!(" from work order {}", w.name));
+        let from = im.work_order.as_ref().map_or(String::new(), |w| format!(" from work order {}", w.label()));
         if expected.len() > 1 {
             // UX9: the queue keeps the outcome and next step at the top.
             // Long folder and job references remain available together.
             self.erp.msg = format!("Work order {} is cut from {} materials. Created {}.{machine_note} Nest each job before sending them together.",
-                im.work_order.as_ref().map_or("", |w| w.name.as_str()), expected.len(), design::count(made.len(), "job"));
+                im.work_order.as_ref().map_or(String::new(), |w| w.label()), expected.len(), design::count(made.len(), "job"));
             notes.push(format!("Folder · {week}"));
             for i in made {
                 let name = if i == self.cur_job { &self.job_name } else { &self.jobs[i].name };
@@ -318,8 +368,9 @@ impl App {
             }
         } else {
             let qty = crate::engine::ordered_pieces(&self.parts);
-            self.erp.msg = format!("Imported {}{from} · {} · {}.{machine_note} Set the sheet size and nest the job.",
-                design::count(self.parts.len(), "part type"), design::count(qty, "piece"), self.mat_thk(self.spec.material, self.spec.thickness));
+            self.erp.msg = format!("Imported {}{from} · {} · {}.{machine_note} {}",
+                design::count(self.parts.len(), "part type"), design::count(qty, "piece"), self.mat_thk(self.spec.material, self.spec.thickness),
+                self.order_sheet().map_or("Set the sheet size and nest the job.".to_string(), |n| format!("Sheet {}, a size {n} has: nest the job.", self.unit().size(self.spec.w, self.spec.h, 0))));
         }
         // IM14: a drawing whose outline was closed across a gap is named here,
         // not only in the details.
@@ -337,6 +388,32 @@ impl App {
         self.erp.attention = review || !check.is_empty() || have.len() < expected.len();
         self.erp.notes = notes;
         self.status = self.erp.msg.clone();
+        true
+    }
+
+    /// F47: the order system's name when the job's sheet size is one it has
+    /// of the material.
+    pub fn order_sheet(&self) -> Option<&'static str> {
+        let l = self.erp_job.as_ref()?;
+        l.sheet_sizes.iter().any(|s| self.spec.is_size(s.0, s.1) || self.spec.is_size(s.1, s.0)).then(|| l.provider.name())
+    }
+
+    /// F47: work just opened shows its sheets, ready to nest. What needs a
+    /// look first, or the step's other materials, is said there.
+    fn erp_to_sheets(&mut self) {
+        let warn = self.erp.attention;
+        let materials = self.erp_job.as_ref().map_or(0, |l| l.step_materials.len());
+        self.erp_sheet_setup();
+        let mut actions = vec![("Nest all".to_string(), crate::CardAct::NestAll), ("Order details".to_string(), crate::CardAct::Order)];
+        if warn {
+            actions.reverse();
+        }
+        self.result_card = (warn || materials > 1).then(|| crate::ResultCard {
+            title: if materials > 1 { format!("Work order opened: {materials} materials") } else { "Work order opened".into() },
+            lines: vec![self.erp.msg.clone()],
+            warn,
+            actions,
+        });
     }
 
     /// Screenshots (--erp-demo): a made-up planner's work order whose laser
@@ -354,10 +431,11 @@ impl App {
         let im = Imported {
             material: erp::Ref { id: al.shape_id.clone(), name: al.name.clone() },
             operation: erp::Ref { id: "op-laser".into(), name: "Laser Cutting".into() },
-            work_order: Some(WorkOrderRef { id: "wo-demo".into(), op_id: "step-demo".into(), name: "DEMO-7/8 Acme, LLC".into() }),
+            work_order: Some(WorkOrderRef { id: "wo-demo".into(), op_id: "step-demo".into(), name: "DEMO-7/8 Acme, LLC".into(), number: None }),
             equipment: Default::default(),
             info: Some(al.clone()),
             parts: vec![part("DEMO-1", "BRK-1", 12, al11.clone()), part("DEMO-1", "PNL-2", 4, al.clone()), part("DEMO-2", "GUS-3", 20, al11)],
+            sheet_sizes: Default::default(),
             notes: vec![],
             step_materials: vec![],
         };
@@ -394,9 +472,10 @@ impl App {
             self.status = why;
             return;
         }
+        self.erp.said = None;
         self.store_job();
         let provider = self.parts.iter().find_map(|p| p.erp.first()).map_or(self.erp.provider, |d| d.provider);
-        let mut link = self.erp_job.clone().unwrap_or(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
+        let mut link = self.erp_job.clone().unwrap_or(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sent_nest: String::new(), sheet_item: String::new(), sheet_sizes: vec![], step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
         // F36: a work-order step cut from several materials has one job per
         // material here; the system keeps one nest per step and a send
         // replaces all of it, so every material's sheets go together.
@@ -417,7 +496,7 @@ impl App {
         }
         let together = siblings.len() > 1 || expected.len() > 1;
         let jobs: Vec<usize> = if together { siblings.clone() } else { vec![self.cur_job] };
-        let shares: Vec<erp::Share> = jobs.iter().map(|&i| erp::Share { job: self.jobs[i].name.clone(), sheet_item: self.jobs[i].erp.as_ref().map_or(String::new(), |l| l.sheet_item.clone()), report: self.erp_report_of(provider, i) }).collect();
+        let shares: Vec<erp::Share> = jobs.iter().map(|&i| erp::Share { job: self.jobs[i].name.clone(), sheet_item: self.jobs[i].erp.as_ref().map_or(String::new(), |l| l.sheet_item.clone()), material_id: self.jobs[i].erp.as_ref().map_or(String::new(), |l| l.material_id.clone()), report: self.erp_report_of(provider, i) }).collect();
         if together {
             // Nested = it reports a sheet with parts for the step.
             let seen: Vec<erp::StepJob> = jobs
@@ -432,6 +511,7 @@ impl App {
                 self.erp_say(why, false);
                 self.erp.notes.clear();
                 self.status = self.erp.msg.clone();
+                self.erp.said = Some((self.job_name.clone(), self.erp.msg.clone(), false));
                 return;
             }
         }
@@ -463,6 +543,9 @@ impl App {
         }
         let what = format!("Sending {} to {}…", design::count(report.sheets.iter().map(|s| u64::from(s.count)).sum::<u64>(), "sheet"), provider.name());
         let planner = integ.work_orders == WorkOrders::Planner;
+        // F42: a nest report for each job sent.
+        let reported: Vec<crate::jobfile::JobFile> = jobs.iter().map(|&i| self.job_file_at(i)).collect();
+        let unit = self.cfg.nesting.units;
         let task = Task::spawn(what, move || {
             let c = Self::connector_for(&integ, &session)?;
             let mut link = link;
@@ -473,7 +556,7 @@ impl App {
                 let a = erp::find_work_order(c.as_ref(), &link.operation_id, &ops)?;
                 match a.found {
                     Some(w) => {
-                        found.push(format!("Found the planner's work order {} for this job.", w.name));
+                        found.push(format!("Found the planner's work order {} for this job.", w.label()));
                         if a.missing > 0 {
                             found.push(format!("{} of the job's {} job operation(s) aren't on it; their parts are still in the nest.", a.missing, ops.len()));
                         }
@@ -485,10 +568,15 @@ impl App {
             }
             let mut r = c.send_nest(&name, &link, &ops, &report)?;
             r.issues.splice(0..0, found);
+            if let (None, Some(w)) = (&r.error, &r.work_order) {
+                let files: Result<Vec<_>, String> = reported.iter().map(|j| crate::engine::nestreport::file(j, unit)).collect();
+                r.reports = Some(files.and_then(|f: Vec<(String, Vec<u8>)>| c.attach_reports(w, &f).map(|()| f.len())));
+            }
             Ok(r)
         });
-        let also = jobs.iter().filter(|&&i| i != self.cur_job).map(|&i| (i, self.jobs[i].name.clone())).collect();
-        self.erp.send = Some((task, SendFor { job: self.cur_job, name: self.job_name.clone(), also }));
+        let also: Vec<(usize, String)> = jobs.iter().filter(|&&i| i != self.cur_job).map(|&i| (i, self.jobs[i].name.clone())).collect();
+        let marks = std::iter::once(self.cur_job).chain(also.iter().map(|a| a.0)).map(|i| erp::nest_mark(&self.jobs[i].parts, &self.jobs[i].result.sheets, &self.jobs[i].result.formats)).collect();
+        self.erp.send = Some((task, SendFor { job: self.cur_job, name: self.job_name.clone(), also, marks }));
     }
 
     fn erp_sent(&mut self, to: SendFor, r: Result<SendResult, String>) {
@@ -502,31 +590,68 @@ impl App {
                     }
                     if r.error.is_none() {
                         l.sent = Some(crate::shared::now_secs());
+                        l.sent_nest = to.marks.first().cloned().unwrap_or_default();
                     }
                 } else if to.job == self.cur_job && to.name == self.job_name {
-                    self.erp_job = Some(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: r.work_order.clone(), sent: r.error.is_none().then(crate::shared::now_secs), sheet_item: String::new(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
+                    self.erp_job = Some(ErpJob { provider, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: r.work_order.clone(), sent: r.error.is_none().then(crate::shared::now_secs), sent_nest: to.marks.first().cloned().unwrap_or_default(), sheet_item: String::new(), sheet_sizes: vec![], step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false });
                 }
                 // The step's other materials went in the same nest (F36).
                 if r.error.is_none() {
-                    for (i, name) in &to.also {
+                    for ((i, name), mark) in to.also.iter().zip(to.marks.iter().skip(1)) {
                         let l = if *i == self.cur_job && *name == self.job_name { self.erp_job.as_mut() } else { self.jobs.get_mut(*i).filter(|j| &j.name == name).and_then(|j| j.erp.as_mut()) };
                         if let Some(l) = l {
                             l.sent = Some(crate::shared::now_secs());
+                            l.sent_nest = mark.clone();
                         }
                     }
                 }
                 self.store_job();
-                let wo = r.work_order.as_ref().map_or(String::new(), |w| if w.name.is_empty() { w.id.clone() } else { w.name.clone() });
+                // F47: the next job of the material starts with this size.
+                if r.error.is_none() {
+                    for i in std::iter::once(to.job).chain(to.also.iter().map(|a| a.0)) {
+                        let Some(j) = self.jobs.get(i) else { continue };
+                        let size = j.result.sheets.iter().zip(&j.result.formats).find(|(s, f)| !s.is_empty() && !f.remnant).map(|(_, f)| (f.w, f.h));
+                        if let (Some(l), Some((w, h))) = (&j.erp, size) {
+                            self.cfg.integration_mut(l.provider).used_size(&l.material_id, w, h);
+                        }
+                    }
+                }
+                let wo = r.work_order.as_ref().map_or(String::new(), |w| w.label());
+                let report = match &r.reports {
+                    Some(Ok(1)) => ", with its nest report",
+                    Some(Ok(n)) if *n > 1 => ", with its nest reports",
+                    _ => "",
+                };
                 match &r.error {
                     None => {
-                        let whose = if to.also.is_empty() { format!("{}'s nest", to.name) } else { format!("one nest for {} materials", to.also.len() + 1) };
-                        self.erp_say(format!("{} {whose} on work order {wo}{}.", if r.created { "Made a work order and stored" } else { "Stored" }, if r.issues.is_empty() { String::new() } else { format!(" · {}", design::count(r.issues.len(), "remark")) }), true);
+                        let whose = if to.also.is_empty() { if to.name.starts_with(&wo) { "the nest".into() } else { format!("{}'s nest", to.name) } } else { format!("one nest for {} materials", to.also.len() + 1) };
+                        let mut msg = format!("{} {whose} on work order {wo}{report}", if r.created { "Made a work order and stored" } else { "Stored" });
+                        // F41: stored, but of no use to the system as it is.
+                        if !r.faults.is_empty() {
+                            msg.push_str(&format!(", but {} can't track or cost it: {}", provider.name(), r.faults[0].trim_end_matches('.')));
+                            if r.faults.len() > 1 {
+                                msg.push_str(&format!(" (and {} more)", r.faults.len() - 1));
+                            }
+                        }
+                        // F42: the nest is there without its PDF.
+                        if let Some(Err(e)) = &r.reports {
+                            msg.push_str(&format!("{} its nest report isn't attached: {}", if r.faults.is_empty() { ", but" } else { ". Also," }, e.trim_end_matches('.')));
+                        }
+                        if !r.issues.is_empty() {
+                            msg.push_str(&format!(" · {}", design::count(r.issues.len(), "remark")));
+                        } else {
+                            msg.push('.');
+                        }
+                        self.erp_say(msg, r.faults.is_empty() && !matches!(r.reports, Some(Err(_))));
                     }
                     Some(e) => self.erp_say(e.clone(), false),
                 }
                 self.erp.attention = !r.issues.is_empty();
+                self.erp.notes.extend(r.faults);
                 self.erp.notes.extend(r.issues);
                 self.status = self.erp.msg.clone();
+                // Said on the card beside the sheets of the job it is about.
+                self.on_card = (self.erp.msg_ok && to.job == self.cur_job).then(|| self.status.clone());
                 // The group list changes once work is nested.
                 self.erp.loaded = false;
             }
@@ -534,6 +659,168 @@ impl App {
                 self.erp_say(e, false);
                 self.status = self.erp.msg.clone();
             }
+        }
+        self.erp.said = Some((to.name, self.erp.msg.clone(), self.erp.msg_ok));
+    }
+
+    /// F44: where the open job's nest stands with its order system. None
+    /// when it has nothing to send there: no order parts nested, the link
+    /// switched off, or a job that is never sent (AG14, AG16).
+    pub fn erp_nest_sent(&self) -> Option<NestSent> {
+        if !self.erp_can_send() {
+            return None;
+        }
+        let link = self.erp_job.as_ref();
+        if link.is_some_and(|l| l.past || l.work_order.as_ref().is_some_and(|w| w.id.starts_with(crate::engine::practice::ID))) {
+            return None;
+        }
+        if !self.cfg.integration(self.erp_provider()).enabled {
+            return None;
+        }
+        if self.erp.send.as_ref().is_some_and(|(_, to)| to.name == self.job_name || to.also.iter().any(|a| a.1 == self.job_name)) {
+            return Some(NestSent::Sending);
+        }
+        Some(match link.filter(|l| l.sent.is_some()) {
+            None => NestSent::No,
+            Some(l) if l.sent_nest.is_empty() || l.sent_nest == erp::nest_mark(&self.parts, &self.result.sheets, &self.result.formats) => NestSent::Yes,
+            Some(_) => NestSent::Changed,
+        })
+    }
+
+    /// The order system the open job's parts are for.
+    pub fn erp_provider(&self) -> Provider {
+        self.parts.iter().find_map(|p| p.erp.first()).map_or(self.erp.provider, |d| d.provider)
+    }
+
+    /// F46: the Export review's line for the order system; None on a job
+    /// with nothing to send. `problems`: the sheets can't be cut as they are.
+    /// `was`: the tick as it stood when the review is built again.
+    pub fn erp_export_offer(&self, problems: bool, was: Option<bool>) -> Option<SendOffer> {
+        let state = self.erp_nest_sent()?;
+        let name = self.erp_provider().name();
+        let link = self.erp_job.as_ref();
+        // F36: the step's materials go together, or none does.
+        let nested = |i: usize| if i == self.cur_job { &self.result } else { &self.jobs[i].result }.sheets.iter().any(|s| !s.is_empty());
+        let of = |i: usize| if i == self.cur_job { link } else { self.jobs[i].erp.as_ref() };
+        let open = self.erp_material_jobs();
+        let materials = link.filter(|l| l.work_order.is_some()).map_or(&[][..], |l| &l.step_materials[..]);
+        let missing: Vec<&str> = materials.iter().filter(|m| !open.iter().any(|&i| nested(i) && of(i).is_some_and(|l| l.material_id == m.0))).map(|m| m.1.as_str()).collect();
+        let waits = if problems {
+            Some("Waits until the sheets have no overlaps.".to_string())
+        } else if self.erp.send.is_some() {
+            Some("Another nest is being sent.".to_string())
+        } else if materials.len() > 1 && !missing.is_empty() {
+            Some(format!("Waits for {}: {name} keeps one nest for the whole step, so its materials go together.", missing.join(", ")))
+        } else {
+            None
+        };
+        let line = waits.clone().unwrap_or_else(|| {
+            let order = link.and_then(|l| l.work_order.as_ref()).map(|w| w.label());
+            match order {
+                _ if state == NestSent::Yes => format!("{name} has these sheets. Tick to send them again."),
+                Some(w) if materials.len() > 1 => format!("{} materials together. Replaces any nest on {w}.", materials.len()),
+                Some(w) => format!("Replaces any nest on {w}."),
+                None if self.cfg.integration(self.erp_provider()).work_orders == WorkOrders::Planner => "On the planner's work order for these parts.".into(),
+                None => "Makes the work order.".into(),
+            }
+        });
+        Some(SendOffer { on: waits.is_none() && was.unwrap_or(state != NestSent::Yes), name, line, waits: waits.is_some() })
+    }
+
+    /// F44: the Send nest card shows beside the sheets on its own.
+    pub fn erp_card_shows(&self) -> bool {
+        self.erp.card && self.erp_nest_sent().is_some()
+    }
+
+    /// F44: the open job's last send went wrong: what it said.
+    fn erp_send_fault(&self) -> Option<&String> {
+        self.erp.said.as_ref().filter(|s| s.0 == self.job_name && !s.2).map(|s| &s.1)
+    }
+
+    /// F44: the order system has these sheets and nothing is wrong with them.
+    pub fn erp_nest_is_in(&self) -> bool {
+        self.erp_nest_sent() == Some(NestSent::Yes) && self.erp_send_fault().is_none()
+    }
+
+    /// F44: where the send stands, beside the sheets: under Programs written,
+    /// and in a card of its own after Send nest in the ribbon. `told`: the
+    /// card's title says the system has the nest.
+    pub fn erp_send_state(&self, ui: &mut egui::Ui, told: bool) {
+        let Some(state) = self.erp_nest_sent() else { return };
+        let name = self.erp_provider().name();
+        let t = th();
+        let order = self.erp_job.as_ref().and_then(|l| l.work_order.as_ref());
+        if !told {
+            let (text, col) = match &state {
+                NestSent::Sending => (format!("Sending to {name}…"), t.text_dim),
+                NestSent::Yes => (format!("✔ {name} has this nest"), t.ok_fg),
+                NestSent::Changed => (format!("⚠ The sheets changed since they were sent to {name}"), t.warn_fg),
+                NestSent::No => (format!("This nest isn't in {name} yet"), t.text),
+            };
+            ui.horizontal(|ui| {
+                if state == NestSent::Sending {
+                    ui.add(egui::Spinner::new());
+                }
+                ui.add(egui::Label::new(design::heading(ui, text, 13.0).color(col)).wrap());
+            });
+        }
+        if let Some(w) = order {
+            ui.add(egui::Label::new(design::secondary(format!("Work order {}", w.title()))).truncate());
+        }
+        if state != NestSent::Sending && let Some(why) = self.erp_send_fault() {
+            ui.add(egui::Label::new(design::secondary(why).color(t.warn_fg)).wrap());
+        }
+    }
+
+    /// F44, F49: what to do next: send the nest, or once the system has it
+    /// go on to the next work order. `folder`: the programs just written.
+    pub fn erp_send_buttons(&mut self, ui: &mut egui::Ui, folder: Option<&std::path::Path>) {
+        let Some(state) = self.erp_nest_sent() else { return };
+        let name = self.erp_provider().name();
+        let link = self.erp_job.as_ref().filter(|l| l.work_order.is_some());
+        let materials = link.map_or(0, |l| l.step_materials.len());
+        let bad = self.erp_send_fault().is_some();
+        let planner = self.cfg.integration(self.erp_provider()).work_orders == WorkOrders::Planner;
+        let tip = match (link.is_some(), planner) {
+            (true, _) => "Stores the sheets, the quantities of each order and the nest report on the work order, in place of any sent before.",
+            (false, true) => "Finds the planner's work order for these parts and stores the sheets, quantities and nest report on it.",
+            (false, false) => "Makes the work order and stores the sheets, quantities and nest report on it.",
+        };
+        let is_in = self.erp_nest_is_in();
+        let label = match state {
+            _ if bad || state != NestSent::No => "Send again".to_string(),
+            _ if materials > 1 => format!("Send {materials} materials to {name}"),
+            _ => format!("Send to {name}"),
+        };
+        ui.horizontal_wrapped(|ui| {
+            let free = self.erp.send.is_none();
+            // ui-check sheets-machining after_export_the_nest_is_sent_from_the_card_and_a_later_change_is_said
+            let send = |ui: &mut egui::Ui| ui.add_enabled_ui(free, |ui| design::named_action(ui, "Send nest", &label, !is_in)).inner.on_hover_text(tip).on_disabled_hover_text("Another job is being sent.").clicked();
+            let mut sent = state != NestSent::Sending && !is_in && send(ui);
+            // ui-check sheets-machining after_export_the_nest_is_sent_from_the_card_and_a_later_change_is_said
+            if is_in && design::primary(ui, "Next work order", true).on_hover_text(format!("The work orders in {name}, those to nest first.")).clicked() {
+                self.erp_next();
+            }
+            if let Some(dir) = folder && action_button(ui, "Open folder", Icon::Folder).clicked() {
+                crate::open_folder(dir);
+            }
+            sent |= is_in && send(ui);
+            if sent {
+                self.erp_send();
+            }
+            if state != NestSent::Sending && bad && ui.button("Details…").on_hover_text("The order window: this job's work order, its stock item and everything the send said.").clicked() {
+                self.open_erp(self.erp_provider());
+            }
+        });
+    }
+
+    /// F49: on to the next work order: the list, read again, from its top.
+    fn erp_next(&mut self) {
+        self.open_erp(self.erp_provider());
+        self.erp.tab = if self.integ().work_orders == WorkOrders::Planner { ErpTab::WorkOrders } else { ErpTab::Waiting };
+        self.erp.to_top = true;
+        if self.erp.load.is_none() {
+            self.erp_refresh();
         }
     }
 
@@ -568,9 +855,16 @@ impl App {
                 }
             }
         }
+        if let Some(r) = Task::done(&mut self.erp.unlisted_task, &mut busy) {
+            self.erp.unlisted = r;
+        }
         if let Some(r) = Task::done(&mut self.erp.import, &mut busy) {
             match r {
-                Ok(im) => self.erp_make_job(im),
+                Ok(im) => {
+                    if self.erp_make_job(im) {
+                        self.erp_to_sheets();
+                    }
+                }
                 Err(e) => {
                     self.erp_say(e, false);
                     self.erp.notes.clear();
@@ -617,6 +911,27 @@ impl App {
         });
     }
 
+    /// F44: the tip of Send nest beside Export CNC; None on a job with
+    /// nothing for an order system, where the button isn't shown.
+    pub fn send_nest_tip(&self) -> Option<String> {
+        let name = self.erp_provider().name();
+        Some(match self.erp_nest_sent()? {
+            NestSent::No => format!("Store these sheets, their quantities and the nest report on the work order in {name}"),
+            NestSent::Sending => format!("Sending to {name}…"),
+            NestSent::Yes => format!("{name} has this nest. Shows its work order, and can send it again."),
+            NestSent::Changed => format!("The sheets changed since they were sent to {name}: send them again"),
+        })
+    }
+
+    /// F44: Send nest beside Export CNC. Sheets the order system has already
+    /// aren't sent twice by the same press: the card offers that.
+    pub fn send_nest_here(&mut self) {
+        if matches!(self.erp_nest_sent(), Some(NestSent::No | NestSent::Changed)) && self.erp.send.is_none() {
+            self.erp_send();
+        }
+        self.erp.card = true;
+    }
+
     pub fn erp_window(&mut self, ctx: &egui::Context) {
         self.erp_poll(ctx);
         if !self.erp.open {
@@ -642,7 +957,8 @@ impl App {
         integ.ours(op_id) && (self.erp.machine_filter.is_empty() || integ.station_machine(op_id) == Some(self.erp.machine_filter.as_str()))
     }
 
-    /// Work-order steps listed: (group, nest) indexes.
+    /// Work-order steps listed, those to nest first (F49): (group, nest)
+    /// indexes. A work order's number typed in the search is that one.
     fn erp_wo_rows(&self, integ: &Integration) -> Vec<(usize, usize)> {
         let mut v = vec![];
         for (gi, g) in self.erp.groups.iter().enumerate() {
@@ -655,6 +971,11 @@ impl App {
                 }
             }
         }
+        let nest = |&(gi, ni): &(usize, usize)| &self.erp.groups[gi].nests[ni];
+        if let Some(n) = erp::order_number(&self.erp.filter.search).filter(|n| v.iter().any(|r| nest(r).number == Some(*n))) {
+            v.retain(|r| nest(r).number == Some(n));
+        }
+        v.sort_by_key(|r| (nest(r).finished(), nest(r).nested));
         v
     }
 
@@ -674,6 +995,10 @@ impl App {
         // Only a server filter, Enter or Refresh requests new work.
         let mut refresh = false;
         design::form_spacing(ui);
+        if std::mem::take(&mut self.erp.to_top) {
+            // Above the first row, so the window's margin shows too.
+            ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min - egui::vec2(0.0, 40.0), egui::Vec2::ZERO), Some(egui::Align::TOP));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.erp.tab, ErpTab::WorkOrders, design::heading(ui, format!("Work orders  {}", rows.len()), 14.0));
             ui.selectable_value(&mut self.erp.tab, ErpTab::Waiting, design::heading(ui, format!("Waiting for a work order  {n_wait}"), 14.0));
@@ -741,6 +1066,7 @@ impl App {
                 }
             });
         }
+        self.erp_unlisted(ui, &integ);
         ui.add_space(6.0);
         self.erp_job_card(ui);
         ui.add_space(6.0);
@@ -754,6 +1080,40 @@ impl App {
             ErpTab::WorkOrders => self.erp_work_orders(ui, &integ, &rows),
             ErpTab::Waiting => self.erp_waiting(ui, &integ, &waiting),
         }
+    }
+
+    /// F43: the unlisted work on this shop's operations that the search takes.
+    fn erp_unlisted_rows(&self, integ: &Integration) -> Vec<&Unlisted> {
+        self.erp.unlisted.iter().flatten().filter(|u| self.erp_shows(integ, &u.operation.id) && u.matches(&self.erp.filter.search)).collect()
+    }
+
+    /// F43: jobs to cut that the system leaves out of both lists, and what
+    /// to put right there.
+    fn erp_unlisted(&self, ui: &mut egui::Ui, integ: &Integration) {
+        let name = integ.provider.name();
+        if let Err(e) = &self.erp.unlisted {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(design::secondary(format!("Couldn't check {name} for jobs missing from these lists: {e}"))).wrap());
+            return;
+        }
+        let rows = self.erp_unlisted_rows(integ);
+        if rows.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        let (bg, fg) = Tone::Warning.colors();
+        egui::Frame::new().fill(bg).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = format!("{} missing from these lists: no material on the cutting step in {name}", design::count(rows.len(), "job step"));
+            egui::CollapsingHeader::new(design::heading(ui, title, 13.0).color(fg)).id_salt("erp_unlisted").show(ui, |ui| {
+                ui.add(egui::Label::new(design::secondary(format!("In {name}, open the item's routing and set its material to be used at the cutting step. A job already made needs the same on the job. Then refresh.")).color(fg)).wrap());
+                egui::ScrollArea::vertical().id_salt("erp_unlisted_rows").max_height(150.0).show(ui, |ui| {
+                    for u in rows {
+                        ui.add(egui::Label::new(design::secondary(format!("{}  ·  {} × {}  ·  {}", u.job.name, u.qty, u.item, u.why())).color(fg)).wrap());
+                    }
+                });
+            });
+        });
     }
 
     /// The planner's work orders on this shop's operations.
@@ -770,11 +1130,12 @@ impl App {
         for &(gi, ni) in rows {
             let g = &self.erp.groups[gi];
             let n = &g.nests[ni];
+            let order = n.step();
             let is_open = self.erp_job_for_step(&n.op_id, &g.material.id).is_some();
             let (label, tip) = if is_open {
                 ("Switch to it", "Show the open job for this work order")
             } else if n.nested {
-                ("Open (renest)", "Sending a new nest replaces the existing nest on this work order")
+                ("Nest again", "Sending a new nest replaces the existing nest on this work order")
             } else {
                 ("Open as job", "Fetch the parts and drawings into a new job")
             };
@@ -784,7 +1145,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(w * 0.21);
-                        ui.add(egui::Label::new(design::heading(ui, &n.work_order.name, 15.0)).wrap());
+                        ui.add(egui::Label::new(design::heading(ui, order.label(), 15.0)).wrap());
                         let tone = match n.status.as_str() {
                             "needsReview" => Tone::Warning,
                             "cancelled" => Tone::Danger,
@@ -796,17 +1157,20 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(w * 0.36);
                         ui.add(egui::Label::new(design::heading(ui, &g.material.name, 14.0)).wrap());
-                        let machine = integ.station_machine(&g.operation.id).unwrap_or("No machine mapped");
-                        ui.add(egui::Label::new(design::secondary(format!("{}  ·  {machine}", g.operation.name))).wrap());
+                        // F48: what the work order's name says besides its number.
+                        let place = format!("{}  ·  {}", g.operation.name, integ.station_machine(&g.operation.id).unwrap_or("No machine mapped"));
+                        let about = if order.about().is_empty() { &place } else { order.about() };
+                        ui.add(egui::Label::new(design::secondary(about)).truncate()).on_hover_text(format!("{}\n{place}", order.name));
                     });
                     ui.vertical(|ui| {
                         ui.set_width((w * 0.43 - 126.0).max(95.0));
+                        let on = integ.station_machine(&g.operation.id).filter(|_| !order.about().is_empty()).map_or(String::new(), |m| format!("  ·  {m}"));
                         if n.nested {
                             ui.label(format!("{}  ·  {}", design::count(n.sheets, "sheet"), design::count(n.parts, "part")));
-                            ui.label(design::secondary(format!("{}  ·  {}:{:02}", n.op_status, (n.machine_s / 60.0) as u64, (n.machine_s % 60.0) as u64)));
+                            ui.label(design::secondary(format!("{}  ·  {}:{:02}{on}", n.op_status, (n.machine_s / 60.0) as u64, (n.machine_s % 60.0) as u64)));
                         } else {
                             ui.label(design::heading(ui, "To nest", 13.5));
-                            ui.label(design::secondary(&n.op_status));
+                            ui.label(design::secondary(format!("{}{on}", n.op_status)));
                         }
                     });
                     if design::named_button_sized(ui, "Open work order", label, can_open, egui::vec2(118.0, design::ACTION))
@@ -934,11 +1298,13 @@ impl App {
         let mut setup = false;
         let mut send = false;
         let mut forget = false;
+        let material = self.erp_job.as_ref().map_or(String::new(), |l| l.material_name.clone());
+        // A work order's one job goes by its number: its material says more.
+        let short = order.as_ref().and_then(|w| self.job_name.strip_prefix(&w.label())).map(str::trim)
+            .map(|s| if s.is_empty() { &material } else { s }).filter(|s| !s.is_empty()).unwrap_or(&self.job_name).to_string();
         design::surface().inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let short = order.as_ref().and_then(|w| self.job_name.strip_prefix(&w.name))
-                    .map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.job_name);
                 ui.label(design::heading(ui, format!("Open job  ·  {short}"), 14.0)).on_hover_text(&self.job_name);
                 if from_erp == 0 {
                     let next = match self.erp.tab {
@@ -947,8 +1313,7 @@ impl App {
                     };
                     ui.label(design::secondary(format!("No ERP parts. {next}")));
                 } else if let Some(w) = &order {
-                    let name = if w.name.is_empty() { &w.id } else { &w.name };
-                    design::badge(ui, Tone::Info, &format!("Work order {name}"));
+                    design::badge(ui, Tone::Info, &format!("Work order {}", w.label())).on_hover_text(&w.name);
                 } else {
                     design::badge(ui, Tone::Neutral, if planner { "Waiting for planner" } else { "No work order yet" });
                 }
@@ -959,7 +1324,7 @@ impl App {
                 let mut line = format!("{}  ·  {}  ·  {placed} placed", design::count(from_erp, "ERP part type"), design::count(self.sheets_cut(), "sheet"));
                 if let Some(l) = &self.erp_job {
                     for detail in [&l.material_name, &l.operation_name] {
-                        if !detail.is_empty() && !self.job_name.contains(detail) { line.push_str(&format!("  ·  {detail}")); }
+                        if !detail.is_empty() && !self.job_name.contains(detail) && *detail != short { line.push_str(&format!("  ·  {detail}")); }
                     }
                 }
                 ui.label(design::secondary(line));
@@ -997,8 +1362,8 @@ impl App {
                 if self.erp_job.is_some() {
                     ui.label("Sheet stock item");
                     let mut item = self.erp_job.as_ref().map_or(String::new(), |l| l.sheet_item.clone());
-                    if ui.add(egui::TextEdit::singleline(&mut item).id_salt(("stock_item", self.cur_job)).desired_width(160.0).hint_text("Item number (optional)"))
-                        .on_hover_text("The ERP item number for the sheets used on this job.").changed()
+                    if ui.add(egui::TextEdit::singleline(&mut item).id_salt(("stock_item", self.cur_job)).desired_width(160.0).hint_text("Found by size"))
+                        .on_hover_text("Leave empty to use the ERP stock item of this material and sheet size. Type an item number to use another.").changed()
                         && let Some(link) = self.erp_job.as_mut()
                     {
                         link.sheet_item = item;
@@ -1011,7 +1376,9 @@ impl App {
                     else if order.is_some() { "Send to work order".into() }
                     else if planner { "Find work order and send".into() }
                     else { "Create work order and send".into() };
-                send = design::named_primary(ui, "Send nest", &label, can_send && !busy)
+                // F49: sent and unchanged, sending isn't the next thing to do.
+                send = if self.erp_nest_is_in() { design::named_button_sized(ui, "Send nest", "Send again", !busy, egui::vec2(0.0, design::ACTION)) }
+                    else { design::named_primary(ui, "Send nest", &label, can_send && !busy) }
                     .on_hover_text("Send the sheets, parts and quantities for each job operation to the work order.")
                     .on_disabled_hover_text(if busy { "Sending the nest…" } else { "Nest the imported job first." }).clicked();
                 let forget_tip = if planner { "The next send looks for the planner's work order again. Use this if it was replaced in the ERP." }
@@ -1026,6 +1393,9 @@ impl App {
                     let time = if ago < 60 { "just now".into() } else if ago < 3600 { format!("{} min ago", ago / 60) }
                         else if ago < 86400 { format!("{} h ago", ago / 3600) } else { format!("{} ago", design::count(ago / 86400, "day")) };
                     ui.label(design::secondary(format!("Last sent {time}")));
+                    if self.erp_nest_sent() == Some(NestSent::Changed) {
+                        design::badge(ui, Tone::Warning, "Changed since").on_hover_text("The sheets are not the ones that were sent. Send again to replace them.");
+                    }
                 }
             });
         });
@@ -1306,7 +1676,7 @@ impl App {
         use erp::{NestRef, OpenOp, Ref};
         let r = |id: &str, n: &str| Ref { id: id.into(), name: n.into() };
         let op = |job: &str, item: &str, qty: f64, cust: &str, so: &str, due: &str| OpenOp { job: r(job, job), op_id: format!("{job}-{item}"), item_to_make_id: String::new(), item: r(item, item), qty, customer: cust.into(), sales_order: so.into(), due: due.into(), start: "2026-11-05T07:00:00Z".into(), rework: false, multi_material: false };
-        let wo = |n: &str, status: &str, step: &str, sheets: u32, parts: u32, s: f64| NestRef { work_order: r(&format!("wo-{n}"), n), op_id: format!("step-{n}"), status: status.into(), op_status: step.into(), sheets, parts, machine_s: s, nested: sheets > 0 };
+        let wo = |n: &str, status: &str, step: &str, sheets: u32, parts: u32, s: f64| NestRef { work_order: r(&format!("wo-{n}"), n), number: erp::order_number(n.split(" - ").next().unwrap_or("")), op_id: format!("step-{n}"), status: status.into(), op_status: step.into(), sheets, parts, machine_s: s, nested: sheets > 0 };
         let laser = r("op-laser", "Laser Cut");
         let thin = r("op-thin", "Fiber Laser Thin");
         self.erp.groups = vec![
@@ -1315,9 +1685,9 @@ impl App {
                 operation: laser.clone(),
                 earliest_start: "2026-11-05T07:00:00Z".into(),
                 open: vec![op("J-1050", "CVR-9 Cover", 8.0, "Globex", "SO-1031", "2026-11-19")],
-                nests: vec![wo("WO-318", "scheduled", "Ready", 0, 0, 0.0), wo("WO-311", "inProgress", "Running", 3, 46, 2710.0)],
+                nests: vec![wo("318 - 1/4 304L Acme", "scheduled", "Ready", 0, 0, 0.0), wo("311 - Globex covers and brackets", "inProgress", "Running", 3, 46, 2710.0)],
             },
-            Group { material: r("A36-Plate-0.375", "A36 Plate 3/8\""), operation: laser.clone(), earliest_start: "2026-11-06T07:00:00Z".into(), open: vec![], nests: vec![wo("WO-320", "approved", "Pending", 0, 0, 0.0)] },
+            Group { material: r("A36-Plate-0.375", "A36 Plate 3/8\""), operation: laser.clone(), earliest_start: "2026-11-06T07:00:00Z".into(), open: vec![], nests: vec![wo("320 - 3/8 A36", "approved", "Pending", 0, 0, 0.0)] },
             Group { material: r("AL-5052-Sheet-0.125", "5052 Aluminum 1/8\""), operation: thin.clone(), earliest_start: String::new(), open: vec![op("J-1052", "PNL-7 Panel", 30.0, "Globex", "SO-1031", "2026-11-21")], nests: vec![wo("WO-322", "needsReview", "Pending", 0, 0, 0.0)] },
             Group { material: r("A36-Bar-2x0.25", "A36 Flat Bar 2 x 1/4\""), operation: r("op-saw", "Saw"), earliest_start: String::new(), open: vec![op("J-1047", "BASE-4 Base plate", 12.0, "Initech", "SO-1019", "2026-11-14")], nests: vec![wo("WO-319", "approved", "Pending", 0, 0, 0.0)] },
         ];
@@ -1625,6 +1995,11 @@ mod tests {
         wait(a, ctx, |a| a.erp.import.is_none());
     }
 
+    /// One stock item of the size a new job nests on (F40).
+    fn stock(id: &str, number: &str) -> String {
+        format!(r#"[{{"id":"{id}","number":"{number}","materialDetails":{{"materialWidth":1000,"materialLength":2000,"unit":"millimeter"}}}}]"#)
+    }
+
     fn mock_planner(with_wo: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
         use crate::integrations::fulcrum::tests::MANIFEST;
         crate::integrations::mock::mock(vec![
@@ -1632,9 +2007,84 @@ mod tests {
             ("/api/nesting/work-package-manifest", 200, MANIFEST.into()),
             ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbb/download", 200, PLATE_IN.into()),
             ("/operations/list", 200, steps()),
+            ("/api/items/list/v2", 200, stock("item-ss", "304 SS")),
+            ("/api/attachments/list", 200, "[]".into()),
+            ("/api/attachments", 200, r#"{"id":"6650f4f4f4f4f4f4f4f4f4f4"}"#.into()),
             ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
             ("/api/work-orders", 500, String::new()),
         ])
+    }
+
+    /// F48, F49: a work order goes by its number in the list, the job, its
+    /// folder and its programs; its name stays beside it, and is searched.
+    #[test]
+    fn a_work_order_goes_by_its_number_and_those_to_nest_come_first() {
+        let numbers = format!(r#"[{{"id":"{WO_ID}","number":4312,"name":"13675/13671 Acme 1/4 304L"}},{{"id":"6650dddddddddddddddddd22","number":4310,"name":"4310 - 1/4 304L"}}]"#);
+        let list = groups_with_wo(true).replace(r#""name":"WO-318""#, r#""name":"13675/13671 Acme 1/4 304L""#).replace(r#""workOrderOperations":[{"#,
+            r#""workOrderOperations":[{"workOrderOperationId":"s2","workOrder":{"id":"6650dddddddddddddddddd22","name":"4310 - 1/4 304L"},"status":"needsReview","operationStatus":"Ready","sheetCount":2,"partCount":9,"machineTimeSeconds":60,"isNested":true},{"#);
+        let (url, seen) = crate::integrations::mock::mock(vec![
+            ("/api/nesting/nestable-jobs/list", 200, list),
+            ("/api/work-orders/list", 200, numbers),
+            ("/api/nesting/work-package-manifest", 200, crate::integrations::fulcrum::tests::MANIFEST.into()),
+            ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbb/download", 200, PLATE_IN.into()),
+            ("/operations/list", 200, steps()),
+            ("/api/items/list/v2", 200, stock("item-ss", "304 SS")),
+        ]);
+        let (mut a, ctx) = loaded(url);
+        let integ = a.integ();
+        assert_eq!(a.erp_wo_rows(&integ), vec![(0, 1), (0, 0)], "the one to nest is above the one nested already");
+        assert_eq!(seen.lock().unwrap().iter().filter(|s| s.0.contains("/api/work-orders/list")).count(), 1, "the numbers are asked for once");
+        let name = |k: usize| a.erp.groups[0].nests[k].step();
+        assert_eq!((name(1).label(), name(1).about().to_string()), ("WO-4312".into(), "13675/13671 Acme 1/4 304L".into()));
+        assert_eq!((name(0).label(), name(0).about().to_string()), ("WO-4310".into(), "1/4 304L".into()), "the number isn't said twice");
+        // Its number typed in the search is that one; the system is asked for the digits.
+        a.erp.filter.search = "wo-4310".into();
+        assert_eq!(a.erp_wo_rows(&integ), vec![(0, 0)]);
+        a.erp_refresh();
+        wait(&mut a, &ctx, |a| a.erp.load.is_none());
+        assert!(seen.lock().unwrap().iter().any(|s| s.2.contains(r#""search":"4310""#)));
+        a.erp.filter.search.clear();
+        a.erp_open_step(0, 1);
+        wait(&mut a, &ctx, |a| a.erp.import.is_none());
+        a.store_job();
+        let j = &a.jobs[a.cur_job];
+        assert_eq!((j.name.as_str(), j.week.as_str()), ("WO-4312", "Fulcrum › WO-4312 · 13675/13671 Acme 1/4 304L"), "{:?}", a.erp.notes);
+        assert_eq!(a.post.file_name(&a.job_name, 1), "WO4312X1.CNC");
+    }
+
+    /// F43: the window names the jobs the system leaves out of its lists,
+    /// those the search takes, and says when it couldn't look.
+    #[test]
+    fn jobs_missing_from_the_lists_are_named_with_what_to_fix() {
+        let shown = |a: &mut App, ctx: &egui::Context| {
+            let mut last = None;
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))), ..Default::default() }, |ui| a.erp_window(ui.ctx()));
+                out.textures_delta.clear();
+                last = Some(out);
+            }
+            last.unwrap()
+        };
+        let has = |out: &egui::FullOutput, t: &str| crate::ui_parts::text_center(out, t).is_some();
+        let mut answers = crate::integrations::fulcrum::tests::unlisted_answers();
+        answers.push(("/api/nesting/nestable-jobs/list", 200, groups_with_wo(true)));
+        let (url, _) = crate::integrations::mock::mock(answers);
+        let (mut a, ctx) = loaded(url);
+        a.erp.open = true;
+        wait(&mut a, &ctx, |a| a.erp.unlisted_task.is_none());
+        let title = |n: &str| format!("{n} missing from these lists: no material on the cutting step in Fulcrum");
+        assert!(has(&shown(&mut a, &ctx), &title("2 job steps")));
+        a.erp.filter.search = "a36".into();
+        assert!(has(&shown(&mut a, &ctx), &title("1 job step")));
+        a.erp.filter.search = "PLT-1".into();
+        assert!(!has(&shown(&mut a, &ctx), &title("1 job step")), "a job the lists show isn't missing");
+        // Not allowed to read jobs: said, and the lists still show.
+        let (url, _) = crate::integrations::mock::mock(vec![("/api/nesting/nestable-jobs/list", 200, groups_with_wo(true))]);
+        let (mut a, ctx) = loaded(url);
+        a.erp.open = true;
+        wait(&mut a, &ctx, |a| a.erp.unlisted_task.is_none());
+        assert!(a.erp.unlisted.is_err() && a.erp.msg_ok && a.erp.groups.len() == 2, "{:?} {}", a.erp.unlisted, a.erp.msg);
+        assert!(has(&shown(&mut a, &ctx), "WO-318"));
     }
 
     /// IM14: a pulled drawing whose outline is open in one place by
@@ -1675,10 +2125,15 @@ mod tests {
         assert_eq!((wo.id.as_str(), wo.op_id.as_str(), wo.name.as_str()), (WO_ID, STEP_ID, "WO-318"));
         assert_eq!(a.cfg.machine().name, "Fiber 2", "F21: scheduled on the 6 kW machine");
         assert_eq!((a.parts.len(), a.parts[0].qty), (1, 12));
+        // F47: it opens on its sheets, at the size the system has of the material.
+        assert!(!a.erp.open && a.screen == crate::Screen::Nesting && a.result_card.is_none());
+        assert_eq!((a.spec.w, a.spec.h, a.spec.pick), (2000.0, 1000.0, crate::nest::SheetPick::Stock));
+        assert_eq!((a.order_sheet(), a.erp_job.as_ref().unwrap().sheet_sizes.as_slice()), (Some("Fulcrum"), &[(2000.0, 1000.0)][..]));
         // Opening it again switches to the job instead of making another.
         let n = a.jobs.len();
+        a.erp.open = true;
         a.erp_open_step(0, 0);
-        assert!(a.erp.import.is_none() && a.jobs.len() == n);
+        assert!(a.erp.import.is_none() && a.jobs.len() == n && !a.erp.open);
 
         a.run_nesting();
         a.erp_send();
@@ -1686,6 +2141,11 @@ mod tests {
         assert!(a.erp.msg_ok, "{} {:?}", a.erp.msg, a.erp.notes);
         let seen = seen.lock().unwrap();
         assert!(!seen.iter().any(|s| s.0 == "POST /api/work-orders"), "the app never makes a work order");
+        // F40, F42: the sheets carry their stock item, found by size, and the nest report goes on the step.
+        assert!(seen.iter().any(|s| s.0.starts_with("PUT ") && s.2.contains(r#""itemId":"item-ss""#)));
+        assert!(a.erp.msg.contains("with its nest report"), "{}", a.erp.msg);
+        let up: Vec<_> = seen.iter().filter(|s| s.0 == "POST /api/attachments").collect();
+        assert!(up.len() == 1 && up[0].2.contains("%PDF") && up[0].2.contains(STEP_ID) && up[0].2.contains("workOrderOperation"));
         assert!(seen.iter().any(|s| s.0 == format!("PUT /api/work-orders/{WO_ID}/operations/{STEP_ID}/nesting-setup")));
     }
 
@@ -1725,6 +2185,8 @@ mod tests {
             ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbc/download", if al_drawing == Drawing::Fine { 200 } else { 404 }, if al_drawing == Drawing::Fine { PLATE_IN.into() } else { String::new() }),
             ("/operations/list", 200, steps),
             ("/api/items/list/v2", 200, r#"[{"id":"item-ss","number":"SHT-SS"},{"id":"item-al","number":"SHT-AL"}]"#.into()),
+            ("/api/attachments/list", 200, "[]".into()),
+            ("/api/attachments", 200, r#"{"id":"6650f4f4f4f4f4f4f4f4f4f4"}"#.into()),
             ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
             ("/api/work-orders", 500, String::new()),
         ])
@@ -1785,6 +2247,33 @@ mod tests {
         assert_eq!(parts, vec![("BRK-1".to_string(), 6), ("PNL-2".to_string(), 4)]);
         let items: BTreeSet<&str> = b["plates"].as_array().unwrap().iter().map(|p| p["itemId"].as_str().unwrap_or("")).collect();
         assert_eq!(items, BTreeSet::from(["item-al", "item-ss"]), "each material's sheets carry their own stock item");
+        assert_eq!(seen.iter().filter(|s| s.0 == "POST /api/attachments").count(), 2, "F42: a nest report for each material");
+    }
+
+    #[test]
+    fn a_stored_nest_with_something_wrong_is_never_reported_as_plain_stored() {
+        // F41: no stock item of the sheet's size; F42: the PDF is refused.
+        let (url, _) = crate::integrations::mock::mock(vec![
+            ("/api/nesting/nestable-jobs/list", 200, groups_with_wo(true)),
+            ("/api/nesting/work-package-manifest", 200, crate::integrations::fulcrum::tests::MANIFEST.into()),
+            ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbb/download", 200, PLATE_IN.into()),
+            ("/operations/list", 200, steps()),
+            ("/api/items/list/v2", 200, "[]".into()),
+            ("/api/attachments/list", 200, "[]".into()),
+            ("/api/attachments", 403, String::new()),
+            ("/nesting-setup", 200, r#"{"validationIssues":[{"type":"plate","severity":"error","index":0,"message":"No material item"}]}"#.into()),
+        ]);
+        let (mut a, ctx) = loaded(url);
+        a.erp_open_step(0, 0);
+        wait(&mut a, &ctx, |a| a.erp.import.is_none());
+        a.run_nesting();
+        a.erp_send();
+        wait(&mut a, &ctx, |a| a.erp.send.is_none());
+        let m = &a.erp.msg;
+        assert!(!a.erp.msg_ok && m.contains("but Fulcrum can't track or cost it: Sheet 1") && m.contains("(and 1 more)") && m.contains("its nest report isn't attached"), "{m}");
+        assert!(a.erp.notes.iter().any(|n| n == "Sheet 1 (error): No material item"), "{:?}", a.erp.notes);
+        assert_eq!(&a.status, m, "the status line says the same");
+        assert!(a.erp_job.as_ref().unwrap().sent.is_some(), "the nest itself was stored");
     }
 
     #[test]
@@ -1894,6 +2383,9 @@ mod tests {
             ("/api/attachments/6650bbbbbbbbbbbbbbbbbbbb/download", 200, PLATE_IN.into()),
             ("/api/work-orders", 200, r#"{"id":"6650cccccccccccccccccccc"}"#.into()),
             ("/operations/list", 200, r#"[{"id":"woop9","order":1,"jobOperations":[{"jobId":"6650aaaaaaaaaaaaaaaaaaaa","jobOperationId":"jo1"}]}]"#.into()),
+            ("/api/items/list/v2", 200, stock("item-ss", "304 SS")),
+            ("/api/attachments/list", 200, "[]".into()),
+            ("/api/attachments", 200, r#"{"id":"6650f4f4f4f4f4f4f4f4f4f4"}"#.into()),
             ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
         ]);
         let mut a = App::new(None);
@@ -1938,6 +2430,97 @@ mod tests {
         let sheets: u64 = b["plates"].as_array().unwrap().iter().map(|p| p["count"].as_u64().unwrap()).sum();
         assert_eq!(sheets as usize, a.result.sheets.len());
         assert!((b["plates"][0]["dimensionX"].as_f64().unwrap() - a.spec.w / 25.4).abs() < 1e-3);
+    }
+
+    /// JOB-12: waiting work of one sales order against a live Fulcrum, through
+    /// the window's own steps: list, import, nest on 60 × 120 in, send. Run by
+    /// hand on orders made for testing. Without NESTPRO_LIVE_SEND it only
+    /// reads. `FULCRUM_API_TOKEN`, `NESTPRO_LIVE_ORDER` (the jobs are named
+    /// `<order>-1`, …; no other job is touched), `NESTPRO_LIVE_MODE`
+    /// (`waiting` makes the work orders, `planner` needs one, `orders` opens
+    /// the planner's), `NESTPRO_LIVE_ONLY` (part of a material's name),
+    /// `NESTPRO_LIVE_TIMES` (sends), `NESTPRO_LIVE_DIR` (nest reports).
+    #[test]
+    #[ignore]
+    fn live_order() {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let (token, order) = (var("FULCRUM_API_TOKEN"), var("NESTPRO_LIVE_ORDER"));
+        if token.trim().is_empty() || order.trim().is_empty() {
+            return;
+        }
+        let (mode, only, send) = (var("NESTPRO_LIVE_MODE"), var("NESTPRO_LIVE_ONLY"), var("NESTPRO_LIVE_SEND") == "yes");
+        let ours = format!("{}-", order.trim());
+        let ctx = egui::Context::default();
+        let done = |a: &mut App, idle: &dyn Fn(&App) -> bool| {
+            let t = std::time::Instant::now();
+            while !idle(a) {
+                a.erp_poll(&ctx);
+                assert!(t.elapsed().as_secs() < 600, "no answer in 10 minutes");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let start = || {
+            let mut a = App::new(None);
+            let work_orders = if mode == "waiting" { WorkOrders::App } else { WorkOrders::Planner };
+            *a.cfg.integration_mut(Provider::Fulcrum) = Integration { units: Units::Inch, work_orders, ..Integration::new(Provider::Fulcrum) };
+            a.cfg.nesting.units = crate::units::LenUnit::Inch;
+            a.erp.session_token = token.trim().into();
+            // Work orders are found by their name, which carries the order's number.
+            a.erp.filter.search = order.trim().into();
+            a.erp_refresh();
+            done(&mut a, &|a| a.erp.load.is_none());
+            assert!(a.erp.msg_ok, "{}", a.erp.msg);
+            a
+        };
+        let list = start();
+        let mine = |o: &erp::OpenOp| o.job.name.starts_with(&ours);
+        for g in &list.erp.groups {
+            println!("LIST {} | {} | open {:?} | work orders {:?}", g.material.name, g.operation.name, g.open.iter().map(|o| (&o.job.name, o.qty)).collect::<Vec<_>>(), g.nests.iter().map(|n| (&n.work_order.name, &n.status, n.nested, n.sheets, n.parts)).collect::<Vec<_>>());
+        }
+        let rows: Vec<usize> = (0..list.erp.groups.len()).filter(|&k| list.erp.groups[k].material.name.contains(&only)).collect();
+        let mut opened: BTreeSet<String> = BTreeSet::new();
+        for k in rows {
+            let g = &list.erp.groups[k];
+            let nest = g.nests.iter().position(|n| n.work_order.name.contains(order.trim()) && !n.finished());
+            if mode == "orders" && nest.is_none_or(|n| !opened.insert(g.nests[n].op_id.clone())) || mode != "orders" && !g.open.iter().any(mine) {
+                continue;
+            }
+            let mut a = start();
+            let first = a.jobs.len();
+            if mode == "orders" {
+                a.erp_open_step(k, nest.unwrap());
+            } else {
+                a.erp.sel_group = k;
+                a.erp.picked = a.erp.groups[k].open.iter().filter(|o| mine(o)).map(|o| (o.job.id.clone(), o.op_id.clone())).collect();
+                a.erp_import();
+            }
+            done(&mut a, &|a| a.erp.import.is_none());
+            println!("IMPORT ok={} {} {:?}", a.erp.msg_ok, a.erp.msg, a.erp.notes);
+            assert!(a.jobs.len() > first, "nothing imported");
+            for i in first..a.jobs.len() {
+                a.open_job(i);
+                assert!(a.parts.iter().flat_map(|p| &p.erp).all(|d| d.job_name.starts_with(&ours)), "a job of another order: nothing is sent");
+                if mode != "orders" {
+                    a.job_name = format!("SO {} TEST DO NOT CUT {}", order.trim(), a.job_name);
+                }
+                (a.spec.w, a.spec.h) = (120.0 * 25.4, 60.0 * 25.4);
+                a.run_nesting();
+                a.store_job();
+                println!("NEST {} | material {} | {} sheets | {}", a.job_name, a.erp_job.as_ref().map_or("", |l| &l.material_id), a.sheets_cut(), a.status);
+                for (n, p) in a.parts.iter().enumerate() {
+                    println!("  PART {} {:.3} x {:.3} in, ordered {}, placed {}, for {:?}", p.name, p.w / 25.4, p.h / 25.4, p.qty, a.placed_of(n), p.erp.iter().map(|d| (&d.job_name, d.qty)).collect::<Vec<_>>());
+                }
+                if !var("NESTPRO_LIVE_DIR").is_empty() {
+                    let (name, pdf) = crate::engine::nestreport::file(&a.current_jobfile(), a.cfg.nesting.units).unwrap();
+                    std::fs::write(std::path::Path::new(&var("NESTPRO_LIVE_DIR")).join(name), pdf).unwrap();
+                }
+            }
+            for _ in 0..if send { var("NESTPRO_LIVE_TIMES").parse().unwrap_or(1) } else { 0 } {
+                a.erp_send();
+                done(&mut a, &|a| a.erp.send.is_none());
+                println!("SEND ok={} {}\n  notes {:?}\n  work order {:?}", a.erp.msg_ok, a.erp.msg, a.erp.notes, a.erp_job.as_ref().and_then(|l| l.work_order.as_ref()));
+            }
+        }
     }
 
     #[test]

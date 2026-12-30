@@ -20,6 +20,8 @@ pub struct Imported {
     pub step_materials: Vec<erp::Ref>,
     /// Each part to make and its drawing's text (or why it couldn't be read).
     pub parts: Vec<(ImportPart, Result<String, String>)>,
+    /// The full-sheet sizes the system has of each material, by its id (F47).
+    pub sheet_sizes: BTreeMap<String, Vec<(f64, f64)>>,
     pub notes: Vec<String>,
 }
 
@@ -52,31 +54,80 @@ fn with_drawings(c: &dyn Connector, plan: Vec<ImportPart>) -> Vec<(ImportPart, R
     parts
 }
 
+/// F47: the sheet sizes the system has of each material the parts are cut
+/// from (`first`: the material group they were listed under). One that
+/// can't be read is a note; the import goes on without it.
+fn read_sheet_sizes(c: &dyn Connector, first: &erp::Ref, parts: &[(ImportPart, Result<String, String>)], notes: &mut Vec<String>) -> BTreeMap<String, Vec<(f64, f64)>> {
+    let mut out = BTreeMap::new();
+    let ids = std::iter::once((first.id.as_str(), first.name.as_str())).chain(parts.iter().filter_map(|(p, _)| p.material.as_ref()).map(|m| (m.shape_id.as_str(), m.name.as_str())));
+    for (id, name) in ids {
+        if id.is_empty() || out.contains_key(id) {
+            continue;
+        }
+        let v = c.sheet_sizes(id).unwrap_or_else(|e| {
+            notes.push(format!("{name}: its sheet sizes couldn't be read ({e})"));
+            vec![]
+        });
+        out.insert(id.to_string(), v);
+    }
+    out
+}
+
+/// F47 (estimate): with no size used before, the largest up to a common
+/// 10 × 5 ft cutting table.
+const USUAL_TABLE: (f64, f64) = (3048.0, 1524.0);
+
+/// F47: the sheet size a job starts with, of those the system has of its
+/// material: the one last sent for this material, else for any material,
+/// else the largest up to 10 × 5 ft, else the smallest. Only a size every
+/// part fits on; None when there is none.
+pub fn starting_size(sizes: &[(f64, f64)], used: &[(String, f64, f64)], material: &str, parts: &[Part], margin: f64) -> Option<(f64, f64)> {
+    let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0;
+    let long = |w: f64, h: f64| (w.max(h), w.min(h));
+    let fits: Vec<(f64, f64)> = sizes
+        .iter()
+        .copied()
+        .filter(|s| parts.iter().all(|p| {
+            let (l, w) = long(p.w, p.h);
+            l + 2.0 * margin <= s.0 + 1e-6 && w + 2.0 * margin <= s.1 + 1e-6
+        }))
+        .collect();
+    let before = used.iter().filter(|u| u.0 == material).chain(used.iter()).find(|u| fits.iter().any(|s| same(*s, long(u.1, u.2))));
+    if let Some(u) = before {
+        return Some((u.1, u.2));
+    }
+    let area = |s: &(f64, f64)| s.0 * s.1;
+    let table = fits.iter().filter(|s| s.0 <= USUAL_TABLE.0 + 1.0 && s.1 <= USUAL_TABLE.1 + 1.0).max_by(|a, b| area(a).total_cmp(&area(b)));
+    table.or_else(|| fits.iter().min_by(|a, b| area(a).total_cmp(&area(b)))).copied()
+}
+
 /// Fetch the cut list and every drawing (runs on the background thread).
 pub fn fetch(c: &dyn Connector, group: Group, ops: Vec<(String, String, String)>) -> Result<Imported, String> {
     let wp = c.work_package(&ops)?;
     let info = wp.parts.iter().find_map(|p| p.material.clone());
-    let (plan, notes) = erp::plan_import(&wp, None);
+    let (plan, mut notes) = erp::plan_import(&wp, None);
     let parts = with_drawings(c, plan);
-    Ok(Imported { material: group.material, operation: group.operation, work_order: None, equipment: Default::default(), info, parts, notes, step_materials: vec![] })
+    let sheet_sizes = read_sheet_sizes(c, &group.material, &parts, &mut notes);
+    Ok(Imported { sheet_sizes, material: group.material, operation: group.operation, work_order: None, equipment: Default::default(), info, parts, notes, step_materials: vec![] })
 }
 
 /// Fetch a work-order step's cut list and drawings (F23): the job
 /// operations the step runs, as the planner grouped them.
-pub fn fetch_step(c: &dyn Connector, group: Group, wo: erp::Ref, step_id: String) -> Result<Imported, String> {
+pub fn fetch_step(c: &dyn Connector, group: Group, wo: WorkOrderRef) -> Result<Imported, String> {
     let steps = c.work_order_steps(&wo.id)?;
-    let step = steps.into_iter().find(|s| s.id == step_id).ok_or_else(|| format!("Work order {} no longer has that step — refresh the list.", wo.name))?;
+    let step = steps.into_iter().find(|s| s.id == wo.op_id).ok_or_else(|| format!("Work order {} no longer has that step — refresh the list.", wo.label()))?;
     if step.job_ops.is_empty() {
-        return Err(format!("Work order {} runs no job operations on {} — nothing to nest.", wo.name, group.operation.name));
+        return Err(format!("Work order {} runs no job operations on {} — nothing to nest.", wo.label(), group.operation.name));
     }
     let ops: Vec<(String, String, String)> = step.job_ops.iter().map(|(j, _, o, itm)| (j.clone(), o.clone(), itm.clone())).collect();
     let wp = c.work_package(&ops)?;
     let info = wp.parts.iter().find_map(|p| p.material.clone());
-    let (plan, notes) = erp::plan_import(&wp, Some(&step.id));
+    let (plan, mut notes) = erp::plan_import(&wp, Some(&step.id));
     let step_materials = erp::step_materials(&wp, &step.id, &group.material);
     let parts = with_drawings(c, plan);
+    let sheet_sizes = read_sheet_sizes(c, &group.material, &parts, &mut notes);
     let operation = if step.operation.id.is_empty() { group.operation } else { step.operation.clone() };
-    Ok(Imported { material: group.material, operation, work_order: Some(WorkOrderRef { id: wo.id, op_id: step.id, name: wo.name }), equipment: step.equipment, info, parts, notes, step_materials })
+    Ok(Imported { sheet_sizes, material: group.material, operation, work_order: Some(wo), equipment: step.equipment, info, parts, notes, step_materials })
 }
 
 /// What each layer of an order system's drawing comes in as (F7), and
@@ -178,12 +229,15 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
         None => vec![(im.material.clone(), im.info.clone(), (0..ips.len()).collect())],
     };
     let week = match &im.work_order {
-        Some(w) => crate::jobtree::subfolder(provider.name(), &w.name),
+        Some(w) => crate::jobtree::subfolder(provider.name(), &w.title()),
         None => provider.name().to_string(),
     };
     let mut jobs: Vec<NewJob> = vec![];
     let mut have: Vec<(erp::Ref, Option<usize>)> = vec![];
     let mut expected: Vec<(String, String)> = im.step_materials.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+    // F48: a work order's one job goes by its number alone, in the lists and
+    // in its programs' names. Several materials each add theirs.
+    let alone = materials.len() == 1 && expected.len() <= 1;
     let mut color = first_color;
     for (mat, info, ix) in materials {
         if !expected.iter().any(|e| e.0 == mat.id && (!mat.id.is_empty() || e.1 == mat.name)) {
@@ -216,7 +270,7 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
                     if gap {
                         check.push(p.name.clone());
                     }
-                    let mut src = repeats::Source::new(&p, im.work_order.as_ref().map_or(&week, |w| &w.name));
+                    let mut src = repeats::Source::new(&p, &im.work_order.as_ref().map_or(week.clone(), |w| w.label()));
                     // RP2: keep the full order reference even if the display name was shortened.
                     src.reference = ip.name.clone();
                     src.description = ip.description.clone();
@@ -234,14 +288,22 @@ pub fn make_jobs(im: &Imported, integ: &Integration, cfg: &AppSettings, base: &S
             }
             continue;
         }
+        // F47: a size the system has of the material. The shop's own stock
+        // still goes first (ST18); this is the size after it.
+        let sheet_sizes = im.sheet_sizes.get(&mat.id).cloned().unwrap_or_default();
+        match starting_size(&sheet_sizes, &integ.sizes_used, &mat.id, &parts, spec.margin) {
+            Some((w, h)) => (spec.w, spec.h) = (w, h),
+            None if sheet_sizes.is_empty() => {}
+            None => notes.push(format!("{}: a part is larger than every sheet size {} has of it: set the sheet size", mat.name, provider.name())),
+        }
         color += parts.len();
         let name = match (&im.work_order, mat.name.is_empty()) {
-            (Some(w), false) => format!("{} {}", w.name, mat.name),
-            (Some(w), true) => w.name.clone(),
+            (Some(w), false) if !(alone && w.number.is_some()) => format!("{} {}", w.label(), mat.name),
+            (Some(w), _) => w.label(),
             (None, false) => format!("{} {}", mat.name, im.operation.name),
             (None, true) => format!("{} job", provider.name()),
         };
-        let link = ErpJob { provider, material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), ..Default::default() };
+        let link = ErpJob { provider, material_id: mat.id.clone(), material_name: mat.name.clone(), operation_id: im.operation.id.clone(), operation_name: im.operation.name.clone(), work_order: im.work_order.clone(), sheet_sizes, ..Default::default() };
         have.push((mat.clone(), Some(jobs.len())));
         jobs.push(NewJob { sources, name: name.trim().to_string(), parts, spec, link });
     }
@@ -358,7 +420,7 @@ pub fn fetch_papers(c: &dyn Connector, im: &Imported, dir: &Path) -> (Vec<Paper>
 /// One step of a planner's work order that this shop cuts (F18, F20).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    pub work_order: erp::Ref,
+    pub work_order: WorkOrderRef,
     /// The step's id in the order system.
     pub step: String,
     pub operation: erp::Ref,
@@ -374,8 +436,8 @@ pub struct Row {
 }
 
 /// The planner's work-order steps on this shop's operations (F20), one row
-/// per step with every material it is listed under (F35), in the order the
-/// system lists them. `machine`: only work for this machine of the app's;
+/// per step with every material it is listed under (F35): those to nest
+/// first (F49), else in the order the system lists them. `machine`: only work for this machine of the app's;
 /// `finished`: also the finished and cancelled ones.
 pub fn rows(groups: &[Group], integ: &Integration, machine: &str, finished: bool) -> Vec<Row> {
     let mut out: Vec<Row> = vec![];
@@ -391,22 +453,26 @@ pub fn rows(groups: &[Group], integ: &Integration, machine: &str, finished: bool
                         r.materials.push(g.material.clone());
                     }
                 }
-                None => out.push(Row { work_order: n.work_order.clone(), step: n.op_id.clone(), operation: g.operation.clone(), materials: vec![g.material.clone()], status: n.status.clone(), step_status: n.op_status.clone(), nested: n.nested, sheets: n.sheets, parts: n.parts, finished: n.finished() }),
+                None => out.push(Row { work_order: n.step(), step: n.op_id.clone(), operation: g.operation.clone(), materials: vec![g.material.clone()], status: n.status.clone(), step_status: n.op_status.clone(), nested: n.nested, sheets: n.sheets, parts: n.parts, finished: n.finished() }),
             }
         }
     }
+    out.sort_by_key(|r| (r.finished, r.nested));
     out
 }
 
-/// The step a work order is opened at: the work order by its name or id
-/// (any case), and, when it has several steps here, the one whose
+/// The step a work order is opened at: the work order by its number, name
+/// or id (any case), and, when it has several steps here, the one whose
 /// operation or id `step` names. Says what there is when it can't tell.
 pub fn find_row<'a>(rows: &'a [Row], work_order: &str, step: Option<&str>) -> Result<&'a Row, String> {
     let w = work_order.trim();
     let same = |a: &str| a.trim().eq_ignore_ascii_case(w);
-    let of: Vec<&Row> = rows.iter().filter(|r| same(&r.work_order.name) || same(&r.work_order.id)).collect();
+    let mut of: Vec<&Row> = rows.iter().filter(|r| same(&r.work_order.label()) || same(&r.work_order.name) || same(&r.work_order.id)).collect();
+    if of.is_empty() && let Some(n) = erp::order_number(w) {
+        of = rows.iter().filter(|r| r.work_order.number == Some(n)).collect();
+    }
     if of.is_empty() {
-        let near: Vec<&str> = rows.iter().map(|r| r.work_order.name.as_str()).filter(|n| !w.is_empty() && n.to_lowercase().contains(&w.to_lowercase())).collect();
+        let near: Vec<String> = rows.iter().map(|r| r.work_order.title()).filter(|n| !w.is_empty() && n.to_lowercase().contains(&w.to_lowercase())).collect();
         return Err(match (rows.is_empty(), near.is_empty()) {
             (true, _) => format!("There is no work order \"{w}\": no work order waits on this shop's operations (work-orders lists them; finished=true shows the finished ones too)."),
             (false, false) => format!("There is no work order \"{w}\". Close to it: {}.", near.join(", ")),
@@ -417,8 +483,8 @@ pub fn find_row<'a>(rows: &'a [Row], work_order: &str, step: Option<&str>) -> Re
     let hits: Vec<&&Row> = of.iter().filter(named).collect();
     match hits.len() {
         1 => Ok(hits[0]),
-        0 => Err(format!("Work order {} has no step \"{}\" here. Its steps: {}.", of[0].work_order.name, step.unwrap_or(""), of.iter().map(|r| r.operation.name.as_str()).collect::<Vec<_>>().join(", "))),
-        _ => Err(format!("Work order {} has {} steps here: {}. Say which with step=.", of[0].work_order.name, hits.len(), hits.iter().map(|r| format!("{} ({})", r.operation.name, r.step)).collect::<Vec<_>>().join(", "))),
+        0 => Err(format!("Work order {} has no step \"{}\" here. Its steps: {}.", of[0].work_order.label(), step.unwrap_or(""), of.iter().map(|r| r.operation.name.as_str()).collect::<Vec<_>>().join(", "))),
+        _ => Err(format!("Work order {} has {} steps here: {}. Say which with step=.", of[0].work_order.label(), hits.len(), hits.iter().map(|r| format!("{} ({})", r.operation.name, r.step)).collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -431,12 +497,12 @@ pub fn past_step(c: &dyn erp::Connector, integ: &erp::Integration, name: &str, s
     let rows: Vec<Row> = steps
         .iter()
         .filter(|s| !s.job_ops.is_empty() && (step.is_some() || integ.ours(&s.operation.id)))
-        .map(|s| Row { work_order: wo.clone(), step: s.id.clone(), operation: s.operation.clone(), materials: vec![], status: s.status.clone(), step_status: s.status.clone(), nested: s.nested, sheets: 0, parts: 0, finished: true })
+        .map(|s| Row { work_order: WorkOrderRef { op_id: s.id.clone(), ..wo.clone() }, step: s.id.clone(), operation: s.operation.clone(), materials: vec![], status: s.status.clone(), step_status: s.status.clone(), nested: s.nested, sheets: 0, parts: 0, finished: true })
         .collect();
     if rows.is_empty() {
-        return Err(format!("Work order {} runs nothing on this shop's operations. Its steps: {}.", wo.name, steps.iter().map(|s| s.operation.name.as_str()).collect::<Vec<_>>().join(", ")));
+        return Err(format!("Work order {} runs nothing on this shop's operations. Its steps: {}.", wo.label(), steps.iter().map(|s| s.operation.name.as_str()).collect::<Vec<_>>().join(", ")));
     }
-    let row = find_row(&rows, &wo.name, step)?.clone();
+    let row = find_row(&rows, &wo.id, step)?.clone();
     let group = erp::Group { operation: row.operation.clone(), ..Default::default() };
     Ok((row, group))
 }

@@ -8,7 +8,8 @@
 //!   operations, with the DXF attachment ids;
 //! - `POST /api/work-orders`: a work order from those job operations;
 //! - `PUT /api/work-orders/{wo}/operations/{op}/nesting-setup`: the nest
-//!   (sheets, parts per sheet, quantity per job operation, unplaced parts).
+//!   (sheets, parts per sheet, quantity per job operation, unplaced parts);
+//! - `POST /api/attachments`: the nest report, on the work-order operation.
 
 use super::http::Client;
 use super::*;
@@ -21,6 +22,15 @@ const PAGE: usize = 500;
 const MANIFEST_MAX: usize = 500;
 /// A work order takes at most 500 job operations.
 const WORK_ORDER_MAX: usize = 500;
+
+/// The description on a nest report this app put on a work-order step: the
+/// next send replaces the files carrying it and no others (F42).
+const REPORT_MARK: &str = "Nest report from nestpro";
+/// Jobs asked for in one request, and rows of theirs per page (F43).
+const JOBS_MAX: usize = 200;
+const ROWS: usize = 1000;
+/// How far a stock item's side may be from the sheet's, mm (F40).
+const SIDE_TOL: f64 = 1.0;
 
 /// Values Fulcrum accepts for `nestingSoftware` (WorkOrderNestingSetupNestingSoftwareEnum).
 pub const SOFTWARE: [&str; 11] = ["unknown", "proNest", "nestingCenter", "radan", "lantek", "drAbe", "boost", "sigmaNest", "cadman", "fulcrum", "metamation"];
@@ -38,11 +48,134 @@ impl Fulcrum {
         Fulcrum { http: Client::new(base, token, "Fulcrum"), units, approve, software }
     }
 
-    /// Find a catalog item's id by its number (exact, any case).
+    /// Find a catalog item's id by its number (exact, any case), its latest
+    /// revision first. Asking for the latest only would miss stock sheets:
+    /// Fulcrum leaves many of them unmarked (F40).
     pub fn item_id_by_number(&self, number: &str) -> Result<Option<String>, String> {
-        let body = serde_json::json!({ "numbers": [{ "query": number.trim(), "mode": "equal", "casingOption": "caseInsensitive" }], "latestRevision": true });
-        let v: Vec<ItemListDto> = self.http.post_json("/api/items/list/v2", &[("Skip", "0".into()), ("Take", "5".into())], &body)?;
-        Ok(v.into_iter().find(|i| i.number.trim().eq_ignore_ascii_case(number.trim())).map(|i| i.id))
+        let body = serde_json::json!({ "numbers": [{ "query": number.trim(), "mode": "equal", "casingOption": "caseInsensitive" }] });
+        let v: Vec<ItemListDto> = self.http.post_json("/api/items/list/v2", &[("Skip", "0".into()), ("Take", "50".into())], &body)?;
+        let mut same: Vec<ItemListDto> = v.into_iter().filter(|i| i.number.trim().eq_ignore_ascii_case(number.trim())).collect();
+        same.sort_by_key(|i| !i.is_latest());
+        Ok(same.into_iter().next().map(|i| i.id))
+    }
+
+    /// Every row a request lists for these jobs.
+    fn rows_of_jobs<T: serde::de::DeserializeOwned + Default>(&self, path: &str, jobs: &[&str]) -> Result<Vec<T>, String> {
+        let mut out = vec![];
+        for page in 0..50 {
+            let q = [("skip", (page * ROWS).to_string()), ("take", ROWS.to_string())];
+            let p: Paged<T> = self.http.post_json(path, &q, &serde_json::json!({ "jobIds": jobs }))?;
+            let n = p.data.len();
+            out.extend(p.data);
+            if !p.has_next_page || n == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The stock items cut from a material, archived ones left out (F40).
+    fn stock_of(&self, material_id: &str) -> Result<Vec<ItemListDto>, String> {
+        let body = serde_json::json!({ "materialIds": [material_id], "isArchived": false });
+        self.http.post_json("/api/items/list/v2", &[("Skip", "0".into()), ("Take", PAGE.to_string())], &body)
+    }
+
+    /// F48: the numbers of these work orders, by id: the nesting list names
+    /// them without. Any that can't be read keeps going by its name.
+    fn order_numbers(&self, ids: &[String]) -> std::collections::HashMap<String, i64> {
+        let mut out = std::collections::HashMap::new();
+        for some in ids.chunks(PAGE) {
+            let q = [("Skip", "0".to_string()), ("Take", PAGE.to_string())];
+            let r: Result<PagedOrBare<WorkOrderDto>, String> = self.http.post_json("/api/work-orders/list", &q, &serde_json::json!({ "workOrderIds": some }));
+            out.extend(r.into_iter().flat_map(PagedOrBare::rows).filter_map(|w| Some((w.id, w.number?))));
+        }
+        out
+    }
+
+    /// Each sheet's stock item id: the number typed for it, else the stock
+    /// item of its material and size (F40). A sheet without one is a fault.
+    fn sheet_items(&self, nest: &NestReport, typed: &str, res: &mut SendResult) -> Vec<Option<String>> {
+        let mut numbers: std::collections::HashMap<String, Option<String>> = Default::default();
+        let mut stock: std::collections::HashMap<String, Result<Vec<ItemListDto>, String>> = Default::default();
+        let mut out = vec![];
+        for (k, s) in nest.sheets.iter().enumerate() {
+            let n = if s.item.trim().is_empty() { typed.trim() } else { s.item.trim() };
+            let mut id = None;
+            if !n.is_empty() {
+                id = numbers
+                    .entry(n.to_string())
+                    .or_insert_with(|| {
+                        let r = self.item_id_by_number(n);
+                        match &r {
+                            Ok(Some(_)) => {}
+                            Ok(None) => res.issues.push(format!("No Fulcrum item is numbered \"{n}\", so the stock was looked up by material and size.")),
+                            Err(e) => res.issues.push(format!("Couldn't look up the sheet item \"{n}\": {e}")),
+                        }
+                        r.ok().flatten()
+                    })
+                    .clone();
+            }
+            if id.is_none() {
+                let r2 = |x: f64| (x * 100.0).round() / 100.0;
+                let size = format!("{} × {} {}", r2(s.w_mm / self.units.mm()), r2(s.h_mm / self.units.mm()), if self.units == Units::Inch { "in" } else { "mm" });
+                let found = if s.material_id.is_empty() {
+                    Err("the job's material isn't linked to a Fulcrum material".to_string())
+                } else {
+                    match stock.entry(s.material_id.clone()).or_insert_with(|| self.stock_of(&s.material_id)) {
+                        Ok(items) => stock_item(items, s),
+                        Err(e) => Err(format!("couldn't look up the stock: {e}")),
+                    }
+                };
+                match found {
+                    Ok(i) => id = Some(i),
+                    Err(why) => res.faults.push(format!("Sheet {} ({size}) has no stock item: {why}. Type the item number under Sheet stock item and send again.", k + 1)),
+                }
+            }
+            out.push(id);
+        }
+        out
+    }
+}
+
+/// F47: the sizes of a material's full sheets, long side first, mm, each
+/// once, largest first.
+fn full_sheet_sizes(items: &[ItemListDto]) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = vec![];
+    for m in items.iter().filter_map(|i| i.material_details.as_ref()).filter(|m| !m.is_remnant) {
+        let side = |x: Option<f64>| Some((thickness_mm(x, m.unit.as_deref())? * 1000.0).round() / 1000.0);
+        let (Some(a), Some(b)) = (side(m.material_length), side(m.material_width)) else { continue };
+        let (w, h) = (a.max(b), a.min(b));
+        if !out.iter().any(|s| (s.0 - w).abs() <= SIDE_TOL && (s.1 - h).abs() <= SIDE_TOL) {
+            out.push((w, h));
+        }
+    }
+    out.sort_by(|a, b| (b.0 * b.1).total_cmp(&(a.0 * a.1)));
+    out
+}
+
+/// F40: the one stock item of a sheet's size, stored either way round. An
+/// item of the same kind (sheet or remnant) goes first.
+fn stock_item(items: &[ItemListDto], s: &NestSheet) -> Result<String, String> {
+    let near = |a: f64, b: f64| (a - b).abs() <= SIDE_TOL;
+    let fits: Vec<(&ItemListDto, bool)> = items
+        .iter()
+        .filter_map(|i| {
+            let m = i.material_details.as_ref()?;
+            let side = |x: Option<f64>| thickness_mm(x, m.unit.as_deref());
+            let (w, l) = (side(m.material_width)?, side(m.material_length)?);
+            ((near(w, s.w_mm) && near(l, s.h_mm)) || (near(w, s.h_mm) && near(l, s.w_mm))).then_some((i, m.is_remnant))
+        })
+        .collect();
+    let same: Vec<&ItemListDto> = fits.iter().filter(|f| f.1 == s.remnant).map(|f| f.0).collect();
+    let mut pick = if same.is_empty() { fits.iter().map(|f| f.0).collect() } else { same };
+    // An item kept in several revisions: its latest.
+    if pick.len() > 1 && pick.iter().filter(|i| i.is_latest()).count() == 1 && pick.iter().all(|i| i.number == pick[0].number) {
+        pick.retain(|i| i.is_latest());
+    }
+    match &pick[..] {
+        [] => Err("Fulcrum has none of this material and size".into()),
+        [one] => Ok(one.id.clone()),
+        many => Err(format!("Fulcrum has several of this material and size ({})", many.iter().map(|i| i.number.as_str()).collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -206,6 +339,46 @@ dto! {
         pub equipment: Vec<RefDto>,
     }
 
+    pub struct JobRowDto {
+        pub id: String,
+        pub name: String,
+    }
+
+    /// One step of a job, of several jobs' steps.
+    pub struct JobStepDto {
+        pub job_id: String,
+        pub item_to_make: Option<JobStepItemDto>,
+        pub operation: JobStepOpDto,
+    }
+
+    pub struct JobStepItemDto {
+        pub quantity_to_make: Option<f64>,
+        pub item_reference: Option<JobStepItemRefDto>,
+    }
+
+    pub struct JobStepItemRefDto {
+        pub number: Option<String>,
+        pub name: Option<String>,
+    }
+
+    pub struct JobStepOpDto {
+        pub status: String,
+        pub system_operation_id: Option<String>,
+        pub name: Option<String>,
+        pub is_outside_processing: bool,
+        pub routing_step_id: Option<String>,
+    }
+
+    pub struct JobMaterialDto {
+        pub job_id: String,
+        pub input_material: InputMaterialDto,
+    }
+
+    pub struct InputMaterialDto {
+        pub material_name: Option<String>,
+        pub routing_step_id: Option<String>,
+    }
+
     pub struct SaveResultDto {
         pub validation_issues: Vec<IssueDto>,
     }
@@ -221,6 +394,20 @@ dto! {
     pub struct ItemListDto {
         pub id: String,
         pub number: String,
+        pub material_details: Option<StockDto>,
+        pub revision: Option<RevisionDto>,
+    }
+
+    pub struct RevisionDto {
+        pub is_latest_revision: bool,
+    }
+
+    /// The sheet a stock item is (F40).
+    pub struct StockDto {
+        pub material_width: Option<f64>,
+        pub material_length: Option<f64>,
+        pub unit: Option<String>,
+        pub is_remnant: bool,
     }
 
     /// A file kept for an item or a job (F39).
@@ -230,6 +417,7 @@ dto! {
         /// another id and this same one.
         pub file_id: Option<String>,
         pub name: Option<String>,
+        pub description: Option<String>,
         pub size: Option<u64>,
     }
 
@@ -275,6 +463,12 @@ fn ref_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RefDto, D::Erro
     Ok(Option::<RefDto>::deserialize(d)?.unwrap_or_default())
 }
 
+impl ItemListDto {
+    fn is_latest(&self) -> bool {
+        self.revision.as_ref().is_some_and(|r| r.is_latest_revision)
+    }
+}
+
 impl RefDto {
     fn to_ref(&self) -> Ref {
         Ref { id: self.id.clone().unwrap_or_default(), name: self.name.clone().unwrap_or_default() }
@@ -287,6 +481,15 @@ impl RefDto {
 pub enum PagedOrBare<T: Default> {
     Paged(Paged<T>),
     Bare(Vec<T>),
+}
+
+impl<T: Default> PagedOrBare<T> {
+    fn rows(self) -> Vec<T> {
+        match self {
+            PagedOrBare::Paged(p) => p.data,
+            PagedOrBare::Bare(v) => v,
+        }
+    }
 }
 
 pub fn step_from(o: WoOpDto) -> WorkOrderStep {
@@ -394,9 +597,9 @@ fn r4(x: f64) -> f64 {
     (x * 1e4).round() / 1e4
 }
 
-/// The nest in Fulcrum's form, in `units`; `sheet_item` gives the id of the
-/// stock item a sheet is cut from, when known.
-pub fn setup_body(nest: &NestReport, units: Units, software: &str, sheet_item: impl Fn(&NestSheet) -> Option<String>) -> NestingSetupSave {
+/// The nest in Fulcrum's form, in `units`; `items` holds the id of the stock
+/// item each sheet is cut from, when known.
+pub fn setup_body(nest: &NestReport, units: Units, software: &str, items: &[Option<String>]) -> NestingSetupSave {
     let u = units.mm();
     NestingSetupSave {
         nesting_software: software.to_string(),
@@ -423,7 +626,7 @@ pub fn setup_body(nest: &NestReport, units: Units, software: &str, sheet_item: i
                 runtime_seconds: s.runtime_s.round(),
                 count: s.count.max(1),
                 page_number: k as u32 + 1,
-                item_id: sheet_item(s),
+                item_id: items.get(k).cloned().flatten(),
                 sheet_name: s.name.clone(),
                 parts: s.parts.iter().map(|(n, q)| SavePlatePart { part_number: n.clone(), quantity: *q }).collect(),
             })
@@ -461,7 +664,7 @@ pub fn group_from(g: GroupDto) -> Group {
         nests: g
             .work_order_operations
             .into_iter()
-            .map(|w| NestRef { work_order: w.work_order.to_ref(), op_id: w.work_order_operation_id, status: s(&w.status), op_status: s(&w.operation_status), sheets: w.sheet_count, parts: w.part_count, machine_s: w.machine_time_seconds, nested: w.is_nested })
+            .map(|w| NestRef { work_order: w.work_order.to_ref(), number: None, op_id: w.work_order_operation_id, status: s(&w.status), op_status: s(&w.operation_status), sheets: w.sheet_count, parts: w.part_count, machine_s: w.machine_time_seconds, nested: w.is_nested })
             .collect(),
     }
 }
@@ -539,8 +742,13 @@ pub fn package_from(m: ManifestDto) -> WorkPackage {
 
 fn issue_text(i: &IssueDto) -> String {
     let what = if i.kind == "plate" { format!("Sheet {}", i.index + 1) } else { format!("Part {}", i.index + 1) };
-    let sev = if i.severity == "error" { "error" } else { "warning" };
+    let sev = if is_fault(i) { "error" } else { "warning" };
     format!("{what} ({sev}): {}", i.message)
+}
+
+/// F41: an error means the stored nest can't be tracked or costed.
+fn is_fault(i: &IssueDto) -> bool {
+    i.severity.eq_ignore_ascii_case("error")
 }
 
 impl Connector for Fulcrum {
@@ -558,10 +766,12 @@ impl Connector for Fulcrum {
         if f.flat_only {
             body["materialForms"] = serde_json::json!(["sheet", "plate"]);
         }
-        if !f.search.trim().is_empty() {
-            body["search"] = f.search.trim().into();
+        // F48: "WO-4312" is number 4312 to Fulcrum.
+        let search = order_number(&f.search).map_or(f.search.trim().to_string(), |n| n.to_string());
+        if !search.is_empty() {
+            body["search"] = search.into();
         }
-        let mut out = vec![];
+        let mut out: Vec<Group> = vec![];
         for page in 0..50 {
             let q = [("Skip", (page * PAGE).to_string()), ("Take", PAGE.to_string())];
             let p: Paged<GroupDto> = self.http.post_json("/api/nesting/nestable-jobs/list", &q, &body)?;
@@ -570,6 +780,13 @@ impl Connector for Fulcrum {
             if !p.has_next_page || n == 0 {
                 break;
             }
+        }
+        let mut ids: Vec<String> = out.iter().flat_map(|g| g.nests.iter().map(|n| n.work_order.id.clone())).filter(|i| is_id(i)).collect();
+        ids.sort();
+        ids.dedup();
+        let numbers = self.order_numbers(&ids);
+        for n in out.iter_mut().flat_map(|g| &mut g.nests) {
+            n.number = numbers.get(&n.work_order.id).copied();
         }
         Ok(out)
     }
@@ -626,10 +843,11 @@ impl Connector for Fulcrum {
                 });
                 let c: CreatedDto = self.http.post_json("/api/work-orders", &[], &body)?;
                 res.created = true;
+                let made = |op_id: String| WorkOrderRef { number: self.order_numbers(std::slice::from_ref(&c.id)).get(&c.id).copied(), id: c.id.clone(), op_id, name: job_name.into() };
                 let list: Vec<WoOpDto> = match self.http.post_json(&format!("/api/work-orders/{}/operations/list", c.id), &[], &serde_json::json!({})) {
                     Ok(l) => l,
                     Err(e) => {
-                        res.work_order = Some(WorkOrderRef { id: c.id.clone(), op_id: String::new(), name: job_name.into() });
+                        res.work_order = Some(made(String::new()));
                         res.error = Some(format!("Work order made, but its operation couldn't be read: {e}"));
                         return Ok(res);
                     }
@@ -637,11 +855,11 @@ impl Connector for Fulcrum {
                 let first = ops.first().cloned().unwrap_or_default();
                 let op = list.iter().find(|o| o.job_operations.iter().any(|j| j.job_operation_id == first.1 && (j.job_id.is_empty() || j.job_id == first.0))).or_else(|| list.iter().min_by_key(|o| o.order));
                 let Some(op) = op else {
-                    res.work_order = Some(WorkOrderRef { id: c.id.clone(), op_id: String::new(), name: job_name.into() });
+                    res.work_order = Some(made(String::new()));
                     res.error = Some("Work order made, but it has no operation to store the nest on.".into());
                     return Ok(res);
                 };
-                WorkOrderRef { id: c.id, op_id: op.id.clone(), name: job_name.into() }
+                made(op.id.clone())
             }
         };
         res.work_order = Some(wo.clone());
@@ -649,30 +867,34 @@ impl Connector for Fulcrum {
             res.error = Some("The work order's operation isn't known — forget the work order and send again.".into());
             return Ok(res);
         }
-        // Each sheet's stock item, if one is named: its own (F36: each
-        // material's job names its own), else the job's. Looked up once each.
-        let mut items: std::collections::HashMap<String, String> = Default::default();
-        let mut looked: Vec<String> = vec![];
-        for s in &nest.sheets {
-            let n = if s.item.trim().is_empty() { link.sheet_item.trim() } else { s.item.trim() };
-            if n.is_empty() || looked.iter().any(|l| l == n) {
-                continue;
-            }
-            looked.push(n.to_string());
-            match self.item_id_by_number(n) {
-                Ok(Some(id)) => {
-                    items.insert(n.to_string(), id);
-                }
-                Ok(None) => res.issues.push(format!("No Fulcrum item numbered \"{n}\" — its sheets sent without their stock item.")),
-                Err(e) => res.issues.push(format!("Couldn't look up the sheet item \"{n}\": {e}")),
-            }
-        }
-        let body = setup_body(nest, self.units, &self.software, |s| items.get(if s.item.trim().is_empty() { link.sheet_item.trim() } else { s.item.trim() }).cloned());
+        let items = self.sheet_items(nest, &link.sheet_item, &mut res);
+        let body = setup_body(nest, self.units, &self.software, &items);
         match self.http.put_json::<_, SaveResultDto>(&format!("/api/work-orders/{}/operations/{}/nesting-setup", wo.id, wo.op_id), &body) {
-            Ok(r) => res.issues.extend(r.validation_issues.iter().map(issue_text)),
-            Err(e) => res.error = Some(format!("Couldn't store the nest: {e}")),
+            Ok(r) => {
+                for i in &r.validation_issues {
+                    if is_fault(i) { res.faults.push(issue_text(i)) } else { res.issues.push(issue_text(i)) }
+                }
+            }
+            Err(e) => {
+                res.error = Some(format!("Couldn't store the nest: {e}"));
+                res.issues.append(&mut res.faults);
+            }
         }
         Ok(res)
+    }
+
+    fn attach_reports(&self, step: &WorkOrderRef, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+        let owner = serde_json::json!({ "owner": { "type": "workOrderOperation", "id": step.op_id } });
+        let before: Vec<AttachmentDto> = self.http.post_json("/api/attachments/list", &[("Skip", "0".into()), ("Take", PAGE.to_string())], &owner)?;
+        // The new ones first: a failed upload leaves the earlier ones there.
+        for (name, pdf) in files {
+            let form = [("Detail.Owner.Type", "workOrderOperation"), ("Detail.Owner.Id", step.op_id.as_str()), ("Detail.Description", REPORT_MARK), ("Detail.IsNoteAttachment", "false")];
+            let _: CreatedDto = self.http.post_file("/api/attachments", &form, name, "application/pdf", pdf)?;
+        }
+        for old in before.iter().filter(|a| a.description.as_deref() == Some(REPORT_MARK) && is_id(&a.id)) {
+            self.http.delete(&format!("/api/attachments/{}", old.id)).map_err(|e| format!("the new one is there, but the earlier one couldn't be removed: {e}"))?;
+        }
+        Ok(())
     }
 
     fn stations(&self) -> Result<Vec<StationInfo>, String> {
@@ -689,6 +911,61 @@ impl Connector for Fulcrum {
         }
         out.sort_by(|a, b| b.nestable.cmp(&a.nestable).then(a.op.name.to_lowercase().cmp(&b.op.name.to_lowercase())));
         Ok(out)
+    }
+
+    /// F43: the steps of open jobs on nestable operations with no material
+    /// tied to them, which `nestable-jobs/list` doesn't show.
+    fn unlisted(&self) -> Result<Vec<Unlisted>, String> {
+        let nestable: std::collections::HashSet<String> = self.stations()?.into_iter().filter(|s| s.nestable).map(|s| s.op.id).collect();
+        if nestable.is_empty() {
+            return Ok(vec![]);
+        }
+        let open = serde_json::json!({ "statuses": ["approved", "scheduled", "inProgress"], "hasIncompleteOperations": true });
+        let mut jobs: Vec<JobRowDto> = vec![];
+        for page in 0..50 {
+            let q = [("Skip", (page * PAGE).to_string()), ("Take", PAGE.to_string())];
+            let v: Vec<JobRowDto> = self.http.post_json("/api/jobs/list", &q, &open)?;
+            let n = v.len();
+            jobs.extend(v);
+            if n < PAGE {
+                break;
+            }
+        }
+        let mut out = vec![];
+        for some in jobs.chunks(JOBS_MAX) {
+            let ids: Vec<&str> = some.iter().map(|j| j.id.as_str()).collect();
+            let materials: Vec<JobMaterialDto> = self.rows_of_jobs("/api/jobs/routing/input-materials/list", &ids)?;
+            let steps: Vec<JobStepDto> = self.rows_of_jobs("/api/jobs/operations/list", &ids)?;
+            for s in steps {
+                let o = &s.operation;
+                let op = o.system_operation_id.clone().unwrap_or_default();
+                // A step added on the job alone has no routing step to tie a material to.
+                let Some(step) = o.routing_step_id.as_deref().filter(|x| !x.is_empty()) else { continue };
+                if !nestable.contains(&op) || o.is_outside_processing || matches!(o.status.as_str(), "complete" | "cancelled") {
+                    continue;
+                }
+                let mine = || materials.iter().filter(|m| m.job_id == s.job_id).map(|m| &m.input_material);
+                if mine().any(|m| m.routing_step_id.as_deref() == Some(step)) {
+                    continue;
+                }
+                let mut loose: Vec<String> = mine().filter(|m| m.routing_step_id.as_deref().unwrap_or("").is_empty()).filter_map(|m| m.material_name.clone()).collect();
+                loose.sort();
+                loose.dedup();
+                let item = s.item_to_make.as_ref();
+                let name = item.and_then(|i| i.item_reference.as_ref()).and_then(|r| r.number.clone().filter(|n| !n.is_empty()).or_else(|| r.name.clone())).unwrap_or_default();
+                let job = some.iter().find(|j| j.id == s.job_id).map_or(String::new(), |j| j.name.clone());
+                out.push(Unlisted { job: Ref { id: s.job_id.clone(), name: job }, item: name, qty: item.and_then(|i| i.quantity_to_make).unwrap_or(0.0), operation: Ref { id: op, name: o.name.clone().unwrap_or_default() }, materials: loose });
+            }
+        }
+        out.sort_by(|a, b| a.job.name.cmp(&b.job.name).then(a.item.cmp(&b.item)));
+        Ok(out)
+    }
+
+    fn sheet_sizes(&self, material_id: &str) -> Result<Vec<(f64, f64)>, String> {
+        if material_id.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(full_sheet_sizes(&self.stock_of(material_id)?))
     }
 
     fn work_order_steps(&self, work_order_id: &str) -> Result<Vec<WorkOrderStep>, String> {
@@ -724,7 +1001,7 @@ impl Connector for Fulcrum {
         Ok(out)
     }
 
-    fn work_order_named(&self, name: &str) -> Result<Option<Ref>, String> {
+    fn work_order_named(&self, name: &str) -> Result<Option<WorkOrderRef>, String> {
         // AG16: by number when the name is one ("WO-4312" or "4312"), else by name.
         let n = name.trim();
         let digits = n.trim_start_matches(|c: char| !c.is_ascii_digit());
@@ -733,11 +1010,7 @@ impl Connector for Fulcrum {
             _ => serde_json::json!({ "names": [n] }),
         };
         let v: PagedOrBare<WorkOrderDto> = self.http.post_json("/api/work-orders/list", &[("Skip", "0".into()), ("Take", "50".into())], &body)?;
-        let rows = match v {
-            PagedOrBare::Paged(p) => p.data,
-            PagedOrBare::Bare(v) => v,
-        };
-        Ok(rows.into_iter().next().map(|w| Ref { id: w.id, name: w.name.filter(|x| !x.trim().is_empty()).unwrap_or_else(|| w.number.map_or(String::new(), |k| k.to_string())) }))
+        Ok(v.rows().into_iter().next().map(|w| WorkOrderRef { id: w.id, op_id: String::new(), name: w.name.filter(|x| !x.trim().is_empty()).unwrap_or_else(|| w.number.map_or(String::new(), |k| k.to_string())), number: w.number }))
     }
 
     fn line_instructions(&self, job_id: &str, item_to_make_id: &str) -> Result<Vec<(String, String, String)>, String> {
@@ -826,7 +1099,7 @@ pub(crate) mod tests {
         NestReport {
             machine: "Laser 1".into(),
             parts: vec![NestPart { number: "BRK-1".into(), qty: 10, area_mm2: 645.16, contour_mm: 254.0, item_id: "it1".into(), per_op: vec![("j".into(), "jo1".into(), 10)] }],
-            sheets: vec![NestSheet { w_mm: 3048.0, h_mm: 1524.0, count: 2, runtime_s: 300.4, name: "J-1".into(), parts: vec![("BRK-1".into(), 5)], item: String::new() }],
+            sheets: vec![NestSheet { w_mm: 3048.0, h_mm: 1524.0, count: 2, runtime_s: 300.4, name: "J-1".into(), parts: vec![("BRK-1".into(), 5)], ..Default::default() }],
             unplaced: vec![Unplaced { file_id: "a".into(), file_name: "BRK-1.dxf".into(), qty: 2, reason: "10 of 12 placed".into() }],
             notes: vec![],
         }
@@ -834,7 +1107,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_nest_is_sent_in_inches_or_mm() {
-        let b = setup_body(&report(), Units::Inch, "unknown", |_| Some("sheetitem".into()));
+        let b = setup_body(&report(), Units::Inch, "unknown", &[Some("sheetitem".into())]);
         assert_eq!((b.parts[0].surface_area, b.parts[0].contours_length), (1.0, 10.0));
         assert_eq!((b.plates[0].dimension_x, b.plates[0].dimension_y, b.plates[0].count, b.plates[0].runtime_seconds, b.plates[0].page_number), (120.0, 60.0, 2, 300.0, 1));
         assert_eq!(b.plates[0].item_id.as_deref(), Some("sheetitem"));
@@ -842,7 +1115,7 @@ pub(crate) mod tests {
         assert_eq!(v["parts"][0]["jobOperationQuantities"][0]["jobOperationId"], "jo1");
         assert_eq!(v["unplacedParts"][0]["quantity"], 2);
         assert_eq!(v["nestingSoftware"], "unknown");
-        let mm = setup_body(&report(), Units::Millimeter, "lantek", |_| None);
+        let mm = setup_body(&report(), Units::Millimeter, "lantek", &[]);
         assert_eq!((mm.plates[0].dimension_x, mm.parts[0].surface_area), (3048.0, 645.16));
         assert!(serde_json::to_value(&mm).unwrap()["plates"][0].get("itemId").is_none());
     }
@@ -854,6 +1127,7 @@ pub(crate) mod tests {
         let f = Fulcrum::new(&url, "tok123".into(), Units::Inch, false, "lantek");
         let w = f.work_order_named("WO-4312").unwrap().unwrap();
         assert_eq!((w.id.as_str(), w.name.as_str()), ("6650a1a1a1a1a1a1a1a1a1a1", "4312 - 2.5MM 304L"));
+        assert_eq!((w.label().as_str(), w.about()), ("WO-4312", "2.5MM 304L"));
         assert!(seen.lock().unwrap()[0].2.contains(r#""numbers":[4312]"#));
         let (url, seen) = mock(vec![("/api/work-orders/list", 200, r#"[]"#.into())]);
         let f = Fulcrum::new(&url, "tok123".into(), Units::Inch, false, "lantek");
@@ -922,7 +1196,7 @@ pub(crate) mod tests {
         let wp = f.work_package(&[("6650aaaaaaaaaaaaaaaaaaaa".into(), "jo1".into(), "itm1".into())]).unwrap();
         assert_eq!(wp.parts.len(), 1);
         assert_eq!(f.download(wp.parts[0].dxf().unwrap()).unwrap(), b"0\nEOF\n");
-        let link = ErpJob { provider: Provider::Fulcrum, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sheet_item: "SHT-304-14".into(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false };
+        let link = ErpJob { provider: Provider::Fulcrum, material_id: String::new(), material_name: String::new(), operation_id: String::new(), operation_name: String::new(), work_order: None, sent: None, sent_nest: String::new(), sheet_sizes: vec![], sheet_item: "SHT-304-14".into(), step_materials: vec![], papers: vec![], papers_dir: String::new(), past: false };
         let r = f.send_nest("W45 304 1/4", &link, &[("6650aaaaaaaaaaaaaaaaaaaa".into(), "jo1".into())], &report()).unwrap();
         assert!(r.created && r.error.is_none(), "{:?}", r.error);
         assert_eq!(r.work_order.as_ref().unwrap().op_id, "woop9");
@@ -953,6 +1227,143 @@ pub(crate) mod tests {
         let seen = seen_all.lock().unwrap();
         let again: Vec<&str> = seen[n..].iter().map(|s| s.0.as_str()).collect();
         assert_eq!(again, vec!["PUT /api/work-orders/6650cccccccccccccccccccc/operations/woop9/nesting-setup"]);
+    }
+
+    const STEP: &str = "6650eeeeeeeeeeeeeeeeeeee";
+    /// Two jobs on the laser: J-1001's material is tied to its cutting step,
+    /// J-1002's to none; J-1003 has no material; the brake, a step already
+    /// cut and a step sent out are never listed (F43).
+    pub(crate) fn unlisted_answers() -> Vec<(&'static str, u16, String)> {
+        let op = |job: &str, item: &str, qty: u32, op: &str, name: &str, step: &str, status: &str, out: bool| {
+            format!(r#"{{"jobId":"{job}","itemToMake":{{"quantityToMake":{qty},"itemReference":{{"number":"{item}","name":"{item}","revision":null}},"costBreakdown":null}},"operation":{{"id":"x","status":"{status}","systemOperationId":"{op}","name":"{name}","routingStepId":{step},"isOutsideProcessing":{out},"workOrderId":null}}}}"#)
+        };
+        let rows = [
+            op("j1", "PLT-1", 4, "op-laser", "Laser Cut", "\"s1\"", "ready", false),
+            op("j2", "PLT-2", 25, "op-laser", "Laser Cut", "\"s2\"", "pending", false),
+            op("j2", "PLT-2", 25, "op-brake", "Brake", "\"s2b\"", "pending", false),
+            op("j3", "PLT-3", 1, "op-laser", "Laser Cut", "\"s3\"", "pending", false),
+            op("j3", "PLT-4", 1, "op-laser", "Laser Cut", "\"s4\"", "complete", false),
+            op("j3", "PLT-5", 1, "op-laser", "Laser Cut", "\"s5\"", "pending", true),
+            op("j3", "PLT-6", 1, "op-laser", "Laser Cut", "null", "pending", false),
+        ];
+        let mat = |job: &str, name: &str, step: &str| format!(r#"{{"jobId":"{job}","routingId":"r","inputMaterial":{{"materialName":"{name}","routingStepId":{step}}}}}"#);
+        let page = |rows: &[String]| format!(r#"{{"data":[{}],"hasNextPage":false,"totalCount":{}}}"#, rows.join(","), rows.len());
+        vec![
+            ("/api/jobs/operations/list", 200, page(&rows)),
+            ("/api/jobs/routing/input-materials/list", 200, page(&[mat("j1", "304 SS 1/4", "\"s1\""), mat("j2", "A36 Plate 1/4", "null"), mat("j2", "A36 Plate 1/4", "null")])),
+            ("/api/jobs/list", 200, r#"[{"id":"j1","name":"J-1001"},{"id":"j2","name":"J-1002"},{"id":"j3","name":"J-1003"}]"#.into()),
+            ("/api/operations/list", 200, r#"[{"id":"op-laser","name":"Laser Cut","isNestable":true},{"id":"op-brake","name":"Brake","isNestable":false}]"#.into()),
+        ]
+    }
+
+    /// F43: work whose material is tied to no cutting step is found and says why.
+    #[test]
+    fn work_without_a_material_on_its_cutting_step_is_found() {
+        let (url, seen) = mock(unlisted_answers());
+        let f = Fulcrum::new(&url, "tok".into(), Units::Inch, false, "unknown");
+        let v = f.unlisted().unwrap();
+        let got: Vec<_> = v.iter().map(|u| (u.job.name.as_str(), u.item.as_str(), u.qty, u.why())).collect();
+        assert_eq!(got, [("J-1002", "PLT-2", 25.0, "A36 Plate 1/4 isn't tied to Laser Cut".into()), ("J-1003", "PLT-3", 1.0, "no material on Laser Cut".into())]);
+        assert!(v[0].matches("a36") && v[0].matches(" j-1002 ") && v[0].matches("") && !v[0].matches("304"));
+        // Reading only: the open jobs, then their steps and materials.
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|s| s.0.contains("/list")), "{seen:?}");
+        assert!(seen.iter().any(|s| s.0.contains("/api/jobs/list") && s.2.contains("hasIncompleteOperations")), "{seen:?}");
+    }
+
+    fn planned() -> ErpJob {
+        serde_json::from_value(serde_json::json!({ "provider": "fulcrum", "work_order": { "id": "6650dddddddddddddddddddd", "op_id": STEP, "name": "WO-7" } })).unwrap()
+    }
+
+    /// F47: which sheet size a job starts with, of those the system has.
+    #[test]
+    fn a_job_starts_on_a_sheet_size_the_system_has() {
+        use crate::engine::workorder::starting_size;
+        let item = |w: f64, l: f64, rem: bool| ItemListDto { material_details: Some(StockDto { material_width: Some(w), material_length: Some(l), unit: Some("inch".into()), is_remnant: rem }), ..Default::default() };
+        let sizes = full_sheet_sizes(&[item(48.0, 96.0, false), item(60.0, 120.0, false), item(120.0, 60.0, false), item(96.0, 240.0, false), item(30.0, 30.0, true), ItemListDto::default()]);
+        let (big, table, small) = ((6096.0, 2438.4), (3048.0, 1524.0), (2438.4, 1219.2));
+        assert_eq!(sizes, [big, table, small], "each size once, no remnant");
+        let part = |w: f64, h: f64| vec![crate::nest::Part { w, h, ..crate::nest::Part::from_geo("P".into(), Default::default(), 1, 0) }];
+        let used = |m: &str, s: (f64, f64)| (m.to_string(), s.0, s.1);
+        let small_part = part(100.0, 50.0);
+        assert_eq!(starting_size(&sizes, &[], "A36", &small_part, 5.0), Some(table), "nothing used yet: up to 10 × 5 ft");
+        assert_eq!(starting_size(&sizes, &[used("304", small)], "A36", &small_part, 5.0), Some(small), "last used for any material");
+        assert_eq!(starting_size(&sizes, &[used("304", small), used("A36", big)], "A36", &small_part, 5.0), Some(big), "last used for this one first");
+        assert_eq!(starting_size(&sizes, &[used("A36", (2000.0, 1000.0))], "A36", &small_part, 5.0), Some(table), "a size it no longer has isn't used");
+        assert_eq!(starting_size(&sizes, &[used("A36", small)], "A36", &part(1300.0, 2500.0), 5.0), Some(table), "a part too long for the last one");
+        assert_eq!(starting_size(&sizes, &[], "A36", &part(3200.0, 100.0), 5.0), Some(big));
+        assert_eq!(starting_size(&sizes, &[], "A36", &part(7000.0, 100.0), 5.0), None);
+        assert_eq!(starting_size(&[], &[], "A36", &small_part, 5.0), None);
+    }
+
+    #[test]
+    fn a_sheets_stock_item_is_found_by_its_material_and_size() {
+        // F40: 120 × 60 in, stored the other way round; the remnant of that size isn't taken for a full sheet.
+        let item = |id: &str, w: f64, l: f64, unit: &str, rem: bool| ItemListDto { id: id.into(), number: format!("N-{id}"), material_details: Some(StockDto { material_width: Some(w), material_length: Some(l), unit: Some(unit.into()), is_remnant: rem }), revision: None };
+        let items = [item("rem", 60.0, 120.0, "inch", true), item("full", 60.0, 120.0, "inch", false), item("mm", 1000.0, 2000.0, "millimeter", false), item("bit", 60.0, 30.0, "inch", true), ItemListDto { id: "part".into(), ..Default::default() }];
+        let sheet = |w: f64, h: f64, remnant: bool| NestSheet { w_mm: w, h_mm: h, remnant, ..Default::default() };
+        assert_eq!(stock_item(&items, &sheet(3048.0, 1524.0, false)).as_deref(), Ok("full"));
+        assert_eq!(stock_item(&items, &sheet(3048.0, 1524.0, true)).as_deref(), Ok("rem"));
+        assert_eq!(stock_item(&items, &sheet(2000.0, 1000.0, false)).as_deref(), Ok("mm"));
+        assert_eq!(stock_item(&items, &sheet(762.0, 1524.0, false)).as_deref(), Ok("bit"), "the only one of the size");
+        assert!(stock_item(&items, &sheet(3048.0, 1500.0, false)).unwrap_err().contains("none of this material and size"));
+        let two = [item("a", 60.0, 120.0, "inch", false), item("b", 120.0, 60.0, "inch", false)];
+        assert!(stock_item(&two, &sheet(3048.0, 1524.0, false)).unwrap_err().contains("N-a, N-b"), "never guessed between two");
+        let mut revs = two;
+        revs.iter_mut().for_each(|i| i.number = "SHT".into());
+        revs[1].revision = Some(RevisionDto { is_latest_revision: true });
+        assert_eq!(stock_item(&revs, &sheet(3048.0, 1524.0, false)).as_deref(), Ok("b"), "one item in two revisions: its latest");
+    }
+
+    #[test]
+    fn a_nest_the_system_cant_track_is_a_fault_and_not_a_remark() {
+        // F40, F41: found by material and size, sent with the sheet.
+        let stock = r#"[{"id":"stock-60x120","number":"A36 60x120","materialDetails":{"materialWidth":60,"materialLength":120,"unit":"inch","isRemnant":false}}]"#;
+        let (url, seen) = mock(vec![("/api/items/list/v2", 200, stock.into()), ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into())]);
+        let f = Fulcrum::new(&url, "t".into(), Units::Inch, false, "unknown");
+        let mut nest = report();
+        nest.sheets[0].material_id = "ST-A36-Sheet-0.1196".into();
+        let r = f.send_nest("J", &planned(), &[], &nest).unwrap();
+        assert!(r.error.is_none() && r.faults.is_empty() && r.issues.is_empty(), "{r:?}");
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].2.contains(r#""materialIds":["ST-A36-Sheet-0.1196"]"#), "{}", seen[0].2);
+            assert!(!seen[0].2.contains("latestRevision"), "a live system leaves stock sheets out of its latest revisions");
+            let b: serde_json::Value = serde_json::from_str(&seen[1].2).unwrap();
+            assert_eq!(b["plates"][0]["itemId"], "stock-60x120");
+        }
+        // A number that is no item's falls back to the material and size.
+        let mut typo = planned();
+        typo.sheet_item = "A36 60x12O".into();
+        let r = f.send_nest("J", &typo, &[], &nest).unwrap();
+        assert!(r.faults.is_empty() && r.issues[0].contains("A36 60x12O"), "{r:?}");
+        // A size it doesn't stock: stored, with what is wrong and Fulcrum's own error.
+        let (url, _) = mock(vec![("/api/items/list/v2", 200, stock.into()), ("/nesting-setup", 200, r#"{"validationIssues":[{"type":"plate","severity":"error","index":0,"message":"No material item"},{"type":"part","severity":"warning","index":0,"message":"No time"}]}"#.into())]);
+        let f = Fulcrum::new(&url, "t".into(), Units::Inch, false, "unknown");
+        nest.sheets[0].w_mm = 2540.0;
+        let r = f.send_nest("J", &planned(), &[], &nest).unwrap();
+        assert!(r.error.is_none());
+        assert_eq!(r.faults, vec!["Sheet 1 (100 × 60 in) has no stock item: Fulcrum has none of this material and size. Type the item number under Sheet stock item and send again.".to_string(), "Sheet 1 (error): No material item".to_string()]);
+        assert_eq!(r.issues, vec!["Part 1 (warning): No time".to_string()]);
+    }
+
+    #[test]
+    fn the_nest_report_takes_the_place_of_the_one_sent_before() {
+        // F42: only the files this app put there are replaced, after the new one is up.
+        let list = format!(r#"[{{"id":"6650f1f1f1f1f1f1f1f1f1f1","name":"old.pdf","description":"{REPORT_MARK}"}},{{"id":"6650f2f2f2f2f2f2f2f2f2f2","name":"theirs.pdf","description":"Set-up sheet"}},{{"id":"6650f3f3f3f3f3f3f3f3f3f3","name":"photo.jpg"}}]"#);
+        let step = planned().work_order.unwrap();
+        let files = [("WO-7 A36.pdf".to_string(), b"%PDF-one".to_vec()), ("WO-7 5052.pdf".to_string(), b"%PDF-two".to_vec())];
+        let (url, seen) = mock(vec![("/api/attachments/list", 200, list.clone()), ("/api/attachments", 200, r#"{"id":"6650f4f4f4f4f4f4f4f4f4f4"}"#.into()), ("/api/attachments/6650f1f1f1f1f1f1f1f1f1f1", 200, String::new())]);
+        Fulcrum::new(&url, "t".into(), Units::Inch, false, "unknown").attach_reports(&step, &files).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|s| s.0.split('?').next().unwrap()).collect::<Vec<_>>(), ["POST /api/attachments/list", "POST /api/attachments", "POST /api/attachments", "DELETE /api/attachments/6650f1f1f1f1f1f1f1f1f1f1"]);
+        assert!(seen[0].2.contains(r#""type":"workOrderOperation""#) && seen[0].2.contains(STEP));
+        assert!(seen[1].2.contains("filename=\"WO-7 A36.pdf\"") && seen[1].2.contains("%PDF-one") && seen[1].2.contains(STEP) && seen[1].2.contains(REPORT_MARK), "{}", seen[1].2);
+        // Refused: the earlier one stays.
+        let (url, seen) = mock(vec![("/api/attachments/list", 200, list), ("/api/attachments", 403, String::new())]);
+        let e = Fulcrum::new(&url, "t".into(), Units::Inch, false, "unknown").attach_reports(&step, &files).unwrap_err();
+        assert!(e.contains("isn't allowed"), "{e}");
+        assert!(!seen.lock().unwrap().iter().any(|s| s.0.starts_with("DELETE")));
     }
 
     #[test]

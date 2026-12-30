@@ -371,7 +371,7 @@ impl Connector for Practice {
         let all: Vec<Case> = cases().into_iter().filter(|c| find.is_empty() || format!("practice-{} {} {}", c.n, c.part, c.customer).to_lowercase().contains(&find)).collect();
         // Every practice order line is on a work order already.
         let open: Vec<OpenOp> = vec![];
-        let nests = all.iter().map(|c| NestRef { work_order: Ref { id: format!("{ID}{}", c.n), name: format!("PRACTICE-{}", c.n) }, op_id: format!("{ID}{}-step", c.n), status: "scheduled".into(), op_status: "Ready".into(), sheets: 0, parts: 0, machine_s: 0.0, nested: false }).collect();
+        let nests = all.iter().map(|c| NestRef { work_order: Ref { id: format!("{ID}{}", c.n), name: format!("PRACTICE-{}", c.n) }, number: None, op_id: format!("{ID}{}-step", c.n), status: "scheduled".into(), op_status: "Ready".into(), sheets: 0, parts: 0, machine_s: 0.0, nested: false }).collect();
         Ok(vec![Group { material: material(), operation: operation(), earliest_start: String::new(), open, nests }])
     }
 
@@ -428,9 +428,9 @@ impl Connector for Practice {
         Ok(JobPapers { notes: c.job_notes.into(), po: line.po.into(), sales_order: format!("SO-{}", 7000 + c.n * 10 + k as u32), routing: vec![], ..Default::default() })
     }
 
-    fn work_order_named(&self, name: &str) -> Result<Option<Ref>, String> {
+    fn work_order_named(&self, name: &str) -> Result<Option<erp::WorkOrderRef>, String> {
         let n: Option<u32> = name.trim().to_lowercase().strip_prefix("practice-").and_then(|k| k.parse().ok());
-        Ok(n.and_then(case).map(|c| Ref { id: format!("{ID}{}", c.n), name: format!("PRACTICE-{}", c.n) }))
+        Ok(n.and_then(case).map(|c| erp::WorkOrderRef { id: format!("{ID}{}", c.n), op_id: String::new(), name: format!("PRACTICE-{}", c.n), number: None }))
     }
 
     /// The practice shop writes its routing notes where the shop it stands

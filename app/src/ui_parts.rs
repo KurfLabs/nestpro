@@ -3008,6 +3008,12 @@ impl App {
             {
                 self.export_checked();
             }
+            if let Some(tip) = self.send_nest_tip() {
+                // ui-check sheets-machining after_export_the_nest_is_sent_from_the_card_and_a_later_change_is_said
+                if ribbon_button(ui, Icon::WorkOrders, "Send\nnest", self.erp.card, true, tip).clicked() {
+                    self.send_nest_here();
+                }
+            }
             // Cutting path and Machine program are on the View tab.
             self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true, "How long the job takes on the machine, sheet by sheet, and what it costs (a panel beside the sheet)").clicked();
         });
@@ -3192,7 +3198,12 @@ impl App {
                     form_field(ui, "Nest on", |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let text = RichText::new(on.line(&size)).size(12.0).color(colour);
+                            // F47: not in the shop's own stock, but a size the
+                            // order system has.
+                            use crate::engine::stockflow::NestOnMode as M;
+                            let order = self.order_sheet().filter(|_| on.listed == 0 && matches!(on.mode, M::NoneInStock | M::NoLibrary));
+                            let line = order.map_or_else(|| on.line(&size), |n| format!("{size}{} (in {n})", if on.picked { " only" } else { "" }));
+                            let text = RichText::new(line).size(12.0).color(colour);
                             let w = ui.painter().layout_no_wrap(text.text().to_string(), FontId::proportional(12.0), colour).size().x;
                             let mut mode = self.cfg.stock.mode();
                             egui::ComboBox::from_id_salt("nest_on_mode")
@@ -3424,9 +3435,21 @@ impl App {
                     chosen = row(ui, s.length, s.width, format!("{}   ·  {} on hand", u.size(s.length, s.width, 0), s.qty)).or(chosen);
                 }
                 ui.separator();
-                ui.label(RichText::new("Standard sizes").size(11.0).color(th().text_dim));
             }
-            for &(w, h) in u.sheet_presets() {
+            // F47: what the job's order system has of the material.
+            let order = self.erp_job.as_ref().filter(|l| !l.sheet_sizes.is_empty());
+            if let Some(l) = order {
+                ui.label(design::caption(ui, format!("In {}", l.provider.name())));
+                for &(w, h) in &l.sheet_sizes {
+                    chosen = row(ui, w, h, u.size(w, h, 0)).or(chosen);
+                }
+                ui.separator();
+            }
+            if order.is_some() || !on.sizes.is_empty() {
+                ui.label(design::caption(ui, "Standard sizes"));
+            }
+            let listed = |w: f64, h: f64| order.is_some_and(|l| l.sheet_sizes.iter().any(|s| (s.0 - w).abs() <= 1.0 && (s.1 - h).abs() <= 1.0));
+            for &(w, h) in u.sheet_presets().iter().filter(|s| !listed(s.0, s.1)) {
                 chosen = row(ui, w, h, u.size(w, h, 0)).or(chosen);
             }
         });
