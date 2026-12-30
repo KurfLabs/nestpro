@@ -250,6 +250,13 @@ fn gap_fill(last: &Cut1, to: P) -> Option<(Vec<P>, Option<(P, bool)>)> {
     (cos >= JOINT_TURN_MAX.to_radians().cos()).then(|| (vec![to], None))
 }
 
+/// BL96: the move before a cut's last one, when that last one can be a joint's
+/// lead-out: a straight that turns off the way the cut was going.
+fn before_lead_out(moves: &[Cut1]) -> Option<&Cut1> {
+    let [.., before, last] = moves else { return None };
+    (last.2.is_none() && gap_fill(before, last.1).is_none()).then_some(before)
+}
+
 /// BL96: a cut that stopped before a micro-joint gap and doesn't go on along
 /// its contour: it comes back to where the contour started (`starts`, nearest
 /// first that the gap fills on its way), as when the joint sits where the
@@ -399,16 +406,26 @@ fn read_sub(text: &str) -> Result<Sub, String> {
     // back where it started, the gap its last joint; else it is refused.
     let close_gap = |path: &mut Vec<P>, cut_moves: &[Cut1], pierce: P, first_arc: Option<(P, P, P, bool)>, joints: &mut Vec<ProgramJoint>| -> Result<(), String> {
         let last = cut_moves.last().ok_or("a micro-joint gap with no cut before it")?;
-        let g0 = last.1;
+        let (mut g0, mut out) = (last.1, None);
         let mut starts = vec![pierce];
         starts.extend(path.first().copied());
         starts.extend(first_arc.map(|a| a.2));
-        let Some((s, fill, _)) = close_fill(last, &starts) else {
+        let mut found = close_fill(last, &starts);
+        // The last move was the joint's lead-out: the gap starts where it
+        // left. (Its end can point at the contour's pierce, further off.)
+        if let Some((before, f)) = before_lead_out(cut_moves).and_then(|b| close_fill(b, &starts).map(|f| (b, f))) {
+            if found.as_ref().is_none_or(|x| dist(before.1, f.0) < dist(last.1, x.0)) {
+                (g0, out) = (before.1, Some(last.1));
+                path.pop();
+                found = Some(f);
+            }
+        }
+        let Some((s, fill, _)) = found else {
             let d = starts.iter().map(|&q| dist(g0, q)).fold(f64::INFINITY, f64::min);
             return Err(format!("the cut stops at {} before a micro-joint gap, and nothing goes on cutting that contour ({:.1} mm from where it started)", at_text(g0), d));
         };
         path.extend(fill);
-        joints.push(ProgramJoint { from: g0, to: s, pierce });
+        joints.push(ProgramJoint { from: g0, to: s, pierce, out });
         Ok(())
     };
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -416,6 +433,24 @@ fn read_sub(text: &str) -> Result<Sub, String> {
         let lead_out_of = after.take();
         if mark && path.len() >= 2 && (l.starts_with("NEXT_L(") || l == "ENDGEO") {
             plain.extend(path.last().copied());
+        }
+        // AL19: a lead-out of two moves: a plain one after the cut contour's
+        // LASTLINE (maybe with a CORNER), then a LASTLINE of its own.
+        if let Some(n) = lead_out_of.filter(|&n| leads[n].out.is_none() && lines[k + 1..].iter().find(|l| **l != "CORNER").is_some_and(|l| l.starts_with("LASTLINE("))) {
+            if is_move(l) {
+                let (x, y, i, j) = words(l);
+                let to = [x.unwrap_or(cur[0]), y.unwrap_or(cur[1])];
+                let g = l.split_whitespace().next().unwrap_or("");
+                let arc = (g.ends_with('2') || g.ends_with('3')).then(|| ([cur[0] + i, cur[1] + j], g.ends_with('3')));
+                leads[n].out = Some(crate::dxf::ProgramLeadOut { from: cur, to, arc });
+                cur = to;
+                after = Some(n);
+                continue;
+            }
+        }
+        if l == "CORNER" && lead_out_of.is_some() {
+            after = lead_out_of;
+            continue;
         }
         if gap && (l == "PROFILE" || is_move(l) || l.starts_with("LASTLINE(")) {
             let g0 = path.last().copied().unwrap_or(cur);
@@ -430,19 +465,30 @@ fn read_sub(text: &str) -> Result<Sub, String> {
             let at = [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
             let next_mark = v.get(4).copied() == Some(9.0) && v.len() < 6;
             let last = *cut_moves.last().ok_or("a micro-joint gap with no cut before it")?;
-            let g0 = last.1;
+            let (mut g0, mut out) = (last.1, None);
             let on = if next_mark || v.len() >= 10 { Err("the next thing made isn't a cut".to_string()) } else { restart_at(&lines, k, at) };
             let mut starts = vec![pierce];
             starts.extend(path.first().copied());
             starts.extend(first_arc.flatten().map(|a| a.2));
             let back = starts.iter().map(|&q| dist(g0, q)).fold(f64::INFINITY, f64::min);
-            let goes_on = on.as_ref().ok().filter(|&&to| dist(g0, to) <= back).and_then(|&to| gap_fill(&last, to).map(|f| (to, f)));
+            let mut goes_on = on.as_ref().ok().filter(|&&to| dist(g0, to) <= back).and_then(|&to| gap_fill(&last, to).map(|f| (to, f)));
+            // The last move was the joint's lead-out: the gap starts where it
+            // left the contour.
+            if let (None, Ok(to), Some(&before)) = (&goes_on, &on, before_lead_out(&cut_moves)) {
+                let nearer = starts.iter().all(|&q| dist(before.1, *to) <= dist(before.1, q));
+                goes_on = gap_fill(&before, *to).filter(|_| nearer).map(|f| (*to, f));
+                if goes_on.is_some() {
+                    (g0, out) = (before.1, Some(last.1));
+                    path.pop();
+                    cut_moves.pop();
+                }
+            }
             if let Some((to, (fill, arc))) = goes_on {
                 let from_at = path.len() - 1;
                 path.extend(fill);
                 if dist(g0, to) >= 1e-9 {
                     cut_moves.push((g0, to, arc, from_at));
-                    joints.push(ProgramJoint { from: g0, to, pierce: at });
+                    joints.push(ProgramJoint { from: g0, to, pierce: at, out });
                 }
                 ends.push(to);
                 cur = at;
@@ -537,10 +583,15 @@ fn read_sub(text: &str) -> Result<Sub, String> {
         } else if let Some(a) = inside(l, "LASTLINE(") {
             let v = nums(&a);
             let arc_of = |v: &[f64]| matches!(v.get(3), Some(&t) if (t == 2.0 || t == 3.0) && v.len() >= 10).then(|| ([v[4] + v[8], v[5] + v[9]], v[3] == 3.0));
-            // AL19: a LASTLINE straight after a cut contour's is the one move
-            // it left the contour on: its lead-out.
+            // AL19: a LASTLINE straight after a cut contour's is the move it
+            // left the contour on, its lead-out, or the last of its two.
             if let Some(k) = lead_out_of.filter(|_| path.is_empty() && v.len() >= 8) {
-                leads[k].out = Some(crate::dxf::ProgramLeadOut { from: [v[4], v[5]], to: [v[6], v[7]], arc: arc_of(&v) });
+                let last = Some(crate::dxf::ProgramLeadOut { from: [v[4], v[5]], to: [v[6], v[7]], arc: arc_of(&v) });
+                if leads[k].out.is_some() {
+                    leads[k].out_end = last;
+                } else {
+                    leads[k].out = last;
+                }
                 cur = [v[6], v[7]];
                 continue;
             }
@@ -574,13 +625,43 @@ fn read_sub(text: &str) -> Result<Sub, String> {
             }
             // AL19: a cut that ran on past where it started closes there; the
             // rest was its overlap.
-            let over = if mark { None } else { ran_past(&cut_moves) };
+            let over = if mark { None } else { ran_past(&cut_moves, pierce) };
             if let Some((s, m, _)) = over {
                 let (a, _, arc, at) = cut_moves[m];
                 path.truncate(at + 1);
                 match arc {
                     Some((c, ccw)) => path.extend(arc_points(a, s, c, ccw)),
                     None => path.push(s),
+                }
+            }
+            // Or it stopped short of it, as system compensation can end a cut
+            // (KC13): it closes there, its overlap that much below 0. Only a
+            // cut with a lead-out ends short, so without one it is a slit
+            // whose ends come close.
+            let mut short = None;
+            let mut next = lines[k + 1..].iter().filter(|l| **l != "CORNER");
+            let led_out = match next.next() {
+                Some(l) if is_move(l) => next.next().is_some_and(|l| l.starts_with("LASTLINE(")),
+                l => l.is_some_and(|l| l.starts_with("LASTLINE(")),
+            };
+            if let (false, true, None, Some(last)) = (mark, led_out, &over, cut_moves.last()) {
+                // The pierce only when it is on the contour (BL24), in line
+                // with the cut's first or last move: else it is a lead-in's.
+                let on = |m: &Cut1| match m.2 {
+                    Some((c, _)) => (dist(c, pierce) - dist(c, m.1)).abs() <= JOINT_ARC_TOL,
+                    None => ((m.1[0] - m.0[0]) * (pierce[1] - m.0[1]) - (m.1[1] - m.0[1]) * (pierce[0] - m.0[0])).abs() <= JOINT_ARC_TOL * dist(m.0, m.1),
+                };
+                let bare = (on(&cut_moves[0]) || on(last)).then_some(pierce);
+                let starts: Vec<P> = [bare, path.first().copied(), first_arc.flatten().map(|a| a.2)].into_iter().flatten().collect();
+                let near = starts.iter().copied().min_by(|a, b| dist(last.1, *a).total_cmp(&dist(last.1, *b))).unwrap_or(pierce);
+                let gap = dist(last.1, near);
+                if gap >= CLOSE_TOL && gap <= SHORT_MAX {
+                    // On its way, or (its start on a corner) round the corner.
+                    let (s, fill, _) = close_fill(last, &starts).filter(|f| dist(last.1, f.0) <= SHORT_MAX).unwrap_or((near, vec![near], None));
+                    let mut from = last.1;
+                    let left: f64 = fill.iter().map(|&q| dist(std::mem::replace(&mut from, q), q)).sum();
+                    short = Some((s, left));
+                    path.extend(fill);
                 }
             }
             let (n, nl) = (loops.len(), leads.len());
@@ -593,6 +674,9 @@ fn read_sub(text: &str) -> Result<Sub, String> {
             if !mark && leads.len() > nl {
                 if let Some(o) = over.filter(|o| leads[nl].at == o.0) {
                     leads[nl].overlap = o.2;
+                }
+                if let Some(s) = short.filter(|s| leads[nl].at == s.0) {
+                    leads[nl].overlap = -s.1;
                 }
                 after = Some(nl);
             }
@@ -625,6 +709,10 @@ fn read_sub(text: &str) -> Result<Sub, String> {
 /// where `from` sits in the contour's points.
 type Cut1 = (P, P, Option<(P, bool)>, usize);
 
+/// The furthest a cut may stop short of its start and still be that closed
+/// contour, mm: twice the largest beam radius a laser is given, and some (KC13).
+const SHORT_MAX: f64 = 2.0;
+
 /// How near a move must pass a contour's start to run on through it (the
 /// program rounds each point to 0.005 mm on its own).
 const PASS_TOL: f64 = 0.004;
@@ -632,15 +720,17 @@ const PASS_TOL: f64 = 0.004;
 /// AL19: where a cut contour's moves pass the point it started at again with
 /// more still to cut (an overlap): that point, the move it lies on, and how
 /// far the moves run on past it. It started where its moves after PROFILE
-/// start, or where the first of them ends when that is an arc (the lead-in's).
-fn ran_past(moves: &[Cut1]) -> Option<(P, usize, f64)> {
+/// start, or where the first of them ends when that is an arc (the lead-in's);
+/// or at its `pierce`, with no lead-in: its moves after PROFILE then start a
+/// little way along it (BL24).
+fn ran_past(moves: &[Cut1], pierce: P) -> Option<(P, usize, f64)> {
     let len = |m: &Cut1| match m.2 {
         Some((c, ccw)) => sweep(m.0, m.1, c, ccw) * (m.0[0] - c[0]).hypot(m.0[1] - c[1]),
         None => (m.1[0] - m.0[0]).hypot(m.1[1] - m.0[1]),
     };
     let total: f64 = moves.iter().map(len).sum();
     let first = moves.first()?;
-    let starts = [Some((first.0, 0)), first.2.map(|_| (first.1, 1))];
+    let starts = [Some((pierce, 1)), Some((first.0, 0)), first.2.map(|_| (first.1, 1))];
     for (s, skip) in starts.into_iter().flatten() {
         for (m, mv) in moves.iter().enumerate().skip(skip) {
             let (a, b) = (mv.0, mv.1);
@@ -937,10 +1027,11 @@ pub fn parse_set(files: &[(String, String)], xml: Option<&str>) -> Result<Import
                         let mine = |q: &P| one || on.contains(&key(q));
                         // AL18: each cut keeps the lead-in the program gave it.
                         let mv = |q: P| [q[0] - sh[0], q[1] - sh[1]];
+                        let mv_out = |o: crate::dxf::ProgramLeadOut| crate::dxf::ProgramLeadOut { from: mv(o.from), to: mv(o.to), arc: o.arc.map(|(c, ccw)| (mv(c), ccw)) };
                         g.program_leads = leads
                             .iter()
                             .filter(|l| mine(&l.at))
-                            .map(|l| crate::dxf::ProgramLead { at: mv(l.at), pierce: mv(l.pierce), arc: l.arc.map(|(a, c, ccw)| (mv(a), mv(c), ccw)), overlap: l.overlap, out: l.out.map(|o| crate::dxf::ProgramLeadOut { from: mv(o.from), to: mv(o.to), arc: o.arc.map(|(c, ccw)| (mv(c), ccw)) }) })
+                            .map(|l| crate::dxf::ProgramLead { at: mv(l.at), pierce: mv(l.pierce), arc: l.arc.map(|(a, c, ccw)| (mv(a), mv(c), ccw)), overlap: l.overlap, out: l.out.map(mv_out), out_end: l.out_end.map(mv_out) })
                             .collect();
                         // BL83: and where its moves end, so its arcs come back as it had them.
                         g.program_ends = ends.iter().filter(|q| mine(q)).map(|&q| mv(q)).collect();
@@ -1351,13 +1442,90 @@ mod progimport_tests {
         let outline = &s.loops[1];
         assert_eq!(outline[0], [100.0, 100.0], "it starts where its own lead-in put it");
         assert!((crate::kerf::signed_area2(outline).abs() / 2.0 - 20000.0).abs() < 1e-6, "the whole plate");
-        let j = |from: P, to: P, pierce: P| ProgramJoint { from, to, pierce };
+        let j = |from: P, to: P, pierce: P| ProgramJoint { from, to, pierce, out: None };
         assert_eq!(s.joints, vec![j([120.0, 0.0], [120.5, 0.0], [120.5, 0.0]), j([200.0, 40.0], [200.0, 40.6], [206.0, 40.6])]);
         assert!(!s.joints[0].has_lead() && s.joints[1].has_lead());
         // The lead-in is the outline's own, as the program cut it.
         assert_eq!(s.leads[1].pierce, [100.0, 107.0]);
         // No end micro-joint: the plain gap's LASTLINE(1,…) isn't one.
         assert!(s.end_joints.is_empty(), "{:?}", s.end_joints);
+    }
+
+    #[test]
+    fn an_overlap_with_no_lead_in_is_read_from_the_pierce() {
+        // AL19: pierced on the contour, the word goes on a 4 mm move (BL24)
+        // and the cut runs on 0.5 mm past the pierce.
+        let t = "INITPART(1)\r\nNEXT_L(0.,0.,0,1,3)\r\nG01 G42 X4. Y0.\r\nPROFILE\r\nG01 X100. Y0.\r\nCORNER\r\nG01 X100. Y50.\r\nCORNER\r\nG01 X0. Y50.\r\nCORNER\r\nG01 X0. Y0.\r\nCORNER\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert_eq!((s.loops[0][0], s.leads[0].at, s.leads[0].pierce), ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]));
+        assert!((s.leads[0].overlap - 0.5).abs() < 1e-9, "{:?}", s.leads[0]);
+    }
+
+    #[test]
+    fn a_cut_that_stops_short_of_its_start_is_read_closed_with_its_lead_out() {
+        // AL19: system compensation ends the cut 1 mm short (KC13), and the
+        // lead-out leaves from there.
+        let t = "INITPART(1)\r\nNEXT_L(50.,-3.,0,1,3)\r\nG01 X50. Y0.\r\nPROFILE\r\nCORNER\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nLASTLINE(0,0,0,1,0.,0.,49.,0.,0,0)\r\nCORNER\r\nLASTLINE(0,0,0,1,49.,0.,49.,-2.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 5000.0).abs() < 1e-6);
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        assert_eq!(s.leads[0].out.map(|o| (o.from, o.to)), Some(([49.0, 0.0], [49.0, -2.0])));
+    }
+
+    #[test]
+    fn a_tiny_hole_that_stops_short_closes_and_a_slit_with_near_ends_stays_open() {
+        // AL19: a 2 x 2 hole stopped 1 mm short, its lead-out leaving there:
+        // 7 mm of cut is a closed hole all the same.
+        let t = "INITPART(1)\r\nNEXT_L(1.,1.,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nCORNER\r\nG01 X2. Y0.\r\nG01 X2. Y2.\r\nG01 X0. Y2.\r\nLASTLINE(0,0,0,1,0.,2.,0.,0.,0,0)\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 4.0).abs() < 1e-6, "{s:?}");
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        // A slit round three sides and most of the fourth, its ends 1 mm
+        // apart, with no lead-out: it isn't a hole.
+        let t = "INITPART(1)\r\nNEXT_L(50.,0.,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nLASTLINE(0,0,0,1,0.,0.,49.,0.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len()), (0, 1), "{s:?}");
+    }
+
+    #[test]
+    fn a_round_hole_that_stops_short_ends_again_where_its_lead_out_leaves() {
+        // AL19: a hole of radius 1 cut three quarters round: what is left is
+        // measured along the circle, or the lead-out no longer meets the cut.
+        let t = "INITPART(1)\r\nNEXT_L(0.,0.,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nG03 X-1. Y0. I-1. J0.\r\nLASTLINE(0,0,0,3,-1.,0.,0.,-1.,1.,0.)\r\nLASTLINE(0,0,0,1,0.,-1.,0.,-0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        let lp = &s.loops[0];
+        let per: f64 = (0..lp.len()).map(|k| dist(lp[k], lp[(k + 1) % lp.len()])).sum();
+        let end = crate::cnc::point_at(lp, per + s.leads[0].overlap);
+        assert!(dist(end, [0.0, -1.0]) < 0.01, "ends at {end:?}, {} short", -s.leads[0].overlap);
+    }
+
+    #[test]
+    fn a_cut_that_stops_short_closes_where_it_started_not_at_a_near_pierce() {
+        // AL19: a shallow lead-in pierced between the cut's end and its start
+        // isn't part of the hole.
+        let t = "INITPART(1)\r\nNEXT_L(0.55,0.075,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nG01 X2. Y0.\r\nG01 X2. Y2.\r\nG01 X-1. Y2.\r\nG01 X-1. Y0.\r\nLASTLINE(0,0,0,1,-1.,0.,0.,0.,0,0)\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.leads.len()), (1, 1), "{s:?}");
+        assert_eq!((s.loops[0][0], s.leads[0].pierce), ([1.0, 0.0], [0.55, 0.075]));
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        // Pierced on the contour (BL24), it does close at the pierce.
+        let t = t.replace("0.55,0.075", "0.55,0.");
+        let s = read_sub(&t).unwrap();
+        assert_eq!(s.loops[0][0], [0.55, 0.0], "{s:?}");
+    }
+
+    #[test]
+    fn a_closing_joints_lead_out_isnt_taken_for_the_way_to_the_pierce() {
+        // BL96, MJ5: 2 mm out before a 0.5 mm gap, then the contour's own
+        // pierce 5 mm out: the lead-out points nearly at it.
+        let t = "INITPART(1)\r\nNEXT_L(50.5,-5.,0,1,3)\r\nG01 G42 X50.5 Y0.\r\nPROFILE\r\nCORNER\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nG01 X50. Y0.\r\nCORNER\r\nLASTLINE(0,0.,2.062,1,50.,0.,50.,-2.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!(s.joints, vec![ProgramJoint { from: [50.0, 0.0], to: [50.5, 0.0], pierce: [50.5, -5.0], out: Some([50.0, -2.0]) }]);
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 5000.0).abs() < 1e-6, "{s:?}");
     }
 
     #[test]
@@ -1386,7 +1554,7 @@ mod progimport_tests {
         let s = read_sub(t).unwrap();
         assert_eq!((s.loops.len(), s.open.len()), (1, 0), "{s:?}");
         assert_eq!(s.loops[0][0], [200.0, 40.6]);
-        assert_eq!(s.joints, vec![ProgramJoint { from: [200.0, 40.0], to: [200.0, 40.6], pierce: [206.0, 40.6] }]);
+        assert_eq!(s.joints, vec![ProgramJoint { from: [200.0, 40.0], to: [200.0, 40.6], pierce: [206.0, 40.6], out: None }]);
     }
 
     #[test]

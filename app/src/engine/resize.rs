@@ -439,16 +439,17 @@ fn program_follows(g: &mut CustomGeo, moved: &[Moved], shift: P) {
         let at = l.at;
         l.pierce = by(at, l.pierce);
         l.arc = l.arc.map(|(a, c, ccw)| (by(at, a), by(at, c), ccw));
-        if let Some(out) = l.out.as_mut() {
-            let from = out.from;
+        let leaves = l.out.map_or(at, |o| o.from);
+        for out in [l.out.as_mut(), l.out_end.as_mut()].into_iter().flatten() {
+            let from = leaves;
             out.to = by(from, out.to);
             out.arc = out.arc.map(|(c, ccw)| (by(from, c), ccw));
-            out.from = by(from, from);
+            out.from = by(from, out.from);
         }
         l.at = by(at, at);
         m.is_none_or(|m| {
             let scrap = |q: P| point_in_poly(&m.new, [q[0] + shift[0], q[1] + shift[1]]) != (Some(m.contour) == o);
-            (dist(l.pierce, l.at) < 1e-6 || scrap(l.pierce)) && l.out.is_none_or(|x| scrap(x.to))
+            (dist(l.pierce, l.at) < 1e-6 || scrap(l.pierce)) && l.out_end.or(l.out).is_none_or(|x| scrap(x.to))
         })
     });
     // BL96: and each micro-joint, its re-pierce moving with its gap's end.
@@ -458,7 +459,7 @@ fn program_follows(g: &mut CustomGeo, moved: &[Moved], shift: P) {
             let to = m.map_or(from, |m| m.follow(from));
             back([q[0] + to[0] - from[0], q[1] + to[1] - from[1]])
         };
-        *j = crate::dxf::ProgramJoint { from: by(j.from, j.from), to: by(j.to, j.to), pierce: by(j.to, j.pierce) };
+        *j = crate::dxf::ProgramJoint { from: by(j.from, j.from), to: by(j.to, j.to), pierce: by(j.to, j.pierce), out: j.out.map(|q| by(j.from, q)) };
     }
 }
 

@@ -2802,7 +2802,7 @@ pub fn verify_sheet(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &S
 /// What stops an export of the sheet (JOB-41, MAC-46; VP1, VP2, VP4, VP5): a
 /// part whose drawing would be cut wrong (an outline that crosses itself, a
 /// hole outside the outline or over another hole), a lead-in that pierces off
-/// the sheet, a corner loop that runs off the sheet or into another part, and
+/// the sheet, a lead-out or micro-joint lead that runs off it, a corner loop that runs off the sheet or into another part, and
 /// a cut line that leaves the sheet or cuts into a part (a part moved onto it
 /// after it was drawn).
 pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &SheetPlan, cuts: &[CutLine]) -> Vec<crate::v44::Issue> {
@@ -2834,6 +2834,15 @@ pub fn stop_issues(parts: &[Part], sheet: &[Placed], spec: &SheetSpec, plan: &Sh
         out.push(Issue {
             code: ERR_OUT_OF_ZONE,
             text: format!("contour {k} of '{name}' pierces off the sheet at {:.2}, {:.2} (its lead-in is longer than the room to the edge; raise the sheet margin above the lead length, shorten the lead or move the part in)", q[0], q[1]),
+            at: Some((q, q)),
+        });
+    }
+    // VP2: a lead-out or a micro-joint's lead that still leaves the sheet.
+    for (k, i, what, q) in crate::drawing::leads_off_sheet(plan, spec.w, spec.h) {
+        let name = sheet.get(i).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
+        out.push(Issue {
+            code: ERR_OUT_OF_ZONE,
+            text: format!("the {what} of contour {k} of '{name}' runs off the sheet at {:.2}, {:.2} (raise the sheet margin above the lead length, shorten the lead or move the part in)", q[0], q[1]),
             at: Some((q, q)),
         });
     }

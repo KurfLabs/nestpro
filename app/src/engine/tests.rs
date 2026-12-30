@@ -172,14 +172,29 @@ fn an_lc5_export_writes_straight_edges_and_refuses_what_it_cant_carry() {
         assert!(((at[0] - x).hypot(at[1] - y) - 2.0).abs() < 0.02, "{} / {}", lines[i], lines[i + 1]);
     }
 
-    // BL39: a joint's lead-out still stops the export and the program, and
-    // the set written before is gone, so it can't be run by mistake.
+    // BL76: a joint's lead-out is written too, as the LASTLINE before its
+    // gap: 2 mm off the part, after a plain move to where the gap starts.
     call(&mut s, "tech-set", None, json!({"joint_lead_out": 2}));
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 200}));
+    call(&mut s, "export", None, json!({"dir": out.to_str().unwrap()}));
+    assert!(Path::new(&zip).exists());
+    let text = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+    let last = |l: &str| -> Vec<f64> { l.trim_start_matches("LASTLINE(").trim_end_matches(')').split(',').map(|v| v.parse().unwrap()).collect() };
+    let outs: Vec<Vec<f64>> = text.lines().filter(|l| l.starts_with("LASTLINE(0,0.,")).map(last).collect();
+    // The outline starts at one of its joints (MJ5), whose lead-in is its first.
+    assert_eq!(outs.len(), led.len() + 1, "one per joint: {text}");
+    assert!(outs.iter().all(|v| ((v[4] - v[6]).hypot(v[5] - v[7]) - 2.0).abs() < 0.02), "{outs:?}");
+
+    // BL39: corner loops still stop the export and the program, and the set
+    // written before is gone, so it can't be run by mistake. (The plate's
+    // corners are round, so a square one goes on the sheet for them.)
+    call(&mut s, "add-shape", None, json!({"shape": "rectangle", "w": 100, "h": 50, "qty": 1}));
+    call(&mut s, "nest", None, json!({"stock": "off"}));
+    call(&mut s, "loops", None, json!({"on": true}));
     let refused = err(&mut s, "export", json!({"dir": out.to_str().unwrap()}));
-    assert!(refused.contains("micro-joints with a lead-out") && refused.contains("joint lead-out to 0") && refused.contains("nothing was exported"), "{refused}");
+    assert!(refused.contains("corner loops") && refused.contains("nothing was exported"), "{refused}");
     assert!(!Path::new(&zip).exists());
-    assert!(err(&mut s, "program", json!({"sheet": 1})).contains("micro-joints"));
+    assert!(err(&mut s, "program", json!({"sheet": 1})).contains("corner loops"));
 }
 
 #[test]
@@ -8184,7 +8199,7 @@ fn a_part_opened_from_a_program_keeps_its_micro_joints() {
     let geo = j.parts[0].custom.as_ref().unwrap();
     assert_eq!((geo.w, geo.h, geo.holes.len()), (200.0, 100.0, 1));
     assert!(geo.contours.iter().all(|c| c.closed), "no open cuts: {:?}", geo.contours);
-    let joint = |from: P, to: P, pierce: P| crate::dxf::ProgramJoint { from, to, pierce };
+    let joint = |from: P, to: P, pierce: P| crate::dxf::ProgramJoint { from, to, pierce, out: None };
     assert_eq!(geo.program_joints, vec![joint([120.0, 0.0], [120.5, 0.0], [120.5, 0.0]), joint([200.0, 40.0], [200.0, 40.6], [206.0, 40.6])]);
     // Agents see them in the job file, which older builds refuse (layout 3)
     // rather than cut through the joints.
@@ -10749,14 +10764,13 @@ fn an_agent_exports_the_same_sheets_for_a_second_machine_into_its_own_folder() {
     assert!(job_in("m1").join("SQUARESX1.CNC").is_file(), "{e}");
     assert!(!job_in("shared").join("SQUARESX1.CNC").exists(), "EXP6: {e}");
     assert_eq!(s.ctx.cfg, cfg);
-    // What the LC5's writer would refuse (a micro-joint's lead-out, BL39)
-    // shows before export, as the review's reason, not only when writing.
-    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 2}));
-    call(&mut s, "joints", None, json!({"mode": "auto", "every": 50}));
+    // What the LC5's writer would refuse (corner loops, BL39) shows before
+    // export, as the review's reason, not only when writing.
+    call(&mut s, "loops", None, json!({"on": true}));
     let j = jobfile::load(&d.join("squares.snjob")).unwrap();
     let none = || vec![];
     let why = crate::engine::overflow::check(&s.ctx.cfg, 1, crate::engine::overflow::JobRef::of(&j), &none).unwrap_err();
-    assert!(why.contains("micro-joints"), "{why}");
+    assert!(why.contains("corner loops"), "{why}");
     assert!(crate::engine::overflow::check(&s.ctx.cfg, 3, crate::engine::overflow::JobRef::of(&j), &none).is_ok(), "the G-code laser takes it");
     assert_eq!(crate::ct1::active(), tech);
 }
@@ -18118,12 +18132,176 @@ fn a_bystar_sheet_with_what_its_programs_cant_carry_yet_is_refused() {
     call(&mut s, "loops", None, json!({"on": true, "parts": 1}));
     let e = err(&mut s, "export", json!({}));
     assert!(e.contains("corner loops") && e.contains("nothing was exported"), "{e}");
-    call(&mut s, "loops", None, json!({"on": false, "parts": 1}));
-    // Micro-joints with their own leads (B019, B023 left out, BV63).
-    call(&mut s, "tech-set", None, json!({"parts": 2, "joint_type": "leads"}));
-    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 2}));
-    let e = err(&mut s, "export", json!({}));
-    assert!(e.contains("micro-joints with their own leads"), "{e}");
+}
+
+#[test]
+fn a_bystar_micro_joint_with_its_own_leads_is_a_cut_out_of_its_own() {
+    // BV63: the beam goes off at each gap and pierces again in the scrap.
+    let (d, mut s) = bystar_test("bystar_joint_leads");
+    call(&mut s, "tech-set", None, json!({"joint_type": "leads", "joint_lead": 3, "joint_lead_out": 2}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    call(&mut s, "export", None, json!({}));
+    let ccp = std::fs::read_to_string(bystar_dir(&d, "DEMO-BVC").join("DEMOBVCX1.ccp")).unwrap();
+    assert!(!ccp.contains("ExecMicrojoint"), "the beam is off over these gaps");
+    let j = jobfile::load(&d.join("DEMO-BVC.snjob")).unwrap();
+    let plan = &j.plans()[0];
+    let (o, sub) = sub_commands(&ccp, "1");
+    let mine: Vec<&crate::cnc::Contour> = plan.contours.iter().filter(|c| c.part_no == 1).collect();
+    let runs: Vec<Vec<P>> = mine.iter().flat_map(|c| crate::cnc::beam_runs(c)).collect();
+    assert!(runs.len() >= mine.len() + 4, "{} runs", runs.len());
+    // One rapid, one pierce and one cut-out per run of the beam, from the
+    // run's start to its end, and nothing but cutting inside it.
+    let count = |n: &str| sub.iter().filter(|c| c.0 == n).count();
+    assert_eq!((count("BeginCutOut"), count("EndCutOut"), count("MoveLineTo"), count("ExecPiercing")), (runs.len(), runs.len(), runs.len(), runs.len()));
+    let at = |c: &(String, Vec<(String, String)>)| on_sheet(c, o);
+    let starts: Vec<P> = sub.iter().filter(|c| c.0 == "MoveLineTo").map(at).collect();
+    let ends: Vec<P> = (0..sub.len()).filter(|&k| sub[k].0 == "EndCutOut").map(|k| at(sub[..k].iter().rev().find(|c| c.0 == "LineTo" || c.0 == "ArcTo").unwrap())).collect();
+    let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.02;
+    for (k, r) in runs.iter().enumerate() {
+        assert!(near(starts[k], r[0]) && near(ends[k], *r.last().unwrap()), "run {k}: {:?}–{:?} written {:?}–{:?}", r[0], r.last(), starts[k], ends[k]);
+    }
+    let mut open = false;
+    for c in &sub {
+        match c.0.as_str() {
+            "BeginCutOut" => open = true,
+            "EndCutOut" => open = false,
+            "MoveLineTo" | "ExecPiercing" => assert!(!open, "{} inside a cut-out", c.0),
+            _ => {}
+        }
+    }
+    // A pierce left out is found before anything is written (BV59).
+    let e = export_edited(&mut s, &crate::bystar::EDIT, |t| {
+        let (a, b) = t.split_at(t.rfind("<ExecPiercing").unwrap());
+        format!("{a}{}", drop_ccp_line(&format!("\r\n{b}"), "<ExecPiercing"))
+    });
+    assert!(e.is_some(), "a missing pierce must stop the export");
+}
+
+/// Give every part of the job open in `s` this lead, micro-joint, lead-out
+/// and overlap; `joint` "none" takes the joints off.
+fn give_leads(s: &mut Session, lead: &str, joint: &str, out: f64, overlap: f64) {
+    let kind = if joint == "none" { "gap" } else { joint };
+    call(s, "tech-set", None, json!({"lead_type": lead, "lead_in": 4, "lead_out": out, "overlap": overlap, "joint_type": kind, "joint_width": 0.6, "joint_lead": 3, "joint_lead_out": out}));
+    call(s, "joints", None, if joint == "none" { json!({"mode": "delete"}) } else { json!({"mode": "auto", "every": 60}) });
+}
+
+const EVERY_LEAD: [&str; 6] = ["machine", "perpendicular", "line", "arc", "line-arc", "corner"];
+const EVERY_JOINT: [&str; 5] = ["none", "gap", "leads", "leads-inclined", "corner"];
+
+#[test]
+fn every_lead_in_and_lead_out_is_written_for_both_lasers() {
+    // BL76, BL94, BV57, BV63: whatever lead, micro-joint, lead-out and
+    // overlap a part is given, both lasers' programs carry it. The export
+    // reads the text back against the plan (BL39, BV59) and refuses one that
+    // doesn't cut it.
+    let (d, mut s) = bystar_test("laser_leads");
+    let job = d.join("DEMO-BVC.snjob");
+    let mut wrong = vec![];
+    let (mut led_out, mut joint_outs) = (0, 0);
+    // As made; with smooth joins and system compensation; and with the
+    // ByStar switches that change how a cut starts and ends.
+    for how in ["plain", "smooth", "system", "switches"] {
+        if how != "plain" {
+            call(&mut s, "leads", None, json!({"mode": "smooth", "enabled": how == "smooth"}));
+            let system = if how == "system" { ("off", "on") } else { ("on", "off") };
+            call(&mut s, "compensation", None, json!({"control": system.0, "system": system.1}));
+        }
+        if how == "switches" {
+            use_machine(&mut s, 1);
+            switches(&mut s, "B038=1,X002=1,X004=1,B006=1,B024=1,B044=1");
+        }
+        for lead in EVERY_LEAD {
+            for joint in EVERY_JOINT {
+                for (out, overlap) in [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)] {
+                    give_leads(&mut s, lead, joint, out, overlap);
+                    let j = jobfile::load(&job).unwrap();
+                    let plans = j.plans();
+                    let cs = &plans[0].contours;
+                    led_out += cs.iter().filter(|c| c.lead_out_path.len() >= 2).count();
+                    joint_outs += cs.iter().flat_map(|c| &c.joint_leads).filter(|l| l.0.len() >= 2).count();
+                    for (m, ext) in [(0, ".zip"), (1, ".bvc")] {
+                        // The ByStar Fiber laser always compensates itself.
+                        if m == 1 && how == "system" {
+                            continue;
+                        }
+                        use_machine(&mut s, m);
+                        match s.call("export", None, &json!({})) {
+                            Ok(r) => assert!(r.json["files"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().ends_with(ext)), "{}", r.json),
+                            Err(e) => wrong.push(format!("{ext} {how}, {lead} leads, {joint} joints, lead-out {out}, overlap {overlap}: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A joint with a lead-out only: it goes on where the gap ends, like a
+    // contour with no lead-in.
+    switches(&mut s, "B038=0,X002=0,X004=0,B006=0,B024=0,B044=0");
+    give_leads(&mut s, "line", "leads", 2.0, 0.0);
+    call(&mut s, "tech-set", None, json!({"joint_lead": 0}));
+    for m in [0, 1] {
+        use_machine(&mut s, m);
+        call(&mut s, "export", None, json!({}));
+    }
+    assert!(led_out > 1000 && joint_outs > 1000, "{led_out} lead-outs, {joint_outs} joint lead-outs");
+    assert!(wrong.is_empty(), "{} refused:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn an_lc5_set_with_lead_outs_opens_and_is_written_back_the_same() {
+    // AL19, BL96: a set this app wrote with joint lead-outs, overlaps and
+    // lead-outs is opened as a job and written again: the same pierces, each
+    // cut ending at the same place, and the same lead-outs. (Joints at the
+    // corners aren't opened, lead-outs or not: BL96.)
+    let (d, mut s) = bystar_test("laser_leads_back");
+    use_machine(&mut s, 0);
+    let (job, back) = (d.join("DEMO-BVC.snjob"), d.join("BACK.snjob"));
+    // Each LASTLINE's end, and each pierce, in order.
+    let cuts = |t: &str| -> Vec<(char, P)> {
+        t.lines()
+            .filter_map(|l| {
+                let v = |s: &str, k: usize| -> P { let n: Vec<f64> = s.trim_end_matches(')').split(',').map(|x| x.parse().unwrap()).collect(); [n[k], n[k + 1]] };
+                l.strip_prefix("NEXT_L(").map(|s| ('N', v(s, 0))).or_else(|| l.strip_prefix("LASTLINE(").map(|s| ('L', v(s, 6))))
+            })
+            .collect()
+    };
+    // Every lead and joint; then no lead-in at all, and system compensation,
+    // which can end a cut short of its start (KC13; an arc alone as the
+    // lead-in isn't read back as one, MAC-142).
+    let tails = [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)];
+    let joints = || EVERY_JOINT.into_iter().filter(|j| *j != "corner");
+    let mut cases: Vec<(&str, &str, (f64, f64), &str)> = EVERY_LEAD.iter().flat_map(|&l| joints().flat_map(move |j| tails.map(|t| (l, j, t, "plain")))).collect();
+    cases.extend(joints().flat_map(|j| tails.map(|t| ("line", j, t, "no lead-in"))));
+    cases.extend(EVERY_LEAD.iter().filter(|l| **l != "arc").flat_map(|&l| tails.map(|t| (l, "none", t, "system"))));
+    let mut wrong = vec![];
+    for (lead, joint, (out, overlap), how) in cases {
+        let what = format!("{how}: {lead} leads, {joint} joints, lead-out {out}, overlap {overlap}");
+        call(&mut s, "info", Some(job.to_str().unwrap()), json!({}));
+        let system = if how == "system" { ("off", "on") } else { ("on", "off") };
+        call(&mut s, "compensation", None, json!({"control": system.0, "system": system.1}));
+        give_leads(&mut s, lead, joint, out, overlap);
+        if how == "no lead-in" {
+            call(&mut s, "tech-set", None, json!({"lead_in": 0}));
+        }
+        let was = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+        let r = call(&mut s, "export", None, json!({}));
+        let zip = r["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.ends_with(".zip")).unwrap().to_string();
+        match s.call("import-program", Some(back.to_str().unwrap()), &json!({"path": zip, "force": true})) {
+            Err(e) => wrong.push(format!("BACK {what}: not opened: {e}")),
+            Ok(_) => match s.call("program", None, &json!({"sheet": 1})) {
+                Err(e) => wrong.push(format!("BACK {what}: not written again: {e}")),
+                Ok(r) => {
+                    let (a, b) = (cuts(&was), cuts(r.json["data"].as_str().unwrap()));
+                    let same = |x: &(char, P), y: &(char, P)| x.0 == y.0 && (x.1[0] - y.1[0]).hypot(x.1[1] - y.1[1]) < 0.05;
+                    if a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| same(x, y)) {
+                        let k = a.iter().zip(&b).position(|(x, y)| !same(x, y)).unwrap_or(a.len().min(b.len()));
+                        wrong.push(format!("BACK {what}: line {k} was {:?}, now {:?}", a.get(k), b.get(k)));
+                    }
+                }
+            },
+        }
+    }
+    assert!(wrong.is_empty(), "{} not the same:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]
@@ -18668,12 +18846,15 @@ fn switches_that_change_nothing_in_this_apps_programs_leave_them_as_they_are() {
     // B002 (all in subprograms: they are), B012 (compensation off after a
     // mark: it is after every cut-out), B020 (every cut line is a cut-off
     // line), B027 (every subprogram has PartHeight), B032 (no subprogram ends
-    // inside a cut-out): BV66.
+    // inside a cut-out), B019 and B023 (a joint's own lead-in starts a
+    // cut-out of its own, always pierced, with no marker): BV66.
     let (_d, mut s) = bystar_test("bystar_no_change");
     call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 1}));
+    call(&mut s, "tech-set", None, json!({"parts": 2, "joint_type": "leads"}));
+    call(&mut s, "joints", None, json!({"mode": "auto", "every": 60, "parts": 2}));
     with_cut_line(&mut s, "900,0;900,500");
     let before = bystar_program_text(&mut s, 1);
-    for k in ["B002", "B012", "B020", "B027", "B032"] {
+    for k in ["B002", "B012", "B019", "B020", "B023", "B027", "B032"] {
         switches(&mut s, &format!("{k}=1"));
         assert_eq!(bystar_program_text(&mut s, 1), before, "{k}");
         switches(&mut s, &format!("{k}=0"));

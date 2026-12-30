@@ -602,14 +602,33 @@ pub fn cut_problems(part: &Part) -> Vec<String> {
 /// the sheet's edges (a lead longer than the margin), or a lead path that
 /// leaves it. (contour number from 1, placed part index, the point.)
 pub fn pierces_off_sheet(plan: &cnc::SheetPlan, w: f64, h: f64) -> Vec<(usize, usize, P)> {
-    const TOL: f64 = 0.01;
-    let off = |q: &P| q[0] < -TOL || q[1] < -TOL || q[0] > w + TOL || q[1] > h + TOL;
+    let off = |q: &P| off_sheet(q, w, h);
     plan.contours
         .iter()
         .enumerate()
         .filter(|(_, c)| c.punch.is_none())
         .filter_map(|(k, c)| std::iter::once(&c.lead_in).chain(&c.lead_path).find(|q| off(q)).map(|q| (k + 1, c.part_no.saturating_sub(1), *q)))
         .collect()
+}
+
+/// VP2: a contour's lead-out, or a lead of one of its micro-joints, that
+/// leaves the sheet: (contour from 1, placed part index, which, the point).
+pub fn leads_off_sheet(plan: &cnc::SheetPlan, w: f64, h: f64) -> Vec<(usize, usize, &'static str, P)> {
+    let off = |q: &&P| off_sheet(q, w, h);
+    let mut out = vec![];
+    for (k, c) in plan.contours.iter().enumerate().filter(|(_, c)| c.punch.is_none()) {
+        let joint = c.joint_leads.iter().flat_map(|(o, i)| o.iter().chain(i)).find(off);
+        for (what, q) in [("lead-out", c.lead_out_path.iter().find(off)), ("micro-joint lead", joint)] {
+            out.extend(q.map(|q| (k + 1, c.part_no.saturating_sub(1), what, *q)));
+        }
+    }
+    out
+}
+
+/// More than 0.01 mm outside the sheet's edges (VP2).
+fn off_sheet(q: &P, w: f64, h: f64) -> bool {
+    const TOL: f64 = 0.01;
+    q[0] < -TOL || q[1] < -TOL || q[0] > w + TOL || q[1] > h + TOL
 }
 
 /// Problems found by "Verify the Machining": every contour pierced in its
