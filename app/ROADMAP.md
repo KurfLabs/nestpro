@@ -126,7 +126,7 @@ explains how to add scenes, reproduce a failure and review a visual change.
 | Part drawing (Drafting): lines, arcs, circles, slots, polygons, fillets, offset, trim, union/subtract, dimension notes | Part — the Drawing module's tabs, look, Verify Part, measuring, machining check, simulation and resizing holes and contours are in; drafting commands are shown greyed out | ★★ |
 | Fitting → Smooth (radii and holes drawn as short lines become arcs), and smoothing on import | Have — Smooth on the Part screen and the import setting; Fitting's other modes missing (FEATURES DRW-25) | ★ |
 | Arcs drawn as arcs (the original keeps arcs as arcs) | Have — curves the machine cuts as arcs are drawn round on the part screen, sheet and import preview (DR12); machining previews and agents' pictures still show the stored pieces (FEATURES DRW-37) | |
-| **Reports / labels** (`Reports\*.rpt`: sheet lists, part labels, cost lists) | Part — CSV report | ★★ |
+| **Reports / labels** (`Reports\*.rpt`: sheet lists, part labels, cost lists) | Part — nest report PDF (OUT-15) and CSV report | ★★ |
 | **DNC — sending programs to the machine** (one link per control maker) | Missing | ★★ |
 | Importing other CAM programs (Amada, Trumpf, Messer…) and other makers' tech tables | Missing | ★ |
 | Pallet / suction-cup unloading | Missing | ★ |
@@ -308,8 +308,13 @@ Punching, bevel, duct and 3D unfolding are other products' work and can wait.
 | Fulcrum: **the planner's work orders** — list them, open a step as a job (one job per material, in the work order's own folder inside Fulcrum's), store the nest on it, every material together (the app makes none) | Have (MECHANICS F18, F22, F23, F35, F36) | |
 | Fulcrum: **work stations** — operations and scheduled machines mapped to the app's machines; only their work listed | Have (MECHANICS F20, F21) | |
 | Fulcrum: import job operations as a job (cut list, DXF download, units, material, thickness, quantities per order) | Have | |
-| Fulcrum: send the nest back (work order, sheets × count, parts per sheet, quantity per job operation, unplaced parts) | Have — **not yet tried against the live API** | ★★★ |
-| Fulcrum: sheet stock item matched automatically (material shape + sheet size) | Part — item number typed per job | ★★ |
+| Fulcrum: send the nest back (work order, sheets × count, parts per sheet, quantity per job operation, unplaced parts, the nest report PDF) | Have — sent live 2026-12-29; what is left to prove is FEATURES JOB-12 | ★★★ |
+| Fulcrum: send from the Programs written message after Export CNC; says when the nest changed since it was sent | Have (MECHANICS F44, F45) | |
+| Fulcrum: export the programs and send the nest in one step | Have (MECHANICS F46) | |
+| Fulcrum: a work order opens on its sheets, at a sheet size Fulcrum has of the material | Have (MECHANICS F47) — FEATURES JOB-125 is what is left | |
+| Fulcrum: a work order, its job and its programs go by its number; Next work order after a send | Have (MECHANICS F48, F49) — FEATURES JOB-128 is what is left | |
+| Fulcrum: jobs missing from the lists for want of a material on their cutting step are named | Have (MECHANICS F43) — FEATURES JOB-121 is left to prove | |
+| Fulcrum: sheet stock item matched automatically (material shape + sheet size) | Have (MECHANICS F40) | |
 | Fulcrum: report sheets cut / scrap back (completion tracking) | Missing | ★★ |
 | Fulcrum: remnants as inventory | Missing (after the sheet stock manager) | ★ |
 | Other systems (Masterlink, Oseon, others) | Missing — add a connector | ★ |

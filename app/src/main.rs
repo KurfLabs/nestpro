@@ -239,7 +239,7 @@ pub enum Pending {
     /// `also`: the other machines in Settings it can write the same sheets
     /// for (EXP4); `earlier`: this job's programs other machines' folders
     /// still hold, removed on export (EXP6).
-    ExportReview { problems: Vec<(usize, usize, usize)>, checks: Vec<(usize, usize)>, also: Vec<AlsoRow>, earlier: Vec<engine::overflow::Earlier> },
+    ExportReview { problems: Vec<(usize, usize, usize)>, checks: Vec<(usize, usize)>, also: Vec<AlsoRow>, earlier: Vec<engine::overflow::Earlier>, send: Option<erpui::SendOffer> },
 }
 
 /// EXP4: one other machine in the Export review: where its programs go,
@@ -548,6 +548,8 @@ pub struct App {
     last_edit: f64,
     pub search: String,
     toasts: Vec<(String, f64)>,
+    /// The status a card over the sheet says already: no pop-up of it.
+    pub on_card: Option<String>,
     notice_job: usize,
     last_status: String,
     anim_pending: bool,
@@ -1081,6 +1083,10 @@ impl App {
         self.job_path = j.file.as_ref().map(|l| l.path.clone());
         self.job_link = j.file;
         self.erp_job = j.erp;
+        // What was exported and sent from the last job isn't this one's.
+        self.last_export = None;
+        self.export_also_lines.clear();
+        self.erp.card = false;
         self.review = j.review;
         self.job_material_names = j.material_names;
         self.ghost = None;
@@ -1915,6 +1921,7 @@ impl App {
         // EXP4: a machine picked in the Export review, or a machine ticked.
         let review_machine = self.cfg.active_machine;
         let (mut rebuild, mut flip): (bool, Option<(usize, bool)>) = (false, None);
+        let mut send_flip = None;
         let title = match &p {
             Pending::TechPartEdit { .. } => "Part with technology",
             Pending::NestedSpecChange { .. } => "Nested parts will change",
@@ -1927,14 +1934,14 @@ impl App {
         design::prompt(ctx, title, title, width).show(ctx, |ui| {
             design::window_body(ui);
             match p {
-                Pending::ExportReview { problems, checks, also, earlier } => {
+                Pending::ExportReview { problems, checks, also, earlier, send } => {
                     // What will be written, for which machine and where.
                     let n = self.result.sheets.len();
                     let dir = self.export_dir().join(engine::safe_name(&self.job_name));
                     let (programs, files) = self.review_programs();
                     let old = std::fs::read_dir(&dir).map_or(0, |rd| rd.flatten().filter(|e| e.path().is_file()).count());
                     let ticked: Vec<usize> = also.iter().filter(|r| r.ticked).map(|r| r.machine).collect();
-                    let max_h = (ctx.content_rect().height() - 202.0).max(164.0);
+                    let max_h = (ctx.content_rect().height() - if send.is_some() { 254.0 } else { 202.0 }).max(164.0);
                     let review = egui::ScrollArea::vertical().id_salt("export_details").max_height(max_h)
                         .auto_shrink([false, true]).show(ui, |ui| {
                         // Put findings ahead of destinations, including on short screens.
@@ -2040,9 +2047,31 @@ impl App {
                         }
                     });
                     crate::ui_parts::fade_if_more(ui, &review);
+                    // F46: the nest goes with the programs, unless unticked.
+                    if let Some(s) = &send {
+                        let mut on = s.on;
+                        let text = design::heading(ui, format!("Also send the nest to {}", s.name), 13.0);
+                        // ui-check sheets-machining export_and_send_is_one_step_and_waits_for_every_material
+                        if ui.add_enabled(!s.waits, egui::Checkbox::new(&mut on, text)).changed() {
+                            send_flip = Some(on);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.add(egui::Label::new(design::secondary(&s.line)).truncate()).on_hover_text(&s.line);
+                        });
+                    }
+                    let sends = send.as_ref().is_some_and(|s| s.on);
                     design::actions(ui, |ui| {
                         if problems.is_empty() {
-                            let label = if !ticked.is_empty() {
+                            let label = if sends {
+                                if !ticked.is_empty() {
+                                    format!("Export for {} machines and send", ticked.len() + 1)
+                                } else if old > 0 {
+                                    "Replace, export and send".into()
+                                } else {
+                                    "Export and send".into()
+                                }
+                            } else if !ticked.is_empty() {
                                 format!("Export for {} machines", ticked.len() + 1)
                             } else if old > 0 {
                                 "Replace and export".into()
@@ -2051,7 +2080,7 @@ impl App {
                             } else {
                                 format!("Export {}", design::count(programs, "program"))
                             };
-                            close |= design::named_primary(ui, "Export programs", &label, true).clicked() && self.export_from_review(&problems, &checks, &ticked);
+                            close |= design::named_primary(ui, "Export programs", &label, true).clicked() && self.export_from_review(&problems, &checks, &ticked, sends);
                         } else {
                             let first = problems.first().map_or(0, |s| s.0);
                             if design::named_primary(ui, "Show sheet", &format!("Show sheet {}", first + 1), true).on_hover_text("Go to the sheet. The parts in the way are drawn in red.").clicked() {
@@ -2059,7 +2088,7 @@ impl App {
                                 self.select_sheet(first);
                                 close = true;
                             }
-                            close |= design::danger(ui, "Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked);
+                            close |= design::danger(ui, "Export anyway").clicked() && self.export_from_review(&problems, &checks, &ticked, false);
                         }
                         // EXP3: the machine's own programs folder, when it has one.
                         let own = self.cfg.machines.get(self.cfg.active_machine).is_some_and(|m| !m.programs_dir.trim().is_empty());
@@ -2123,6 +2152,8 @@ impl App {
             // The machine picked, its technology in use, before the review is built again.
             self.apply_settings(false);
             self.export_checked();
+        } else if let (Some(on), Some(Pending::ExportReview { send: Some(s), .. })) = (send_flip, self.pending.as_mut()) {
+            s.on = on;
         } else if let (Some((i, on)), Some(Pending::ExportReview { also, .. })) = (flip, self.pending.as_mut()) {
             if let Some(r) = also.get_mut(i) {
                 r.ticked = on && r.ready.is_ok();
@@ -2374,6 +2405,23 @@ impl App {
         (n, format!("{files}  ·  parts.csv"))
     }
 
+    /// NP4: the open job's nest report, to a PDF the person picks.
+    pub(crate) fn save_nest_report(&mut self) {
+        let name = format!("{}.pdf", engine::safe_name(&self.job_name));
+        #[cfg(not(test))]
+        let picked = rfd::FileDialog::new().set_file_name(name).add_filter("Nest report", &["pdf"]).save_file();
+        // Tests answer the system's file window: the folder they name.
+        #[cfg(test)]
+        let picked = NEST_REPORT_DIR.with(|d| d.borrow().as_ref().map(|d| d.join(name)));
+        let Some(out) = picked else { return };
+        let out = if out.extension().is_none() { out.with_extension("pdf") } else { out };
+        let job = self.current_jobfile();
+        self.status = match shared::may_write_in(&out, &self.versions(), "Nest report").and_then(|()| engine::nestreport::save(&out, &job, self.cfg.nesting.units, None)) {
+            Ok(r) => format!("{} Saved to {}.{}", r.summary(), out.display(), engine::ready::report_caution(&job)),
+            Err(e) => e,
+        };
+    }
+
     /// Where Export CNC writes, for its tooltip: all sheets, the folder, the format.
     pub fn export_dir(&self) -> PathBuf {
         // EXP3: the machine's own programs folder, else Settings → Folders.
@@ -2443,7 +2491,13 @@ impl App {
                 also[i].ticked = false;
             }
         }
-        self.pending = Some(Pending::ExportReview { problems: bad, checks, also, earlier: vec![] });
+        // F46: unticked, it stays so while the review is open.
+        let was = match &self.pending {
+            Some(Pending::ExportReview { send: Some(s), .. }) if !s.waits => Some(s.on),
+            _ => None,
+        };
+        let send = self.erp_export_offer(!bad.is_empty(), was);
+        self.pending = Some(Pending::ExportReview { problems: bad, checks, also, earlier: vec![], send });
         self.review_earlier();
     }
 
@@ -2472,15 +2526,21 @@ impl App {
     /// Export pressed in the review: the sheets are checked again now (a part
     /// may have been moved since it opened). When they no longer match what
     /// the review shows (`problems`, `checks`), the review is shown again
-    /// instead of exporting. True when it exported.
-    pub fn export_from_review(&mut self, problems: &[(usize, usize, usize)], checks: &[(usize, usize)], also: &[usize]) -> bool {
+    /// instead of exporting. `send`: the nest goes to the order system once
+    /// the programs are written (F46). True when it exported.
+    pub fn export_from_review(&mut self, problems: &[(usize, usize, usize)], checks: &[(usize, usize)], also: &[usize], send: bool) -> bool {
         let (bad, now) = self.export_findings();
         if bad != problems || now != checks {
             self.export_checked();
             self.status = "The sheets changed since the Export review opened: it shows them as they are now. Check it, then export.".into();
             return false;
         }
-        self.export_with(also);
+        let wrote = self.export_with(also);
+        if send && wrote {
+            self.erp_send();
+        } else if send {
+            self.status.push_str(&format!(" The nest wasn't sent to {} either.", self.erp_provider().name()));
+        }
         true
     }
 
@@ -2491,8 +2551,9 @@ impl App {
     /// Export CNC for the machine in use and, EXP4, the same sheets for the
     /// other machines `also` (each into its own programs folder, checked with
     /// its own technology first); then, EXP6, this job's programs left in
-    /// any other machine's folder go.
-    pub fn export_with(&mut self, also: &[usize]) {
+    /// any other machine's folder go. True when the machine in use's programs
+    /// were written.
+    pub fn export_with(&mut self, also: &[usize]) -> bool {
         // Nothing nested: engine::export says so (and removes the job's old programs).
         // EXP3: the machine's programs folder, else Settings → Folders, or
         // Documents\Sheet Nesting.
@@ -2533,6 +2594,7 @@ impl App {
         // EXP4: the machines ticked are tried even when this one failed.
         let (mut lines, first) = if n > 0 { self.export_also(base.join(engine::safe_name(&self.job_name)), wrote, also) } else { (vec![], None) };
         self.status = lines.iter().fold(status.clone(), |s, l| format!("{s} {}", l.0));
+        self.on_card = (wrote && lines.iter().all(|l| l.1)).then(|| self.status.clone());
         // A machine written while this one's export stopped still gets the
         // card, with this one's reason first.
         if let (false, Some((dir, files, warning))) = (wrote, first) {
@@ -2541,6 +2603,7 @@ impl App {
             lines.insert(0, (format!("Not written for {}: {status}", engine::overflow::machine_name(&self.cfg, self.cfg.active_machine)), false));
         }
         self.export_also_lines = lines;
+        wrote
     }
 
     /// EXP4, EXP6: after the machine in use's export into `here` (`wrote`:
@@ -3679,6 +3742,7 @@ impl App {
                         self.result_card = Some(card.clone());
                     }
                     CardAct::SheetTab => self.tab = Tab::Sheet,
+                    CardAct::Order => self.open_erp(self.erp_provider()),
                 }
             }
         }
@@ -3688,33 +3752,60 @@ impl App {
             let mut close = false;
             design::surface().inner_margin(10).show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0));
-                let (ok_col, title) = if warning.is_some() { (th().warn_fg, "Programs written — with a warning") } else { (th().ok_fg, "Programs written") };
+                let is_in = self.erp_nest_is_in();
+                let (ok_col, title) = match &warning {
+                    Some(_) => (th().warn_fg, "Programs written — with a warning".to_string()),
+                    None if is_in => (th().ok_fg, format!("Programs written, nest in {}", self.erp_provider().name())),
+                    None => (th().ok_fg, "Programs written".into()),
+                };
                 let mark = if warning.is_some() { "⚠" } else { "✔" };
                 close = card_title(ui, design::heading(ui, format!("{mark} {title}"), 14.0).color(ok_col));
                 // What they're for: the material, thickness and gas (GS16).
                 ui.label(RichText::new(&what).strong()).on_hover_text("The programs are cut in this material and thickness, with this gas. A gas marked \"the machine's\" is the machine's gas from Settings → Machines: this job has no gas of its own.");
-                let shown: Vec<&String> = files.iter().take(4).collect();
-                for f in &shown {
-                    ui.label(RichText::new(f.as_str()).monospace().size(12.0));
-                }
-                if files.len() > shown.len() {
-                    ui.label(RichText::new(format!("and {} more", files.len() - shown.len())).size(12.0).color(th().text_dim));
-                }
-                ui.label(RichText::new(dir.display().to_string()).size(11.5).color(th().text_dim));
                 if let Some(w) = &warning {
                     ui.label(RichText::new(w).size(12.0).color(th().warn_fg));
+                }
+                // F44: the next step for work from the order system.
+                let order = self.erp_nest_sent().is_some();
+                if order {
+                    self.erp_send_state(ui, is_in && warning.is_none());
+                }
+                // A line for each file and the folder, however long: the
+                // buttons stay in sight under them.
+                let most = if order { 3 } else { 4 };
+                let shown = if files.len() > most { most - 1 } else { files.len() };
+                for f in &files[..shown] {
+                    ui.add(egui::Label::new(RichText::new(f.as_str()).monospace().size(12.0)).truncate());
+                }
+                if files.len() > shown {
+                    ui.label(RichText::new(format!("and {} more", files.len() - shown)).size(12.0).color(th().text_dim));
+                }
+                ui.add(egui::Label::new(RichText::new(dir.display().to_string()).size(11.5).color(th().text_dim)).truncate());
+                ui.add_space(4.0);
+                if order {
+                    self.erp_send_buttons(ui, Some(&dir));
+                } else if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
+                    open_folder(&dir);
                 }
                 // EXP4, EXP6: each other machine, written or not and why.
                 for (line, ok) in &self.export_also_lines {
                     ui.label(RichText::new(line).size(12.0).color(if *ok { th().text_dim } else { th().warn_fg }));
                 }
-                ui.add_space(4.0);
-                if crate::ui_parts::action_button(ui, "Open folder", crate::ui_parts::Icon::Folder).clicked() {
-                    open_folder(&dir);
-                }
             });
             if close {
                 self.last_export = None;
+                self.erp.card = false;
+            }
+        } else if self.erp_card_shows() {
+            let mut close = false;
+            design::surface().inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0));
+                close = card_title(ui, design::heading(ui, "Send nest", 14.0));
+                self.erp_send_state(ui, false);
+                self.erp_send_buttons(ui, None);
+            });
+            if close {
+                self.erp.card = false;
             }
         }
     }
@@ -3769,6 +3860,8 @@ impl App {
         // A live tool already has a status line. Don't queue its prompts
         // for later, when the placement or cut may have been cancelled.
         if self.sheet_tool_hint().is_some() || self.moving_parts() { return; }
+        // F44: the card over the sheet says it. What went wrong pops up too.
+        if self.on_card.as_ref() == Some(&self.status) && (self.last_export.is_some() || self.erp_card_shows()) { return; }
         // UX10: Verify already shows the latest result in the inspector.
         // An older count in a fading notice can contradict the new check.
         if self.nverify.open && self.status.starts_with("Verify Machining:") {
@@ -3803,19 +3896,23 @@ impl App {
         // UX10: keep results, warnings and next actions reachable on a
         // short drawing even with the parts tray open or two reports.
         let mut notice_top = rect.center().y;
-        if n == 0 && self.result_card.is_none() && self.last_export.is_none()
+        let send_card = self.erp_card_shows();
+        if n == 0 && self.result_card.is_none() && self.last_export.is_none() && !send_card
             && self.sheet_tool_hint().is_none() && self.radial.is_none() && !self.moving_parts()
         {
             self.first_sheet(ui, rect);
             return;
         }
-        if self.result_card.is_some() || self.last_export.is_some() {
+        if self.result_card.is_some() || self.last_export.is_some() || send_card {
             let inset = if rect.height() < 200.0 { 2.0 } else { 8.0 };
             let limit = (rect.height() * 0.56).max(190.0).min(rect.height() - 2.0 * inset).max(36.0);
             let width = (rect.width() - 2.0 * inset).clamp(146.0, 420.0);
             let results = design::canvas_area(ui.ctx(), egui::Id::unique("sheet_results"))
                 .fixed_pos(rect.left_top() + Vec2::splat(inset)).show(ui.ctx(), |ui| {
                     ui.set_width(width);
+                    // The area remembers its last height: without this a
+                    // long report after a short one stays as low as that.
+                    ui.set_max_height(limit);
                     let out = egui::ScrollArea::vertical().id_salt("reports").min_scrolled_height(1.0)
                         .max_height(limit).auto_shrink([false, true]).show(ui, |ui| self.sheet_reports(ui));
                     ui_parts::fade_if_more(ui, &out);
@@ -4345,6 +4442,15 @@ fn review_warnings(programs: usize, check_gap: bool, existing: usize, earlier: &
     warnings.join("\n")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Where a test's nest report goes; None: the file window is cancelled.
+    pub(crate) static NEST_REPORT_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the nest report button does (NP1).
+pub const NEST_REPORT_TIP: &str = "Save a PDF with a picture of each nested sheet, its size, material and thickness, how many times it is cut, and its part numbers and quantities";
+
 /// The Export CNC tooltip: the machine format and destination.
 pub fn export_tip(app: &App) -> String {
     let n = app.result.sheets.len();
@@ -4482,6 +4588,8 @@ fn main() -> eframe::Result {
                 app.cur_sheet = 0;
                 app.cut_lines.clear();
                 app.refresh();
+                // Not what nesting the examples said.
+                app.status.clear();
             }
             // S6: the Library this PC works in is settled first (a trial
             // the shop moved on from ends here), then the active job is
@@ -6032,6 +6140,8 @@ pub enum CardAct {
     ShowPart(usize),
     /// The Sheet tab: material, thickness, sheet.
     SheetTab,
+    /// The order window: the work order and everything its import said.
+    Order,
 }
 
 impl CardAct {
@@ -6041,6 +6151,7 @@ impl CardAct {
             CardAct::NestAll => "Nest all the job's parts (F5)",
             CardAct::ShowPart(_) => "Pick the first new part and show its tile in Parts View",
             CardAct::SheetTab => "Open the Sheet tab: material, thickness and sheet size",
+            CardAct::Order => "The order window: the work order, its materials and everything the import said",
         }
     }
 }
@@ -6273,7 +6384,7 @@ mod tests {
         // A part nudged onto the other while the review is open.
         let (x, y) = (a.result.sheets[0][0].x, a.result.sheets[0][0].y);
         (a.result.sheets[0][1].x, a.result.sheets[0][1].y) = (x, y);
-        assert!(!a.export_from_review(&problems, &checks, &[]), "exported what the review no longer shows");
+        assert!(!a.export_from_review(&problems, &checks, &[], false), "exported what the review no longer shows");
         let Some(Pending::ExportReview { problems, .. }) = a.pending.clone() else { panic!("the review closed") };
         assert_eq!(problems.len(), 1, "the review wasn't checked again");
         // Undo, and a job switch, close the question.

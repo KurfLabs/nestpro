@@ -1,9 +1,9 @@
 //! TU229. Long points use the layout frame, never the reversed part program X.
-use super::{
-    Bar, Drawing, Paper, Sheet, WARNING,
+use super::{Bar, Drawing, Paper, Sheet, WARNING};
+use crate::engine::{
     pdf::{Color, Page, bold, text},
+    tube::Section,
 };
-use crate::engine::tube::Section;
 const INK: Color = [17, 40, 64];
 const DIM: Color = [62, 84, 104];
 const PALE: Color = [240, 245, 249];

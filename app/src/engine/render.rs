@@ -214,6 +214,37 @@ impl Scene {
     }
 }
 
+/// `c` as it looks printed over `under`.
+fn flat(c: Rgba, under: Rgba) -> [u8; 3] {
+    let a = c[3] as f32 / 255.0;
+    std::array::from_fn(|i| (c[i] as f32 * a + under[i] as f32 * (1.0 - a)).round() as u8)
+}
+
+impl Scene {
+    /// NP2: the drawing as lines and areas on a PDF page, its top left corner
+    /// at `x`, `y`; a pixel of the drawing is a point of the page.
+    fn print(&self, page: &mut super::pdf::Page<'_>, x: f32, y: f32) {
+        let at = |pts: &[P]| -> Vec<[f32; 2]> {
+            pts.iter()
+                .map(|&p| {
+                    let (u, v) = self.to_px(p);
+                    [x + u, y + v]
+                })
+                .collect()
+        };
+        for pr in &self.prims {
+            match pr {
+                Prim::Fill { rings, color } => page.area(&rings.iter().map(|r| at(r)).collect::<Vec<_>>(), flat(*color, SHEET)),
+                Prim::Line { pts, closed, color, px, dash } => page.stroke(&at(pts), *closed, dash.then_some([4.0, 3.0]), *px, flat(*color, BG)),
+                Prim::Dot { at: p, px, color } => {
+                    let c = at(&[*p]);
+                    page.stroke(&[c[0], c[0]], false, None, px * 2.0, flat(*color, BG));
+                }
+            }
+        }
+    }
+}
+
 /// Cut path of a plan: lead-ins, contours, joints, rapids between them, and
 /// (when there aren't too many) the cut order next to each pierce.
 fn draw_plan(sc: &mut Scene, plan: &SheetPlan, numbers: bool) {
@@ -253,6 +284,102 @@ fn draw_plan(sc: &mut Scene, plan: &SheetPlan, numbers: bool) {
     }
 }
 
+/// Sheet `k` itself, its edge `px` wide, and the remnants its lines cut off.
+fn draw_sheet(sc: &mut Scene, job: &JobFile, k: usize, px: f32) {
+    let f = job.format(k);
+    // A remnant sheet shows its own shape; the rest of its box stays blank.
+    let outline = crate::remnant::sheet_outline(&f);
+    sc.fill(std::iter::once(outline.outer.clone()).chain(outline.holes.iter().cloned()).collect(), SHEET);
+    for r in super::remnant_pieces(&job.parts, &job.sheets[k], &f, job.cuts(k), crate::kerf::kerf_mm(&job.spec_at(k))) {
+        sc.fill(std::iter::once(r.outer).chain(r.holes).collect(), REMNANT);
+    }
+    for ring in std::iter::once(&outline.outer).chain(outline.holes.iter()) {
+        sc.line(ring.clone(), true, EDGE, px);
+    }
+}
+
+/// The parts on sheet `k` in their colours, as strong as `a`, their
+/// outlines `px` wide.
+fn draw_parts(sc: &mut Scene, job: &JobFile, k: usize, a: u8, px: f32) {
+    for pl in &job.sheets[k] {
+        let (o, holes) = nest::placed_shape(&job.parts, pl);
+        sc.fill(std::iter::once(o.clone()).chain(holes.iter().cloned()).collect(), part_rgba(job.parts[pl.part].color, a));
+        sc.line(o, true, INK, px);
+        for h in holes {
+            sc.line(h, true, INK, 0.8 * px);
+        }
+        draw_shown_only(sc, &job.parts[pl.part], |q| pl.map(q));
+    }
+}
+
+/// NP2: a spot on the part's own material, never in one of its holes (where
+/// another part may sit), far from its edges and near its middle; and its
+/// distance from the nearest edge. In part coordinates.
+fn roomiest(g: &nest::Geo) -> (P, f64) {
+    const STEPS: usize = 24;
+    let (min, max) = g.outline.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(a, b), p| ([a[0].min(p[0]), a[1].min(p[1])], [b[0].max(p[0]), b[1].max(p[1])]));
+    let mid = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
+    let mut best = (mid, 0.0);
+    let mut score = f64::MIN;
+    for i in 1..STEPS {
+        for j in 1..STEPS {
+            let t = |a: usize, n: usize| min[a] + (max[a] - min[a]) * n as f64 / STEPS as f64;
+            let p = [t(0, i), t(1, j)];
+            if !nest::point_in_poly(&g.outline, p) || g.holes.iter().any(|h| nest::point_in_poly(h, p)) {
+                continue;
+            }
+            let room = std::iter::once(&g.outline).chain(&g.holes).map(|r| ring_distance(r, p)).fold(f64::MAX, f64::min);
+            let s = room - 0.05 * (p[0] - mid[0]).hypot(p[1] - mid[1]);
+            if s > score {
+                (score, best) = (s, (p, room));
+            }
+        }
+    }
+    best
+}
+
+fn ring_distance(ring: &[P], p: P) -> f64 {
+    (0..ring.len()).map(|i| nest::seg_dist(p, ring[i], ring[(i + 1) % ring.len()])).fold(f64::MAX, f64::min)
+}
+
+/// NP2: sheet `k` for the nest report, as large as fits in `room` (points):
+/// the sheet, its remnants, cut-off lines and parts.
+pub(super) struct ReportPicture {
+    scene: Scene,
+    pub size: [f32; 2],
+    /// Per part on the sheet, in its order: where its number goes, and how
+    /// far that is from the part's nearest edge.
+    pub parts: Vec<([f32; 2], f32)>,
+}
+
+impl ReportPicture {
+    pub fn new(job: &JobFile, k: usize, room: [f32; 2]) -> Self {
+        const PAD: f64 = 1.0;
+        let f = job.format(k);
+        let scale = ((room[0] as f64 - 2.0 * PAD) / f.w.max(1.0)).min((room[1] as f64 - 2.0 * PAD) / f.h.max(1.0));
+        let mut sc = Scene { min: [0.0, 0.0], max: [f.w, f.h], prims: vec![], scale, pad: PAD };
+        draw_sheet(&mut sc, job, k, 1.0);
+        draw_parts(&mut sc, job, k, 105, 0.5);
+        for l in job.cuts(k) {
+            sc.line(l.pts.clone(), false, CUTLINE, 1.2);
+        }
+        let mut spots = std::collections::BTreeMap::new();
+        let parts = job.sheets[k]
+            .iter()
+            .map(|pl| {
+                let (at, room) = *spots.entry(pl.part).or_insert_with(|| roomiest(&job.parts[pl.part].geometry()));
+                let (x, y) = sc.to_px(pl.map(at));
+                ([x, y], (room * scale) as f32)
+            })
+            .collect();
+        Self { size: [(f.w * scale + 2.0 * PAD) as f32, (f.h * scale + 2.0 * PAD) as f32], scene: sc, parts }
+    }
+
+    pub fn print(&self, page: &mut super::pdf::Page<'_>, x: f32, y: f32) {
+        self.scene.print(page, x, y);
+    }
+}
+
 /// One sheet: parts filled in their colours with #numbers, cut lines, the
 /// remnant shaded, and (with `path`) the cut path (that sheet's plan only,
 /// from `plans`).
@@ -261,31 +388,15 @@ pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool, plans: &s
     let f = job.format(k);
     let spec = &job.spec_at(k);
     let mut sc = Scene::new([0.0, 0.0], [spec.w, spec.h], width_px);
+    draw_sheet(&mut sc, job, k, 1.5);
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    // A remnant sheet shows its own shape; the rest of its box stays blank.
-    let outline = crate::remnant::sheet_outline(&f);
-    sc.fill(std::iter::once(outline.outer.clone()).chain(outline.holes.iter().cloned()).collect(), SHEET);
-    for r in super::remnant_pieces(&job.parts, sheet, &f, job.cuts(k), crate::kerf::kerf_mm(&job.spec_at(k))) {
-        sc.fill(std::iter::once(r.outer).chain(r.holes).collect(), REMNANT);
-    }
-    for ring in std::iter::once(&outline.outer).chain(outline.holes.iter()) {
-        sc.line(ring.clone(), true, EDGE, 1.5);
-    }
     if spec.margin > 0.0 && f.outline.is_none() {
         let m = spec.margin;
         let mut r = rect(m, m, spec.w - m, spec.h - m);
         r.push([m, m]);
         sc.dashed(r, [148, 163, 184, 255], 0.8);
     }
-    for pl in sheet {
-        let (o, holes) = nest::placed_shape(&job.parts, pl);
-        sc.fill(std::iter::once(o.clone()).chain(holes.iter().cloned()).collect(), part_rgba(job.parts[pl.part].color, 200));
-        sc.line(o, true, INK, 1.0);
-        for h in holes {
-            sc.line(h, true, INK, 0.8);
-        }
-        draw_shown_only(&mut sc, &job.parts[pl.part], |q| pl.map(q));
-    }
+    draw_parts(&mut sc, job, k, 200, 1.0);
     if path {
         draw_plan(&mut sc, &plans.plan_of(job, k), true);
     }

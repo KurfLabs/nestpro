@@ -58,6 +58,23 @@ impl Client {
         self.read_json(path, r)
     }
 
+    /// Upload one file with its form fields; the answer is JSON.
+    pub fn post_file<T: DeserializeOwned>(&self, path: &str, fields: &[(&str, &str)], name: &str, mime: &str, bytes: &[u8]) -> Result<T, String> {
+        let (kind, body) = form_body(fields, name, mime, bytes);
+        let r = self.agent.post(&self.url(path)).header("Authorization", &self.auth()).header("Accept", "application/json").content_type(&kind).send(&body[..]);
+        self.read_json(path, r)
+    }
+
+    pub fn delete(&self, path: &str) -> Result<(), String> {
+        let mut r = self.agent.delete(&self.url(path)).header("Authorization", &self.auth()).call().map_err(|e| self.transport(e))?;
+        let status = r.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = r.body_mut().with_config().limit(JSON_LIMIT).read_to_string().unwrap_or_default();
+        Err(self.status_error(path, status, &body))
+    }
+
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
         let mut r = self.agent.get(&self.url(path)).header("Authorization", &self.auth()).call().map_err(|e| self.transport(e))?;
         let status = r.status().as_u16();
@@ -101,6 +118,25 @@ impl Client {
     }
 }
 
+/// A form with one file, as its content type and its bytes. The line between
+/// its fields is one the file doesn't hold.
+fn form_body(fields: &[(&str, &str)], name: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let mut line = "nestpro-form".to_string();
+    while bytes.windows(line.len()).any(|w| w == line.as_bytes()) {
+        line.push('x');
+    }
+    // A quote or a line break would end the name early.
+    let name: String = name.chars().map(|c| if c == '"' || c.is_control() { '_' } else { c }).collect();
+    let mut b = vec![];
+    for (k, v) in fields {
+        b.extend(format!("--{line}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").bytes());
+    }
+    b.extend(format!("--{line}\r\nContent-Disposition: form-data; name=\"File\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").bytes());
+    b.extend(bytes);
+    b.extend(format!("\r\n--{line}--\r\n").bytes());
+    (format!("multipart/form-data; boundary={line}"), b)
+}
+
 /// The readable part of an error answer: ASP.NET problem details
 /// (title, detail, errors{field: [..]}), else the start of the text.
 pub fn problem_text(body: &str) -> String {
@@ -137,6 +173,16 @@ pub fn problem_text(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_goes_in_a_form_whose_dividing_line_it_does_not_hold() {
+        let (kind, b) = form_body(&[("Owner", "abc")], "a\"b\r\n.pdf", "application/pdf", b"%PDF nestpro-form %%EOF");
+        assert_eq!(kind, "multipart/form-data; boundary=nestpro-formx");
+        assert_eq!(
+            String::from_utf8(b).unwrap(),
+            "--nestpro-formx\r\nContent-Disposition: form-data; name=\"Owner\"\r\n\r\nabc\r\n--nestpro-formx\r\nContent-Disposition: form-data; name=\"File\"; filename=\"a_b__.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF nestpro-form %%EOF\r\n--nestpro-formx--\r\n"
+        );
+    }
 
     #[test]
     fn error_answers_read_like_sentences() {

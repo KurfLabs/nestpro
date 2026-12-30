@@ -321,6 +321,10 @@ impl App {
             if ribbon_button(ui, Icon::Export, "Export\nsheets", false, has_sheets, crate::export_tip(self)).clicked() {
                 self.export_checked();
             }
+            // ui-check jobs-switch nest_report_from_machining_and_jobs_saves_the_pdf_and_keeps_the_job
+            if ribbon_button(ui, Icon::BarPrint, "Nest report\nPDF", false, has_sheets, crate::NEST_REPORT_TIP).clicked() {
+                self.save_nest_report();
+            }
             self.show_times ^= ribbon_button(ui, Icon::Times, "Times and\ncosts", self.show_times, true, "Review the cutting time and cost of each sheet.").clicked();
         });
     }
@@ -2117,6 +2121,197 @@ mod product_list_tests {
             l.frame(&mut a, vec![], Modifiers::NONE);
         }
         (a, l, dir)
+    }
+
+    #[test]
+    fn nest_report_from_machining_and_jobs_saves_the_pdf_and_keeps_the_job() {
+        let dir = crate::testdir::TestDir::made("nest_report_buttons");
+        let mut a = App::new(Some(dir.join("demo.png")));
+        a.store_job();
+        let sheets = serde_json::to_string(&a.current_jobfile().sheets).unwrap();
+        let out = dir.join(format!("{}.pdf", crate::engine::safe_name(&a.job_name)));
+        let draws: [fn(&mut App, &mut egui::Ui); 2] = [
+            |a, ui| { ui.horizontal(|ui| a.ribbon_nest_machining(ui)); },
+            |a, ui| { ui.horizontal(|ui| a.ribbon_jobs(ui)); },
+        ];
+        for draw in draws {
+            let mut l = List::with(&mut a, draw);
+            for _ in 0..3 { l.frame(&mut a, vec![], Modifiers::NONE); }
+            // Cancelled in the file window: nothing is written or said.
+            a.status = "before".into();
+            crate::NEST_REPORT_DIR.with(|d| *d.borrow_mut() = None);
+            l.click(&mut a, "Nest report\nPDF", Modifiers::NONE);
+            assert_eq!((a.status.as_str(), out.exists()), ("before", false));
+            crate::NEST_REPORT_DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+            l.click(&mut a, "Nest report\nPDF", Modifiers::NONE);
+            assert!(a.status.starts_with("Nest report of ") && a.status.contains("Saved to"), "{}", a.status);
+            assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF-"));
+            std::fs::remove_file(&out).unwrap();
+            assert_eq!(serde_json::to_string(&a.current_jobfile().sheets).unwrap(), sheets);
+        }
+    }
+
+    /// F44, F45: Export CNC ends with the step that sends the nest to the
+    /// order system, and a later change to the sheets is said.
+    /// A stand-in order system that takes a nest and its report.
+    fn send_system() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        crate::integrations::mock::mock(vec![
+            ("/api/items/list/v2", 200, r#"[{"id":"sheet","number":"SHT","materialDetails":{"materialWidth":1,"materialLength":1,"unit":"millimeter"}}]"#.into()),
+            ("/api/attachments/list", 200, "[]".into()),
+            ("/api/attachments", 200, r#"{"id":"6650f4f4f4f4f4f4f4f4f4f4"}"#.into()),
+            ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
+        ])
+    }
+
+    /// The whole window on a nested job that writes its programs in a folder of its own.
+    fn send_window(name: &str) -> (crate::testdir::TestDir, App, List) {
+        let dir = crate::testdir::TestDir::made(name);
+        let mut a = App::new(Some(dir.join("demo.png")));
+        a.cfg.export_dir = dir.to_string_lossy().into();
+        for m in &mut a.cfg.machines { m.programs_dir.clear(); }
+        a.screen = Screen::Nesting;
+        a.store_job();
+        (dir, a, List { ctx: egui::Context::default(), t: 0.0, out: None, draw: App::frame_ui })
+    }
+
+    fn settle(l: &mut List, a: &mut App) {
+        for _ in 0..4 { l.frame(a, vec![], Modifiers::NONE); }
+    }
+
+    /// The open job as one from the planner's work order WO-318.
+    fn from_work_order(a: &mut App, url: String) {
+        use crate::integrations as erp;
+        a.cfg.integration_mut(erp::Provider::Fulcrum).base_url = url;
+        a.erp.session_token = "tok".into();
+        for (i, p) in a.parts.iter_mut().enumerate() {
+            p.erp = vec![erp::Demand { provider: erp::Provider::Fulcrum, job_id: format!("j{i}"), job_name: format!("J-{i}"), op_id: format!("o{i}"), item_to_make_id: String::new(), item_id: format!("i{i}"), qty: p.qty, customer: String::new(), due: String::new(), drawing_id: String::new(), drawing_name: String::new(), order: Default::default() }];
+        }
+        a.erp_job = Some(erp::ErpJob { material_id: "MAT-1".into(), work_order: Some(erp::WorkOrderRef { id: "6650dddddddddddddddddddd".into(), op_id: "6650eeeeeeeeeeeeeeeeeeee".into(), name: "WO-318".into(), number: Some(318) }), sheet_item: "SHT".into(), ..Default::default() });
+    }
+
+    fn wait_sent(l: &mut List, a: &mut App) {
+        for _ in 0..400 {
+            l.frame(a, vec![], Modifiers::NONE);
+            if a.erp_nest_sent() != Some(crate::erpui::NestSent::Sending) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        settle(l, a);
+    }
+
+    /// F46: the Export review sends the nest with the programs when ticked,
+    /// writes them alone when not, and waits for the step's other materials.
+    #[test]
+    fn export_and_send_is_one_step_and_waits_for_every_material() {
+        let (dir, mut a, mut l) = send_window("export_and_send");
+        let (url, seen) = send_system();
+        let puts = || seen.lock().unwrap().iter().filter(|s| s.0.starts_with("PUT ")).count();
+        let tick = "Also send the nest to Fulcrum";
+        // Not from the order system: nothing about sending.
+        a.export_checked();
+        settle(&mut l, &mut a);
+        assert!(l.shows("Export CNC programs") && !l.shows(tick));
+        a.pending = None;
+        from_work_order(&mut a, url);
+        // Unticked: the programs alone.
+        a.export_checked();
+        settle(&mut l, &mut a);
+        assert!(l.shows(tick) && l.shows("Export and send"));
+        l.click(&mut a, tick, Modifiers::NONE);
+        settle(&mut l, &mut a);
+        assert!(!l.shows("Export and send"));
+        // Built again (a machine picked), it stays unticked.
+        a.export_checked();
+        settle(&mut l, &mut a);
+        assert!(!l.shows("Export and send"));
+        let n = a.review_programs().0;
+        l.click(&mut a, &format!("Export {}", crate::design::count(n, "program")), Modifiers::NONE);
+        settle(&mut l, &mut a);
+        assert!(a.last_export.is_some() && a.pending.is_none() && l.shows("This nest isn't in Fulcrum yet"), "{}", a.status);
+        assert_eq!(puts(), 0);
+        // Ticked, as it starts: both, in one click.
+        a.last_export = None;
+        a.export_checked();
+        settle(&mut l, &mut a);
+        l.click(&mut a, "Replace, export and send", Modifiers::NONE);
+        assert!(a.last_export.is_some(), "the programs are written before anything is sent");
+        wait_sent(&mut l, &mut a);
+        // One card says both; what it says doesn't pop up over the sheet too.
+        assert!(l.shows("✔ Programs written, nest in Fulcrum") && !l.shows("✔ Fulcrum has this nest"), "{}", a.erp.msg);
+        assert!(a.toasts.iter().all(|t| !t.0.contains("written") && !t.0.contains("Stored")) && a.status.starts_with("Stored") && a.status.contains("on work order WO-318"), "{:?} {}", a.toasts, a.status);
+        assert_eq!(puts(), 1);
+        // F47: the size that went is what this material starts with next.
+        let f = &a.result.formats[0];
+        assert_eq!(a.cfg.integration(crate::integrations::Provider::Fulcrum).sizes_used, [("MAT-1".to_string(), f.w, f.h)]);
+        // The same sheets again: not sent twice unasked.
+        a.export_checked();
+        assert!(matches!(&a.pending, Some(crate::Pending::ExportReview { send: Some(s), .. }) if !s.on && !s.waits && s.line.contains("has these sheets")));
+        // Another material of the step isn't nested: it waits, and says for which.
+        a.erp_job.as_mut().unwrap().step_materials = vec![("MAT-1".into(), "304 SS".into()), ("MAT-2".into(), "5052 AL".into())];
+        a.result.sheets[0][0].x += 3.0;
+        a.pending = None;
+        a.export_checked();
+        assert!(matches!(&a.pending, Some(crate::Pending::ExportReview { send: Some(s), .. }) if !s.on && s.waits && s.line.contains("Waits for 5052 AL")), "{:?}", a.erp_export_offer(false, None));
+        // Programs that can't be written: nothing is sent either.
+        a.erp_job.as_mut().unwrap().step_materials.clear();
+        let file = dir.join("not-a-folder");
+        std::fs::write(&file, "x").unwrap();
+        a.cfg.export_dir = file.to_string_lossy().into();
+        a.pending = None;
+        a.export_checked();
+        let Some(crate::Pending::ExportReview { problems, checks, .. }) = a.pending.clone() else { panic!("no review") };
+        assert!(a.export_from_review(&problems, &checks, &[], true));
+        assert!(a.erp_nest_sent() != Some(crate::erpui::NestSent::Sending) && a.status.contains("The nest wasn't sent to Fulcrum either"), "{}", a.status);
+        assert_eq!(puts(), 1);
+    }
+
+    #[test]
+    fn after_export_the_nest_is_sent_from_the_card_and_a_later_change_is_said() {
+        let (dir, mut a, mut l) = send_window("send_after_export");
+        let (url, seen) = send_system();
+        // A short card first: the longer one after it is shown whole.
+        a.result_card = Some(crate::ResultCard { title: "Demo".into(), lines: vec![], warn: false, actions: vec![] });
+        settle(&mut l, &mut a);
+        a.result_card = None;
+        // A job that isn't from the order system: no such step.
+        a.export();
+        assert!(a.last_export.is_some(), "{}", a.status);
+        settle(&mut l, &mut a);
+        assert!(l.shows("Open folder") && !l.shows("Send to Fulcrum") && !l.shows("Send\nnest"));
+        // From a work order: the next step under the programs written.
+        from_work_order(&mut a, url);
+        settle(&mut l, &mut a);
+        for t in ["This nest isn't in Fulcrum yet", "Work order WO-318", "Send\nnest"] { assert!(l.shows(t), "{t:?} isn't shown"); }
+        assert!(seen.lock().unwrap().is_empty(), "exporting sends nothing by itself");
+        assert!(!l.shows("Next work order"), "nothing sent yet");
+        l.click(&mut a, "Send to Fulcrum", Modifiers::NONE);
+        wait_sent(&mut l, &mut a);
+        assert!(l.shows("✔ Programs written, nest in Fulcrum"), "{}", a.erp.msg);
+        // F49: on to the next one; the folder and sending again stay beside it.
+        for t in ["Next work order", "Open folder", "Send again"] { assert!(l.shows(t), "{t:?} isn't shown"); }
+        assert_eq!(seen.lock().unwrap().iter().filter(|s| s.0.starts_with("PUT ")).count(), 1);
+        assert!(!a.erp.open, "the order window stays shut");
+        // Closed, the ribbon brings it back without sending the same sheets twice.
+        a.last_export = None;
+        settle(&mut l, &mut a);
+        assert!(!l.shows("✔ Fulcrum has this nest"));
+        l.click(&mut a, "Send\nnest", Modifiers::NONE);
+        settle(&mut l, &mut a);
+        assert!(l.shows("✔ Fulcrum has this nest"));
+        assert_eq!(seen.lock().unwrap().iter().filter(|s| s.0.starts_with("PUT ")).count(), 1);
+        l.click(&mut a, "Next work order", Modifiers::NONE);
+        assert!(a.erp.open && a.erp.tab == crate::erpui::ErpTab::WorkOrders && a.erp.load.is_some(), "the list, read again");
+        settle(&mut l, &mut a);
+        assert!(l.shows("Forget work order") && !l.shows("Send to work order"), "sending isn't the next thing to do there either");
+        a.erp.open = false;
+        // A part moved: what the order system has is no longer this nest.
+        a.result.sheets[0][0].x += 3.0;
+        settle(&mut l, &mut a);
+        assert!(l.shows("⚠ The sheets changed since they were sent to Fulcrum") && l.shows("Send again") && !l.shows("Next work order"));
+        // A copy of the job is another job: not sent, and no card of the last one's.
+        a.last_export = Some((dir.to_path_buf(), vec![], None, String::new()));
+        a.copy_job();
+        settle(&mut l, &mut a);
+        assert!(a.last_export.is_none() && a.erp_nest_sent() == Some(crate::erpui::NestSent::No));
     }
 
     #[test]

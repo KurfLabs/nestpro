@@ -123,6 +123,10 @@ pub struct Integration {
     /// The system's machines (equipment) and which of the app's machines
     /// each is; more precise than the operation when a step is scheduled on one.
     pub equipment: Vec<Station>,
+    /// The sheet size last sent for each of the system's materials, newest
+    /// first (material id, length, width, mm): what the next job of that
+    /// material starts with (F47).
+    pub sizes_used: Vec<(String, f64, f64)>,
 }
 
 /// Who makes work orders (F18, F19).
@@ -169,7 +173,17 @@ impl Integration {
             work_orders: WorkOrders::Planner,
             stations: vec![],
             equipment: vec![],
+            sizes_used: vec![],
         }
+    }
+    /// F47: a nest on sheets of this size was sent for a material.
+    pub fn used_size(&mut self, material: &str, w: f64, h: f64) {
+        if material.is_empty() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.sizes_used.retain(|s| s.0 != material);
+        self.sizes_used.insert(0, (material.to_string(), w, h));
+        self.sizes_used.truncate(200);
     }
     pub fn url(&self) -> String {
         let u = self.base_url.trim().trim_end_matches('/');
@@ -428,6 +442,50 @@ pub struct WorkOrderRef {
     pub op_id: String,
     #[serde(default)]
     pub name: String,
+    /// The system's own number for it (F48); None when it gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+}
+
+impl WorkOrderRef {
+    /// F48: a work order goes by its number, "WO-4312": short, and one of a
+    /// kind where names are long and repeat. Without a number, by its name.
+    pub fn label(&self) -> String {
+        match self.number {
+            Some(n) => format!("WO-{n}"),
+            None if self.name.trim().is_empty() => self.id.clone(),
+            None => self.name.clone(),
+        }
+    }
+    /// What its name says besides the number: "3 mm 304" of "4312 - 3 mm
+    /// 304". Empty when the label is the name already.
+    pub fn about(&self) -> &str {
+        let Some(n) = self.number else { return "" };
+        let name = self.name.trim();
+        match name.strip_prefix("WO-").unwrap_or(name).strip_prefix(&n.to_string()) {
+            Some(rest) if !rest.starts_with(|c: char| c.is_alphanumeric()) => rest.trim_start_matches([' ', '-', ':', '·']),
+            _ => name,
+        }
+    }
+    /// Its label and what its name says, for the folder of its jobs: found
+    /// by the customer or order in the name too.
+    pub fn title(&self) -> String {
+        match self.about() {
+            "" => self.label(),
+            about => format!("{} · {about}", self.label()),
+        }
+    }
+}
+
+/// The work order a search text means by its number (F48): "WO-4312",
+/// "wo 4312" or "4312".
+pub fn order_number(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let digits = match t.get(..2) {
+        Some(p) if p.eq_ignore_ascii_case("wo") => t[2..].trim_start_matches(['-', ' ', '#']),
+        _ => t,
+    };
+    digits.parse().ok().filter(|n| *n > 0)
 }
 
 /// A job's link to its system: the material + operation group it came from,
@@ -448,10 +506,19 @@ pub struct ErpJob {
     /// When the nest was last sent (seconds since 1970).
     #[serde(default)]
     pub sent: Option<u64>,
+    /// The layout that was sent (`nest_mark`), to tell when the sheets
+    /// changed since (F45). Empty for a nest sent before this was kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sent_nest: String,
     /// The system's item number for the sheet stock, sent with each sheet
-    /// so the system knows what material is used (empty = not sent).
+    /// so the system knows what material is used (empty: the stock item of
+    /// the sheet's material and size, F40).
     #[serde(default)]
     pub sheet_item: String,
+    /// The full-sheet sizes the system has of the job's material, long side
+    /// first, mm (F47); empty when it named none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_sizes: Vec<(f64, f64)>,
     /// Every material the work-order step was opened with, as (material
     /// id, name): one job each (F35). A send carries them all (F36).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -470,10 +537,27 @@ pub struct ErpJob {
     pub past: bool,
 }
 
+/// F45: a mark of a job's sheets as they are sent: each sheet's size and
+/// cycles, and each part on it with its place.
+pub fn nest_mark(parts: &[crate::nest::Part], sheets: &[Vec<crate::nest::Placed>], formats: &[crate::nest::SheetFormat]) -> String {
+    use sha2::{Digest, Sha256};
+    let r = |x: f64| (x * 100.0).round() as i64;
+    let data: Vec<_> = sheets
+        .iter()
+        .enumerate()
+        .map(|(k, s)| {
+            let f = formats.get(k).map(|f| (r(f.w), r(f.h), f.runs()));
+            let on: Vec<_> = s.iter().map(|p| (parts.get(p.part).map_or("", |q| q.name.as_str()), r(p.x), r(p.y), r(p.w), r(p.h), p.turns, p.mirror, r(p.spin.deg))).collect();
+            (f, on)
+        })
+        .collect();
+    Sha256::digest(serde_json::to_vec(&data).expect("sheet data")).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Whether a job's nest may be sent to its system (AG16).
 pub fn may_send(link: &ErpJob) -> Result<(), String> {
     if link.past {
-        let wo = link.work_order.as_ref().map_or(String::new(), |w| format!(" {}", w.name));
+        let wo = link.work_order.as_ref().map_or(String::new(), |w| format!(" {}", w.label()));
         return Err(format!("This job is past work order{wo} opened again to try an agent on: it was cut already, so its nest is never sent. Nothing was sent."));
     }
     Ok(())
@@ -532,6 +616,8 @@ pub struct OpenOp {
 #[derive(Clone, Debug, Default)]
 pub struct NestRef {
     pub work_order: Ref,
+    /// The system's own number for the work order (F48).
+    pub number: Option<i64>,
     pub op_id: String,
     pub status: String,
     pub op_status: String,
@@ -542,6 +628,10 @@ pub struct NestRef {
 }
 
 impl NestRef {
+    /// The work order and its step, as a job made from it keeps them.
+    pub fn step(&self) -> WorkOrderRef {
+        WorkOrderRef { id: self.work_order.id.clone(), op_id: self.op_id.clone(), name: self.work_order.name.clone(), number: self.number }
+    }
     /// The work order or its step is finished or cancelled.
     pub fn finished(&self) -> bool {
         let done = |s: &str| s.eq_ignore_ascii_case("complete") || s.eq_ignore_ascii_case("cancelled");
@@ -557,6 +647,33 @@ pub struct StationInfo {
     pub nestable: bool,
     pub work_centers: Vec<Ref>,
     pub equipment: Vec<Ref>,
+}
+
+/// F43: cutting work the system leaves out of its lists, because no material
+/// is tied to the job's cutting step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Unlisted {
+    pub job: Ref,
+    pub item: String,
+    pub qty: f64,
+    pub operation: Ref,
+    /// The job's materials tied to no step; empty when it has none.
+    pub materials: Vec<String>,
+}
+
+impl Unlisted {
+    /// Matches the text the lists are searched by.
+    pub fn matches(&self, search: &str) -> bool {
+        let t = search.trim().to_lowercase();
+        t.is_empty() || [&self.job.name, &self.item, &self.operation.name].into_iter().chain(&self.materials).any(|x| x.to_lowercase().contains(&t))
+    }
+    /// What is wrong with it, in a line.
+    pub fn why(&self) -> String {
+        match self.materials.is_empty() {
+            true => format!("no material on {}", self.operation.name),
+            false => format!("{} isn't tied to {}", self.materials.join(", "), self.operation.name),
+        }
+    }
 }
 
 /// One step (operation) of a work order and the job operations it runs.
@@ -700,6 +817,10 @@ pub struct NestSheet {
     pub parts: Vec<(String, u32)>,
     /// The system's item number for this sheet's stock (empty: the job's).
     pub item: String,
+    /// The system's material it is cut from, and whether it is a remnant:
+    /// they find its stock item when no number is typed (F40).
+    pub material_id: String,
+    pub remnant: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -718,6 +839,11 @@ pub struct SendResult {
     pub created: bool,
     /// The system's remarks on the stored nest (it is stored even with them).
     pub issues: Vec<String>,
+    /// Why the system can't track or cost the nest it stored (F41).
+    pub faults: Vec<String>,
+    /// The nest reports put on the work-order step, or why they weren't
+    /// (F42); None: not tried.
+    pub reports: Option<Result<usize, String>>,
     /// The step that failed after the work order was made, if any.
     pub error: Option<String>,
 }
@@ -736,8 +862,23 @@ pub trait Connector: Send {
     /// Store a nest: makes the work order the first time (from every job
     /// operation in `ops`), then replaces its nest.
     fn send_nest(&self, job_name: &str, link: &ErpJob, ops: &[(String, String)], nest: &NestReport) -> Result<SendResult, String>;
+    /// Put the nest reports (file name, PDF) on the work-order step, in the
+    /// place of those sent before (F42).
+    fn attach_reports(&self, _step: &WorkOrderRef, _files: &[(String, Vec<u8>)]) -> Result<(), String> {
+        Err("This order system keeps no files on a work-order step.".into())
+    }
+    /// The full-sheet sizes the system has of a material, long side first,
+    /// mm, largest first (F47). A system without sheet stock gives none.
+    fn sheet_sizes(&self, _material_id: &str) -> Result<Vec<(f64, f64)>, String> {
+        Ok(vec![])
+    }
     /// The system's operations, with the work centers and machines each may run on.
     fn stations(&self) -> Result<Vec<StationInfo>, String>;
+    /// Cutting work missing from `groups` because no material is tied to its
+    /// step (F43). A system that lists all its work has none.
+    fn unlisted(&self) -> Result<Vec<Unlisted>, String> {
+        Ok(vec![])
+    }
     /// A work order's steps, in run order, with the job operations each runs.
     fn work_order_steps(&self, work_order_id: &str) -> Result<Vec<WorkOrderStep>, String>;
     /// Every file kept for an item and for a job (F39): prints and models as
@@ -756,8 +897,8 @@ pub trait Connector: Send {
         Ok(vec![])
     }
     /// A work order by its name or number, whatever its status: finished
-    /// ones too (AG16). None when there is no such work order.
-    fn work_order_named(&self, _name: &str) -> Result<Option<Ref>, String> {
+    /// ones too (AG16), no step chosen. None when there is no such work order.
+    fn work_order_named(&self, _name: &str) -> Result<Option<WorkOrderRef>, String> {
         Err("This order system can't look a work order up by its name.".into())
     }
 }
@@ -778,16 +919,16 @@ pub struct Attach {
 /// some of them on different work orders are listed instead.
 pub fn find_work_order(c: &dyn Connector, operation_id: &str, ops: &[(String, String)]) -> Result<Attach, String> {
     let groups = c.groups(&GroupFilter::default())?;
-    let mut work_orders: Vec<Ref> = vec![];
+    let mut work_orders: Vec<WorkOrderRef> = vec![];
     for g in groups.iter().filter(|g| operation_id.is_empty() || g.operation.id == operation_id) {
         for n in g.nests.iter().filter(|n| !n.finished()) {
             if !work_orders.iter().any(|w| w.id == n.work_order.id) {
-                work_orders.push(n.work_order.clone());
+                work_orders.push(n.step());
             }
         }
     }
-    // (work order, step id, how many of ours it holds)
-    let mut hits: Vec<(Ref, String, usize)> = vec![];
+    // (work order at the step, how many of ours it holds)
+    let mut hits: Vec<(WorkOrderRef, usize)> = vec![];
     for wo in &work_orders {
         for s in c.work_order_steps(&wo.id)? {
             if !operation_id.is_empty() && !s.operation.id.is_empty() && s.operation.id != operation_id {
@@ -795,7 +936,7 @@ pub fn find_work_order(c: &dyn Connector, operation_id: &str, ops: &[(String, St
             }
             let n = ops.iter().filter(|(j, o)| s.job_ops.iter().any(|x| &x.2 == o && (x.0.is_empty() || &x.0 == j))).count();
             if n > 0 {
-                hits.push((wo.clone(), s.id.clone(), n));
+                hits.push((WorkOrderRef { op_id: s.id.clone(), ..wo.clone() }, n));
             }
         }
     }
@@ -803,11 +944,11 @@ pub fn find_work_order(c: &dyn Connector, operation_id: &str, ops: &[(String, St
     match hits.len() {
         0 => {}
         1 => {
-            let (wo, step, n) = hits.remove(0);
+            let (wo, n) = hits.remove(0);
             a.missing = ops.len().saturating_sub(n);
-            a.found = Some(WorkOrderRef { id: wo.id, op_id: step, name: wo.name });
+            a.found = Some(wo);
         }
-        _ => a.several = hits.into_iter().map(|(w, _, n)| format!("{} ({n})", if w.name.is_empty() { w.id } else { w.name })).collect(),
+        _ => a.several = hits.into_iter().map(|(w, n)| format!("{} ({n})", w.label())).collect(),
     }
     Ok(a)
 }
@@ -1055,7 +1196,7 @@ pub fn nest_report(provider: Provider, job_name: &str, machine: &str, parts: &[P
             continue;
         }
         let f = crate::engine::format_at(formats, spec, first);
-        r.sheets.push(NestSheet { w_mm: f.w, h_mm: f.h, count: count as u32, runtime_s: seconds.get(first).copied().unwrap_or(0.0), name: format!("{job_name}-{}", g + 1), parts: on, item: String::new() });
+        r.sheets.push(NestSheet { w_mm: f.w, h_mm: f.h, count: count as u32, runtime_s: seconds.get(first).copied().unwrap_or(0.0), name: format!("{job_name}-{}", g + 1), parts: on, remnant: f.remnant, ..Default::default() });
     }
     r
 }
@@ -1140,6 +1281,8 @@ pub struct Share {
     pub job: String,
     /// The job's sheet stock item number (empty: none named).
     pub sheet_item: String,
+    /// The system's material the job is cut from.
+    pub material_id: String,
     pub report: NestReport,
 }
 
@@ -1162,7 +1305,7 @@ pub fn combine_reports(shares: &[Share]) -> NestReport {
         }
         let num = |n: &String| renamed.get(n).cloned().unwrap_or_else(|| n.clone());
         for sh in &s.report.sheets {
-            r.sheets.push(NestSheet { parts: sh.parts.iter().map(|(n, q)| (num(n), *q)).collect(), item: if sh.item.is_empty() { s.sheet_item.clone() } else { sh.item.clone() }, ..sh.clone() });
+            r.sheets.push(NestSheet { parts: sh.parts.iter().map(|(n, q)| (num(n), *q)).collect(), item: if sh.item.is_empty() { s.sheet_item.clone() } else { sh.item.clone() }, material_id: if sh.material_id.is_empty() { s.material_id.clone() } else { sh.material_id.clone() }, ..sh.clone() });
         }
         r.unplaced.extend(s.report.unplaced.iter().cloned());
         let many = shares.len() > 1;
@@ -1285,6 +1428,7 @@ mod tests {
         let share = |job: &str, item: &str, sheet: &str| Share {
             job: job.into(),
             sheet_item: item.into(),
+            material_id: format!("mat-{job}"),
             report: NestReport {
                 machine: "Fiber 1".into(),
                 parts: vec![NestPart { number: "BRK-1".into(), qty: 4, per_op: vec![("j".into(), format!("jo-{job}"), 4)], ..Default::default() }],
@@ -1298,6 +1442,7 @@ mod tests {
         assert_eq!(r.parts.iter().map(|p| p.number.as_str()).collect::<Vec<_>>(), vec!["BRK-1", "BRK-1 #2"]);
         assert_eq!(r.parts[1].per_op[0].1, "jo-WO-7 1/8", "each part keeps its own orders");
         assert_eq!(r.sheets.iter().map(|s| (s.name.as_str(), s.item.as_str(), s.parts[0].0.as_str())).collect::<Vec<_>>(), vec![("WO-7 11GA-1", "SHT-11", "BRK-1"), ("WO-7 1/8-1", "", "BRK-1 #2")]);
+        assert_eq!(r.sheets.iter().map(|s| s.material_id.as_str()).collect::<Vec<_>>(), vec!["mat-WO-7 11GA", "mat-WO-7 1/8"], "F40: each sheet knows its material");
         assert_eq!(r.unplaced.len(), 2);
         assert_eq!(r.notes[1], "WO-7 1/8: Sheet 3 has no Fulcrum parts and was left out");
         // One job alone is reported as it is.
@@ -1479,7 +1624,7 @@ mod tests {
         // One work order holds both, on the laser step (its saw step doesn't count).
         let f = fake(vec![g("laser", vec![nest("w1", "s1", "approved")])], vec![("w1".into(), vec![step("s0", "saw", &["jo1"]), step("s1", "laser", &["jo1", "jo2"])])]);
         let a = find_work_order(&f, "laser", &ops).unwrap();
-        assert_eq!(a.found, Some(WorkOrderRef { id: "w1".into(), op_id: "s1".into(), name: "WO w1".into() }));
+        assert_eq!(a.found, Some(WorkOrderRef { id: "w1".into(), op_id: "s1".into(), name: "WO w1".into(), number: None }));
         assert_eq!(a.missing, 0);
 
         // Only one of the two is on it.

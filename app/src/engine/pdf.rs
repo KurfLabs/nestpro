@@ -1,12 +1,40 @@
-//! TU230. Vector output with measured, searchable text. Page coordinates
-//! here start in the upper left. Font metrics and PDF positions use points.
+//! TU230, NP1. Vector output with measured, searchable text, for the bar plan
+//! and the nest report. Page coordinates here start in the upper left. Font
+//! metrics and PDF positions use points.
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use pdf_writer::{
     Content, Filter, Finish, Name, Pdf, Rect, Ref, Str,
-    types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap},
+    types::{CidFontType, FontFlags, LineCapStyle, LineJoinStyle, SystemInfo, UnicodeCmap},
 };
 use std::collections::BTreeMap;
 use ttf_parser::{Face, GlyphId};
+
+/// The smallest text a page may carry, in points.
+const SMALLEST: f32 = 7.5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Paper {
+    #[default]
+    A4,
+    Letter,
+}
+
+impl Paper {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "a4" => Ok(Self::A4),
+            "letter" => Ok(Self::Letter),
+            _ => Err("Choose paper=a4 or paper=letter.".into()),
+        }
+    }
+    pub(super) fn size(self) -> [f32; 2] {
+        match self {
+            Self::A4 => [210. * 72. / 25.4, 297. * 72. / 25.4],
+            Self::Letter => [612., 792.],
+        }
+    }
+}
 
 pub(super) type Color = [u8; 3];
 
@@ -22,7 +50,7 @@ struct Font {
 
 impl Font {
     fn new(data: &'static [u8], key: Name<'static>, name: Name<'static>, id: Ref) -> Result<Self, String> {
-        let face = Face::parse(data, 0).map_err(|_| "Could not read the bar plan font.")?;
+        let face = Face::parse(data, 0).map_err(|_| "Could not read the PDF font.")?;
         Ok(Self { data, face, key, name, id, codes: BTreeMap::new(), glyphs: vec![GlyphId(0)] })
     }
 
@@ -38,9 +66,9 @@ impl Font {
                 Some(&id) => id,
                 None => {
                     let glyph = self.face.glyph_index(c).filter(|g| g.0 != 0 && !c.is_control()).ok_or_else(||
-                        format!("The bar plan font cannot print U+{:04X}. Change that character in the job, part, grade or stock reference.",c as u32))?;
+                        format!("The PDF font cannot print U+{:04X}. Change that character in the job, part, grade or stock reference.",c as u32))?;
                     let id = u16::try_from(self.glyphs.len())
-                        .map_err(|_| "Too many different characters in the bar plan.")?;
+                        .map_err(|_| "Too many different characters in the PDF.")?;
                     self.glyphs.push(glyph);
                     self.codes.insert(c, id);
                     id
@@ -123,6 +151,26 @@ impl Style {
     }
 }
 
+/// NP3: `value` over as many lines as it takes to print whole within
+/// `width`, each line as long as fits at the style's size, broken at a
+/// space or a dash where there is one.
+fn lines_of(fonts: &mut [Font; 2], style: Style, width: f32, value: &str) -> Result<Vec<String>, String> {
+    let font = &mut fonts[style.bold as usize];
+    let mut lines = vec![];
+    let mut line = String::new();
+    for c in value.chars() {
+        line.push(c);
+        if font.encode(&line)?.1 * style.size <= width || line.chars().count() < 2 {
+            continue;
+        }
+        let cut = line[..line.len() - c.len_utf8()].rfind([' ', '-', '_', '/']).map_or(line.len() - c.len_utf8(), |i| i + 1);
+        let rest = line.split_off(cut);
+        lines.push(std::mem::replace(&mut line, rest).trim_end().to_string());
+    }
+    lines.push(line);
+    Ok(lines)
+}
+
 pub(super) struct Page<'a> {
     content: Content,
     fonts: &'a mut [Font; 2],
@@ -151,25 +199,93 @@ impl Page<'_> {
         self.content.close_path().fill_even_odd();
     }
 
+    /// NP2: an area with its openings left out (even-odd).
+    pub fn area(&mut self, rings: &[Vec<[f32; 2]>], color: Color) {
+        let mut any = false;
+        self.fill(color);
+        for ring in rings.iter().filter(|r| r.len() >= 3) {
+            self.trace(ring);
+            self.content.close_path();
+            any = true;
+        }
+        if any {
+            self.content.fill_even_odd();
+        }
+    }
+    /// A line `width` points wide, with rounded ends and corners.
+    pub fn stroke(&mut self, pts: &[[f32; 2]], closed: bool, dash: Option<[f32; 2]>, width: f32, [r, g, b]: Color) {
+        if pts.len() < 2 {
+            return;
+        }
+        self.content
+            .set_stroke_rgb(r as f32 / 255., g as f32 / 255., b as f32 / 255.)
+            .set_line_width(width)
+            .set_line_cap(LineCapStyle::RoundCap)
+            .set_line_join(LineJoinStyle::RoundJoin)
+            .set_dash_pattern(dash.unwrap_or_default().into_iter().filter(|d| *d > 0.), 0.);
+        self.trace(pts);
+        if closed {
+            self.content.close_path();
+        }
+        self.content.stroke();
+    }
+    fn trace(&mut self, pts: &[[f32; 2]]) {
+        for (i, &[x, y]) in pts.iter().enumerate() {
+            if i == 0 {
+                self.content.move_to(x, self.h - y);
+            } else {
+                self.content.line_to(x, self.h - y);
+            }
+        }
+    }
+
+    /// NP3: `value` on one line in `big` where it fits, else on two in
+    /// `small`, ending in "…" when it is longer still. Both end at `y`.
+    pub fn block(&mut self, x: f32, y: f32, width: f32, [big, small]: [Style; 2], value: &str) -> Result<(), String> {
+        if lines_of(self.fonts, big, width, value)?.len() == 1 {
+            return self.label(x, y, width + 1., big, value);
+        }
+        let lines = lines_of(self.fonts, small, width - small.size, value)?;
+        let more = if lines.len() > 2 { "…" } else { "" };
+        match &lines[..] {
+            [one] => self.label(x, y, width, small, one),
+            [first, second, ..] => {
+                self.label(x, y - small.size * 1.15, width, small, first)?;
+                self.label(x, y, width, small, &format!("{second}{more}"))
+            }
+            [] => Ok(()),
+        }
+    }
+
+    /// NP2: a number on a drawing, as small as its part needs it. The table
+    /// beside the drawing says what it stands for.
+    pub fn tag(&mut self, x: f32, y: f32, size: f32, color: Color, value: &str) -> Result<(), String> {
+        let (encoded, em) = self.fonts[1].encode(value)?;
+        self.show(1, size, x - size * em / 2., y, color, &encoded);
+        Ok(())
+    }
+    fn show(&mut self, font: usize, size: f32, x: f32, y: f32, color: Color, encoded: &[u8]) {
+        self.fill(color);
+        self.content
+            .begin_text()
+            .set_font(self.fonts[font].key, size)
+            .set_text_matrix([1., 0., 0., 1., x, self.h - y])
+            .show(Str(encoded))
+            .end_text();
+    }
+
     /// X is the anchor, Y the baseline. Narrow labels shrink to a readable
     /// minimum. Never clip or abbreviate an operator's part or stock number.
     pub fn label(&mut self, x: f32, y: f32, width: f32, style: Style, value: &str) -> Result<(), String> {
-        self.fill(style.color);
-        let font = &mut self.fonts[style.bold as usize];
-        let (encoded, em) = font.encode(value)?;
+        let (encoded, em) = self.fonts[style.bold as usize].encode(value)?;
         let size = style.size.min(width / em.max(0.001));
-        if size < 7.5 {
+        if size < SMALLEST {
             return Err(format!(
-                "This text will not fit the bar plan. Shorten the name or check the dimensions ({:.42}…).",
+                "This text will not fit the page. Shorten the name or check the dimensions ({:.42}…).",
                 value
             ));
         }
-        self.content
-            .begin_text()
-            .set_font(font.key, size)
-            .set_text_matrix([1., 0., 0., 1., x - style.align * size * em, self.h - y])
-            .show(Str(&encoded))
-            .end_text();
+        self.show(style.bold as usize, size, x - style.align * size * em, y, style.color, &encoded);
         Ok(())
     }
 }
@@ -193,19 +309,23 @@ impl Book {
         pdf.catalog(catalog).pages(tree);
         let fonts = [
             Font::new(
-                include_bytes!("../../../assets/IBMPlexSans-Regular.ttf"),
+                include_bytes!("../../assets/IBMPlexSans-Regular.ttf"),
                 Name(b"R"),
                 Name(b"IBMPlexSans"),
                 next.bump(),
             )?,
             Font::new(
-                include_bytes!("../../../assets/IBMPlexSans-SemiBold.ttf"),
+                include_bytes!("../../assets/IBMPlexSans-SemiBold.ttf"),
                 Name(b"B"),
                 Name(b"IBMPlexSans-SemiBold"),
                 next.bump(),
             )?,
         ];
         Ok(Self { pdf, next, tree, children: Vec::new(), fonts, w, h })
+    }
+    /// `lines_of` with this file's fonts.
+    pub fn lines(&mut self, style: Style, width: f32, value: &str) -> Result<Vec<String>, String> {
+        lines_of(&mut self.fonts, style, width, value)
     }
     pub fn page(&mut self, draw: impl FnOnce(&mut Page<'_>) -> Result<(), String>) -> Result<(), String> {
         let mut canvas = Page { content: Content::new(), fonts: &mut self.fonts, w: self.w, h: self.h };

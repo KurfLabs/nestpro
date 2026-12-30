@@ -235,12 +235,12 @@ pub static OPS: &[Op] = &[
     Op { name: "import-program", group: "Job", kind: Kind::Create, help: "Open machine programs as a new editable job. A ByStar Fiber laser job (.bvc): its parts with each contour's cut quality (from its operation mode; engraving as Mark), cut starts and micro-joints, the ordered quantities, material and thickness, and every nest as a sheet cut as often as the nest is run, with its parts at their positions and rotations and its cut-offs as remnant lines; its gas is a new job's (the machine's); inch files open in mm. Or a BLM LC5 machine program set (<NEST>.zip, its .XML, or a Lantek .nxp): its parts, where they sit, the sheet, material and thickness, the gas its programs name (else the machine's, as for a new job), and the cut-off as a remnant line. Each part keeps its leads where the programs put them: its technology has corner_start off, and tech-set corner_start=true puts the automatic leads back. It also keeps the order the programs cut its contours in, as its cut order set by hand (part-info shows it), so every copy cuts the same way, each cut's lead-in as the program had it while the part's leads come from the tables, and where the program's arcs met, so a hole cut as three arcs is written back as three. A contour the program cut in pieces round micro-joints comes back whole with those joints (part-info shows them; joints mode=delete removes them), each written again with its gap and its pierce as the program had them; a gap that can't be read as part of its contour refuses the whole set, naming the subprogram and where the cut stopped.", args: &[
         r("path", Ty::Path, "The program set (.zip / .XML / .nxp) or ByStar Fiber job (.bvc)"), a("force", Ty::Bool, "Overwrite the job file if it exists"),
     ] },
-    Op { name: "work-orders", group: "Work orders", kind: Kind::Global, help: "List the planner's work orders in the shop's order system (Settings → ERP / MES) that this shop cuts: each step, its operation and machine, the materials its parts are cut from and whether a nest is stored on it already. Needs the system's API token remembered on this PC (or its environment variable).", args: &[
+    Op { name: "work-orders", group: "Work orders", kind: Kind::Global, help: "List the planner's work orders in the shop's order system (Settings → ERP / MES) that this shop cuts: each step, its operation and machine, the materials its parts are cut from and whether a nest is stored on it already. missing lists jobs to cut that the system leaves out of its lists because no material is tied to their cutting step, and what to put right there. Needs the system's API token remembered on this PC (or its environment variable).", args: &[
         a("practice", Ty::Bool, "List the practice shop's made-up work orders instead (built in: no order system, token or network needed), to try an agent on work whose right answers are known; check-answers scores each job"), a("search", Ty::Str, "Only work matching this text (a work order, job, customer or item)"), a("machine", Ty::Str, "Only work for this machine of the app's: its name in Settings → Machines"), a("finished", Ty::Bool, "Also the finished and cancelled ones (default false)"),
     ] },
     Op { name: "work-order-open", group: "Work orders", kind: Kind::Global, help: "Open one step of a planner's work order for programming: one new job file per material its parts are cut from, each waiting for a programmer's review (export, stock-book and saving to the Library are refused until a programmer marks it reviewed in the window). For every part it fetches the drawing it is made from, its print and its model into <dir>/papers/<part>/ and reads each order line's purchase order, job notes and routing notes; the answer lists them per part, with what is missing. Layers the import left out by their name (text, notes, dimensions) are said in notes: check the drawing file with drawing-layers before trusting a part. Then work on each job file (job=); work-order mode=status says what is left.", args: &[
-        r("work_order", Ty::Str, "The work order: its name or id, as work-orders lists it"), a("practice", Ty::Bool, "Open one of the practice shop's made-up work orders (work-orders practice=true lists them)"), a("step", Ty::Str, "Which step, when the work order has several here: the operation's name or the step's id"),
-        a("past", Ty::Bool, "A work order the shop has cut already (any status, by its name or number), opened again to try an agent on it: its nest is never sent, and its jobs can be scored with check-answers answers=<the job the shop cut>"),
+        r("work_order", Ty::Str, "The work order: its number (WO-4312 or 4312), name or id, as work-orders lists it"), a("practice", Ty::Bool, "Open one of the practice shop's made-up work orders (work-orders practice=true lists them)"), a("step", Ty::Str, "Which step, when the work order has several here: the operation's name or the step's id"),
+        a("past", Ty::Bool, "A work order the shop has cut already (any status, by its number or name), opened again to try an agent on it: its nest is never sent, and its jobs can be scored with check-answers answers=<the job the shop cut>"),
         a("dir", Ty::Path, "Folder for the job files and papers (default: Documents\\Sheet Nesting\\Work orders\\<work order>, with \" (past)\" for a past one)"), a("force", Ty::Bool, "Overwrite job files that exist"),
     ] },
     Op { name: "work-order", group: "Work orders", kind: Kind::Write, help: "The open job's work order and its review. mode=status (default): the work order, whether the job waits for a programmer's review, the questions left for them, every part with its orders (purchase order, job and routing notes), its papers (print, model, drawing) by file, how many are nested, and what to do next. mode=ask leaves a question for the programmer on a part (and its contours) when you can't prove what a contour is: it puts the job in review, work order or not. mode=unask takes one back. Only a programmer ends a review, in the window.", args: &[
@@ -911,6 +911,9 @@ pub static OPS: &[Op] = &[
     ] },
     Op { name: "program", group: "Machining", kind: Kind::Read, help: "The CNC program of a sheet (the active machine's post: G-code, an LC5 set, a ByStar Fiber laser's .ccp cut program as it goes into its .bvc (export writes the .bvc), or an OMAX .omx path file), returned and optionally written to a file. machine= writes it for another of the machines in Settings for this call only (AG4).", args: &[SHEET, a("out", Ty::Path, "Also write it here"), MACHINE] },
     Op { name: "export", group: "Machining", kind: Kind::Read, help: "Write sheet programs only. Tube CNC export is not available. Write every sheet's program (G-code, BLM LC5 sets, ByStar Fiber .bvc jobs — identical sheets share one nest, run as often as they are cut — or OMAX .omx path files) and a CSV parts report into <folder>\\<job>, the folder being the machine's own programs folder (Settings → Machines), else the export folder (EXP3). Never sends anything to the machine. machine= writes them for another of the machines in Settings for this call only (AG4). machines= writes the same sheets for several machines of the job's process at once (when one is busy, another cuts them), each into its own programs folder: the machine in use as always, every other one checked first with its own technology (its technology file and table for the material, Verify machining with its lead-ins, micro-joints, part gap and margin); one that can't take the nest as it is gets nothing and says why, the others are still written (EXP4, EXP5). Without dir=, this job's programs left by an earlier export in another machine's folder are removed, so a sheet is never cut on two machines (EXP6).", args: &[a("dir", Ty::Path, "Folder (default: the machine's programs folder, else Settings → export folder, else Documents\\Sheet Nesting); with machines=, one machine only"), MACHINE, a("machines", Ty::Str, "Several machines to write for, each into its own programs folder: numbers or names as `machines` lists them, e.g. 1,2 (or a JSON list); not with machine=")] },
+    Op { name: "nest-report", group: "Machining", kind: Kind::Read, help: "Write the nest report: a PDF with a page for each different sheet of the job (NP1). It shows the sheet with its parts numbered, its size, the material and thickness, how many times it is cut, and each part number with its quantity per sheet and in all. The same figures come back as data. For the shop floor, or to attach to the work order in the order system. An existing file is replaced. Changes nothing in the job and sends nothing.", args: &[
+        r("out", Ty::Path, "The .pdf file to write"), c("paper", &["a4", "letter"], "Default: letter when Settings are in inches, else a4"),
+    ] },
     // --- stock ---
     Op { name: "stock", group: "Stock", kind: Kind::Global, help: "The sheet stock (the Library folder's Sheets\\stock.json, shared with the window's Sheet stock): list sheets and remnants (each with who changed it last and when: changed_by, changed_at in this PC's local time), create a sheet, add or remove quantity (0 deletes), lock or unlock, edit, delete, or read the Do All / Sheet Remnants options (rules; set in the window). Every change is recorded as this PC's user, marked (agent).", args: &[
         Arg { name: "mode", ty: Ty::Str, required: true, help: "What to do", choices: &["list", "create", "add", "remove", "block", "unblock", "edit", "delete", "rules"] },
@@ -5935,6 +5938,16 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
             let report = barpaper::save(&out, &job.name, &job.tube_parts, job.bar_plan.as_deref(), selection, paper)?;
             Ok(Outcome::read(report.summary(), json!(report)).with_files(vec![out]))
         }
+        "nest-report" => {
+            let out = PathBuf::from(a.need_str("out")?);
+            let paper = a.str("paper").map(|p| super::pdf::Paper::parse(&p)).transpose()?;
+            refuse_protected(ctx, &out)?;
+            crate::shared::may_write_in(&out, &ctx.versions(), "Nest report")?;
+            let report = super::nestreport::save(&out, job, ctx.cfg.nesting.units, paper)?;
+            // AG20: a nest that isn't the whole order says so.
+            let msg = format!("{} Saved to {}.{}", report.summary(), out.display(), super::ready::report_caution(job));
+            Ok(Outcome::read(msg, json!(report)).with_files(vec![out]))
+        }
         "program-status" => check_program_status(ctx, job, &a),
         "tube-program" => {
             use tubeplan::Target;
@@ -7822,6 +7835,9 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("Nesting/Open CNC\nprogram", "import-program"),
     ("Output/Times and\ncosts", "info"),
     ("Output/Export\nCNC", "export"),
+    ("Output/Nest report\nPDF", "nest-report"),
+    ("Output/Send\nnest", "todo: [AGT-7] send the nesting back to the order system"),
+    ("CNC/Send\nnest", "todo: [AGT-7] send the nesting back to the order system"),
     ("Products/Add\nproduct", "add-shape"),
     ("Products/Parts from\nlibrary", "part-library"),
     ("Products/Delete\nproduct", "remove-part"),
@@ -7971,6 +7987,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("CNC/CNC\nprogram", "program"),
     ("CNC/Machine\n& output", "machines"),
     ("CNC/Export\nCNC", "export"),
+    ("CNC/Nest report\nPDF", "nest-report"),
     ("Simulate/Beginning", "render"),
     ("Simulate/Previous", "render"),
     ("Simulate/Next", "render"),
@@ -8575,6 +8592,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("inuseui.rs/Save mine as a copy", "library"),
     ("main.rs/Review issues", "verify"),
     ("main.rs/Export anyway", "export"),
+    ("main.rs/Also send the nest to", "todo: [AGT-7] send the nesting back to the order system with its programs"),
     ("main.rs/Change folder…", "app-folders"),
     ("main.rs/Edit a copy", "edit-part"),
     ("main.rs/Edit this part (remove technology)", "edit-part"),
@@ -8650,6 +8668,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("main.rs/Nest all again", "nest"),
     ("ui_parts.rs/Browse library parts", "part-library"),
     ("ui_parts.rs/Show", "view: zoom to the next overlapping part or part outside the sheet"),
+    ("erpui.rs/Details…", "view: open the order window on this job's work order and what the last send said"),
     ("erpui.rs/Material jobs", "view: switch among the open jobs for materials on the same work-order step"),
     ("erpui.rs/Open sheet nests", "view: show sheet setup for the linked job without running nesting"),
     ("erpui.rs/Remember", "gui: encrypt a connector token for this Windows account"),
@@ -8720,6 +8739,8 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("dbbrowse.rs/Open or reload database", "gui: open the selected local database connection for reading"),
     ("textedit.rs/Apply text", "todo: [AGT-16] place a specific marking text at the picked location or along an element"),
     ("erpui.rs/Open work order", "work-order-open"),
+    ("erpui.rs/Next work order", "work-orders"),
+    ("erpui.rs/Open folder", "gui: open the programs' folder in the file manager"),
     ("erpui.rs/Load operations", "gui: load operations into the connector setup on this PC"),
     ("techui.rs/Apply example", "cut-tech"),
     ("ui_parts.rs/Options", "view: navigate to settings or the database browser"),
@@ -8919,6 +8940,8 @@ mod parity {
         for label in crate::agentsui::link_labels() {
             out.push((format!("agentsui.rs/{label}"), "agentsui.rs".into()));
         }
+        // F46: the Export review's tick names the order system.
+        out.push((crate::erpui::SEND_TICK.into(), "main.rs".into()));
         // RP4: quantities, history and the tray badge have dynamic labels.
         for label in crate::repeatui::CONTROL_KEYS {
             out.push((label.to_string(),label.split('/').next().unwrap().into()));

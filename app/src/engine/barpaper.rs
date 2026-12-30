@@ -1,7 +1,9 @@
 //! TU228–230. One checked layout for the operator, the GUI and agents.
 //! The PDF is a planning record. It cannot issue stock or transmit a program.
+pub use super::pdf::Paper;
 use super::{
     bars::Bar,
+    pdf,
     tube::TubePart,
     tubeplan::{self, Plan},
     tubeprogram,
@@ -10,36 +12,11 @@ use serde::Serialize;
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod layout;
-mod pdf;
 #[cfg(test)]
 mod tests;
 
 const WARNING: &str = "Offline plan only. Check stock and the approved program before cutting.";
 const MAX_PAGES: usize = 512;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Paper {
-    #[default]
-    A4,
-    Letter,
-}
-
-impl Paper {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.to_ascii_lowercase().as_str() {
-            "a4" => Ok(Self::A4),
-            "letter" => Ok(Self::Letter),
-            _ => Err("Choose paper=a4 or paper=letter.".into()),
-        }
-    }
-    fn size(self) -> [f32; 2] {
-        match self {
-            Self::A4 => [210. * 72. / 25.4, 297. * 72. / 25.4],
-            Self::Letter => [612., 792.],
-        }
-    }
-}
 
 /// TU230. Every physical bar starts on a new page.
 pub fn page_count(bars: &[Bar], paper: Paper) -> usize {

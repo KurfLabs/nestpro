@@ -57,27 +57,47 @@ pub fn list(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     let finished = a.bool("finished")?.unwrap_or(false);
     let (integ, c) = connect(ctx, a)?;
     let groups = c.groups(&flat_work(&a.str("search").unwrap_or_default()))?;
-    let rows = workorder::rows(&groups, &integ, machine.trim(), finished);
+    let mut rows = workorder::rows(&groups, &integ, machine.trim(), finished);
+    // F48: a work order's number typed is that one, not all beside it.
+    if let Some(n) = erp::order_number(&a.str("search").unwrap_or_default()).filter(|n| rows.iter().any(|r| r.work_order.number == Some(*n))) {
+        rows.retain(|r| r.work_order.number == Some(n));
+    }
     let waiting = rows.iter().filter(|r| !r.nested && !r.finished).count();
     // Work no planner has put on a work order yet (F18): the planner's to do.
     let loose: usize = groups.iter().filter(|g| integ.ours(&g.operation.id)).map(|g| g.open.len()).sum();
+    // F43: jobs the system leaves out; not being able to look is said, not refused.
+    let (gone, unchecked) = match c.unlisted() {
+        Ok(v) => (v, None),
+        Err(e) => (vec![], Some(e)),
+    };
+    let search = a.str("search").unwrap_or_default();
+    let on_machine = |op: &str| machine.trim().is_empty() || integ.station_machine(op).is_some_and(|m| m.eq_ignore_ascii_case(machine.trim()));
+    let gone: Vec<&erp::Unlisted> = gone.iter().filter(|u| integ.ours(&u.operation.id) && on_machine(&u.operation.id) && u.matches(&search)).collect();
     let practice = a.bool("practice")?.unwrap_or(false);
     let system = if practice { "the practice shop" } else { integ.provider.name() };
     let data = json!({
         "system": system,
         "work_orders": rows.iter().map(|r| json!({
-            "work_order": r.work_order.name, "id": r.work_order.id, "step": r.step, "operation": r.operation.name,
+            "work_order": r.work_order.label(), "name": r.work_order.name, "id": r.work_order.id, "step": r.step, "operation": r.operation.name,
             "machine": integ.station_machine(&r.operation.id),
             "materials": r.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             "status": r.status, "step_status": r.step_status, "nested": r.nested, "sheets_in_its_nest": r.sheets, "parts_in_its_nest": r.parts, "finished": r.finished,
         })).collect::<Vec<_>>(),
         "not_on_a_work_order": loose,
+        "missing": gone.iter().map(|u| json!({"job": u.job.name, "item": u.item, "qty": u.qty, "operation": u.operation.name, "why": u.why()})).collect::<Vec<_>>(),
+        "missing_not_checked": unchecked,
     });
-    let more = if loose > 0 { format!(" {loose} order line(s) wait for the planner to put them on a work order.") } else { String::new() };
+    let mut more = if loose > 0 { format!(" {loose} order line(s) wait for the planner to put them on a work order.") } else { String::new() };
+    if !gone.is_empty() {
+        more.push_str(&format!(" {} job step(s) are missing from this list (missing): no material is tied to their cutting step in {system}. Someone sets it there, on the item's routing and on the job; then list again.", gone.len()));
+    }
+    if let Some(e) = &unchecked {
+        more.push_str(&format!(" Jobs missing from the list couldn't be checked: {e}"));
+    }
     let msg = match rows.len() {
         0 => format!("No work order waits on this shop's operations in {system}.{more}"),
         n if practice => format!("{n} made-up practice work orders, each one part. Open one with work-order-open work_order=<its name> practice=true and program it from its print and notes; when you have finished, the person trying you out scores it."),
-        n => format!("{n} work-order step(s) on this shop's operations in {system}, {waiting} waiting for a nest.{more} Open one with work-order-open work_order=<its name>."),
+        n => format!("{n} work-order step(s) on this shop's operations in {system}, {waiting} waiting for a nest.{more} Open one with work-order-open work_order=<its number>."),
     };
     Ok(Outcome::read(msg, data))
 }
@@ -180,7 +200,35 @@ fn part_json(job: &JobFile, i: usize) -> Value {
 }
 
 /// What the agent does next on a job that waits for review (AG12).
-const NEXT_PROGRAM: &str = "For each part: look at its print and read its orders' notes (papers; orders: purchase_order, sales_order_line_notes, sales_order_line_fields, job_notes, routing_notes, operation_instructions). List its contours with part-info (each has its box on the part, to find it on the print) and set every contour with contour-tech (cut, mark, no-cut, bend-line). A closed shape inside the part is cut unless you set it otherwise, so prove each one from the print or the model, and prove each mark too: the layer a shape was drawn on proves nothing, the print decides (a hole the print calls thru on an etch layer is a cut); when you can't, leave it as it is and record it with work-order mode=ask. Its drawing's layers came in as layers_came_in_as says: when a layer the part needs was left out (lettering to etch on a text layer), read the drawing again in the part's place with import-drawing replace=<part> layers=\"LAYER=mark\" — the part keeps its quantity and orders, and every layer you don't name stays as it came in. When the print, an order's notes or an operation's instructions ask for a marking (part number, purchase order), add it with text kind=mark and no height: it is made as tall as is clear of the part's holes and bend lines, never under the shop's smallest marking text, and the answer says its height, its box and what it touches. When the print shows where the marking goes, give that place as area=\"x1,y1,x2,y2\" (mm from the part's lower-left corner; a print in inches × 25.4): the text is put in the middle of it, as tall as fits. When it is refused because nothing that small fits, ask. What to mark comes from the sales order: purchase_order, and the line's customer_part_number and sales_order_line_fields. Two order lines with different purchase orders to mark are one part here: ask. Then set-sheet (info says what nest will nest on); when the programmer says how many sheets of a size or stock item they have for the job, put them on its sheet list with sheet-list mode=add (w= h= or ref=, qty=) so nest nests on them first; then nest, leads mode=auto, verify, and mark-check: it reads the sheet's written program back and says whether any mark, bend line or uncut line is cut in it. If mark-check doesn't pass, tell the programmer; never hand over a job it fails. This job waits for a programmer's review: export, stock-book and saving it to the Library are refused until they mark it reviewed in the window.";
+const NEXT_PROGRAM: &str = "For each part: look at its print and read its orders' notes (papers; orders: purchase_order, sales_order_line_notes, sales_order_line_fields, job_notes, routing_notes, operation_instructions). List its contours with part-info (each has its box on the part, to find it on the print) and set every contour with contour-tech (cut, mark, no-cut, bend-line). A closed shape inside the part is cut unless you set it otherwise, so prove each one from the print or the model, and prove each mark too: the layer a shape was drawn on proves nothing, the print decides (a hole the print calls thru on an etch layer is a cut); when you can't, leave it as it is and record it with work-order mode=ask. Its drawing's layers came in as layers_came_in_as says: when a layer the part needs was left out (lettering to etch on a text layer), read the drawing again in the part's place with import-drawing replace=<part> layers=\"LAYER=mark\" — the part keeps its quantity and orders, and every layer you don't name stays as it came in. When the print, an order's notes or an operation's instructions ask for a marking (part number, purchase order), add it with text kind=mark and no height: it is made as tall as is clear of the part's holes and bend lines, never under the shop's smallest marking text, and the answer says its height, its box and what it touches. When the print shows where the marking goes, give that place as area=\"x1,y1,x2,y2\" (mm from the part's lower-left corner; a print in inches × 25.4): the text is put in the middle of it, as tall as fits. When it is refused because nothing that small fits, ask. What to mark comes from the sales order: purchase_order, and the line's customer_part_number and sales_order_line_fields. Two order lines with different purchase orders to mark are one part here: ask. The job's sheet starts at a size the order system has of the material when it has one (sheet; sheet_sizes lists them all, mm). Then set-sheet when another is wanted (info says what nest will nest on); when the programmer says how many sheets of a size or stock item they have for the job, put them on its sheet list with sheet-list mode=add (w= h= or ref=, qty=) so nest nests on them first; then nest, leads mode=auto, verify, and mark-check: it reads the sheet's written program back and says whether any mark, bend line or uncut line is cut in it. If mark-check doesn't pass, tell the programmer; never hand over a job it fails. This job waits for a programmer's review: export, stock-book and saving it to the Library are refused until they mark it reviewed in the window.";
+
+/// F48: the job files of a work order opened before work orders went by
+/// their number: in the folder of its name, beside `dir`.
+fn opened_by_name(dir: &Path, name: &str) -> Vec<String> {
+    let named = dir.with_file_name(safe_name(name));
+    if named == dir {
+        return vec![];
+    }
+    let files = std::fs::read_dir(named).into_iter().flatten().flatten().map(|f| f.path());
+    files.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("snjob"))).map(|p| p.display().to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_work_order_opened_under_its_name_is_still_found() {
+        let d = crate::testdir::TestDir::made("wo_by_name");
+        let old = d.join(safe_name("4312 - Acme"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("old.snjob"), "x").unwrap();
+        std::fs::write(old.join("notes.txt"), "x").unwrap();
+        assert_eq!(opened_by_name(&d.join("WO-4312"), "4312 - Acme"), [old.join("old.snjob").display().to_string()]);
+        assert!(opened_by_name(&old, "4312 - Acme").is_empty(), "its own folder is looked at by file");
+        assert!(opened_by_name(&d.join("WO-1"), "none").is_empty());
+    }
+}
 
 /// `work-order-open`: one step of a planner's work order as job files, one
 /// per material (F35), each waiting for a programmer's review (AG10), with
@@ -198,23 +246,26 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         let rows = workorder::rows(&groups, &integ, "", false);
         let row = workorder::find_row(&rows, &named, a.str("step").as_deref())?.clone();
         if row.nested {
-            return Err(format!("Work order {} already has a nest stored on its {} step ({} sheet(s), {} part(s)). Opening it again would program it twice. Nothing was made. If it must be programmed again, a programmer opens it from the window's Work orders list. To try an agent on work the shop has cut already, give past=true.", row.work_order.name, row.operation.name, row.sheets, row.parts));
+            return Err(format!("Work order {} already has a nest stored on its {} step ({} sheet(s), {} part(s)). Opening it again would program it twice. Nothing was made. If it must be programmed again, a programmer opens it from the window's Work orders list. To try an agent on work the shop has cut already, give past=true.", row.work_order.label(), row.operation.name, row.sheets, row.parts));
         }
         let group = groups.iter().find(|g| g.operation.id == row.operation.id && g.nests.iter().any(|n| n.op_id == row.step && n.work_order.id == row.work_order.id)).cloned().ok_or("the work order's step is gone from the list — try again")?;
         (row, group)
     };
-    let folder = if past { format!("{} (past)", row.work_order.name) } else { row.work_order.name.clone() };
+    let folder = if past { format!("{} (past)", row.work_order.label()) } else { row.work_order.label() };
     let dir = a.str("dir").map(PathBuf::from).unwrap_or_else(|| crate::library::documents_dir().join("Work orders").join(safe_name(&folder)));
-    let mut im = workorder::fetch_step(&*c, group, row.work_order.clone(), row.step.clone())?;
+    let mut im = workorder::fetch_step(&*c, group, row.work_order.clone())?;
     workorder::read_order_notes(&*c, &mut im);
     let made = workorder::make_jobs(&im, &integ, &ctx.cfg, &default_spec(), 0, &|_, _| false);
     if made.jobs.is_empty() {
-        return Err(format!("Work order {} made no job: no drawing could be read. Nothing was written.{}", row.work_order.name, if made.notes.is_empty() { String::new() } else { format!(" {}", made.notes.join("; ")) }));
+        return Err(format!("Work order {} made no job: no drawing could be read. Nothing was written.{}", row.work_order.label(), if made.notes.is_empty() { String::new() } else { format!(" {}", made.notes.join("; ")) }));
     }
     let names: Vec<String> = made.jobs.iter().map(|j| j.name.clone()).collect();
     let files = job_files(&dir, &names);
     if !force {
-        let there: Vec<String> = files.iter().filter(|f| f.exists()).map(|f| f.display().to_string()).collect();
+        let mut there: Vec<String> = files.iter().filter(|f| f.exists()).map(|f| f.display().to_string()).collect();
+        if a.str("dir").is_none() {
+            there.extend(opened_by_name(&dir, &if past { format!("{} (past)", row.work_order.name) } else { row.work_order.name.clone() }));
+        }
         if !there.is_empty() {
             return Err(format!("These job files exist already: {} — the work order was opened before. Work on those (job=), or use force=true to start it again, or another dir. Nothing was written.", there.join(", ")));
         }
@@ -258,11 +309,12 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         jobfile::save_under(f, &j, &versions, lock.as_ref())?;
         jobs.push(json!({
             "job": f.display().to_string(), "name": j.name, "material": material::name_or(j.spec.material, "?"), "thickness": j.spec.thickness,
+            "sheet": [j.spec.w, j.spec.h], "sheet_sizes": j.erp.as_ref().map(|l| l.sheet_sizes.clone()).unwrap_or_default(),
             "parts": (0..j.parts.len()).map(|i| part_json(&j, i)).collect::<Vec<_>>(),
         }));
     }
     let mut data = json!({
-        "work_order": row.work_order.name, "step": row.step, "operation": im.operation.name, "folder": dir.display().to_string(),
+        "work_order": row.work_order.label(), "name": row.work_order.name, "step": row.step, "operation": im.operation.name, "folder": dir.display().to_string(),
         "jobs": jobs, "notes": notes, "waits_for_review": true, "next": NEXT_PROGRAM,
     });
     if past {
@@ -284,7 +336,7 @@ pub fn open(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         format!(
             "Opened {}work order {} ({}): {} job file(s), one per material, {parts} part kind(s), in {}. Each waits for a programmer's review.{machine} Papers are in {}.{}",
             if past { "past " } else { "" },
-            row.work_order.name,
+            row.work_order.label(),
             im.operation.name,
             files.len(),
             dir.display(),
@@ -329,7 +381,8 @@ pub fn run(job: &mut JobFile, a: &Args) -> Result<Outcome, String> {
                 data["operation"] = json!(l.operation_name);
                 data["materials_on_the_step"] = json!(l.step_materials.iter().map(|m| m.1.as_str()).collect::<Vec<_>>());
                 if let Some(w) = wo {
-                    data["work_order"] = json!(w.name);
+                    data["work_order"] = json!(w.label());
+                    data["work_order_name"] = json!(w.name);
                 }
             }
             // AG12: the parts whose orders say something, by name.

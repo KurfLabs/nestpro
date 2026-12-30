@@ -615,6 +615,10 @@ impl AppSettings {
             for st in &i.equipment {
                 s += &format!("equipment = {}|{}|{}\n", esc(&st.id), esc(&st.name), esc(&st.machine));
             }
+            // length|width|material id (F47).
+            for (m, w, h) in &i.sizes_used {
+                s += &format!("size_used = {w}|{h}|{}\n", esc(m));
+            }
         }
         s
     }
@@ -734,6 +738,12 @@ impl AppSettings {
                                             if k == "station" { i.stations.push(st) } else { i.equipment.push(st) }
                                         }
                                     }
+                                }
+                            }
+                            "size_used" => {
+                                let mut f = v.splitn(3, '|');
+                                if let (Some(Ok(w)), Some(Ok(h)), Some(m)) = (f.next().map(str::parse::<f64>), f.next().map(str::parse::<f64>), f.next()) {
+                                    i.sizes_used.push((m.to_string(), w, h));
                                 }
                             }
                             _ => {}
@@ -1300,6 +1310,7 @@ mod settings_tests {
                 work_orders: crate::integrations::WorkOrders::App,
                 stations: vec![crate::integrations::Station { id: "op1".into(), name: "Laser | fiber".into(), machine: "Fiber 1".into() }],
                 equipment: vec![crate::integrations::Station { id: "eq1".into(), name: "FL 6kW".into(), machine: "Fiber 2".into() }],
+                sizes_used: vec![("SS | 304".into(), 3048.0, 1524.0)],
             }],
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);

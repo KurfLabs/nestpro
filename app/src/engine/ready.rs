@@ -158,10 +158,19 @@ pub fn next_step(job: &JobFile) -> Option<String> {
 /// What `export` adds to its answer when its programs aren't the whole
 /// order (AG20): pieces not on a sheet, and a job changed since its nest.
 pub fn export_caution(job: &JobFile) -> String {
+    caution(job, "these programs")
+}
+
+/// The same after a nest report (NP4).
+pub fn report_caution(job: &JobFile) -> String {
+    caution(job, "this report")
+}
+
+fn caution(job: &JobFile, what: &str) -> String {
     let mut s = String::new();
     let (short, need) = pieces_short(job);
     if short > 0 {
-        s.push_str(&format!(" NOT THE WHOLE ORDER: {short} of {need} ordered piece(s) aren't on a sheet, so they aren't in these programs (info lists them)."));
+        s.push_str(&format!(" NOT THE WHOLE ORDER: {short} of {need} ordered piece(s) aren't on a sheet, so they aren't in {what} (info lists them)."));
     }
     if job.stale && !job.sheets.is_empty() {
         s.push_str(" The parts or the sheet changed since the last nest: check the sheets are what is meant to be cut (ready lists what is left).");
