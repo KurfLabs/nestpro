@@ -124,13 +124,16 @@ pub struct ProgramLead {
     /// How far the cut ran on past where it started (its overlap, mm; AL19).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub overlap: f64,
-    /// The one move it left the contour on after that (its lead-out; AL19).
+    /// The move it left the contour on after that (its lead-out; AL19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<ProgramLeadOut>,
+    /// The lead-out's second move, when it has two (an arc, then a straight).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_end: Option<ProgramLeadOut>,
 }
 
-/// A program's lead-out of one move (AL19): where it began (the end of the
-/// overlap, or the contour's start), where it ended, and its arc's centre and
+/// One move of a program's lead-out (AL19): where it began (the end of the
+/// overlap, the contour's start, or the move before), where it ended, and its arc's centre and
 /// whether it turned anticlockwise, when it is an arc.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramLeadOut {
@@ -149,12 +152,17 @@ pub struct ProgramJoint {
     pub from: P,
     pub to: P,
     pub pierce: P,
+    /// Where the piece before the gap ended in the scrap, its straight
+    /// lead-out running there from `from`; none for a cut that stopped at the
+    /// gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<P>,
 }
 
 impl ProgramJoint {
     /// Moved by `f` (a turn, a shift, an edge moved), each point on its own.
     pub fn map(self, f: impl Fn(P) -> P) -> ProgramJoint {
-        ProgramJoint { from: f(self.from), to: f(self.to), pierce: f(self.pierce) }
+        ProgramJoint { from: f(self.from), to: f(self.to), pierce: f(self.pierce), out: self.out.map(f) }
     }
 
     /// Whether it restarts with a lead-in of its own (not on the gap's end).

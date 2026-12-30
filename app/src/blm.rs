@@ -602,32 +602,49 @@ fn write_piece(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, 
     write_cut(s, pts, closed, lead, comp, first, kind, last, ends, corners, (&[], &[]), false);
 }
 
+/// How far a lead-out may start from where its cut ends and still be that
+/// cut's, mm: an opened program's overlap is measured along its curve's
+/// points, which puts its end a few hundredths off the program's own.
+const LEAD_OUT_JOIN: f64 = 0.05;
+
 /// What a contour cuts after it is back at its start (BL94): the points its
 /// overlap runs on through, ending where its lead-out starts, and that
-/// lead-out's points, when they are the ones the program its part was
-/// opened from had (AL19) or a matched pair was requested (LE14). A lead-out is
-/// written when it is one move from where the cut ends; one of more moves,
-/// or one from elsewhere (an overlap short of the start), isn't yet.
+/// lead-out's points. None for a contour that stops short of its start (a
+/// negative overlap), which is written as a piece of its own.
 pub fn cut_tail(c: &crate::cnc::Contour) -> (Vec<P>, Vec<P>) {
-    if !c.kept_tail && !c.smooth_join {
-        return (vec![], vec![]);
-    }
     let mut past = crate::cnc::overlap_run(&c.points, c.overlap);
     let end = past.last().copied().or_else(|| c.points.first().copied());
-    let out = match (c.lead_out_path.first(), end) {
-        (Some(&o), Some(e)) if c.lead_out_path.len() >= 2 && (o[0] - e[0]).hypot(o[1] - e[1]) < 0.01 && fit_moves(&c.lead_out_path).len() == 1 => c.lead_out_path.clone(),
+    let mut out = match (c.lead_out_path.first(), end) {
+        (Some(&o), Some(e)) if c.lead_out_path.len() >= 2 && (o[0] - e[0]).hypot(o[1] - e[1]) < LEAD_OUT_JOIN => c.lead_out_path.clone(),
         _ => vec![],
     };
-    if let (Some(e), Some(&o)) = (past.last_mut(), out.first()) {
-        *e = o;
-    }
+    join_tail(&c.points, &mut past, &mut out);
     (past, out)
 }
 
+/// An overlap (`past`) ends where its lead-out (`out`) starts. A round hole
+/// is written as true arcs, so an overlap ending between two of its points
+/// ends on its circle, and the lead-out moves out there with it.
+fn join_tail(points: &[P], past: &mut [P], out: &mut [P]) {
+    let (Some(e), Some(&s)) = (past.last_mut(), points.first()) else { return };
+    if let Some(&o) = out.first() {
+        *e = o;
+    }
+    let ring: Vec<P> = points.iter().copied().chain([s]).collect();
+    let Some((m, _)) = whole_circle(&ring) else { return };
+    let (r, far) = ((s[0] - m[0]).hypot(s[1] - m[1]), (e[0] - m[0]).hypot(e[1] - m[1]));
+    if (r - far).abs() > OPPOSITE_SNAP && far > 0.0 {
+        let by = [(e[0] - m[0]) * (r / far - 1.0), (e[1] - m[1]) * (r / far - 1.0)];
+        for q in std::iter::once(e).chain(out.iter_mut()) {
+            *q = [q[0] + by[0], q[1] + by[1]];
+        }
+    }
+}
+
 /// `write_piece` for a closed cut that runs on past its start along `tail.0`
-/// (its overlap) and leaves along `tail.1` (a lead-out of one move), as
+/// (its overlap), and for any cut that leaves along `tail.1` (its lead-out), as
 /// `cut_tail` gives them (BL94): the contour's last move keeps its LASTLINE,
-/// and the lead-out is a LASTLINE of its own after it (`0,0,0`). `restart`
+/// and the lead-out's last move is one of its own after it (`0,0,0`). `restart`
 /// is a piece that pierces again where a plain micro-joint gap ends (BL76).
 #[allow(clippy::too_many_arguments)]
 fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, first: bool, kind: PathKind, last: LastLine, ends: &[P], corners: &[P], tail: (&[P], &[P]), restart: bool) {
@@ -663,8 +680,8 @@ fn write_cut(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, fi
     let split = |q: &P| ends.contains(q);
     let circle = whole_circle_past(&ring, past.last().copied()).filter(|m| ring.len() > 2 && ring[1..ring.len() - 1].iter().filter(|q| split(q)).all(|q| matches!(m[0], Move::Arc { to, .. } if to == *q)));
     let mut path: Vec<Move> = circle.unwrap_or_else(|| fit_moves_at(&moves, ends)).iter().map(move_on_grid).collect();
-    // Its lead-out: one move (BL94).
-    let out_moves: Vec<Move> = if closed && !mark && tail.1.len() >= 2 { fit_moves(tail.1).iter().map(move_on_grid).collect() } else { vec![] };
+    // Its lead-out (BL94).
+    let out_moves: Vec<Move> = if !mark && tail.1.len() >= 2 { fit_moves(tail.1).iter().map(move_on_grid).collect() } else { vec![] };
     // A straight move the rounding left with no length goes (a path of one
     // move keeps it).
     let (mut prev, one) = (on_grid(moves[0]), path.len() == 1);
@@ -931,11 +948,9 @@ fn run_point(a: P, b: P) -> P {
 /// each on its own (2.5 machine steps).
 const OPPOSITE_SNAP: f64 = 0.0125;
 
-/// A closed path that is one whole circle, as the two halves the original
-/// writes: from the start to the opposite point, and back. Run on past its
-/// start to `past` (its overlap's end), the circle and the overlap together
-/// as two equal arcs (BL94).
-fn whole_circle_past(moves: &[P], past: Option<P>) -> Option<Vec<Move>> {
+/// The centre of a closed path that is one whole circle, and whether it runs
+/// counterclockwise.
+fn whole_circle(moves: &[P]) -> Option<(P, bool)> {
     if moves.len() < 8 || moves[0] != moves[moves.len() - 1] {
         return None;
     }
@@ -950,7 +965,16 @@ fn whole_circle_past(moves: &[P], past: Option<P>) -> Option<Vec<Move>> {
     }
     // The centre that fits every point best: three points can sit off it
     // by the rounding of the drawing they came from.
-    let c = lsq_centre(&moves[..n - 1]).unwrap_or(c);
+    Some((lsq_centre(&moves[..n - 1]).unwrap_or(c), ccw))
+}
+
+/// A closed path that is one whole circle, as the two halves the original
+/// writes: from the start to the opposite point, and back. Run on past its
+/// start to `past` (its overlap's end), the circle and the overlap together
+/// as two equal arcs (BL94).
+fn whole_circle_past(moves: &[P], past: Option<P>) -> Option<Vec<Move>> {
+    let (c, ccw) = whole_circle(moves)?;
+    let n = moves.len();
     let s = moves[0];
     let opposite = match past {
         None => [2.0 * c[0] - s[0], 2.0 * c[1] - s[1]],
@@ -1139,7 +1163,7 @@ fn subprogram_turned(name: &str, plan: &SheetPlan, part_nos: &[usize], origin: P
                 // or a clockwise drawing gets the other word. The LC5 post writes no
                 // corrector number.
                 let comp = c.comp.word().map_or(String::new(), |(side, _)| format!(" {}", side.word()));
-                if c.joints.is_empty() {
+                if c.joints.is_empty() && c.overlap >= 0.0 {
                     let last = LastLine::contour_end(c.end_micro, lead_arc_radius(&lead));
                     let ends: Vec<P> = c.ends.iter().map(|&q| rel(q)).collect();
                     let corners: Vec<P> = c.corners.iter().map(|&q| rel(q)).collect();
@@ -1164,26 +1188,29 @@ fn subprogram_turned(name: &str, plan: &SheetPlan, part_nos: &[usize], origin: P
 /// cut goes on; the next starts with its own NEXT_L: where the gap ends, with
 /// PROFILE and then its compensation word again, or at the start of the
 /// joint's own lead-in, which carries the word to where the gap ends. Only
-/// the first piece has the contour's lead-in. A joint's lead-out isn't
-/// written (the read-back refuses a part planned with one, BL39).
+/// the first piece has the contour's lead-in. A joint's lead-out is the last
+/// move before its gap, so it is the LASTLINE and the cut before it a plain
+/// move. The contour's own overlap and lead-out follow the last piece (BL94). A
+/// contour with no joints that stops short of its start is one such piece.
 fn write_joint_pieces(s: &mut String, c: &crate::cnc::Contour, rel: &dyn Fn(P) -> P, comp: &str, first: bool, kind: PathKind) {
-    let lead_n = if c.lead_path.len() >= 2 { c.lead_path.len() } else { 0 };
     let ends: Vec<P> = c.ends.iter().map(|&q| rel(q)).collect();
     let corners: Vec<P> = c.corners.iter().map(|&q| rel(q)).collect();
     // Each piece as its lead-in (the contour's, a joint's, or none) and the
-    // cut after it.
-    let pieces: Vec<(Vec<P>, Vec<P>)> = crate::cnc::joint_pieces(c)
+    // cut after it, on through the overlap. The contour's lead-out comes after
+    // the last piece's own last move.
+    let mut all = crate::cnc::beam_pieces(c);
+    if let Some(p) = all.last_mut() {
+        join_tail(&c.points, &mut p.past, &mut p.out);
+    }
+    let out: Vec<P> = all.last().map_or(vec![], |p| p.out.iter().map(|&q| rel(q)).collect());
+    let pieces: Vec<(Vec<P>, Vec<P>)> = all
         .iter()
         .enumerate()
-        .map(|(k, piece)| {
-            let pts: Vec<P> = piece.iter().map(|&q| rel(q)).collect();
-            let own = k > 0 && pts.len() > 2 && c.joint_leads.get(k - 1).is_some_and(|l| l.1.len() >= 2) && on_grid(pts[0]) != on_grid(pts[1]);
-            let n = if k == 0 && pts.len() > lead_n { lead_n } else if own { 2 } else { 0 };
-            if n >= 2 {
-                (pts[..n].to_vec(), pts[n - 1..].to_vec())
-            } else {
-                (vec![], pts)
-            }
+        .map(|(k, p)| {
+            let lead: Vec<P> = p.lead.iter().map(|&q| rel(q)).collect();
+            let cut: Vec<P> = p.cut.iter().chain(&p.past).map(|&q| rel(q)).collect();
+            // A joint's lead-in the machine step rounds away is no lead-in.
+            if k > 0 && lead.len() >= 2 && on_grid(lead[0]) == on_grid(lead[1]) { (vec![], cut) } else { (lead, cut) }
         })
         .collect();
     let r = pieces.first().map_or(0.0, |p| lead_arc_radius(&p.0));
@@ -1205,8 +1232,14 @@ fn write_joint_pieces(s: &mut String, c: &crate::cnc::Contour, rel: &dyn Fn(P) -
                 };
                 let far = |q: Option<P>| q.map_or(0.0, |q| (q[0] - e[0]).hypot(q[1] - e[1]));
                 let arc_last = matches!(moves_of(body).last(), Some(Move::Arc { .. }));
+                // A joint's lead-out can end further than 5 mm from where the
+                // cut goes on: then the distance is to the contour's first
+                // point, when that is within 5 mm.
+                let led_out = c.joint_leads.get(k).is_some_and(|l| l.0.len() >= 2);
                 if arc_last && next.is_some_and(|(l, _)| l.len() >= 2) {
                     LastLine::arc_before_lead(far(first_point), r)
+                } else if led_out && far(on) > 5.0 {
+                    LastLine::before_gap(far(first_point), r)
                 } else {
                     LastLine::before_gap(far(on), r)
                 }
@@ -1216,7 +1249,8 @@ fn write_joint_pieces(s: &mut String, c: &crate::cnc::Contour, rel: &dyn Fn(P) -
             _ => LastLine::contour_end(c.end_micro, r),
         };
         let restart = k > 0 && lead.is_empty();
-        write_cut(s, body, false, lead, comp, first && k == 0, kind, last, &ends, &corners, (&[], &[]), restart);
+        let out: &[P] = if k + 1 == pieces.len() { &out } else { &[] };
+        write_cut(s, body, false, lead, comp, first && k == 0, kind, last, &ends, &corners, (&[], out), restart);
     }
 }
 
@@ -2523,6 +2557,66 @@ mod blm_tests {
     }
 
     #[test]
+    fn a_micro_joints_lead_out_is_the_last_move_before_its_gap() {
+        // BL76: the cut runs to where the gap starts as a plain move, and
+        // the lead-out is the LASTLINE, its distance from the lead-out's end
+        // to where the cut goes on.
+        let mut c = jointed_plate();
+        c.joints = vec![(120.0, 120.4)];
+        c.joint_leads = vec![(vec![[100.0, 20.0], [103.0, 20.0]], vec![[105.0, 20.4], [100.0, 20.4]])];
+        assert_eq!(
+            joint_text(&c),
+            [
+                "NEXT_L(-3.,-3.,0,2,3)", "G01 G42 X0. Y0.", "PROFILE", "G01 X100. Y0.", "CORNER", "G01 X100. Y20.", "CORNER",
+                "LASTLINE(0,0.,3.027,1,100.,20.,103.,20.,0,0)",
+                "NEXT_L(105.,20.4,1,2,3)", "G01 G42 X100. Y20.4", "PROFILE", "CORNER",
+                "G01 X100. Y50.", "CORNER", "G01 X0. Y50.", "CORNER",
+                "LASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)",
+            ]
+        );
+        // One that ends further than 5 mm from there: the distance is to the
+        // contour's first point, and none when that is further still.
+        c.joint_leads[0].0[1] = [108.0, 20.0];
+        assert!(joint_text(&c).contains(&"LASTLINE(1,0.,0.,1,100.,20.,108.,20.,0,0)".to_string()), "{:?}", joint_text(&c));
+        c.joints = vec![(3.0, 3.4)];
+        c.joint_leads = vec![(vec![[3.0, 0.0], [3.0, -4.0]], vec![[8.0, -5.0], [8.0, 0.0]])];
+        assert!(joint_text(&c).contains(&"LASTLINE(0,0.,5.,1,3.,0.,3.,-4.,0,0)".to_string()), "{:?}", joint_text(&c));
+    }
+
+    #[test]
+    fn a_contours_own_lead_out_is_a_last_move_after_its_last() {
+        // BL94: after a micro-joint's last piece and with none, as one move
+        // or as an arc and a straight, whose last is the LASTLINE.
+        let mut c = jointed_plate();
+        let whole = |c: &crate::cnc::Contour| -> Vec<String> {
+            let (past, out) = cut_tail(c);
+            let mut s = String::new();
+            write_cut(&mut s, &c.points, true, &c.lead_path, " G42", true, PathKind::Cut { pierce: 2, quality: 3 }, LastLine::contour_end(None, 0.0), &[], &[], (&past, &out), false);
+            s.lines().map(str::to_string).collect()
+        };
+        c.lead_out_path = vec![[0.0, 0.0], [0.0, -4.0]];
+        let end = ["LASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)", "LASTLINE(0,0,0,1,0.,0.,0.,-4.,0,0)"];
+        assert!(whole(&c).ends_with(&end.map(String::from)), "{:?}", whole(&c));
+        c.joints = vec![(120.0, 120.4)];
+        c.joint_leads = vec![(vec![[100.0, 20.0]], vec![[105.0, 20.4], [100.0, 20.4]])];
+        assert!(joint_text(&c).ends_with(&end.map(String::from)), "{:?}", joint_text(&c));
+        // A quarter circle of radius 2 off the corner, then 3 mm straight.
+        c.lead_out_path = (0..=16).map(|k| { let a = std::f64::consts::FRAC_PI_2 * k as f64 / 16.0; [-2.0 + 2.0 * a.cos(), -2.0 * a.sin()] }).chain([[-5.0, -2.0]]).collect();
+        let end = ["LASTLINE(0,0,0,1,0.,50.,0.,0.,0,0)", "G02 X-2. Y-2. I-2. J0.", "LASTLINE(0,0,0,1,-2.,-2.,-5.,-2.,0,0)"];
+        assert!(joint_text(&c).ends_with(&end.map(String::from)), "{:?}", joint_text(&c));
+        (c.joints, c.joint_leads) = (vec![], vec![]);
+        assert!(whole(&c).ends_with(&end.map(String::from)), "{:?}", whole(&c));
+    }
+
+    #[test]
+    fn a_cut_that_stops_short_of_its_start_is_written_that_far() {
+        // BL94: system compensation can end a cut before its start.
+        let mut c = jointed_plate();
+        c.overlap = -0.5;
+        assert_eq!(joint_text(&c).last().unwrap(), "LASTLINE(0,0,0,1,0.,50.,0.,0.5,0,0)");
+    }
+
+    #[test]
     fn a_plain_micro_joint_says_how_far_on_the_next_move_ends() {
         // BL76: the distance is to the end of the first move after the gap,
         // not the gap's length; PROFILE comes before that move, which
@@ -2591,8 +2685,9 @@ mod blm_tests {
         let main = &s.spf[0].1;
         assert!(main.starts_with(";ADILAS\r\n;STAINLESS,1000,500,6.35\r\n"));
         // BL77: the subprogram starts at the lowest-left point it writes,
-        // here its lead-in's start, 7 mm left of the plate.
-        assert!(main.contains("INITNEST\r\nORIG(3,10,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_J1X1701_spf\"\r\nORIG(3,70,0)\r\nN2 CALL"), "{main}");
+        // here its lead-in's start, 7 mm left of the plate, and its
+        // lead-out's end, 5 mm below it.
+        assert!(main.contains("INITNEST\r\nORIG(3,5,0)\r\nN1 CALL\"/_n_wks_dir/_n_sheet_wpd/_n_J1X1701_spf\"\r\nORIG(3,65,0)\r\nN2 CALL"), "{main}");
         assert!(main.ends_with("ENDNEST\r\nRET\r\n"));
         let sub = &s.spf[1].1;
         assert!(sub.starts_with(";M01\r\nR16=chk_pret\r\nCICLA:\r\nINITPART(1)\r\n;BLANK\r\nNEXT_L("));

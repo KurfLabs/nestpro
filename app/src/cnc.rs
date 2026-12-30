@@ -99,8 +99,6 @@ pub struct Contour {
     pub corners: Vec<P>,
     /// Both leads were built tangent to the cut for this process (LE14).
     pub smooth_join: bool,
-    /// Its overlap and lead-out came from an opened program (AL19).
-    pub kept_tail: bool,
     /// Cut at an angle (BEV1): how the head tilts along it. None: upright.
     pub tilt: Option<Box<crate::engine::bevel::Tilt>>,
 }
@@ -589,16 +587,6 @@ pub fn contour_cut_len(c: &Contour) -> f64 {
 /// `program_mm`'s walk (lead-in, contour, joints with or without their own
 /// leads, loops, overlap, lead-out).
 pub fn beam_runs(c: &Contour) -> Vec<Vec<P>> {
-    runs_of(c, true)
-}
-
-/// The pieces an LC5 program writes (BL76). Only a matched pair runs
-/// on through the overlap and exit after the last gap (LE14).
-pub fn joint_pieces(c: &Contour) -> Vec<Vec<P>> {
-    runs_of(c, c.smooth_join)
-}
-
-fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
     let mut runs: Vec<Vec<P>> = vec![];
     let mut run: Vec<P> = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![c.lead_in] };
     let n = c.points.len();
@@ -623,7 +611,7 @@ fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
         events.push(j.0);
         events.push(j.1);
     }
-    if tail && c.overlap < 0.0 {
+    if c.overlap < 0.0 {
         let end = acc + c.overlap;
         events.retain(|&e| e < end - 1e-6);
         events.push(end);
@@ -676,7 +664,7 @@ fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
         }
         (prev, prev_pt) = (d, p);
     }
-    if tail && !ended && beam_on {
+    if !ended && beam_on {
         // The overlap runs on along the contour, round its curves too.
         run.extend(overlap_run(&c.points, c.overlap));
         run.extend(c.lead_out_path.iter().skip(1).copied());
@@ -685,6 +673,52 @@ fn runs_of(c: &Contour, tail: bool) -> Vec<Vec<P>> {
         runs.push(run);
     }
     runs
+}
+
+/// One beam run of a contour, taken apart: what a post writes between a
+/// pierce and the beam going off.
+pub struct BeamPiece {
+    /// Its lead-in, from the pierce to the cut (the contour's, or a joint's
+    /// own); empty where it pierces on the cut.
+    pub lead: Vec<P>,
+    /// The cut along the contour, a joint's lead-out at its end included.
+    pub cut: Vec<P>,
+    /// How the contour runs on past its start, from `cut`'s end.
+    pub past: Vec<P>,
+    /// The contour's lead-out from there, its first point included; empty for
+    /// none.
+    pub out: Vec<P>,
+}
+
+/// A contour's beam runs (`beam_runs`) taken apart.
+pub fn beam_pieces(c: &Contour) -> Vec<BeamPiece> {
+    let runs = beam_runs(c);
+    let n = runs.len();
+    let over = overlap_run(&c.points, c.overlap);
+    runs.into_iter()
+        .enumerate()
+        .map(|(k, mut cut)| {
+            let own = if k == 0 { c.lead_path.len() } else { c.joint_leads.get(k - 1).map_or(0, |l| l.1.len().min(2)) };
+            let lead = if own >= 2 && cut.len() > own { let rest = cut.split_off(own - 1); let mut l = std::mem::replace(&mut cut, rest); l.push(cut[0]); l } else { vec![] };
+            // The last run goes on past the start and out, unless it ended
+            // on a joint.
+            let out = if c.lead_out_path.len() >= 2 { c.lead_out_path.clone() } else { vec![] };
+            let more = over.len() + out.len().saturating_sub(1);
+            let end = out.last().or(over.last());
+            if k + 1 < n || more == 0 || cut.len() <= more || cut.last() != end {
+                return BeamPiece { lead, cut, past: vec![], out: vec![] };
+            }
+            let mut past = cut.split_off(cut.len() - more);
+            past.truncate(over.len());
+            BeamPiece { lead, cut, past, out }
+        })
+        .collect()
+}
+
+/// Whether a contour's micro-joints have leads of their own: the beam goes
+/// off and pierces again in the scrap at each.
+pub fn joints_have_leads(c: &Contour) -> bool {
+    c.closing || c.joint_leads.iter().any(|(o, i)| o.len() >= 2 || i.len() >= 2)
 }
 
 /// The kinds of time in a sheet's machining (CTM14), seconds.
@@ -1574,7 +1608,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let geo = crate::leads::LeadGeo { lead_in: if cut.lead_in.is_empty() { vec![cut.pts[0]] } else { cut.lead_in }, lead_out: cut.lead_out, overlap: cut.overlap };
             // BEV14: the jet has further to go through the plate.
             let feed = feed * cut.tilt.steepest().to_radians().cos();
-            let mut con = Contour { lead_in: geo.lead_in[0], lead_spots: crate::leads::spots(&cut.pts, inner, circle, &geo, tol, true), lead_path: geo.lead_in, lead_out: geo.lead_out.last().copied(), lead_out_path: geo.lead_out, loops: vec![], points: cut.pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: None, overlap: geo.overlap, closing: false, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: edit.is_some(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false, tilt: Some(Box::new(cut.tilt)) };
+            let mut con = Contour { lead_in: geo.lead_in[0], lead_spots: crate::leads::spots(&cut.pts, inner, circle, &geo, tol, true), lead_path: geo.lead_in, lead_out: geo.lead_out.last().copied(), lead_out_path: geo.lead_out, loops: vec![], points: cut.pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: None, overlap: geo.overlap, closing: false, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: edit.is_some(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, tilt: Some(Box::new(cut.tilt)) };
             let runs = beam_runs(&con);
             (con.time, con.pierces) = timing.cut_runs(&con, &runs);
             times.rapid += timing.rapid(pos, con.lead_in);
@@ -1694,7 +1728,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     pos = h;
                 }
                 let first = p.hits.first().copied().unwrap_or(pts[0]);
-                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false, tilt: None };
+                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, tilt: None };
                 (con.time, con.pierces) = timing.contour(&con);
                 times += con.time;
                 contours.push(con);
@@ -1727,7 +1761,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             if let Some(k) = program {
                 let (len, deg) = crate::leads::hand_from(&pts, inner, circle, pl.map(k.pierce));
                 let kind = if len <= 1e-6 { 0 } else if k.arc.is_some() { 13 } else { 1 };
-                rec = LeadRec { kind, d_in: len, a_in: 90.0, r_in: k.radius(), d_out: 0.0, a_out: 0.0, r_out: 0.0, ..rec };
+                rec = LeadRec { kind, d_in: len, a_in: 90.0, r_in: k.radius(), d_out: 0.0, a_out: 0.0, r_out: 0.0, overlap: 0.0, ..rec };
                 hand = crate::leads::Hand { lead_in: (kind != 0).then_some((len, deg)), lead_out: None };
             }
             // LE14: keep hand shapes and program paths. A fixed start on
@@ -1756,11 +1790,11 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             }
             // AL19: and it runs on past its start and leaves the contour as the
             // program did; a mirrored copy, cut the other way, has neither.
-            let mut kept_tail = false;
             if let Some(k) = program {
                 geo.overlap = if pl.mirror { 0.0 } else { k.overlap };
-                geo.lead_out = k.out.filter(|_| !pl.mirror).map_or(vec![], |o| o.path().into_iter().map(|q| pl.map(q)).collect());
-                kept_tail = !pl.mirror;
+                let mut out = k.out.map_or(vec![], |o| o.path());
+                out.extend(k.out_end.iter().flat_map(|o| o.path().split_off(1)));
+                geo.lead_out = if pl.mirror { vec![] } else { out.into_iter().map(|q| pl.map(q)).collect() };
             }
             // Collision test (B185, AL11): automatic leads move along the
             // contour (B187 tries) and/or shorten (B186 per step, floor
@@ -1807,7 +1841,6 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     if !bad(&g2, &p2) {
                         pts = p2;
                         geo = g2;
-                        kept_tail = false;
                         break;
                     }
                 }
@@ -1869,7 +1902,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             // program left in each contour while it has its technology of its
             // own, they weren't deleted and no joint rule is set for that
             // contour; joints spaced part-wide leave such a contour as it is.
-            let prog: Vec<((f64, f64), Vec<P>)> = match &part.custom {
+            let prog: Vec<JointSpan> = match &part.custom {
                 Some(c) if part.tech.is_some() && !tech.program_joints_off && tech.joint_rule(ci).is_none() => program_joint_spans(c, pl, &pts, per),
                 _ => vec![],
             };
@@ -1974,11 +2007,11 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             };
             // BL96: the program's joints among them, each gap pierced again
             // as the program did: on its end, or with its straight lead-in
-            // from the scrap; none has a lead-out.
+            // from the scrap, and left on its lead-out if it had one.
             let has_prog = !prog.is_empty();
             if has_prog {
-                let mut all: Vec<((f64, f64), (Vec<P>, Vec<P>))> = joints.iter().enumerate().map(|(k, &(a, b))| ((a, b), joint_leads.get(k).cloned().unwrap_or_else(|| (vec![point_at(&pts, a)], vec![point_at(&pts, b)])))).collect();
-                all.extend(prog.into_iter().map(|((a, b), back)| ((a, b), (vec![point_at(&pts, a)], back))));
+                let mut all: Vec<JointSpan> = joints.iter().enumerate().map(|(k, &(a, b))| ((a, b), joint_leads.get(k).cloned().unwrap_or_else(|| (vec![point_at(&pts, a)], vec![point_at(&pts, b)])))).collect();
+                all.extend(prog);
                 all.sort_by(|x, y| x.0 .0.total_cmp(&y.0 .0));
                 joints = all.iter().map(|x| x.0).collect();
                 joint_leads = all.into_iter().map(|x| x.1).collect();
@@ -2074,7 +2107,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let ends: Vec<P> = if ends_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| ends_at.contains(&end_key(pl.unmap(q)))).collect() };
             let corners_at = &program_corners[pl.part];
             let corners: Vec<P> = if corners_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| corners_at.contains(&end_key(pl.unmap(q)))).collect() };
-            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, smooth_join: radii.is_some() && !closing, kept_tail, tilt: None };
+            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, smooth_join: radii.is_some() && !closing, tilt: None };
             match crate::kerf::compensate(&mut con, &comp, &sys_opts) {
                 Err(t) => {
                     // Not cut at all: no pierce, no time (our check, KC18).
@@ -2526,13 +2559,16 @@ pub fn corner_joint_spans(pts: &[P], n: u32, w: f64) -> Vec<(f64, f64)> {
     (0..n).map(|k| corners[k * corners.len() / n]).map(|(d, ang)| crate::joints::corner_span(d, ang, w)).collect()
 }
 
+/// A joint's gap (from, to, mm along the contour) and its lead-out and lead-in.
+type JointSpan = ((f64, f64), (Vec<P>, Vec<P>));
+
 /// BL96: the micro-joints the program a part was opened from left in the
 /// contour `pts` (sheet coordinates, `per` long) of the copy `pl`: each gap's
 /// span along it, the one that ends where it starts ending at `per`, and
 /// where the head pierces again after it: its lead-in from the scrap to the
 /// gap's end, or the gap's end alone. Joints the contour doesn't run through
 /// (edited away) are left out.
-fn program_joint_spans(c: &crate::dxf::CustomGeo, pl: &Placed, pts: &[P], per: f64) -> Vec<((f64, f64), Vec<P>)> {
+fn program_joint_spans(c: &crate::dxf::CustomGeo, pl: &Placed, pts: &[P], per: f64) -> Vec<JointSpan> {
     c.program_joints
         .iter()
         .filter_map(|j| {
@@ -2549,7 +2585,9 @@ fn program_joint_spans(c: &crate::dxf::CustomGeo, pl: &Placed, pts: &[P], per: f
                 return None;
             }
             let end = point_at(pts, b);
-            Some(((a, b), if j.has_lead() { vec![pl.map(j.pierce), end] } else { vec![end] }))
+            let mut out = vec![point_at(pts, a)];
+            out.extend(j.out.map(|q| pl.map(q)));
+            Some(((a, b), (out, if j.has_lead() { vec![pl.map(j.pierce), end] } else { vec![end] })))
         })
         .collect()
 }

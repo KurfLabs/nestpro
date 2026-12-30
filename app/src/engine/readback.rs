@@ -433,10 +433,10 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
             Made::Contour(_) => continue,
         };
         let comp = c.comp.word().map(|(side, _)| side.word());
-        if !c.joints.is_empty() {
+        if !c.joints.is_empty() || c.overlap < 0.0 {
             // BL76: one cut per piece between the micro-joints, the gaps left
             // uncut.
-            for mut p in crate::cnc::joint_pieces(c) {
+            for mut p in crate::cnc::beam_runs(c) {
                 p.dedup_by(|a, b| same(a, b));
                 if p.len() >= 2 {
                     out.push(Cut { pts: p, comp });
@@ -458,18 +458,15 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
 }
 
 /// What the LC5 files can't carry yet (MAC-30): a part planned with these would
-/// be cut differently from what the screen and the times show. Micro-joints
-/// are written, plain or with their own lead-in (BL76); a joint's lead-out
-/// isn't yet.
+/// be cut differently from what the screen and the times show.
 fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String> {
     let mut seen: Vec<(String, &str)> = vec![];
     for c in &plan.contours {
         let name = sheet.get(c.part_no.wrapping_sub(1)).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
-        // LE14: never accept a file which silently dropped a requested exit.
-        let missing_exit = c.smooth_join && c.joints.is_empty() && crate::blm::cut_tail(c).1.is_empty();
+        // Never accept a file which silently dropped a planned lead-out.
+        let missing_exit = c.lead_out_path.len() >= 2 && c.joints.is_empty() && c.overlap >= 0.0 && crate::blm::cut_tail(c).1.is_empty();
         for (has, what) in [
-            (missing_exit, "a smooth exit that cannot be written as one move from the cut end (clear Smooth joins)"),
-            (!c.joints.is_empty() && c.joint_leads.iter().any(|(o, _)| o.len() >= 2), "micro-joints with a lead-out (set the joint lead-out to 0: the lead-in is written)"),
+            (missing_exit, "a lead-out that doesn't start where its cut ends"),
             (!c.loops.is_empty(), "corner loops"),
             (c.punch.is_some(), "punched holes"),
         ] {
@@ -816,13 +813,16 @@ fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -
                 // quarter of the gap without cutting it.
                 let gaps: Vec<(P, f64)> = c.joints.iter().map(|j| (crate::cnc::point_at(&c.points, (j.0 + j.1) / 2.0), ((j.1 - j.0) / 4.0).min(tolerance()))).collect();
                 let mode = post.mode(c.quality);
-                if !c.joints.is_empty() && post.on("B038") {
+                let led = crate::cnc::joints_have_leads(c);
+                if led || (!c.joints.is_empty() && post.on("B038")) {
                     // B038: a cut-out per beam run, each later one started
-                    // like a contour without a lead-in (BV48).
+                    // like a contour without a lead-in (BV48); so with joint
+                    // leads, each started on its own lead-in (BV63).
                     for (n, run) in crate::cnc::beam_runs(c).into_iter().enumerate() {
+                        let lead = if n == 0 { lead } else { c.joint_leads.get(n - 1).is_some_and(|l| l.1.len() >= 2) };
                         let mut run = run;
                         run.dedup_by(|a, b| same(a, b));
-                        out.push(Want { cut: Cut { pts: run, comp }, mode, side, pierce: pierce_of(n == 0 && lead), markers: vec![], gaps: gaps.clone() });
+                        out.push(Want { cut: Cut { pts: run, comp }, mode, side, pierce: pierce_of(lead), markers: vec![], gaps: gaps.clone() });
                     }
                     continue;
                 }
@@ -1640,7 +1640,7 @@ mod tests {
                 assert_eq!(sub.matches("NEXT_L(").count(), 2, "{sub}");
                 assert_eq!(sub.matches("LASTLINE(").count(), 4, "{sub}");
             } else {
-                assert_eq!(crate::cnc::joint_pieces(c).last().unwrap().last().copied(), c.lead_out);
+                assert_eq!(crate::cnc::beam_runs(c).last().unwrap().last().copied(), c.lead_out);
             }
             let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
             assert_eq!(check_set(&set, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
@@ -1770,13 +1770,35 @@ mod tests {
     }
 
     #[test]
-    fn a_micro_joints_lead_out_is_refused_until_the_files_can_carry_it() {
-        // MAC-30: it'd be cut differently from the plan otherwise.
-        let (parts, placed, mut plan, set) = job();
-        plan.contours[0].joints.push((10.0, 10.5));
-        plan.contours[0].joint_leads.push((vec![[0.0, 0.0], [1.0, 1.0]], vec![[2.0, 2.0], [3.0, 3.0]]));
-        let out = check_set(&set, &parts, &placed, &plan, &[], &[]);
-        assert!(out.iter().any(|m| m.contains("DEMO-001") && m.contains("micro-joints with a lead-out")), "{out:?}");
+    fn a_lead_out_left_out_of_the_file_is_found() {
+        // BL39: a joint's lead-out and a contour's own, each written and
+        // then missing: only the set that has them passes.
+        let (parts, placed, plan, before) = job();
+        let write = |plan: &SheetPlan| crate::blm::sheet_set(1, &parts, &placed, &spec(), plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+        let mut joint = job().2;
+        let c = &mut joint.contours[0];
+        let at = |d: f64| crate::cnc::point_at(&c.points, d);
+        let (a, b) = (at(50.0), at(50.5));
+        // 3 mm square off the cut, to its left.
+        let off = |q: P, t: P| [q[0] - t[1] * 3.0, q[1] + t[0] * 3.0];
+        let t = [(b[0] - a[0]) / 0.5, (b[1] - a[1]) / 0.5];
+        c.joints = vec![(50.0, 50.5)];
+        c.joint_leads = vec![(vec![a, off(a, t)], vec![off(b, t), b])];
+        let mut short = job().2;
+        short.contours[0].joints = vec![(50.0, 50.5)];
+        short.contours[0].joint_leads = vec![(vec![a], vec![off(b, t), b])];
+        assert_eq!(check_set(&write(&joint), &parts, &placed, &joint, &[], &[]), Vec::<String>::new());
+        let out = check_set(&write(&short), &parts, &placed, &joint, &[], &[]);
+        assert!(!out.is_empty(), "the joint's lead-out is missing");
+        // The contour's own lead-out, dropped from the plan it was written by.
+        assert!(plan.contours.iter().any(|c| c.lead_out_path.len() >= 2));
+        let mut bare = job().2;
+        for c in &mut bare.contours {
+            c.lead_out_path.clear();
+        }
+        let out = check_set(&write(&bare), &parts, &placed, &plan, &[], &[]);
+        assert!(!out.is_empty(), "the contours' lead-outs are missing");
+        assert_eq!(check_set(&before, &parts, &placed, &plan, &[], &[]), Vec::<String>::new());
     }
 
     #[test]

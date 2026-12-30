@@ -345,7 +345,7 @@ mod jobfile_tests {
         // BL96: a part that keeps a program's micro-joints needs layout 3,
         // which older builds refuse rather than cut through the joints.
         let mut with_joints = j.clone();
-        let geo = crate::dxf::CustomGeo { program_joints: vec![crate::dxf::ProgramJoint { from: [100.0, 10.0], to: [100.0, 10.5], pierce: [105.0, 10.5] }], ..Default::default() };
+        let geo = crate::dxf::CustomGeo { program_joints: vec![crate::dxf::ProgramJoint { from: [100.0, 10.0], to: [100.0, 10.5], pierce: [105.0, 10.5], out: None }], ..Default::default() };
         with_joints.parts[0].custom = Some(std::sync::Arc::new(geo));
         assert_eq!(version(&with_joints), Some(3));
         // BEV15: a beveled part needs layout 4: older builds would cut its

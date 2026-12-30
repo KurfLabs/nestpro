@@ -4523,7 +4523,7 @@ mod part_editor_tests {
         assert!(detail.contains("Automatic joint spacing") && detail.contains("1 by hand"), "{detail}");
         assert!(!detail.contains("6 micro-joints"));
         // BL96: a part opened from a program counts the joints it left, until deleted.
-        let joint = crate::dxf::ProgramJoint { from: [10.0, 0.0], to: [10.5, 0.0], pierce: [10.5, 0.0] };
+        let joint = crate::dxf::ProgramJoint { from: [10.0, 0.0], to: [10.5, 0.0], pierce: [10.5, 0.0], out: None };
         p.custom = Some(std::sync::Arc::new(crate::dxf::CustomGeo { program_joints: vec![joint; 2], ..Default::default() }));
         p.tech = Some(crate::nest::PartTech::default());
         assert_eq!(super::cut_settings(p), "Custom settings · 2 micro-joints from the program");

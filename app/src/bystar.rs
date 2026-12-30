@@ -90,11 +90,11 @@ pub const SWITCHES: &[SwitchDef] = &[
     sw("B016", "Subprogram name also as PartNumber; cut-off subprograms numbered", OnOff, "0", "BV26", Built),
     sw("B017", "All sheets of one run in one .bvc", OnOff, "0", "BV22", Built),
     sw("B018", "Split arcs of 360° or more into half circles", OnOff, "0", "BV35", Built),
-    sw("B019", "Joint marker at the end: before the next rapid or cut-out end", OnOff, "0", "BV48", Later),
+    sw("B019", "Joint marker at the end: before the next rapid or cut-out end", OnOff, "0", "BV48", NoEffect),
     sw("B020", "Only lines marked as cut-off lines are cut-offs", OnOff, "0", "BV39", Built),
     sw("B021", "Part call positions with 3 decimals instead of whole units", OnOff, "0", "BV52", Built),
     sw("B022", "Part id and quantity under 0.5 are fixed", OnOff, "0", "BV44", Built),
-    sw("B023", "Pierce at a joint's lead-in", OnOff, "0", "BV48", Later),
+    sw("B023", "Pierce at a joint's lead-in", OnOff, "0", "BV48", NoEffect),
     sw("B024", "Lead-in bracket and pierce at every contour start", OnOff, "0", "BV34", Built),
     sw("B025", "A cut-off line not starting on an edge gets its own rapid and pierce", OnOff, "0", "BV39", Built),
     sw("B026", "Quality used for marking: mode 2, Normal pierce", Quality, "0", "BV32", Built),
@@ -1225,6 +1225,13 @@ fn part_commands(plan: &SheetPlan, part_no: usize, f: &Frame, post: &Post, w: f6
             continue;
         }
         let lead: Vec<P> = lead.into_iter().map(loc).collect();
+        // BV63: micro-joints with their own leads: the beam goes off at each
+        // gap and pierces again in the scrap, so each piece is a cut-out of
+        // its own.
+        let led: Vec<crate::cnc::BeamPiece> = match made {
+            Made::Contour(k) if crate::cnc::joints_have_leads(&plan.contours[k]) => crate::cnc::beam_pieces(&plan.contours[k]),
+            _ => vec![],
+        };
         let has_lead = lead.len() >= 2 && !mark;
         let start = if has_lead { lead[0] } else { body[0] };
         let new_marking = marking && b036 != 0;
@@ -1237,6 +1244,24 @@ fn part_commands(plan: &SheetPlan, part_no: usize, f: &Frame, post: &Post, w: f6
         // BV33: the pierce mode; B036 engraving Fine (2: Normal).
         let pierce = if new_marking { Some(if b036 == 2 { "Normal" } else { "Fine" }.to_string()) } else { post.pierce(q, marking) };
         let s = Start { post, f, w, h, marking, mode: if mark { 2 } else { post.mode(q) }, comp, side, pierce, again: false };
+        for (k, piece) in led.iter().enumerate() {
+            let at = |v: &[P]| v.iter().map(|&q| loc(q)).collect::<Vec<P>>();
+            let (lead, body) = (at(&piece.lead), at(&piece.cut));
+            let Some(&first) = body.first() else { continue };
+            let again = Start { pierce: s.pierce.clone(), again: k > 0, ..s };
+            let lead_mv = if lead.is_empty() { vec![] } else { moves(&lead, u) };
+            let bracket = begin(&mut out, st, &again, lead.first().copied().unwrap_or(first), &lead_mv);
+            let (mut from, mut mv) = (first, moves(&body, u));
+            if !bracket {
+                b006(from, &mut mv, post);
+            }
+            write_moves(&mut out, &mv, &mut from, post, first_fault);
+            let tail: Vec<P> = at(&piece.past).into_iter().chain(at(&piece.out).into_iter().skip(1)).collect();
+            end_cut(&mut out, &mut from, tail, post, comp.is_some());
+        }
+        if !led.is_empty() {
+            continue;
+        }
         let lead_mv = if has_lead { moves(&lead, u) } else { vec![] };
         let bracket = begin(&mut out, st, &s, start, &lead_mv);
         let mut from = body[0];
@@ -1275,29 +1300,33 @@ fn part_commands(plan: &SheetPlan, part_no: usize, f: &Frame, post: &Post, w: f6
             }
             i += 1;
         }
-        // BV34, BV57: the overlap and lead-out in their bracket, before
-        // EndCutOut; with X002 after it (BV67).
-        let after = post.on("X002");
-        if after {
-            out.push(cmd("EndCutOut"));
-        }
-        let tail: Vec<P> = out_path.into_iter().map(loc).collect();
-        if !tail.is_empty() {
-            out.push(cmd("BeginLeadOut"));
-            let mut t = vec![from];
-            t.extend(tail);
-            let mut no_fault = false;
-            write_moves(&mut out, &moves(&t, u), &mut from, post, &mut no_fault);
-            out.push(cmd("EndLeadOut"));
-        }
-        if !after {
-            out.push(cmd("EndCutOut"));
-        }
-        if comp.is_some() {
-            out.push(val("SetToolCorrection", "None"));
-        }
+        end_cut(&mut out, &mut from, out_path.into_iter().map(loc).collect(), post, comp.is_some());
     }
     out
+}
+
+/// BV34, BV57: a cut-out's end: the overlap and lead-out (`tail`, none when
+/// empty) in their bracket before `EndCutOut`, with X002 after it (BV67),
+/// then compensation off.
+fn end_cut(out: &mut Vec<Cmd>, from: &mut P, tail: Vec<P>, post: &Post, comp: bool) {
+    let after = post.on("X002");
+    if after {
+        out.push(cmd("EndCutOut"));
+    }
+    if !tail.is_empty() {
+        out.push(cmd("BeginLeadOut"));
+        let mut t = vec![*from];
+        t.extend(tail);
+        let mut no_fault = false;
+        write_moves(out, &moves(&t, post.unit), from, post, &mut no_fault);
+        out.push(cmd("EndLeadOut"));
+    }
+    if !after {
+        out.push(cmd("EndCutOut"));
+    }
+    if comp {
+        out.push(val("SetToolCorrection", "None"));
+    }
 }
 
 /// BV64: the quality a cut-off line is cut in: B045's when set, else 1 (the
@@ -1778,11 +1807,7 @@ pub fn unsupported(s: &SheetIn, post: &Post) -> Vec<String> {
     let name = |no: usize| s.sheet.get(no.wrapping_sub(1)).and_then(|pl| s.parts.get(pl.part)).map_or("?", |p| p.name.as_str()).to_string();
     for c in &s.plan.contours {
         let n = name(c.part_no);
-        // BV63: joints with their own leads aren't written yet (B019, B023).
-        if c.joint_leads.iter().any(|(o, i)| o.len() >= 2 || i.len() >= 2) || c.closing {
-            add(format!("part {n} has micro-joints with their own leads, which the ByStar Fiber laser's programs don't carry yet; use a joint type without leads (gap) for this machine"));
-        }
-        if !c.joints.is_empty() && post.changed("B047") {
+        if !c.joints.is_empty() && !crate::cnc::joints_have_leads(c) && post.changed("B047") {
             add(format!("switch B047 is changed, and part {n} has micro-joints, which this writer doesn't write that way yet; set B047 back to 0"));
         }
         if !c.loops.is_empty() {
