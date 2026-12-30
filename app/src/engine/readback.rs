@@ -433,26 +433,14 @@ fn planned_paths(plan: &SheetPlan, part_no: usize) -> Vec<Cut> {
             Made::Contour(_) => continue,
         };
         let comp = c.comp.word().map(|(side, _)| side.word());
-        if !c.joints.is_empty() || c.overlap < 0.0 {
-            // BL76: one cut per piece between the micro-joints, the gaps left
-            // uncut.
-            for mut p in crate::cnc::beam_runs(c) {
-                p.dedup_by(|a, b| same(a, b));
-                if p.len() >= 2 {
-                    out.push(Cut { pts: p, comp });
-                }
+        // BL76, BL94: one cut per run of the beam, the micro-joints' gaps left
+        // uncut, on past its start (its overlap) and out along its lead-out.
+        for mut p in crate::cnc::beam_runs(c) {
+            p.dedup_by(|a, b| same(a, b));
+            if p.len() >= 2 {
+                out.push(Cut { pts: p, comp });
             }
-            continue;
         }
-        let Some(body) = closed_body(c) else { continue };
-        let mut p = if c.lead_path.len() >= 2 { c.lead_path.clone() } else { vec![] };
-        p.extend(body);
-        // BL94: on past its start (its overlap) and out along its lead-out.
-        let (past, lead_out) = crate::blm::cut_tail(c);
-        p.extend(past);
-        p.extend(lead_out.into_iter().skip(1));
-        p.dedup_by(|a, b| same(a, b));
-        out.push(Cut { pts: p, comp });
     }
     out
 }
@@ -463,10 +451,15 @@ fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String
     let mut seen: Vec<(String, &str)> = vec![];
     for c in &plan.contours {
         let name = sheet.get(c.part_no.wrapping_sub(1)).and_then(|pl| parts.get(pl.part)).map_or("?", |p| p.name.as_str());
-        // Never accept a file which silently dropped a planned lead-out.
-        let missing_exit = c.lead_out_path.len() >= 2 && c.joints.is_empty() && c.overlap >= 0.0 && crate::blm::cut_tail(c).1.is_empty();
+        // Never accept a file which dropped or moved a planned lead-out:
+        // worked out from the contour, not from what the writer made of it.
+        let per: f64 = (0..c.points.len()).map(|k| dist(c.points[k], c.points[(k + 1) % c.points.len()])).sum();
+        let end = crate::cnc::point_at(&c.points, if c.overlap < 0.0 { per + c.overlap } else { c.overlap });
+        let missing_exit = c.lead_out_path.len() >= 2 && dist(c.lead_out_path[0], end) >= crate::blm::LEAD_OUT_JOIN;
+        let cut_joint = c.joints.iter().any(|j| j.0 < c.overlap);
         for (has, what) in [
             (missing_exit, "a lead-out that doesn't start where its cut ends"),
+            (cut_joint, "an overlap that cuts through a micro-joint"),
             (!c.loops.is_empty(), "corner loops"),
             (c.punch.is_some(), "punched holes"),
         ] {
@@ -794,7 +787,9 @@ fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -
             Made::Contour(k) if plan.contours[k].punch.is_none() => {
                 let c = &plan.contours[k];
                 let Some(body) = closed_body(c) else { continue };
-                let lead = c.lead_path.len() >= 2;
+                // A lead-in of no length is none.
+                let leads_in = |l: &[P]| l.iter().any(|q| !same(q, &l[0]));
+                let lead = leads_in(&c.lead_path);
                 let marking = post.is_marking(c.quality);
                 let left = c.comp.word().is_some_and(|w| w.0 == crate::kerf::Side::Left);
                 let new_marking = marking && b036 != 0;
@@ -819,7 +814,7 @@ fn bystar_wanted(plan: &SheetPlan, part_no: usize, post: &crate::bystar::Post) -
                     // like a contour without a lead-in (BV48); so with joint
                     // leads, each started on its own lead-in (BV63).
                     for (n, run) in crate::cnc::beam_runs(c).into_iter().enumerate() {
-                        let lead = if n == 0 { lead } else { c.joint_leads.get(n - 1).is_some_and(|l| l.1.len() >= 2) };
+                        let lead = if n == 0 { lead } else { c.joint_leads.get(n - 1).is_some_and(|l| leads_in(&l.1)) };
                         let mut run = run;
                         run.dedup_by(|a, b| same(a, b));
                         out.push(Want { cut: Cut { pts: run, comp }, mode, side, pierce: pierce_of(lead), markers: vec![], gaps: gaps.clone() });
@@ -1767,6 +1762,34 @@ mod tests {
         plan.contours[0].punch = Some(crate::machine::Punch { tool: None, hits: vec![] });
         let out = check_set(&set, &parts, &placed, &plan, &[], &[]);
         assert!(out.iter().any(|m| m.contains("punched holes")), "{out:?}");
+    }
+
+    #[test]
+    fn an_overlap_through_a_micro_joint_or_a_lead_out_from_elsewhere_is_refused() {
+        let (parts, placed, _, _) = job();
+        let refused = |change: &dyn Fn(&mut crate::cnc::Contour)| {
+            let mut plan = job().2;
+            let c = plan.contours.iter_mut().find(|c| !c.inner).unwrap();
+            change(c);
+            let set = crate::blm::sheet_set(1, &parts, &placed, &spec(), &plan, &[], &[], &Default::default(), &crate::blm::BlmSettings::for_spec(&spec(), "LC5", "J"), 1);
+            check_set(&set, &parts, &placed, &plan, &[], &[]).join("; ")
+        };
+        // The overlap would cut the joint the first pass left.
+        let out = refused(&|c| {
+            (c.joints, c.overlap) = (vec![(20.0, 20.5)], 25.0);
+            c.lead_out_path.clear();
+        });
+        assert!(out.contains("overlap that cuts through a micro-joint"), "{out}");
+        // A lead-out 5 mm from where the cut ends, with a joint and with a
+        // cut that stops short of its start.
+        for (joints, overlap) in [(vec![(20.0, 20.5)], 0.0), (vec![], -1.0)] {
+            let out = refused(&|c| {
+                (c.joints, c.overlap) = (joints.clone(), overlap);
+                let s = c.points[0];
+                c.lead_out_path = vec![[s[0] - 5.0, s[1]], [s[0] - 9.0, s[1]]];
+            });
+            assert!(out.contains("lead-out that doesn't start where its cut ends"), "{out}");
+        }
     }
 
     #[test]

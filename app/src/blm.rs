@@ -605,7 +605,7 @@ fn write_piece(s: &mut String, pts: &[P], closed: bool, lead: &[P], comp: &str, 
 /// How far a lead-out may start from where its cut ends and still be that
 /// cut's, mm: an opened program's overlap is measured along its curve's
 /// points, which puts its end a few hundredths off the program's own.
-const LEAD_OUT_JOIN: f64 = 0.05;
+pub const LEAD_OUT_JOIN: f64 = 0.05;
 
 /// What a contour cuts after it is back at its start (BL94): the points its
 /// overlap runs on through, ending where its lead-out starts, and that

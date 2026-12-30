@@ -18234,6 +18234,15 @@ fn every_lead_in_and_lead_out_is_written_for_both_lasers() {
             }
         }
     }
+    // A joint with a lead-out only: it goes on where the gap ends, like a
+    // contour with no lead-in.
+    switches(&mut s, "B038=0,X002=0,X004=0,B006=0,B024=0,B044=0");
+    give_leads(&mut s, "line", "leads", 2.0, 0.0);
+    call(&mut s, "tech-set", None, json!({"joint_lead": 0}));
+    for m in [0, 1] {
+        use_machine(&mut s, m);
+        call(&mut s, "export", None, json!({}));
+    }
     assert!(led_out > 1000 && joint_outs > 1000, "{led_out} lead-outs, {joint_outs} joint lead-outs");
     assert!(wrong.is_empty(), "{} refused:\n{}", wrong.len(), wrong.join("\n"));
 }
@@ -18256,31 +18265,40 @@ fn an_lc5_set_with_lead_outs_opens_and_is_written_back_the_same() {
             })
             .collect()
     };
+    // Every lead and joint; then no lead-in at all, and system compensation,
+    // which can end a cut short of its start (KC13; an arc alone as the
+    // lead-in isn't read back as one, MAC-142).
+    let tails = [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)];
+    let joints = || EVERY_JOINT.into_iter().filter(|j| *j != "corner");
+    let mut cases: Vec<(&str, &str, (f64, f64), &str)> = EVERY_LEAD.iter().flat_map(|&l| joints().flat_map(move |j| tails.map(|t| (l, j, t, "plain")))).collect();
+    cases.extend(joints().flat_map(|j| tails.map(|t| ("line", j, t, "no lead-in"))));
+    cases.extend(EVERY_LEAD.iter().filter(|l| **l != "arc").flat_map(|&l| tails.map(|t| (l, "none", t, "system"))));
     let mut wrong = vec![];
-    for lead in EVERY_LEAD {
-        for joint in EVERY_JOINT.into_iter().filter(|j| *j != "corner") {
-            for (out, overlap) in [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)] {
-                let what = format!("{lead} leads, {joint} joints, lead-out {out}, overlap {overlap}");
-                call(&mut s, "info", Some(job.to_str().unwrap()), json!({}));
-                give_leads(&mut s, lead, joint, out, overlap);
-                let was = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
-                let r = call(&mut s, "export", None, json!({}));
-                let zip = r["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.ends_with(".zip")).unwrap().to_string();
-                match s.call("import-program", Some(back.to_str().unwrap()), &json!({"path": zip, "force": true})) {
-                    Err(e) => wrong.push(format!("BACK {what}: not opened: {e}")),
-                    Ok(_) => match s.call("program", None, &json!({"sheet": 1})) {
-                        Err(e) => wrong.push(format!("BACK {what}: not written again: {e}")),
-                        Ok(r) => {
-                            let (a, b) = (cuts(&was), cuts(r.json["data"].as_str().unwrap()));
-                            let same = |x: &(char, P), y: &(char, P)| x.0 == y.0 && (x.1[0] - y.1[0]).hypot(x.1[1] - y.1[1]) < 0.05;
-                            if a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| same(x, y)) {
-                                let k = a.iter().zip(&b).position(|(x, y)| !same(x, y)).unwrap_or(a.len().min(b.len()));
-                                wrong.push(format!("BACK {what}: line {k} was {:?}, now {:?}", a.get(k), b.get(k)));
-                            }
-                        }
-                    },
+    for (lead, joint, (out, overlap), how) in cases {
+        let what = format!("{how}: {lead} leads, {joint} joints, lead-out {out}, overlap {overlap}");
+        call(&mut s, "info", Some(job.to_str().unwrap()), json!({}));
+        let system = if how == "system" { ("off", "on") } else { ("on", "off") };
+        call(&mut s, "compensation", None, json!({"control": system.0, "system": system.1}));
+        give_leads(&mut s, lead, joint, out, overlap);
+        if how == "no lead-in" {
+            call(&mut s, "tech-set", None, json!({"lead_in": 0}));
+        }
+        let was = call(&mut s, "program", None, json!({"sheet": 1}))["data"].as_str().unwrap().to_string();
+        let r = call(&mut s, "export", None, json!({}));
+        let zip = r["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.ends_with(".zip")).unwrap().to_string();
+        match s.call("import-program", Some(back.to_str().unwrap()), &json!({"path": zip, "force": true})) {
+            Err(e) => wrong.push(format!("BACK {what}: not opened: {e}")),
+            Ok(_) => match s.call("program", None, &json!({"sheet": 1})) {
+                Err(e) => wrong.push(format!("BACK {what}: not written again: {e}")),
+                Ok(r) => {
+                    let (a, b) = (cuts(&was), cuts(r.json["data"].as_str().unwrap()));
+                    let same = |x: &(char, P), y: &(char, P)| x.0 == y.0 && (x.1[0] - y.1[0]).hypot(x.1[1] - y.1[1]) < 0.05;
+                    if a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| same(x, y)) {
+                        let k = a.iter().zip(&b).position(|(x, y)| !same(x, y)).unwrap_or(a.len().min(b.len()));
+                        wrong.push(format!("BACK {what}: line {k} was {:?}, now {:?}", a.get(k), b.get(k)));
+                    }
                 }
-            }
+            },
         }
     }
     assert!(wrong.is_empty(), "{} not the same:\n{}", wrong.len(), wrong.join("\n"));

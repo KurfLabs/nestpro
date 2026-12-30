@@ -411,12 +411,13 @@ fn read_sub(text: &str) -> Result<Sub, String> {
         starts.extend(path.first().copied());
         starts.extend(first_arc.map(|a| a.2));
         let mut found = close_fill(last, &starts);
-        // The last move was the joint's lead-out: the gap starts where it left.
-        if let (None, Some(before)) = (&found, before_lead_out(cut_moves)) {
-            found = close_fill(before, &starts);
-            if found.is_some() {
+        // The last move was the joint's lead-out: the gap starts where it
+        // left. (Its end can point at the contour's pierce, further off.)
+        if let Some((before, f)) = before_lead_out(cut_moves).and_then(|b| close_fill(b, &starts).map(|f| (b, f))) {
+            if found.as_ref().is_none_or(|x| dist(before.1, f.0) < dist(last.1, x.0)) {
                 (g0, out) = (before.1, Some(last.1));
                 path.pop();
+                found = Some(f);
             }
         }
         let Some((s, fill, _)) = found else {
@@ -624,13 +625,28 @@ fn read_sub(text: &str) -> Result<Sub, String> {
             }
             // AL19: a cut that ran on past where it started closes there; the
             // rest was its overlap.
-            let over = if mark { None } else { ran_past(&cut_moves) };
+            let over = if mark { None } else { ran_past(&cut_moves, pierce) };
             if let Some((s, m, _)) = over {
                 let (a, _, arc, at) = cut_moves[m];
                 path.truncate(at + 1);
                 match arc {
                     Some((c, ccw)) => path.extend(arc_points(a, s, c, ccw)),
                     None => path.push(s),
+                }
+            }
+            // Or it stopped short of it, as system compensation can end a cut
+            // (KC13): it closes there, its overlap that much below 0.
+            let mut short = None;
+            if let (false, None, Some(last)) = (mark, &over, cut_moves.last()) {
+                let starts: Vec<P> = [Some(pierce), path.first().copied(), first_arc.flatten().map(|a| a.2)].into_iter().flatten().collect();
+                let near = starts.iter().copied().min_by(|a, b| dist(last.1, *a).total_cmp(&dist(last.1, *b))).unwrap_or(pierce);
+                let gap = dist(last.1, near);
+                let long: f64 = path.windows(2).map(|w| dist(w[0], w[1])).sum();
+                if gap >= CLOSE_TOL && gap <= SHORT_MAX && long > 10.0 * gap {
+                    // On its way, or (its start on a corner) round the corner.
+                    let (s, fill, _) = close_fill(last, &starts).filter(|f| dist(last.1, f.0) <= SHORT_MAX).unwrap_or((near, vec![near], None));
+                    short = Some((s, dist(last.1, s)));
+                    path.extend(fill);
                 }
             }
             let (n, nl) = (loops.len(), leads.len());
@@ -643,6 +659,9 @@ fn read_sub(text: &str) -> Result<Sub, String> {
             if !mark && leads.len() > nl {
                 if let Some(o) = over.filter(|o| leads[nl].at == o.0) {
                     leads[nl].overlap = o.2;
+                }
+                if let Some(s) = short.filter(|s| leads[nl].at == s.0) {
+                    leads[nl].overlap = -s.1;
                 }
                 after = Some(nl);
             }
@@ -675,6 +694,10 @@ fn read_sub(text: &str) -> Result<Sub, String> {
 /// where `from` sits in the contour's points.
 type Cut1 = (P, P, Option<(P, bool)>, usize);
 
+/// The furthest a cut may stop short of its start and still be that closed
+/// contour, mm: twice the largest beam radius a laser is given, and some (KC13).
+const SHORT_MAX: f64 = 2.0;
+
 /// How near a move must pass a contour's start to run on through it (the
 /// program rounds each point to 0.005 mm on its own).
 const PASS_TOL: f64 = 0.004;
@@ -682,15 +705,17 @@ const PASS_TOL: f64 = 0.004;
 /// AL19: where a cut contour's moves pass the point it started at again with
 /// more still to cut (an overlap): that point, the move it lies on, and how
 /// far the moves run on past it. It started where its moves after PROFILE
-/// start, or where the first of them ends when that is an arc (the lead-in's).
-fn ran_past(moves: &[Cut1]) -> Option<(P, usize, f64)> {
+/// start, or where the first of them ends when that is an arc (the lead-in's);
+/// or at its `pierce`, with no lead-in: its moves after PROFILE then start a
+/// little way along it (BL24).
+fn ran_past(moves: &[Cut1], pierce: P) -> Option<(P, usize, f64)> {
     let len = |m: &Cut1| match m.2 {
         Some((c, ccw)) => sweep(m.0, m.1, c, ccw) * (m.0[0] - c[0]).hypot(m.0[1] - c[1]),
         None => (m.1[0] - m.0[0]).hypot(m.1[1] - m.0[1]),
     };
     let total: f64 = moves.iter().map(len).sum();
     let first = moves.first()?;
-    let starts = [Some((first.0, 0)), first.2.map(|_| (first.1, 1))];
+    let starts = [Some((pierce, 1)), Some((first.0, 0)), first.2.map(|_| (first.1, 1))];
     for (s, skip) in starts.into_iter().flatten() {
         for (m, mv) in moves.iter().enumerate().skip(skip) {
             let (a, b) = (mv.0, mv.1);
@@ -1409,6 +1434,39 @@ mod progimport_tests {
         assert_eq!(s.leads[1].pierce, [100.0, 107.0]);
         // No end micro-joint: the plain gap's LASTLINE(1,…) isn't one.
         assert!(s.end_joints.is_empty(), "{:?}", s.end_joints);
+    }
+
+    #[test]
+    fn an_overlap_with_no_lead_in_is_read_from_the_pierce() {
+        // AL19: pierced on the contour, the word goes on a 4 mm move (BL24)
+        // and the cut runs on 0.5 mm past the pierce.
+        let t = "INITPART(1)\r\nNEXT_L(0.,0.,0,1,3)\r\nG01 G42 X4. Y0.\r\nPROFILE\r\nG01 X100. Y0.\r\nCORNER\r\nG01 X100. Y50.\r\nCORNER\r\nG01 X0. Y50.\r\nCORNER\r\nG01 X0. Y0.\r\nCORNER\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert_eq!((s.loops[0][0], s.leads[0].at, s.leads[0].pierce), ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]));
+        assert!((s.leads[0].overlap - 0.5).abs() < 1e-9, "{:?}", s.leads[0]);
+    }
+
+    #[test]
+    fn a_cut_that_stops_short_of_its_start_is_read_closed_with_its_lead_out() {
+        // AL19: system compensation ends the cut 1 mm short (KC13), and the
+        // lead-out leaves from there.
+        let t = "INITPART(1)\r\nNEXT_L(50.,-3.,0,1,3)\r\nG01 X50. Y0.\r\nPROFILE\r\nCORNER\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nLASTLINE(0,0,0,1,0.,0.,49.,0.,0,0)\r\nCORNER\r\nLASTLINE(0,0,0,1,49.,0.,49.,-2.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 5000.0).abs() < 1e-6);
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        assert_eq!(s.leads[0].out.map(|o| (o.from, o.to)), Some(([49.0, 0.0], [49.0, -2.0])));
+    }
+
+    #[test]
+    fn a_closing_joints_lead_out_isnt_taken_for_the_way_to_the_pierce() {
+        // BL96, MJ5: 2 mm out before a 0.5 mm gap, then the contour's own
+        // pierce 5 mm out: the lead-out points nearly at it.
+        let t = "INITPART(1)\r\nNEXT_L(50.5,-5.,0,1,3)\r\nG01 G42 X50.5 Y0.\r\nPROFILE\r\nCORNER\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nG01 X50. Y0.\r\nCORNER\r\nLASTLINE(0,0.,2.062,1,50.,0.,50.,-2.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!(s.joints, vec![ProgramJoint { from: [50.0, 0.0], to: [50.5, 0.0], pierce: [50.5, -5.0], out: Some([50.0, -2.0]) }]);
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 5000.0).abs() < 1e-6, "{s:?}");
     }
 
     #[test]
