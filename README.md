@@ -81,8 +81,8 @@ In **Sheet parts**, click a row and use **Up** or **Down** to move, **Shift**
 to extend the selection or **Ctrl+A** to select all. **Delete** or **Remove
 selected** removes the designs and their nested copies. In **Tube parts**,
 select a row and choose **Remove tube part**. **Ctrl+Z** restores the parts.
-To take just one copy off a sheet, select it in **Sheet nests** and press
-**Delete** there.
+To take just one copy off a sheet, double-click the layout in **Sheet nests**
+to open it, select the copy on the sheet and press **Delete**.
 
 ## Repeat sheet parts
 

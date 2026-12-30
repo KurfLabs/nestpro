@@ -6686,7 +6686,7 @@
  {
   "name": "repeat setup after removal",
   "group": "product list",
-  "value": "drop the job setup link with the last design under that reference and restore it on undo",
+  "value": "drop the setup link and Library revision with the last design under that reference and restore both on undo",
   "estimated": true,
   "source": "PL5"
  },

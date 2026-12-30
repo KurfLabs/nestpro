@@ -735,9 +735,12 @@ pub fn part_from_read(cfg: &AppSettings, spec: &SheetSpec, file: &str, name: &st
     Ok((Part::from_geo(reference, g, qty, color), notes))
 }
 
-/// PL3, PL5: renumber once even for a whole order. A repeat setup
-/// belongs to the surviving design with that reference, if any.
-pub fn remove_parts(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], links: &mut repeats::Links, idx: &[usize]) {
+/// PL3, PL5: renumber once even for a whole order. A new design using
+/// an old name must neither inherit its setup nor overwrite its Library part.
+pub fn remove_parts(
+    parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], links: &mut repeats::Links,
+    reads: &mut std::collections::BTreeMap<String, crate::library::Record>, idx: &[usize],
+) {
     let mut new_index = vec![Some(0); parts.len()];
     for &i in idx {
         if let Some(slot) = new_index.get_mut(i) { *slot = None; }
@@ -754,9 +757,10 @@ pub fn remove_parts(parts: &mut Vec<Part>, sheets: &mut [Vec<Placed>], links: &m
             true
         });
     }
-    if !links.is_empty() {
+    if !links.is_empty() || !reads.is_empty() {
         let remaining: std::collections::HashSet<_> = parts.iter().map(|p| p.name.as_str()).collect();
         links.retain(|name, _| remaining.contains(name.as_str()));
+        reads.retain(|name, _| remaining.contains(name.as_str()));
     }
 }
 

@@ -301,7 +301,7 @@ pub static OPS: &[Op] = &[
         a("second", Ty::Points, "join: on the piece of the second element to take away; bridge: on the element the bridge runs to"),
         a("width", Ty::Num, "bridge: the bridge's width, mm"), a("tol", Ty::Num, "How near a pick must be to its element, mm (default 1)"),
     ] },
-    Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take parts out of the job, each with its placed copies; the parts after them move up a number. Give a list to remove several together. The job drops their repeat setup links, leaving the Library history intact (PL3, PL5). A sheet left with no parts is taken out (one added with sheet-add stays, JS9), and the reply says which.", args: &[
+    Op { name: "remove-part", group: "Parts", kind: Kind::Write, help: "Take parts out of the job, each with its placed copies; the parts after them move up a number. Give a list to remove several together. The job drops their repeat setup links and saved part revisions when the last matching design goes, leaving the Library history intact (PL3, PL5). A sheet left with no parts is taken out (one added with sheet-add stays, JS9), and the reply says which.", args: &[
         r("part", Ty::Parts, "The part or parts: a number (from 1), a name, or a list (\"1,3\" or [1,\"Plate\"]); \"all\" empties the job"),
     ] },
     Op { name: "part-info", group: "Parts", kind: Kind::Read, help: "A part's geometry and technology: size, area, cut length, every contour (numbered: holes first, the outline, then open lines; open or closed; its box on the part, [x0, y0, x1, y1] in mm from the part's lower-left; its state: cut, mark, no-cut, bend-line or leave-out, set with contour-tech; cut contours with their cut quality by the machine's name, e.g. Slow (1), or Quality n when the machine names none, and where it comes from: by hand (contour-tech quality=), part size range, part, machine size band or default; each cut or marked contour's place in the cut order, cut_order from 1, and cut_order_by_hand when set with part-cut-order), the whole cut order (contours in the order cut, and those set by hand), every element (numbered, for lead-at / joint-at), texts, and Verify Part / Verify Machining results.", args: &[PART] },
@@ -4227,7 +4227,7 @@ pub fn run(job: &mut JobFile, ctx: &Ctx, op: &Op, args: &Value) -> Result<Outcom
                 _ => format!("{} parts ({}) and their placed copies", t.len(), names.join(", ")),
             };
             let had = job.sheets_with_parts();
-            remove_parts(&mut job.parts, &mut job.sheets, &mut job.repeats, &t);
+            remove_parts(&mut job.parts, &mut job.sheets, &mut job.repeats, &mut job.library_parts, &t);
             job.manual_cuts.iter_mut().for_each(Vec::clear);
             let gone = job.drop_emptied(&had);
             job.stale = true;

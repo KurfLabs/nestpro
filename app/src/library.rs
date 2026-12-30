@@ -1133,7 +1133,8 @@ impl Library {
             .map_err(|e| format!("Cannot read {} ({e}). Refresh the Library and try again.", entry.name))?;
         let disk: OnDisk = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Cannot verify {} ({e}). Nothing was deleted.", entry.name))?;
-        if !self.read_index()?.contains(entry) {
+        // Use the same fallback scan as the list when its index is damaged.
+        if !self.entries().contains(entry) {
             return Err(format!("{} changed. Refresh the Library and review it again. Nothing was deleted.", entry.name));
         }
         Ok(Record { id, revision: disk.revision(), restore })

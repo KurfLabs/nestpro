@@ -789,6 +789,7 @@ pub struct App {
 #[derive(Clone)]
 pub struct Snapshot {
     repeats: engine::repeats::Links,
+    library_parts: std::collections::BTreeMap<String, library::Record>,
     parts: Vec<Part>,
     // UX10: transient editor selection for undoing a change in product rows.
     selected_product: Option<usize>,
@@ -2181,6 +2182,7 @@ impl App {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             repeats: self.lib_read.repeats.clone(),
+            library_parts: self.lib_read.parts.clone(),
             parts: self.parts.clone(),
             selected_product: self.sel_part,
             spec: self.spec.clone(),
@@ -2231,6 +2233,15 @@ impl App {
         }
         let rows_changed = self.parts.len() != s.parts.len();
         self.lib_read.repeats = s.repeats;
+        // PL5: restore the revision only for a returning design. A part
+        // that stayed in the job may have been saved since the checkpoint.
+        if rows_changed && (!self.lib_read.parts.is_empty() || !s.library_parts.is_empty()) {
+            let present: std::collections::HashSet<_> = self.parts.iter().map(|p| &p.name).collect();
+            self.lib_read.parts = s.parts.iter().filter_map(|p| {
+                let reads = if present.contains(&p.name) { &self.lib_read.parts } else { &s.library_parts };
+                reads.get(&p.name).map(|&r| (p.name.clone(), r))
+            }).collect();
+        }
         self.parts = s.parts;
         self.spec = s.spec;
         self.result = result;
@@ -3077,7 +3088,7 @@ impl App {
         // one now, as after an undo.
         self.drop_question();
         let had: Vec<bool> = self.result.sheets.iter().map(|s| !s.is_empty()).collect();
-        engine::remove_parts(&mut self.parts, &mut self.result.sheets, &mut self.lib_read.repeats, &gone);
+        engine::remove_parts(&mut self.parts, &mut self.result.sheets, &mut self.lib_read.repeats, &mut self.lib_read.parts, &gone);
         let nested = before - nest::pieces_on(&self.result.sheets, &self.result.formats);
         // Placements were renumbered: hand picks would land on other parts
         // (as the agents' remove-part does); the part on the pointer may be gone.

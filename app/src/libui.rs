@@ -595,6 +595,11 @@ impl App {
         self.pending_job_move = None;
         self.reveal_job = true;
         self.lib_read = Default::default();
+        // Undo may bring back a design, never a link to the previous Library.
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.library_parts.clear();
+            step.repeats.clear();
+        }
         self.libui.question = None;
         self.libui.overwrite = None;
         // What auto-refresh saw was the old Library's (LB14).
@@ -1074,6 +1079,8 @@ impl App {
         let generation = self.library().map_or(0, |l| l.restore_generation());
         match self.library().and_then(|l| l.load_product(id)) {
             Ok(pf) => {
+                // PL5: undo this add separately from any earlier removal of the same reference.
+                self.checkpoint();
                 let process=crate::engine::repeats::Process::new(&self.spec,&self.cfg.machine());
                 let record=Record{id,revision:pf.revision,restore:generation};
                 let mut p=crate::engine::repeats::quick(&pf,record,&process,&mut self.lib_read.repeats);
@@ -1914,6 +1921,72 @@ pub(crate) mod libui_tests {
     /// remnant sheets aside).
     pub(crate) fn holds(a: &App) -> i32 {
         a.held.get("S3000").copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn removed_part_forgets_its_library_revision_until_undo() {
+        let dir = new_library("remove_read");
+        let mut a = window(&dir, "sam", "PROG-1", &Clock::at(NOV_9_0920));
+        a.open_job(0);
+        a.save_part_to_library(0);
+        let name = a.parts[0].name.clone();
+        let read = a.lib_read.parts[&name];
+        let other = a.parts[1].name.clone();
+        a.save_part_to_library(1);
+        a.remove_part(0);
+        assert!(!a.lib_read.parts.contains_key(&name));
+        a.save_part_to_library(0);
+        let latest = a.lib_read.parts[&other];
+        a.undo();
+        assert_eq!(a.lib_read.parts[&name], read);
+        assert_eq!(a.lib_read.parts[&other], latest);
+        a.redo();
+        assert!(!a.lib_read.parts.contains_key(&name));
+        assert_eq!(a.lib_read.parts[&other], latest);
+        let next = new_library("remove_read_other");
+        a.cfg.library_dir = next.display().to_string();
+        a.library_folder_changed();
+        a.undo();
+        assert!(a.lib_read.parts.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_library_replacement_restores_the_old_revision_with_the_drawing() {
+        let dir = new_library("undo_replacement");
+        let clock = Clock::at(NOV_9_0920);
+        let mut a = window(&dir, "sam", "PROG-1", &clock);
+        let mut b = window(&dir, "kim", "PROG-2", &clock);
+        a.open_job(0);
+        b.open_job(0);
+        a.parts[0].name = "DEMO-A".into();
+        a.save_part_to_library(0);
+        let id = a.lib_read.parts["DEMO-A"].id;
+        b.add_library_product(id);
+        let i = b.parts.len() - 1;
+        b.remove_part(i);
+        a.parts[0].w += 10.0;
+        a.save_part_to_library(0);
+        b.add_library_product(id);
+        b.undo();
+        assert_eq!(b.parts.len(), i);
+        b.undo();
+        assert_ne!(b.parts[i].w, a.parts[0].w);
+        b.save_part_to_library(i);
+        assert!(matches!(b.libui.question, Some(SaveQuestion::Part { added: true, .. })), "{}", b.status);
+        assert_eq!(a.library().unwrap().load_product(id).unwrap().part.w, a.parts[0].w);
+    }
+
+    #[test]
+    fn a_product_listed_by_rescan_can_still_be_deleted() {
+        let dir = new_library("delete_rescanned");
+        let mut a = window(&dir, "sam", "PROG-1", &Clock::at(NOV_9_0920));
+        a.open_job(0);
+        a.save_part_to_library(0);
+        let id = a.lib_read.parts[&a.parts[0].name].id;
+        std::fs::write(dir.join(library::INDEX), "{").unwrap();
+        a.lib_refresh();
+        assert!(a.delete_from_library(Kind::Product, id), "{}", a.status);
+        assert!(a.library().unwrap().load_product(id).is_err());
     }
 
     #[test]
