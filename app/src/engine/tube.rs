@@ -66,19 +66,19 @@ pub use tabs::{MAX_TABS, Tabs, TabSpan, feature_path, flat_tabs};
 /// A point or a direction in the part's frame.
 pub type V3 = [f64; 3];
 
-fn add(a: V3, b: V3) -> V3 {
+pub(super) fn add(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn sub(a: V3, b: V3) -> V3 {
+pub(super) fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn mul(a: V3, k: f64) -> V3 {
+pub(super) fn mul(a: V3, k: f64) -> V3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }
-fn dot(a: V3, b: V3) -> f64 {
+pub(super) fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn norm(a: V3) -> V3 {
+pub(super) fn norm(a: V3) -> V3 {
     let l = dot(a, a).sqrt();
     if l > 1e-12 { mul(a, 1.0 / l) } else { a }
 }
@@ -2201,7 +2201,7 @@ impl Camera {
     }
 
     /// Right, up and towards the eye, in the part's own frame.
-    fn basis(&self) -> (V3, V3, V3) {
+    pub fn basis(&self) -> (V3, V3, V3) {
         let (y, p) = (self.yaw.to_radians(), self.pitch.clamp(-89.9, 89.9).to_radians());
         let e = [-y.sin() * p.cos(), -y.cos() * p.cos(), p.sin()];
         let r = [y.cos(), -y.sin(), 0.0];
@@ -2386,7 +2386,7 @@ pub struct HeadFace {
 
 /// What each part of the head is made of (TU18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Finish {
+pub(super) enum Finish {
     Copper,
     Chrome,
     Body,
@@ -2416,7 +2416,7 @@ fn paint(f: Finish, night: bool) -> ([f64; 3], [f64; 3], f64, f64) {
 
 /// A flat face of a solid: corners, outward normal, finish, and whether its
 /// edge is drawn (a box's faces) or hidden (the facets of a round part).
-struct Facet {
+pub(super) struct Facet {
     pts: Vec<V3>,
     n: V3,
     finish: Finish,
@@ -2425,7 +2425,7 @@ struct Facet {
 
 /// A box standing on `o`, `h` long up `a`, `w1` across along `e1`, `w2`
 /// along `e2`.
-fn head_box(o: V3, (a, e1, e2): (V3, V3, V3), w1: f64, w2: f64, h: f64, finish: Finish) -> Vec<Facet> {
+pub(super) fn head_box(o: V3, (a, e1, e2): (V3, V3, V3), w1: f64, w2: f64, h: f64, finish: Finish) -> Vec<Facet> {
     let p = |s1: f64, s2: f64, z: f64| add(add(add(o, mul(e1, s1 * w1 / 2.0)), mul(e2, s2 * w2 / 2.0)), mul(a, z * h));
     let q = |pts: Vec<V3>, n: V3| Facet { pts, n, finish, edged: true };
     vec![
@@ -2439,7 +2439,7 @@ fn head_box(o: V3, (a, e1, e2): (V3, V3, V3), w1: f64, w2: f64, h: f64, finish: 
 }
 
 /// A round part from radius `r0` at `o` to `r1` at `h` up `a`.
-fn head_ring(o: V3, (a, e1, e2): (V3, V3, V3), r0: f64, r1: f64, h: f64, finish: Finish) -> Vec<Facet> {
+pub(super) fn head_ring(o: V3, (a, e1, e2): (V3, V3, V3), r0: f64, r1: f64, h: f64, finish: Finish) -> Vec<Facet> {
     const N: usize = 28;
     let at = |i: usize, r: f64, z: f64| {
         let t = std::f64::consts::TAU * i as f64 / N as f64;
@@ -2461,7 +2461,7 @@ fn head_ring(o: V3, (a, e1, e2): (V3, V3, V3), r0: f64, r1: f64, h: f64, finish:
 /// in the accent colour, the body with a window on its front and a bracket
 /// on its left, the collimator and its cap. `pt` is the point cut; sizes
 /// are mm of a head scaled by `g`.
-fn head_solids(pt: V3, axis: V3, g: f64) -> Vec<Vec<Facet>> {
+pub(super) fn head_solids(pt: V3, axis: V3, g: f64) -> Vec<Vec<Facet>> {
     let a = norm(axis);
     // Square to the tool: along the bar (or, for a tool along the bar,
     // across it), and the third way round.
@@ -2512,7 +2512,7 @@ pub fn head_picture(cam: &Camera, s: &Section, head: V3, axis: V3, night: bool) 
 
 /// Solids seen from `cam`, far ones first, each face lit and painted in
 /// its finish (TU18); faces turned away are left out.
-fn shade(cam: &Camera, mut solids: Vec<Vec<Facet>>, night: bool) -> Vec<HeadFace> {
+pub(super) fn shade(cam: &Camera, mut solids: Vec<Vec<Facet>>, night: bool) -> Vec<HeadFace> {
     let (r, u, e) = cam.basis();
     let l = norm(add(add(mul(r, -0.45), mul(u, 0.75)), mul(e, 0.6)));
     let half = norm(add(l, e));

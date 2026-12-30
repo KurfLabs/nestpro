@@ -193,6 +193,12 @@ pub enum Icon {
     Bevel,
     /// A cutting head inside view corners (keep the head in view).
     FollowHead,
+    /// A plate as a solid with a slot in it (the 3D simulation).
+    View3d,
+    /// A part lifted out of the hole it was cut from.
+    LiftParts,
+    /// A plate drawn through, its far edges dashed.
+    SeeThrough,
     /// A lead-in on a corner, taken from a small table (the machine's
     /// standard leads).
     StandardLeads,
@@ -1177,6 +1183,39 @@ fn icon_paths(p: &egui::Painter, c: Pos2, icon: Icon, ink: Color32, accent: Colo
             let head = vec![v(-4.0, -6.0), v(4.0, -6.0), v(4.0, -1.0), v(1.5, 4.0), v(-1.5, 4.0), v(-4.0, -1.0)];
             p.add(EShape::convex_polygon(head, accent, Stroke::NONE));
             p.circle_filled(v(0.0, 6.5), 1.6, accent);
+        }
+        Icon::View3d => {
+            // A thick plate from above, with the cut going through it.
+            let (l, t, r, b) = (v(-11.0, 0.0), v(0.0, -7.0), v(11.0, 0.0), v(0.0, 7.0));
+            let down = Vec2::new(0.0, 4.0);
+            p.add(EShape::convex_polygon(vec![l, b, b + down, l + down], with_alpha(ink, 60), Stroke::NONE));
+            p.add(EShape::convex_polygon(vec![b, r, r + down, b + down], with_alpha(ink, 110), Stroke::NONE));
+            poly(vec![l, t, r, b, l], s);
+            poly(vec![l, l + down, b + down, r + down, r], s);
+            p.line_segment([b, b + down], s);
+            p.line_segment([v(-4.5, 0.5), v(4.0, -1.0)], a);
+            p.line_segment([v(4.0, -11.0), v(4.0, -1.0)], a);
+        }
+        Icon::LiftParts => {
+            let ring = |y: f32, w: f32, h: f32| vec![v(-w, y), v(0.0, y - h), v(w, y), v(0.0, y + h), v(-w, y)];
+            poly(ring(5.0, 11.0, 6.0), s);
+            poly(ring(5.0, 5.0, 2.7), Stroke::new(1.2, ink));
+            let part = ring(-4.0, 5.0, 2.7);
+            p.add(EShape::convex_polygon(part[..4].to_vec(), with_alpha(accent, 90), Stroke::NONE));
+            poly(part, a);
+            p.line_segment([v(0.0, -8.5), v(0.0, -12.0)], a);
+            poly(vec![v(-2.5, -10.0), v(0.0, -12.5), v(2.5, -10.0)], a);
+        }
+        Icon::SeeThrough => {
+            let (l, t, r, b) = (v(-11.0, -2.0), v(0.0, -9.0), v(11.0, -2.0), v(0.0, 5.0));
+            let down = Vec2::new(0.0, 5.0);
+            p.add(EShape::convex_polygon(vec![l, t, r, b], with_alpha(accent, 40), Stroke::NONE));
+            poly(vec![l, t, r, b, l], s);
+            poly(vec![l, l + down, b + down, r + down, r], s);
+            p.line_segment([b, b + down], s);
+            for (q, w) in [(t + down, l + down), (t + down, r + down), (t, t + down)] {
+                p.extend(EShape::dashed_line(&[q, w], Stroke::new(1.3, accent), 2.0, 2.0));
+            }
         }
         Icon::StandardLeads => {
             // A lead-in on a part corner, and a small table it comes from.
@@ -2400,7 +2439,7 @@ impl App {
                         Icon::Redo => self.redo(),
                         Icon::Times => self.show_times = !self.show_times,
                         _ => {
-                            self.sheet_view = crate::view::ViewState::Fit;
+                            self.sheet_fit();
                         }
                     }
                 }
@@ -3419,7 +3458,7 @@ impl App {
         });
         ribbon_group(ui, "Zoom", |ui| {
             if ribbon_button(ui, Icon::Fit, "Fit\nsheet", false, true, "Fit the complete sheet in the view.").clicked() {
-                self.sheet_view = crate::view::ViewState::Fit;
+                self.sheet_fit();
             }
         });
         let n = self.result.sheets.len();

@@ -1216,7 +1216,7 @@ impl App {
         // Simulation: the head follows the beam's path (pierce, lead-in,
         // contour, joints, lead-out), cuts done so far green, as on the sheet.
         if let Some(t) = self.dv.sim.filter(|_| !sim_ops.is_empty()) {
-            if let Some((cur, head)) = crate::sheetsim::paint_progress(&painter, &sim_ops, t, &map, crate::kerf::kerf_mm(&self.spec), 2.4) {
+            if let Some((cur, head)) = crate::sheetsim::paint_progress(&painter, &sim_ops, t, &map, 2.0 * crate::sheetsim::cut_radius(&self.spec), 2.4) {
                 // Keep the head in view while it runs, and bring it back after
                 // a step (when zoomed in).
                 let hp = to_s(head);
@@ -1227,9 +1227,9 @@ impl App {
                 // The Simulation Window, above the legend.
                 let (offset, height) = if crate::sheetsim::playback_band(rect) < 100.0 { (0.0, 58.0) } else { (-12.0, 120.0) };
                 let wr = Rect::from_min_size(Pos2::new(rect.left() + 12.0, view.bottom() + offset), Vec2::new(560.0f32.min(rect.width() - 24.0), height));
-                let cutter = crate::kerf::cutter_radius(&crate::ct1::for_spec(&self.spec));
+                let cutter = crate::sheetsim::cut_radius(&self.spec);
                 let mut tt = t;
-                if crate::sheetsim::sim_window(ui, "part_sim_window", wr, &mut tt, sim_total, &sim_ops[cur], head, cutter) {
+                if crate::sheetsim::sim_window(ui, "part_sim_window", wr, &mut tt, sim_total, &sim_ops[cur], head, cutter, None) {
                     self.dv.sim = Some(tt);
                     self.dv.sim_run = false;
                 }

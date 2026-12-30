@@ -1168,8 +1168,13 @@ at the bottom (position slider; the operation, e.g. *Mark contour*; X, Y; *Cutte
 |---|------|
 | SM1 | The Machining tab: Machine All, Automatic, Copy Machining of a Part, Regenerate, Delete instructions, Contours, Cycles, Modify, Micro-Joints, Optimize, Change Cutting Direction, Contour Ordering, Component Extraction, View CNC, View, Sheet Reposition, Move clamps. The Simulation tab: Program, ISN position, Mouse Positioning, Beginning, Previous, Next, End, Run, Previous/Next Tool, Reposition, Multihead, Extraction. |
 | SM2 | Each simulated move updates the head's **current point**; a rapid move draws a pierce mark where cutting starts, and the state switches between moving and cutting. |
-| SM3 | The head is drawn at its point with a radius (the cutter). |
+| SM3 | The head is drawn at its point with a radius (the cutter). Ours: a waterjet whose cutter radius isn't set shows 0.5 mm, as its bevels do (BEV9). |
 | SM4 | The window's fields: *Operation*, *Cutter radius*, *Number of heads*, *Mark contour*, *Simulation Speed*, *Start / Pause / Stop simulation*. |
+| SM5 | **3D view** (ours): the Simulation tab's run on a solid plate, for every machine. It plays SM1–SM4's steps in the same times. The plate has the sheet's outline and its real thickness and lies on a table (slats over water for a waterjet). A cut is a slot as wide as the kerf, open through the plate as far as the head has gone; its part side is the drawn edge. A cut-out's scrap drops out once its contour is closed. A part nothing holds takes its full colour and, with **Lift cut parts**, rises out of the plate over 1/100 of the run (0.5–20 s): by 1.8 × the thickness, 2 % of the sheet's shorter side or 8 mm, whichever is most; once the run is over every free part is out. A part with micro-joints, or whose cut stops short, stays in. The plate is seen from above, 8° at the lowest. |
+| SM6 | On a bevel (BEV1–BEV16) the slot's walls lean as the cut does and are drawn orange, and the head leans with the jet: the jet goes in half a kerf beside the drawn edge and comes out half a kerf beside the bottom's. Where two edges meet, the head leans along the line their cuts meet in, and swings to it from square to the edge within one plate thickness (estimated). The Simulation Window gives the lean as **Tilt**, on a sheet with bevels. |
+| SM7 | Between cuts the head is raised 25 mm (estimated), going up over the first 18 % of the way and down over the last. Once the run is over it is raised, clear of the parts lifted out, and the jet is off. Cutting, the nozzle stands 2 mm over the plate. The jet is drawn through the plate and on into the water. |
+| SM8 | The head (ours) is drawn at its real size, but never under 110 points tall on a large sheet, and smaller when zoomed in far. A waterjet's nozzle, mixing chamber and valve lean about the point the jet goes in, under a column that stays upright. Seen from more than 52° above it fades, so the cut under it shows. |
+| SM9 | **See-through plate** (ours): the plate and the parts are see-through, their cut edges less so. A lifted part in front of the point being cut is always see-through. |
 
 How ours compared, and what the rebuild now does:
 
@@ -1200,6 +1205,9 @@ How ours compared, and what the rebuild now does:
 - Each step takes the plan's time for it ("Machining time and speeds": rapids, markings, and
   per contour its pierces, cut, head moves); punch hits 0.25 s. The whole run lasts as long as
   the sheet's time on the times card.
+- **3D view** plays the same run on a solid plate (SM5–SM9): drag turns it, the right or middle
+  button moves it, the wheel zooms; Iso, Top, Front and Side; Follow head as in the flat view.
+  Stop goes back to the drawing. Agents: `render` with `view=3d`.
 - Not imitated: Subjobs, Applications and the contextual Selection tab, multi-head machines,
   tool changes, sheet repositioning and clamps, ISN position / Program stepping.
 

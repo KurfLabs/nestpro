@@ -250,7 +250,7 @@ pub struct KeptSheetOps {
 
 impl App {
     /// The shown sheet's steps (`ops`) and their time added up.
-    fn sheet_ops_total(&self) -> (std::rc::Rc<Vec<Op>>, f64) {
+    pub(crate) fn sheet_ops_total(&self) -> (std::rc::Rc<Vec<Op>>, f64) {
         let sheet = self.result.sheets.get(self.cur_sheet).map_or(&[][..], |s| s.as_slice());
         let Some(plan) = self.plans.get(self.cur_sheet) else {
             // No steps; their time is the empty sum, -0.0.
@@ -397,6 +397,21 @@ impl App {
                 s.follow = !s.follow;
             }
         });
+        // SM5–SM9: the same run on a solid plate.
+        // ui-check sheets-simulation-3d the_3d_view_turns_moves_zooms_and_goes_back_to_the_drawing
+        ribbon_group(ui, "3D", |ui| {
+            let on = self.sim3d.on && self.ssim.is_some();
+            if ribbon_button(ui, Icon::View3d, "3D\nview", on, has, "Play the cutting run on a solid plate. Drag to turn it, scroll to zoom.").clicked() {
+                self.sim3d.on = !on;
+                self.ssim.get_or_insert_with(SheetSim::default);
+            }
+            if ribbon_button(ui, Icon::LiftParts, "Lift cut\nparts", self.sim3d.lift, on, "Lift out the parts that are cut free, so their edges show.").clicked() {
+                self.sim3d.lift = !self.sim3d.lift;
+            }
+            if ribbon_button(ui, Icon::SeeThrough, "See-through\nplate", self.sim3d.glass, on, "See the cut edges and the jet inside the plate.").clicked() {
+                self.sim3d.glass = !self.sim3d.glass;
+            }
+        });
     }
 
     pub(crate) fn sheet_sim_window_visible(&self) -> bool {
@@ -410,18 +425,9 @@ impl App {
         if ops.is_empty() {
             return;
         }
-        let now = ui.input(|i| i.time);
-        if sim.running {
-            sim.t = (sim.t + (now - sim.last).clamp(0.0, 0.25) * sim.speed).min(total);
-            sim.last = now;
-            if sim.t >= total {
-                sim.running = false;
-                self.status = format!("Simulation finished: {:.0} s of machining.", total);
-            }
-            ui.ctx().request_repaint();
-        }
+        self.sim_advance(ui, &mut sim, total);
         // A cut is drawn at least as wide as the real kerf at this zoom.
-        let kerf = crate::kerf::kerf_mm(&self.cur_spec());
+        let kerf = 2.0 * cut_radius(&self.cur_spec());
         let Some((cur, head)) = paint_progress(painter, &ops, sim.t, map, kerf, 2.4) else { return };
         // Follow the head: if it leaves the middle of the view, bring it back.
         let h = map.pt(head);
@@ -433,17 +439,40 @@ impl App {
             }
             ui.ctx().request_repaint();
         }
-        if sim.window {
-            let width = 560.0f32.min(rect.width() - 24.0);
-            let band = playback_band(rect);
-            let (height, top) = if band < 50.0 { (30.0, 3.0) } else if band < 100.0 { (58.0, 8.0) } else { (120.0, 8.0) };
-            let w = Rect::from_min_size(Pos2::new(rect.center().x - width * 0.5, rect.bottom() - band + top), Vec2::new(width, height));
-            let cutter = crate::kerf::cutter_radius(&crate::ct1::for_spec(&self.cur_spec()));
-            if sim_window(ui, "sim_window", w, &mut sim.t, total, &ops[cur], head, cutter) {
-                sim.running = false;
-            }
-        }
+        let tilt = self.plans.get(self.cur_sheet).is_some_and(|p| p.contours.iter().any(|c| c.tilt.is_some())).then(|| self.sim_model()?.at(sim.t)).flatten().map(|a| a.jet.tilt());
+        self.sim_panel(ui, rect, &mut sim, total, &ops[cur], head, tilt);
         self.ssim = Some(sim);
+    }
+
+    /// The playback's clock.
+    pub(crate) fn sim_advance(&mut self, ui: &egui::Ui, sim: &mut SheetSim, total: f64) {
+        let now = ui.input(|i| i.time);
+        if sim.running {
+            sim.t = (sim.t + (now - sim.last).clamp(0.0, 0.25) * sim.speed).min(total);
+            sim.last = now;
+            if sim.t >= total {
+                sim.running = false;
+                self.status = format!("Simulation finished: {:.0} s of machining.", total);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The Simulation Window in its place under the sheet. `tilt`: how far
+    /// the head leans, on a sheet with bevels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sim_panel(&self, ui: &egui::Ui, rect: Rect, sim: &mut SheetSim, total: f64, op: &Op, head: P, tilt: Option<f64>) {
+        if !sim.window {
+            return;
+        }
+        let width = 560.0f32.min(rect.width() - 24.0);
+        let band = playback_band(rect);
+        let (height, top) = if band < 50.0 { (30.0, 3.0) } else if band < 100.0 { (58.0, 8.0) } else { (120.0, 8.0) };
+        let w = Rect::from_min_size(Pos2::new(rect.center().x - width * 0.5, rect.bottom() - band + top), Vec2::new(width, height));
+        let cutter = cut_radius(&self.cur_spec());
+        if sim_window(ui, "sim_window", w, &mut sim.t, total, op, head, cutter, tilt) {
+            sim.running = false;
+        }
     }
 }
 
@@ -456,6 +485,13 @@ fn op_colour(kind: OpKind) -> Color32 {
         OpKind::Pierce => Color32::from_rgb(248, 80, 90),
         OpKind::Rapid => Color32::from_gray(150),
     }
+}
+
+/// SM3: half the width a simulation draws a cut, mm: the machine's cutter
+/// radius, and for a waterjet without one what its bevels reckon with (BEV9).
+pub(crate) fn cut_radius(spec: &crate::nest::SheetSpec) -> f64 {
+    let mt = crate::ct1::for_spec(spec);
+    if spec.machine == crate::machine::MachineKind::Waterjet { crate::engine::bevel::jet(&mt) } else { crate::kerf::cutter_radius(&mt) }
 }
 
 /// A kerf wider than this on the screen (points) is drawn as a band, not
@@ -519,10 +555,10 @@ pub(crate) fn playback_band(rect: Rect) -> f32 {
 }
 
 /// The Simulation Window (SM4) at `at`: time, position slider, the step
-/// being made with its colour, the head's X / Y, the cutter radius and the
-/// number of heads. Returns true when the slider moved `t`.
+/// being made with its colour, the head's X / Y, how far it leans (SM6), the
+/// cutter radius and the number of heads. Returns true when the slider moved `t`.
 #[allow(clippy::too_many_arguments)]
-pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op: &Op, head: P, cutter: f64) -> bool {
+pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op: &Op, head: P, cutter: f64, tilt: Option<f64>) -> bool {
     let mut moved = false;
     crate::design::canvas_area(ui.ctx(), egui::Id::unique(id)).fixed_pos(at.min).constrain(false).show(ui.ctx(), |ui| {
         use crate::design;
@@ -568,8 +604,9 @@ pub fn sim_window(ui: &egui::Ui, id: &str, at: Rect, t: &mut f64, total: f64, op
             ui.horizontal(operation);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (label, value) in [("X", format!("{:.3}", head[0])), ("Y", format!("{:.3}", head[1])),
-                    ("Cutter radius", format!("{cutter:.3} mm")), ("Heads", HEADS.to_string())] {
+                let lean = tilt.map(|t| ("Tilt", format!("{t:.1}°")));
+                for (label, value) in [("X", format!("{:.3}", head[0])), ("Y", format!("{:.3}", head[1]))].into_iter().chain(lean)
+                    .chain([("Cutter radius", format!("{cutter:.3} mm")), ("Heads", HEADS.to_string())]) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(design::caption(ui, label));

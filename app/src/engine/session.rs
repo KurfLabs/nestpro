@@ -632,8 +632,28 @@ impl Session {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
         let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
-        refuse_if!(!given("tube") && (given("view") || given("run") || given("feature")), "Name the tube with tube=… when using view=, feature= or run=.");
-        let (scene, what, default_out) = if given("tube") {
+        // SM5: a sheet's own run, in 3D.
+        let solid = !given("tube") && a.str("view").as_deref() == Some("3d");
+        refuse_if!(solid && given("part"), "view=3d plays a sheet's cutting run: give sheet=, not part=.");
+        refuse_if!(!solid && !given("tube") && (given("view") || given("run") || given("feature")), "Name the tube with tube=… when using view=, feature= or run=, or use view=3d for a sheet's cutting run.");
+        refuse_if!(given("tube") && a.str("view").as_deref() == Some("3d"), "view=3d is a sheet's cutting run. For a tube use view=front (the default), back, end or unrolled.");
+        refuse_if!(solid && given("feature"), "feature= is a tube's opening: use it with tube=….");
+        let only_solid = ["turn", "above", "across", "lift", "see_through"].into_iter().find(|k| given(k));
+        refuse_if!(!solid && only_solid.is_some(), format!("{}= goes with view=3d (a sheet's cutting run).", only_solid.unwrap_or_default()));
+        let mut data = Value::Null;
+        let (scene, what, default_out) = if solid {
+            let k = a.int("sheet")?.unwrap_or(1);
+            refuse_if!(k < 1, "sheets are numbered from 1");
+            let across = a.num("across")?;
+            refuse_if!(across.is_some_and(|x| !x.is_finite() || x < 1.0), "across= is how many mm of the sheet to show round the head, 1 or more.");
+            let (turn, above) = (a.num("turn")?.unwrap_or(super::cut3d::ISO.0), a.num("above")?.unwrap_or(super::cut3d::ISO.1));
+            refuse_if!(!turn.is_finite(), "turn= is degrees round the sheet.");
+            refuse_if!(!(super::cut3d::LOWEST..=90.0).contains(&above), format!("above= is how far above the plate to look from, {:.0} to 90 degrees (90: straight down).", super::cut3d::LOWEST));
+            let v = render::RunView { at: a.num("run")?, turn, above, across, lift: a.bool("lift")?.unwrap_or(true), glass: a.bool("see_through")?.unwrap_or(false) };
+            let (scene, said, found) = render::run_scene(job, k as usize - 1, width, v, &self.ctx.plans)?;
+            data = found;
+            (scene, said, dir.join(format!("{stem}-sheet{k}-3d.png")))
+        } else if given("tube") {
             refuse_if!(given("part") || given("sheet"), "Give tube (a tube part) or part / sheet (the sheet work), not both.");
             let i = super::tube::find_part(&job.tube_parts, &a.str("tube").unwrap_or_default())?;
             let p = &job.tube_parts[i];
@@ -689,7 +709,9 @@ impl Session {
                 None
             }
         };
-        let colours = if given("tube") {
+        let colours = if solid {
+            "Parts take their colour once nothing holds them. Orange walls are cut at an angle, blue is the jet."
+        } else if given("tube") {
             if given("run") {
                 "The grey tube turns under the head. Dark areas are cut-outs, grey lines are completed cuts, red lines are cuts to come and teal lines are surface marks. Orange shows progress. In the unrolled view the orange dot tracks the head."
             } else {
@@ -698,7 +720,7 @@ impl Session {
         } else {
             "Colours: parts filled with #numbers; red = cut contour, green = lead-in and pierce (with cut order), indigo = lead-out, yellow = micro-joint, blue dashed = rapid move, magenta = cut/remnant line, light green = remnant; on a part, blue numbers are its elements."
         };
-        let o = Outcome::read(format!("Drew {what} to {}. {colours}", out.display()), Value::Null).with_files(vec![out]);
+        let o = Outcome::read(format!("Drew {what} to {}. {colours}", out.display()), data).with_files(vec![out]);
         Ok(Reply { json: o.to_json(), image })
     }
 }

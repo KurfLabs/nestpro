@@ -216,6 +216,7 @@ nestpro compensation jobs/frames.snjob --system=on   # kerf: offset path instead
 nestpro remnant jobs/frames.snjob --mode=auto --sheet=1
 nestpro verify jobs/frames.snjob
 nestpro render jobs/frames.snjob --sheet=1          # PNG next to the job
+nestpro render jobs/frames.snjob --sheet=1 --view=3d --run=120 --across=300   # its cutting run in 3D, 120 s in, zoomed in on the head
 nestpro ready jobs/frames.snjob                     # is this PC and the job ready? each line says who fixes it: the agent or a person
 nestpro export jobs/frames.snjob                    # programs + parts.csv; says when ordered parts aren't on a sheet
 nestpro export jobs/frames.snjob --machine=2        # for machine 2 in Settings (number or name), this call only

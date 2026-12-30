@@ -8411,6 +8411,48 @@
   "source": "SR21"
  },
  {
+  "name": "height a free part is lifted",
+  "group": "simulation in 3D",
+  "value": "the most of 1.8 x thickness, 2 % of the sheet's shorter side and 8 mm",
+  "source": "SM5"
+ },
+ {
+  "name": "time a free part takes to lift",
+  "group": "simulation in 3D",
+  "value": "1/100 of the run, 0.5 to 20 s",
+  "source": "SM5"
+ },
+ {
+  "name": "lowest view",
+  "group": "simulation in 3D",
+  "value": "8 degrees above the plate",
+  "source": "SM5"
+ },
+ {
+  "name": "head's swing into a corner",
+  "group": "simulation in 3D",
+  "value": "the last stretch of the edge as long as the plate is thick",
+  "source": "SM6"
+ },
+ {
+  "name": "head raised between cuts",
+  "group": "simulation in 3D",
+  "value": "25 mm",
+  "source": "SM7"
+ },
+ {
+  "name": "nozzle above the plate",
+  "group": "simulation in 3D",
+  "value": "2 mm",
+  "source": "SM7"
+ },
+ {
+  "name": "head's least height on the screen",
+  "group": "simulation in 3D",
+  "value": "110 points",
+  "source": "SM8"
+ },
+ {
   "name": "smooth on import",
   "group": "smoothing",
   "value": "off; tolerance 0.05 mm, largest radius 50000 mm, fewest elements 0",

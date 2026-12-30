@@ -303,6 +303,95 @@ pub fn sheet_scene(job: &JobFile, k: usize, width_px: u32, path: bool, plans: &s
     Ok(sc)
 }
 
+/// How `render` looks at a sheet's run in 3D (SM5–SM9).
+#[derive(Clone, Copy, Debug)]
+pub struct RunView {
+    /// Seconds into the run (none: its end).
+    pub at: Option<f64>,
+    /// Degrees round, and above the plate.
+    pub turn: f64,
+    pub above: f64,
+    /// mm of the plate across the picture, round the head (none: all of it).
+    pub across: Option<f64>,
+    pub lift: bool,
+    pub glass: bool,
+}
+
+/// SM5–SM9: a sheet's cutting run in 3D at a moment, and that moment in words
+/// and as data.
+pub fn run_scene(job: &JobFile, k: usize, width_px: u32, v: RunView, plans: &super::planmemo::PlanMemo) -> Result<(Scene, String, serde_json::Value), String> {
+    use super::cut3d::{self, Draw};
+    let sheet = job.sheets.get(k).ok_or_else(|| format!("there is no sheet {} (the job has {})", k + 1, job.sheets.len()))?;
+    let plan = plans.plan_of(job, k);
+    let names: Vec<String> = sheet.iter().map(|p| job.parts[p.part].name.clone()).collect();
+    let ops = crate::sheetsim::ops(&plan, &names);
+    let m = cut3d::Model::of(&plan, &ops, sheet, &job.parts, &job.format(k), &job.spec_at(k));
+    let total = m.total();
+    let t = v.at.unwrap_or(total);
+    if !t.is_finite() || t < 0.0 {
+        return Err(format!("run= is seconds into the sheet's cutting run: 0 to {total:.1} for sheet {}.", k + 1));
+    }
+    let t = t.min(total);
+    let now = m.at(t).ok_or_else(|| format!("sheet {} has nothing to cut. Nest parts on it first.", k + 1))?;
+    let cam = cut3d::camera(v.turn, v.above);
+    // The whole plate, or a stretch of it round the head.
+    let ([lo, hi], pad) = match v.across {
+        Some(a) => {
+            let c = cut3d::flat(&cam, now.jet.at);
+            // The head stands above the point it cuts.
+            ([[c[0] - a / 2.0, c[1] - a * 0.28], [c[0] + a / 2.0, c[1] + a * 0.38]], 0.0)
+        }
+        None => (m.extent(&cam), 24.0),
+    };
+    let mut sc = Scene::new(lo, hi, width_px);
+    if pad == 0.0 {
+        (sc.pad, sc.scale) = (0.0, f64::from(width_px) / (hi[0] - lo[0]));
+    } else {
+        // Room for the head over the plate's far edge.
+        sc.max[1] += 90.0 / sc.scale;
+    }
+    let view = cut3d::View { cam, zoom: sc.scale, lift: v.lift, glass: v.glass, night: false };
+    for d in cut3d::picture(&m, t, &view) {
+        match d {
+            Draw::Area { rings, rgba, .. } => sc.fill(rings, rgba),
+            Draw::Faces(list) => {
+                for (q, c) in list {
+                    let ring = q.to_vec();
+                    // The same colour round its edge hides the seams between faces.
+                    if c[3] == 255 {
+                        sc.line(ring.clone(), true, c, 0.6);
+                    }
+                    sc.fill(vec![ring], c);
+                }
+            }
+            Draw::Line { pts, closed, rgba, px } => sc.line(pts, closed, rgba, px),
+            Draw::Dashed { pts, rgba, px } => sc.dashed(pts, rgba, px),
+            Draw::Dot { at, px, rgba } => sc.dot(at, px, rgba),
+            Draw::Solids(f, 255) => solid_faces(&mut sc, &f),
+            Draw::Solids(f, a) => {
+                for f in f {
+                    sc.fill(vec![f.pts.clone()], [f.rgb[0], f.rgb[1], f.rgb[2], a]);
+                    if let Some(e) = f.edge {
+                        sc.line(f.pts, true, [e[0], e[1], e[2], a], 1.0);
+                    }
+                }
+            }
+        }
+    }
+    let (step, done, free) = (&ops[now.op], crate::sheetsim::contours_done(&ops, plan.contours.len(), t), m.parts_free(t));
+    let lean = now.jet.tilt();
+    let leaning = if lean > 0.05 { format!(", head leaning {lean:.1}°") } else { String::new() };
+    let said = format!(
+        "sheet {} in 3D at {t:.1} s of its {total:.1} s run: {} at X {:.2} Y {:.2}{leaning}. {done} of {} contours cut, {free} of {} parts free",
+        k + 1, step.label, now.jet.at[0], now.jet.at[1], plan.contours.len(), sheet.len()
+    );
+    let data = serde_json::json!({
+        "sheet": k + 1, "seconds": t, "total_seconds": total, "step": step.label, "x": now.jet.at[0], "y": now.jet.at[1],
+        "lean_deg": lean, "contours_cut": done, "contours": plan.contours.len(), "parts_free": free, "beveled": m.tilts(),
+    });
+    Ok((sc, said, data))
+}
+
 /// One part at its own origin: outline, holes, numbered elements, texts and
 /// (with `path`) its leads, joints and cut order.
 pub fn part_scene(job: &JobFile, i: usize, width_px: u32, path: bool) -> Scene {
