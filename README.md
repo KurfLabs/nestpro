@@ -1,16 +1,22 @@
-# nestpro — Sheet Nesting
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app/assets/hekate-logo-reversed.png">
+  <img src="app/assets/hekate-logo.png" alt="Hekate" width="216">
+</picture>
+
+# Hekate — Sheet Nesting
 
 A source-available sheet-nesting CAM program for cutting machines (laser, plasma, oxyfuel,
 waterjet), written in Rust + egui. It covers a shop's daily cutting workflow: jobs, parts,
 sheet stock and remnants, nesting, cutting technology, machining and CNC programs.
 
-It is Windows-first and also builds and runs on Linux.
+It is Windows-first and also builds and runs on Linux. The executable and
+command-line tools keep the name `nestpro` so existing shortcuts and scripts work.
 
 It reads files from Lantek Expert (`.nxp` nestings, `.mec` parts, machine files) so a shop
 can move its work over, and aims to match that program's features and behaviour.
 `app/ROADMAP.md` lists what's done and what's missing.
 
-> nestpro is an independent project. It is not affiliated with, endorsed by or
+> Hekate is an independent project. It is not affiliated with, endorsed by or
 > connected to Lantek. Lantek and Lantek Expert are trademarks of their owner and are
 > used here only to describe file compatibility.
 
@@ -93,7 +99,7 @@ publish a setup. Later edits stay in the job until published. Choose **This
 job only** to leave the published setup alone. Saving a job and publishing
 a setup are separate actions. Job undo leaves the Library history intact.
 
-For a repeat Fulcrum order, Nestpro checks the current DXF and order
+For a repeat Fulcrum order, Hekate checks the current DXF and order
 instructions against the published setup for that item, revision, stock and
 machine. Check flagged parts before nesting. Red paths were removed and
 green paths were added. **Transfer matching technology** replaces picked

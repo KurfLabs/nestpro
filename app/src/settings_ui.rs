@@ -93,7 +93,7 @@ impl Section {
             ],
             Self::Appearance => &[
                 ("Theme", "light dark follow system desktop windows"),
-                ("Accent color", "accent color colour hex swatch copper gold leaf teal blue violet rose silver"),
+                ("Accent color", "accent color colour hex swatch orange copper gold leaf teal blue violet rose silver"),
                 ("Scrolling", "wheel scroll"),
                 ("Interface size", "zoom scale larger text"),
             ],
@@ -3039,11 +3039,21 @@ mod settings_ui_tests {
         assert_eq!(app.cfg.accents, [None, violet]);
         click(&mut app, "Light");
         assert!(!th().dark);
+        assert_eq!(crate::theme::default_accent(false), [255, 120, 14]);
+        let orange = crate::theme::palette(false, Some([255, 120, 14]));
+        assert_eq!(th().accent, orange.accent);
+        click(&mut app, "Blue");
+        assert_eq!(app.cfg.accents, [Some([20, 94, 208]), violet]);
+        assert_eq!(th().accent, egui::Color32::from_rgb(20, 94, 208));
+        click(&mut app, "Orange");
+        assert_eq!(app.cfg.accents, [None, violet]);
+        assert_eq!(th().accent, orange.accent);
         app.setui.accent_text[0] = Some("#aBcDeF".into());
         click(&mut app, "Apply color");
         assert_eq!(app.cfg.accents, [Some([171, 205, 239]), violet]);
         click(&mut app, "Reset color");
         assert_eq!(app.cfg.accents, [None, violet]);
+        assert_eq!(th().accent, orange.accent);
         click(&mut app, "Dark");
         assert_eq!(th().accent, crate::theme::palette(true, violet).accent);
         app.open_settings(Section::Agents);
@@ -3095,6 +3105,7 @@ mod settings_ui_tests {
             ("dxf", Section::General),
             ("scrolling", Section::Appearance),
             ("accent color", Section::Appearance),
+            ("orange", Section::Appearance),
             ("windsurf", Section::Agents),
             ("follow system", Section::Appearance),
             ("Windows theme", Section::Appearance),

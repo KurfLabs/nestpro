@@ -6,3 +6,6 @@
 267649be4d2a26dea632bb6cc1f7a400daa117e5cd3335a140ba5cb0148aaedc  app/assets/agents/cursor.png
 6baf5c58f993ac6a564ac851b90e154816f4245d2e36cb5e6da99393350b6161  app/assets/agents/vscode.png
 ca1eda0afdc3e41ce0ce0f5f2a68289a5ce009bc3b15472def1d88c4c5d8555e  app/assets/agents/windsurf.png
+136dbef7552ba4461ef8b72ff0262e2f1651719bc93f365c96b629808d367e60  app/assets/hekate.ico
+e0c357d8778c299bbd299e60d05919a0fae94774610abeae8833e7289ec099b8  app/assets/hekate-logo.png
+9c98803cb34adff3f9a18bca7df2a48fd24678eba93c77f3ed212d2f078381d8  app/assets/hekate-logo-reversed.png

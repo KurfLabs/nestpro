@@ -1,6 +1,9 @@
 # Credits
 
-- `icon.png` — the app icon (black tile with a white hexagon). It is the
+- `hekate.ico` is the original Hekate Orange on White icon for the desktop
+  app and Windows installer. The in-app logos use the same orange monogram
+  with black letters (`hekate-logo.png`) or white letters (`hekate-logo-reversed.png`).
+- `icon.png` is the fallback if the bundled icon cannot be read. It is the
   default window icon of eframe/egui (https://github.com/emilk/egui),
   © the egui authors, used under MIT OR Apache-2.0.
 - The symbol fonts bundled through egui's `monochrome_emoji_fonts` feature:

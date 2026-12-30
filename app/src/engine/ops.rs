@@ -8451,6 +8451,7 @@ pub const GUI_MAP: &[(&str, &str)] = &[
     ("settings_ui.rs/Light", "view: use the light theme on this PC"),
     ("settings_ui.rs/Dark", "view: use the dark theme on this PC"),
     ("settings_ui.rs/Follow system", "view: follow this PC’s light or dark appearance"),
+    ("settings_ui.rs/Orange", "view: choose Orange for the active desktop theme on this PC"),
     ("settings_ui.rs/Copper", "view: choose Copper for the active desktop theme on this PC"),
     ("settings_ui.rs/Gold", "view: choose Gold for the active desktop theme on this PC"),
     ("settings_ui.rs/Leaf", "view: choose Leaf for the active desktop theme on this PC"),

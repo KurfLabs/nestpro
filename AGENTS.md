@@ -133,7 +133,8 @@ change must answer: can an agent do this too?** When you add or change a feature
   source). When you build one, move it to *Done* with the date. A ribbon command agents can't
   reach yet is `todo: [ID] …` in `GUI_MAP`; a test checks the ID is in the list.
 
-- The app's icon is egui's default (credited in `app/assets/CREDITS.md`). Keep it.
+- The default is Hekate Orange on White (`app/assets/hekate.ico`). Keep egui's
+  original `app/assets/icon.png` as the fallback, credited in `app/assets/CREDITS.md`.
 - Commit or push only when the user asks.
 - Explain results in shop terms (sheets, remnants, parts, cuts) first, code second.
 

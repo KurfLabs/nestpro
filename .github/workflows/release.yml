@@ -130,13 +130,9 @@ jobs:
         run: |
           mkdir publish
           cp app/target/x86_64-pc-windows-msvc/release/nestpro.exe publish/
-          # The icon the build made for the program file (build.rs), wherever
-          # this cargo keeps build-script output.
-          icon=$(find app/target -name nestpro.ico -path '*release*' | head -n 1)
-          [ -n "$icon" ] || { echo "the build made no nestpro.ico"; exit 1; }
           vpk pack --packId "$PACK_ID" --packVersion "$VERSION" --packDir publish \
-            --runtime win-x64 --mainExe nestpro.exe --packTitle "Sheet Nesting" --packAuthors "Kurf Labs" \
-            --icon "$icon" --releaseNotes release-notes.md --outputDir releases
+            --runtime win-x64 --mainExe nestpro.exe --packTitle "Hekate" --packAuthors "Kurf Labs" \
+            --icon app/assets/hekate.ico --releaseNotes release-notes.md --outputDir releases
           ls -la releases
           test -f "releases/$PACK_ID-win-Setup.exe" || test -f "releases/$PACK_ID-Setup.exe"
       - uses: actions/upload-artifact@v4

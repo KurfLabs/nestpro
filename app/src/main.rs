@@ -4544,9 +4544,9 @@ fn main() -> eframe::Result {
             .with_clamp_size_to_monitor_size(shot.is_none())
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(maximized)
-            .with_title("Nesting and Machining - Sheet Nesting")
-            // The black icon (assets/icon.png) for the title bar and taskbar,
-            // or nestpro.ico / nestpro.png when one is there.
+            .with_title("Hekate — Nesting and Machining")
+            // Keep the existing settings location across the display name change.
+            .with_app_id("Sheet Nesting")
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: icon.rgba, width: icon.width, height: icon.height })),
         ..Default::default()
     };
@@ -6110,7 +6110,7 @@ fn main() -> eframe::Result {
         return ui_checks::run(create, size, check, options);
     }
     let res = eframe::run_native(
-        "Sheet Nesting",
+        "Hekate",
         options,
         Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx)))),
     );
