@@ -217,7 +217,7 @@ mod tests {
     use crate::nest::Shape;
 
     fn part(shape: Shape, w: f64, h: f64) -> Part {
-        Part { name: "DEMO".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "DEMO".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     fn at(part: usize, x: f64, y: f64, w: f64, h: f64) -> Placed {

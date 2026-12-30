@@ -552,7 +552,7 @@ impl App {
         // short sheet window with the parts tray expanded.
         let short = ws == Screen::Nesting && self.dock.area.height() < 174.0;
         let temporary_tabs = short || (ws == Screen::Nesting && self.show_program && width < 580.0)
-            || (ws == Screen::Part && self.cut_panel.open && width < 670.0);
+            || (ws == Screen::Part && (self.cut_panel.open || self.bevel_panel.open) && width < 670.0);
         self.dock_keys(ui.ctx(), temporary_tabs);
         // Take the layout as it is now; changes made while drawing show next frame.
         self.dock.drawn.clear();

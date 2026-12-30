@@ -1503,7 +1503,7 @@ mod tests {
     /// A 100 × 50 part `name` (`qty` of it), a 1000 × 500 sheet, and the part
     /// placed on it at 10, 10.
     fn demo(name: &str, qty: u32) -> (Part, SheetSpec, Placed) {
-        let part = Part { name: name.into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: name.into(), shape: nest::Shape::Rectangle, w: 100.0, h: 50.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         (part, spec, Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() })
     }

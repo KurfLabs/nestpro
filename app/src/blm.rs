@@ -1856,7 +1856,7 @@ mod blm_tests {
     #[test]
     fn the_job_sheet_says_how_many_times_the_sheet_is_cut() {
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "P".into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "P".into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 20.0, y: 20.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
         let plan = crate::cnc::plan_manual(&parts, &sheet, &spec, &[]);
         let set = BlmSettings::for_spec(&spec, "LC5", "J");
@@ -1953,7 +1953,7 @@ mod blm_tests {
     fn a_copy_turned_by_whole_degrees_calls_the_first_copys_subprogram_turned() {
         use crate::nest::Part;
         let spec = SheetSpec { w: 1500.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let at = |angle: f64, mirror: bool, x: f64, y: f64| {
             let mut pl = crate::nest::oriented(&parts[0], 0, angle, mirror);
             (pl.x, pl.y) = (x, y);
@@ -1976,7 +1976,7 @@ mod blm_tests {
     fn marking_strokes_switch_compensation_off_and_run_on() {
         use crate::nest::{Part, Placed};
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Disc, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Disc, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let placed = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() }];
         let mut plan = crate::cnc::plan(&parts, &placed, &spec);
         // BL78: a 10 mm first straight splits 4 mm in; BL79: the second
@@ -2003,7 +2003,7 @@ mod blm_tests {
     fn a_marking_stroke_from_where_the_last_started_runs_back_on() {
         use crate::nest::{Part, Placed};
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Disc, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Disc, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let placed = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() }];
         let mut plan = crate::cnc::plan(&parts, &placed, &spec);
         // BL89: a letter "0" marked as two strokes from one point. The
@@ -2062,7 +2062,7 @@ mod blm_tests {
     fn an_open_line_cut_through_is_pierced_at_its_start_with_no_lead_or_compensation() {
         use crate::nest::{Part, Placed};
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let placed = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }];
         let mut plan = crate::cnc::plan(&parts, &placed, &spec);
         // BL85: a slit before the outline, then a two-move open line.
@@ -2095,7 +2095,7 @@ mod blm_tests {
         // subprogram (parts and cut lines), so the control's IF R16==1 block
         // goes round a second time; without it, R16=chk_pret.
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
-        let parts = vec![Part { name: "P".into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "P".into(), shape: crate::nest::Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 20.0, y: 20.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
         let line = crate::cutoff::CutLine { pts: vec![[600.0, 0.0], [600.0, 500.0]], kind: crate::cutoff::CutKind::Remnant };
         let mut plan = crate::cnc::plan_manual(&parts, &sheet, &spec, &[]);
@@ -2427,7 +2427,7 @@ mod blm_tests {
         // frame; the frame's call (all of it) must still follow the part.
         let r = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let g = crate::dxf::CustomGeo { w: 400.0, h: 200.0, outline: r(0.0, 0.0, 400.0, 200.0), holes: vec![r(20.0, 20.0, 180.0, 180.0), r(220.0, 20.0, 380.0, 180.0)], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], contours: vec![], hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
-        let p = |name: &str, shape, w, h, custom| Part { name: name.into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = |name: &str, shape, w, h, custom| Part { name: name.into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let parts = vec![p("FRAME", Shape::Custom, 400.0, 200.0, Some(std::sync::Arc::new(g))), p("TAB", Shape::Rectangle, 50.0, 50.0, None)];
         let sheet = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 400.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() }, Placed { part: 1, x: 285.0, y: 85.0, w: 50.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
@@ -2474,7 +2474,7 @@ mod blm_tests {
     /// A 100 × 50 plate cut anticlockwise from its corner at (0, 0) with a
     /// straight lead-in, for the micro-joint tests.
     fn jointed_plate() -> crate::cnc::Contour {
-        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 10.0, material: 1, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let mut c = crate::cnc::plan(&parts, &sheet, &spec).contours.remove(0);
@@ -2580,7 +2580,7 @@ mod blm_tests {
 
     #[test]
     fn writes_the_lc5_set_and_a_readable_zip() {
-        let parts = vec![Part { name: "BLANK".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "BLANK".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let sheet = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }, Placed { part: 0, x: 10.0, y: 70.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() }];
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 10.0, material: 1, thickness: 6.35, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let plan = crate::cnc::plan(&parts, &sheet, &spec);

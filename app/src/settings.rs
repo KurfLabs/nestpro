@@ -88,9 +88,18 @@ pub struct Machine {
     /// and its technology table's columns; empty = the original's defaults
     /// (settings saved before have none).
     pub bystar: crate::bystar::MachinePost,
+    /// BEV3: how far this machine's head tilts for bevels, degrees; 0 = it
+    /// doesn't (settings saved before have none).
+    pub head_tilt: f64,
 }
 
 impl Machine {
+    /// BEV3: how far the head tilts, degrees; 0 when it doesn't, or when this
+    /// machine's programs have no word for it (only OMAX files do).
+    pub fn tilts(&self) -> f64 {
+        if self.output == Output::Omax && self.head_tilt.is_finite() { self.head_tilt.clamp(0.0, crate::engine::bevel::HEAD_LEAN) } else { 0.0 }
+    }
+
     /// PO1, PO5: the post this machine is saved with, by its key.
     pub fn post_key(&self) -> &str {
         if self.unknown_post.is_empty() { self.output.key() } else { &self.unknown_post }
@@ -139,7 +148,7 @@ impl Machine {
 
 impl Default for Machine {
     fn default() -> Self {
-        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new(), unknown_post: String::new(), bystar: Default::default() }
+        Machine { name: "Laser 01".into(), output: Output::Iso, post_lib: String::new(), blm_ps1: String::new(), blm_cf1: String::new(), gas_id: 1, gas_name: "Nitrogen".into(), kind: Default::default(), order: Default::default(), qualities: Default::default(), sizes: vec![], programs_dir: String::new(), unknown_post: String::new(), bystar: Default::default(), head_tilt: 0.0 }
     }
 }
 
@@ -581,6 +590,10 @@ impl AppSettings {
             if !m.bystar.is_empty() {
                 s += &format!("bystar = {}\n", esc(&serde_json::to_string(&m.bystar).unwrap_or_default()));
             }
+            // BEV3: only a machine with a tilting head writes it.
+            if m.head_tilt > 0.0 {
+                s += &format!("head_tilt = {}\n", m.head_tilt);
+            }
         }
         for i in &self.integrations {
             s += &format!(
@@ -754,6 +767,7 @@ impl AppSettings {
                             "sizes" => m.sizes = crate::qualities::sizes_read(&v),
                             "programs_dir" => m.programs_dir = v,
                             "bystar" => m.bystar = serde_json::from_str(&v).unwrap_or_default(),
+                            "head_tilt" => m.head_tilt = v.parse::<f64>().ok().filter(|t| t.is_finite()).unwrap_or(0.0).clamp(0.0, crate::engine::bevel::HEAD_LEAN),
                             _ => {}
                         }
                     }

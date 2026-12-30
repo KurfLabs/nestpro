@@ -1221,7 +1221,7 @@ mod quick_ring_tests {
 
     fn app() -> App {
         let mut a = App::new(None);
-        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         a.parts = vec![r];
         a.spec.gap = 5.0;
         a.result = NestResult {
@@ -1387,7 +1387,7 @@ mod pattern_tests {
     /// Two 100 mm squares of part A side by side, 200 mm apart, `qty` ordered.
     fn app(qty: u32) -> App {
         let mut a = App::new(None);
-        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         a.parts = vec![r];
         a.spec.gap = 5.0;
         let at = |x: f64, y: f64| Placed { part: 0, x, y, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };

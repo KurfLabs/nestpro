@@ -2255,7 +2255,7 @@ pub(crate) fn add_part_menu(app: &mut App, resp: &egui::Response) {
                         Shape::LBracket => (200.0, 160.0),
                         _ => (200.0, 200.0),
                     };
-                    let sample = Part { name: String::new(), shape: sh, w, h, qty: 1, rotate: true, color: k + 4, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+                    let sample = Part { name: String::new(), shape: sh, w, h, qty: 1, rotate: true, color: k + 4, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
                     let (r, cell) = ui.allocate_exact_size(Vec2::new(104.0, 92.0), Sense::click());
                     cell.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Add {}", sh.label())));
                     let p = ui.painter();

@@ -595,7 +595,7 @@ mod refreshui_tests {
     /// with one part.
     fn save_new_job(dir: &Path, clock: &Clock, name: &str) -> u64 {
         let mut j = crate::jobfile::JobFile::new_job(name, crate::nest::SheetSpec { w: 3000.0, h: 1500.0, margin: 5.0, gap: 5.0, material: 0, thickness: 10.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] });
-        j.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        j.parts = vec![crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         Library::open(dir, &Who::new("sam", "PROG-1"), clock).unwrap().save_job(&j, SaveTo::New).unwrap().id
     }
 
@@ -612,7 +612,7 @@ mod refreshui_tests {
         later(&clock, 1);
         save_new_job(&dir, &clock, "DEMO-7");
         let sam = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
-        let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         sam.save_product(&p, "Acme", 0, 10.0, SaveTo::New).unwrap();
         crate::stock::Stock::update(&sam, |s| s.add_sheet(crate::stock::Item::sheet("S3000", 0, 10.0, 3000.0, 1500.0, 12), true)).unwrap();
         later(&clock, QUICK_S - 2);
@@ -707,7 +707,7 @@ mod refreshui_tests {
         let clock = Clock::at(NOV_9_0920);
         let mut pc2 = watching(&dir, "kim", "PROG-2", &clock, 1);
         let sam = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
-        let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let rec = sam.save_product(&p, "Acme", 0, 10.0, SaveTo::New).unwrap();
         next_check(&clock, &mut pc2);
         assert_eq!(add_product_list(&pc2), ["DEMO-P1 ×3"]);
@@ -1130,7 +1130,7 @@ mod refreshui_tests {
             let dir = new_library(&format!("refresh_part_folders_{minutes}"));
             let clock = Clock::at(NOV_9_0920);
             let sam = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
-            let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+            let p = crate::nest::Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 600.0, h: 400.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
             let part = sam.save_product(&p, "", 0, 10.0, SaveTo::New).unwrap().id;
             let mut pc1 = window(&dir, "sam", "PROG-1", &clock);
             pc1.lib_refresh();

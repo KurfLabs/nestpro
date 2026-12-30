@@ -259,7 +259,7 @@ fn example() -> &'static Example {
         ] {
             placed.push(Placed { part: parts.len(), x, y: 30.0, w, h, turns: 0, spin: Default::default(), mirror: false });
             parts.push(Part { name: String::new(), shape, w, h, qty: 1, rotate: false, color: 0,
-                tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] });
+                tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] });
         }
         Example { spec, parts, placed }
     });

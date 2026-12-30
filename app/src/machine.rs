@@ -353,7 +353,7 @@ mod machine_tests {
         // A rectangle with a midpoint on one side is still a rectangle.
         assert!(matches!(recognise(&[[0.0, 0.0], [15.0, 0.0], [30.0, 0.0], [30.0, 10.0], [0.0, 10.0]]), Some(StdShape::Rect { .. })));
         // A slot 60 long, 12 wide.
-        let p = crate::nest::Part { name: "S".into(), shape: crate::nest::Shape::SlottedPlate, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = crate::nest::Part { name: "S".into(), shape: crate::nest::Shape::SlottedPlate, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let slot = &p.geometry().holes[0];
         match recognise(slot) {
             Some(StdShape::Obround { l, w, .. }) => assert!((l - 60.0).abs() < 0.05 && (w - 12.0).abs() < 0.05, "{l} {w}"),

@@ -403,7 +403,7 @@ mod tests {
         SheetFormat::rect(1000.0, 500.0)
     }
     fn parts() -> Vec<Part> {
-        vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 50.0, h: 20.0, qty: 9, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }]
+        vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 50.0, h: 20.0, qty: 9, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }]
     }
     fn at(x: f64, y: f64) -> Placed {
         Placed { part: 0, x, y, w: 50.0, h: 20.0, turns: 0, mirror: false, spin: Default::default() }

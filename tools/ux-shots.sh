@@ -155,6 +155,12 @@ shot part playback --part --part-sim-at=0.3 --part-tab=simulation
 shot part ring --part --radial
 shot part contours --part --part-tab=machining --order-menu --order-quality --demo-qualities
 shot part paint --part --paint-panel --demo-qualities
+shot part bevel --part --bevel-panel
+if [[ "$size" != extra-large ]]; then
+  # In large text both are further down than the panel or the page shows.
+  shot part bevel-refused --part --bevel-panel --bevel-fault
+  shot settings tilting-head --settings=machines --bevel-panel --settings-jump=Machine
+fi
 shot part leads --part --lead-pick=0 --lead-card-menu
 shot part joint-features --joints=features
 shot part joints --joints=joint --joint-type=angled

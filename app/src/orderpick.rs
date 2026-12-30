@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn a_built_in_shape_cant_be_ordered_by_hand_and_says_why() {
         let mut a = app();
-        let square = crate::nest::Part { name: "Square".into(), shape: crate::nest::Shape::PlateHole, w: 190.0, h: 190.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let square = crate::nest::Part { name: "Square".into(), shape: crate::nest::Shape::PlateHole, w: 190.0, h: 190.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         a.parts = vec![square];
         a.open_part(0);
         let why = unavailable(&a.parts[0]).expect("a built-in shape");

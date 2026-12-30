@@ -130,6 +130,10 @@ _Avoid_: slug (for the setting), knock-out
 Part technology that cuts lines through a cutout's scrap just before the cutout, so the scrap drops out in small pieces instead of one slug that can tip up into the head. Each line is a **shred line**. The original calls it hole destruction.
 _Avoid_: hole destruction, slug destruct, scrap chop, cross-hatch (for the setting)
 
+**Bevel**:
+An edge or a hole cut at an angle instead of upright, so its top and bottom faces differ; the drawing is the top.
+_Avoid_: tilt (that is the head's), chamfer (that is a corner cut off the outline)
+
 **Rapid**:
 The head moving from the end of one cut to the start of the next without cutting.
 _Avoid_: travel, jump, idle move

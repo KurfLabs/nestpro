@@ -704,6 +704,7 @@ pub(super) fn commit(parts: &mut [Part], sheets: &mut [Vec<Placed>], manual: &mu
     p.shape = Shape::Custom;
     (p.w, p.h) = (geo.w, geo.h);
     p.custom = Some(Arc::new(geo));
+    super::bevel::follow(&parts[i], &mut p, false, |ci, q| Some((cut_moved.get(ci).copied().flatten()?, [q[0] - shift[0], q[1] - shift[1]])));
     // Nested copies keep their place: the same points land on the same spots.
     let nested = super::keep_in_place(sheets, &p, i, Placed::angle, shift, [0.0, 0.0]);
     parts[i] = p;
@@ -1075,7 +1076,7 @@ mod tests {
     fn part_of(contours: Vec<Contour>) -> Part {
         let mut g = CustomGeo { outline: vec![], holes: vec![], fills: vec![], hole_fills: vec![], marks: vec![], texts: vec![], w: 100.0, h: 50.0, contours, hand_order: vec![], program_leads: vec![], program_ends: vec![], program_corners: vec![], program_end_joints: vec![], program_origin: None, program_splits: vec![], program_plain_ends: vec![], program_joints: vec![] };
         g.apply_states();
-        Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "DEMO-001".into(), shape: Shape::Custom, w: 100.0, h: 50.0, qty: 1, rotate: true, color: 0, tech: None, custom: Some(Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<P> {
@@ -1221,7 +1222,7 @@ mod tests {
         }
         d.push_str("0\nENDSEC\n0\nEOF\n");
         let (g, _) = dxf::parse(&d).unwrap();
-        let p = Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, custom: Some(Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = Part { name: "DEMO-001".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 1, rotate: true, color: 0, tech: None, custom: Some(Arc::new(g)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         assert!(contours(&p).iter().any(|c| !c.closed && c.state == ContourState::NoCut), "the hole comes in open");
         let (r, p) = run(p, Edit::Cut { base: [20.0, 20.0], pieces: vec![[17.0, 30.0]] }, PICK_TOL);
         assert!(r.unwrap().message.contains("holes cut 0 → 1"));

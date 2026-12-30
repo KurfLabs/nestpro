@@ -31,6 +31,7 @@ mod smoothui;
 mod mcp;
 mod ct1;
 mod cutpanel;
+mod bevelui;
 mod cyclesui;
 mod orderpick;
 mod leadmenu;
@@ -702,6 +703,8 @@ pub struct App {
     pub dv: drawing::DrawView,
     /// The cut technology panel on the part's drawing screen (CS6).
     pub cut_panel: cutpanel::CutPanel,
+    /// The Bevel panel there (BEV1).
+    pub bevel_panel: bevelui::BevelPanel,
     /// Picking a part's cut order on its drawing screen (CO11).
     pub order_pick: orderpick::OrderPick,
     /// Simulation of the current sheet's program (Nesting → Simulation tab).
@@ -799,7 +802,7 @@ pub struct Snapshot {
 }
 
 fn demo_parts() -> Vec<Part> {
-    let p = |name: &str, shape, w, h, qty, color| Part { name: name.into(), shape, w, h, qty, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+    let p = |name: &str, shape, w, h, qty, color| Part { name: name.into(), shape, w, h, qty, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
     vec![
         p("810", Shape::Strip, 980.0, 60.0, 4, 0),
         p("1210", Shape::Strip, 1440.0, 60.0, 4, 1),
@@ -838,7 +841,7 @@ fn demo_parts() -> Vec<Part> {
 /// The sample work orders after the first, grouped by week: (week, name,
 /// parts, sheet settings), not nested yet.
 fn demo_orders(spec: &SheetSpec) -> Vec<(&'static str, &'static str, Vec<Part>, SheetSpec)> {
-    let p = |name: &str, shape, w, h, qty, color| Part { name: name.into(), shape, w, h, qty, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+    let p = |name: &str, shape, w, h, qty, color| Part { name: name.into(), shape, w, h, qty, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
     let mut steel5 = spec.clone();
     steel5.thickness = 5.0;
     let mut alu = spec.clone();
@@ -2654,6 +2657,10 @@ impl App {
             format!("{} of {} parts nested — some are larger than the sheet.", placed, need)
         };
         self.status += &kept.note();
+        // BEV11: the parts are further apart than the job's part gap.
+        if let Some(n) = engine::bevel::nest_note(&self.parts, &self.spec) {
+            self.status += &format!(" {n}");
+        }
         // From the stock, but the Library can't be reached: said so (LB11).
         if !(self.group_nest && nest::part_groups(&self.parts).len() > 1) {
             if let Some(n) = engine::stockflow::stock_unreachable_note(&self.stock_use()) {
@@ -3440,7 +3447,7 @@ impl App {
                 } else {
                     Stroke::new(1.0, th().part_edge.gamma_multiply(ease))
                 };
-                let d = draws[pl.part].get_or_insert_with(|| PartDraw::of(part, &mt));
+                let d = draws[pl.part].get_or_insert_with(|| PartDraw::of(part, &mt, self.spec.thickness));
                 // A part wholly outside the view draws nothing: its box on
                 // screen, with room for the widest stroke and glow round it.
                 let lifted = map.lifted(drop);
@@ -3456,6 +3463,8 @@ impl App {
                     // cut contours only once the sheet is machined (CS8).
                     let plain = (!machined).then(|| darker(base, 0.42).gamma_multiply(ease));
                     crate::cutpanel::paint_contour_colours_of(&painter, &d.list, &d.looks, &mt, &pmap, 1.2, false, plain);
+                    // The bottom face of a beveled part (BEV8).
+                    bevelui::paint_bottoms(&painter, &d.bottoms, &pmap, 1.2);
                 }
                 // Micro-joints as the cut plan places them (automatic ones too, holes
                 // included): small uncut bridges on the contours.
@@ -4247,7 +4256,7 @@ impl App {
         if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) || self.in_tube() || self.radial.is_some() { return; }
         match self.screen {
             Screen::Part if self.dv.modify.is_some() || self.dv.meas.on || self.dv.zoom_window
-                || self.placing_text || self.cut_panel.painting() || self.order_pick.on.is_some() => return,
+                || self.placing_text || self.cut_panel.painting() || self.order_pick.on.is_some() || self.bevel_panel.picking => return,
             Screen::Nesting if self.sheet_tool_hint().is_some() || self.moving_parts() => return,
             _ => {}
         }
@@ -5308,6 +5317,48 @@ fn main() -> eframe::Result {
                     app.tab = Tab::Technology;
                 }
             }
+            // --bevel-panel (screenshots): the job on a waterjet whose head
+            // tilts, its first imported part with a bevel on its longest edge
+            // and a countersink on its first hole and the ones like it, set
+            // through the engine (BEV1), in the Part view with the panel open.
+            if let Some(i) = (0..app.parts.len()).find(|&i| app.parts[i].shape == Shape::Custom).filter(|_| std::env::args().any(|a| a == "--bevel-panel")) {
+                use engine::bevel::{apply, Pick, Wider};
+                let k = app.cfg.active_machine;
+                app.cfg.machines[k].output = settings::Output::Omax;
+                app.cfg.machines[k].kind = machine::MachineKind::Waterjet;
+                app.cfg.machines[k].head_tilt = engine::bevel::HEAD_LEAN;
+                app.spec.machine = machine::MachineKind::Waterjet;
+                app.spec.thickness = 10.0;
+                app.apply_settings(true);
+                let elems = nest::elements_of(&app.parts[i].geometry());
+                let outside = app.parts[i].geometry().holes.len();
+                let mut sides: Vec<usize> = (0..elems.len()).filter(|&e| elems[e].contour == outside).collect();
+                sides.sort_by(|&a, &b| elems[b].length.total_cmp(&elems[a].length));
+                for e in sides {
+                    // Its longest edge that ends in corners.
+                    let _ = apply(&mut app.parts[i], &Pick::Edges(vec![e]), 30.0, Wider::Top);
+                    if engine::bevel::problems(&app.parts[i], &app.spec).is_empty() || std::env::args().any(|a| a == "--bevel-fault") {
+                        break;
+                    }
+                    app.parts[i].bevels.clear();
+                }
+                let _ = apply(&mut app.parts[i], &Pick::Round { contours: vec![0], same: true }, 22.5, Wider::Top);
+                app.refresh();
+                app.bevel_panel.open = true;
+                app.bevel_panel.picking = true;
+                if app.screen == Screen::Part {
+                    app.open_part(i);
+                    app.sel_part = Some(i);
+                    app.tab = Tab::Technology;
+                } else {
+                    // Only that part, nested with room for its bevels (BEV11).
+                    app.parts = vec![app.parts[i].clone()];
+                    app.parts[0].qty = 12;
+                    app.sel_part = Some(0);
+                    app.run_nesting();
+                    app.show_path = true;
+                }
+            }
             // --lead-offer / --lead-same (screenshots): the Clip (a flange plate
             // with four equal corner holes) in the Part view with its first
             // hole's lead-in moved by hand through the engine (LE8): alone,
@@ -5963,10 +6014,12 @@ struct PartDraw {
     /// [min x, min y, max x, max y] of every point painted, in the part's
     /// own coordinates; None for a part with no points.
     bounds: Option<[f64; 4]>,
+    /// Its beveled contours on the bottom face (BEV8).
+    bottoms: Vec<Vec<P>>,
 }
 
 impl PartDraw {
-    fn of(part: &Part, mt: &ct1::MachineTech) -> Self {
+    fn of(part: &Part, mt: &ct1::MachineTech, thickness: f64) -> Self {
         let geo = part.geometry();
         let list = engine::contours::list(part);
         let looks = engine::contours::looks(part, mt);
@@ -5980,7 +6033,9 @@ impl PartDraw {
         if let Some(c) = &part.custom {
             c.fills.iter().chain(c.hole_fills.iter()).chain(c.marks.iter()).flatten().for_each(&mut add);
         }
-        PartDraw { geo, list, looks, bounds: b }
+        let bottoms = bevelui::bottom_lines(part, thickness);
+        bottoms.iter().flatten().for_each(&mut add);
+        PartDraw { geo, list, looks, bounds: b, bottoms }
     }
 
     /// The box on screen round every point painted, mapped by `map` (the
@@ -6126,7 +6181,7 @@ mod tests {
         }
         a.cfg.active_machine = 0;
         a.job_name = "DEMO-001".into();
-        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         let programs = |n: &str| std::fs::read_dir(d.join(n).join("DEMO-001")).map_or(0, |rd| rd.flatten().filter(|f| f.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("cnc"))).count());
         a.export_checked();
@@ -6165,7 +6220,7 @@ mod tests {
         let mut a = App::new(None);
         a.cfg.library_dir = d.join("no-library").display().to_string();
         a.cfg.export_dir = d.join("out").display().to_string();
-        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         a.export_checked();
         let Some(Pending::ExportReview { problems, checks, .. }) = a.pending.clone() else { panic!("no review: {}", a.status) };
@@ -6193,8 +6248,8 @@ mod tests {
         assert!(a.undo.is_empty());
         // A half-empty sheet, so the copy surely has room.
         a.parts = vec![
-            Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
-            Part { name: "B".into(), shape: Shape::Disc, w: 150.0, h: 150.0, qty: 4, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
+            Part { name: "A".into(), shape: Shape::Rectangle, w: 300.0, h: 200.0, qty: 3, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
+            Part { name: "B".into(), shape: Shape::Disc, w: 150.0, h: 150.0, qty: 4, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
         ];
         a.run_nesting();
         a.compact();
@@ -6241,7 +6296,7 @@ mod tests {
     fn a_selection_moves_turns_copies_and_goes_by_hand() {
         // HM1–HM10 as the keys and buttons run them.
         let mut a = App::new(None);
-        let r = |name: &str, color| Part { name: name.into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 3, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let r = |name: &str, color| Part { name: name.into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 3, rotate: true, color, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         a.parts = vec![r("A", 0), r("B", 1)];
         a.run_nesting();
         assert_eq!(a.total_placed(), 6);
@@ -6287,7 +6342,7 @@ mod tests {
         // HM2, HM3: the step move doesn't test for parts; the slide always does,
         // even with Collision off.
         let mut a = App::new(None);
-        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let r = Part { name: "A".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 2, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         a.parts = vec![r];
         a.spec.gap = 6.35;
         a.result = NestResult { sheets: vec![vec![Placed { part: 0, x: 100.0, y: 100.0, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }, Placed { part: 0, x: 210.0, y: 100.0, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }]], formats: vec![nest::SheetFormat::rect(2000.0, 1000.0)], method: String::new(), tried: 0 };
@@ -6927,7 +6982,7 @@ mod rule_tests {
     #[test]
     fn identical_sheets_are_folded() {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 900.0, h: 900.0, qty: 6, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 900.0, h: 900.0, qty: 6, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.cfg.stock.equal_sheets = false;
         a.run_nesting();
         let groups = a.sheet_groups();
@@ -7026,7 +7081,7 @@ mod part_tech_tests {
 
     fn square_app(tech: nest::PartTech) -> App {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         a
     }
@@ -7053,7 +7108,7 @@ mod part_tech_tests {
     #[test]
     fn arc_lead_ends_on_the_contour_and_round_holes_lead_from_the_zone_angle() {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "F".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: Some(nest::PartTech { lead_type: nest::LeadType::Arc, corner_start: true, ..Default::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "F".into(), shape: Shape::Flange, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: Some(nest::PartTech { lead_type: nest::LeadType::Arc, corner_start: true, ..Default::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         let plan = &a.plans[0];
         // Corrected: a round hole's lead starts on the circle at the position's
@@ -7128,7 +7183,7 @@ mod element_tests {
 
     fn rect_app() -> App {
         let mut a = App::new(None);
-        a.parts = vec![Part { name: "R".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "R".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         a.open_scope = OpenScope::Selected;
         a.open_part(0);
@@ -7149,7 +7204,7 @@ mod element_tests {
         assert!(el.iter().all(|e| e.kind == nest::ElemKind::Line));
         assert!((el[0].length - 200.0).abs() < 1e-9 && (el[1].length - 100.0).abs() < 1e-9);
         assert_eq!(el[0].midpoint(), [100.0, 0.0]);
-        let disc = Part { name: "D".into(), shape: Shape::Disc, w: 100.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let disc = Part { name: "D".into(), shape: Shape::Disc, w: 100.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let de = nest::elements_of(&disc.geometry());
         assert!(de.iter().any(|e| e.kind == nest::ElemKind::Circle));
     }
@@ -7268,7 +7323,7 @@ mod text_tests {
     fn marking_texts_reach_the_plan_and_program_but_notes_do_not() {
         let mut a = App::new(None);
         let mk = |kind| nest::PartText { text: "AB1".into(), at: [10.0, 10.0], height: 10.0, angle: 0.0, curve: 0.0, kind };
-        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![mk(nest::TextKind::Note)], group: String::new(), erp: vec![] }];
+        a.parts = vec![Part { name: "P".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![mk(nest::TextKind::Note)], group: String::new(), erp: vec![], bevels: vec![] }];
         a.run_nesting();
         assert!(a.plans[0].paths.is_empty(), "notes are not machined");
         a.parts[0].texts = vec![mk(nest::TextKind::Mark)];
@@ -7832,8 +7887,8 @@ mod frame_tests {
         for round in 0..400 {
             let custom = round % 9 == 0;
             let shape = if custom { Shape::Custom } else { Shape::ALL[round % 8] };
-            let part = Part { name: "DEMO-1".into(), shape, w: 20.0 + (next() % 4000) as f64 / 7.0, h: 20.0 + (next() % 4000) as f64 / 9.0, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
-            let d = PartDraw::of(&part, &mt);
+            let part = Part { name: "DEMO-1".into(), shape, w: 20.0 + (next() % 4000) as f64 / 7.0, h: 20.0 + (next() % 4000) as f64 / 9.0, qty: 1, rotate: true, color: 0, tech: None, custom: custom.then(|| drawing.clone()), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
+            let d = PartDraw::of(&part, &mt, 3.0);
             let (w, h) = part.bbox();
             let spin = if next() % 3 == 0 { nest::Spin { deg: (next() % 3600) as f64 / 10.0, dx: (next() % 100) as f64, dy: (next() % 100) as f64 } } else { Default::default() };
             let pl = Placed { part: 0, x: (next() % 3000) as f64 - 500.0, y: (next() % 1500) as f64 - 300.0, w, h, turns: (next() % 4) as u8, mirror: next() % 2 == 0, spin };

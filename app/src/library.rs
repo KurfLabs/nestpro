@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 
 pub const FORMAT: &str = "nestpro-library";
 pub const VERSION: u32 = 1;
+/// A part file with bevels (BEV15): a version that doesn't know them would
+/// cut the part upright.
+const VERSION_BEVELS: u32 = 2;
 /// Records per sub-folder, as Lantek (n / 1000).
 pub const PER_FOLDER: u64 = 1000;
 pub const INDEX: &str = "index.json";
@@ -1072,7 +1075,7 @@ impl Library {
             // never replaces a released drawing in the quick picker (RP1).
             let old = if to.id().is_some() && self.path(Kind::Product, rec.id).exists() { Some(self.load_product(rec.id)?) } else { None };
             let mut setups = old.as_ref().map(crate::engine::repeats::history).unwrap_or_default();
-            let mut pf = ProductFile { setups: vec![], format: FORMAT.into(), version: VERSION, part, folder: folder.into(), material, material_name: read_name.clone(), thickness, saved: Some(saved.clone()), revision: rec.revision };
+            let mut pf = ProductFile { setups: vec![], format: FORMAT.into(), version: if part.bevels.is_empty() { VERSION } else { VERSION_BEVELS }, part, folder: folder.into(), material, material_name: read_name.clone(), thickness, saved: Some(saved.clone()), revision: rec.revision };
             let mut next = setup.unwrap_or_else(|| crate::engine::repeats::Setup::legacy(&pf));
             next.number = rec.revision;
             next.saved = Some(saved);
@@ -1097,6 +1100,9 @@ impl Library {
     pub fn load_product(&self, id: u64) -> Result<ProductFile, String> {
         let t = std::fs::read_to_string(self.path(Kind::Product, id)).map_err(|e| e.to_string())?;
         let mut pf: ProductFile = serde_json::from_str(&t).map_err(|e| format!("not a library product ({e})"))?;
+        if pf.version > VERSION_BEVELS {
+            return Err(format!("made by a newer version (layout {} > {VERSION_BEVELS}): update this PC to open it", pf.version));
+        }
         // MA17: by id, else by the name it was saved with.
         pf.material = crate::engine::material::read_material(pf.material, &pf.material_name);
         Ok(pf)
@@ -1447,7 +1453,7 @@ mod library_tests {
         let dir = crate::testdir::TestDir::new("lib_test");
         create(&dir).unwrap();
         let lib = Library::open(&dir, &Who::new("sam", "PROG-1"), &Clock::pc()).unwrap();
-        let part = Part { name: "Bracket".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: "Bracket".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         assert_eq!((auto_ref(Kind::Job, 1), auto_ref(Kind::Product, 1234)), ("JOB000001".to_string(), "SHP001234".to_string()));
         let p1 = lib.save_product(&part, "ACME", 0, 3.0, SaveTo::New).unwrap().id;
         let p2 = lib.save_product(&part, "ACME", 1, 2.0, SaveTo::New).unwrap().id;
@@ -1753,7 +1759,7 @@ mod library_tests {
         let dir = scratch("saved_after_wait");
         let clock = Clock::at(NOV_9_0920);
         let prog1 = Library::open(&dir, &Who::new("sam", "PROG-1"), &clock).unwrap();
-        let part = Part { name: "DEMO-P1".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: "DEMO-P1".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         // PROG-1 holds the lock; PROG-2's saves wait while the clock moves on 10 minutes.
         let held = prog1.lock().unwrap();
         let (d, c) = (dir.to_path_buf(), clock.clone());
@@ -1788,7 +1794,7 @@ mod library_tests {
         let dir = scratch("saved_by_old");
         let old_job = serde_json::to_string_pretty(&job("DEMO-001 frames")).unwrap();
         assert!(!old_job.contains("saved"), "{old_job}");
-        let part = Part { name: "DEMO-P1".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: "DEMO-P1".into(), shape: Shape::LBracket, w: 120.0, h: 80.0, qty: 5, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let old_part = serde_json::json!({"format": FORMAT, "version": 1, "part": part, "folder": "Acme", "material": 0, "thickness": 3.0}).to_string();
         let old_part = old_part.as_str();
         let old_index = r#"{"format":"nestpro-library","version":1,"entries":[
@@ -1893,7 +1899,7 @@ mod library_tests {
         assert_eq!(prog1.save_job(&on1, SaveTo::Read(on1.library.unwrap())).unwrap().id, seven.id);
         assert_eq!((prog2.load_job(seven.id).unwrap().name.as_str(), prog2.load_job(new.id).unwrap().name.as_str()), ("DEMO-7", "DEMO-8"));
         // The same for library parts.
-        let part = Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 120.0, h: 80.0, qty: 1, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: "DEMO-P1".into(), shape: crate::nest::Shape::Rectangle, w: 120.0, h: 80.0, qty: 1, rotate: true, color: 1, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let p = prog1.save_product(&part, "", 0, 3.0, SaveTo::New).unwrap();
         prog2.delete(Kind::Product, p.id).unwrap();
         assert_ne!(prog2.save_product(&Part { name: "DEMO-P2".into(), ..part }, "", 0, 3.0, SaveTo::New).unwrap().id, p.id);

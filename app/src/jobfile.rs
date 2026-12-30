@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 /// quarter turn (HM14), which older builds would show and cut at the wrong
 /// angle, so they refuse it ("made by a newer version"). Layout 3: a part
 /// opened from a machine program keeps the micro-joints the program left
-/// (BL96), which older builds would cut through.
+/// (BL96), which older builds would cut through. Layout 4: a part has beveled
+/// edges (BEV15), which older builds would cut upright.
 pub const FORMAT: &str = "nestpro-job";
-pub const VERSION: u32 = 3;
-/// A job with a part at a free angle and no program's micro-joints is
-/// written as layout 2.
+pub const VERSION: u32 = 4;
+/// A job with a program's micro-joints and no bevels is written as layout 3.
+pub const VERSION_PROGRAM_JOINTS: u32 = 3;
+/// A job with a part at a free angle and neither of those is written as
+/// layout 2.
 pub const VERSION_FREE_ANGLES: u32 = 2;
 /// A job with every part on a quarter turn is written as layout 1, which
 /// older builds still open.
@@ -134,11 +137,13 @@ pub struct JobFile {
     pub zoned: Option<bool>,
 }
 
-/// The layout a job needs: 3 only when a part keeps a program's
-/// micro-joints, 2 only when a part sits at a free angle.
+/// The layout a job needs: 4 only when a part is beveled, 3 only when a part
+/// keeps a program's micro-joints, 2 only when a part sits at a free angle.
 pub fn layout_for(job: &JobFile) -> u32 {
-    if job.parts.iter().any(|p| p.custom.as_ref().is_some_and(|c| !c.program_joints.is_empty())) {
+    if job.parts.iter().any(|p| !p.bevels.is_empty()) {
         VERSION
+    } else if job.parts.iter().any(|p| p.custom.as_ref().is_some_and(|c| !c.program_joints.is_empty())) {
+        VERSION_PROGRAM_JOINTS
     } else if job.sheets.iter().flatten().any(|p| !p.spin.is_none()) {
         VERSION_FREE_ANGLES
     } else {
@@ -288,8 +293,8 @@ mod jobfile_tests {
         let mut tech = crate::nest::PartTech::default();
         tech.micro_joints = 3;
         let parts = vec![
-            Part { name: "Plate".into(), shape: Shape::PlateHole, w: 120.0, h: 80.0, qty: 2, rotate: true, color: 3, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
-            Part { name: "Drawn".into(), shape: Shape::Custom, w: geo.w, h: geo.h, qty: 1, rotate: false, color: 4, tech: None, custom: Some(std::sync::Arc::new(geo)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] },
+            Part { name: "Plate".into(), shape: Shape::PlateHole, w: 120.0, h: 80.0, qty: 2, rotate: true, color: 3, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
+            Part { name: "Drawn".into(), shape: Shape::Custom, w: geo.w, h: geo.h, qty: 1, rotate: false, color: 4, tech: None, custom: Some(std::sync::Arc::new(geo)), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] },
         ];
         let spec = SheetSpec { w: 2000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 1, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let sheets = vec![vec![Placed { part: 0, x: 5.0, y: 5.0, w: 120.0, h: 80.0, turns: 1, mirror: true, spin: Default::default() }]];
@@ -329,7 +334,7 @@ mod jobfile_tests {
     fn only_a_job_with_a_part_at_a_free_angle_needs_the_new_layout() {
         // HM14: a part at 30° is written as layout 2, which older builds
         // refuse rather than cut at the wrong angle; quarter turns stay at 1.
-        let part = Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let part = Part { name: "P".into(), shape: Shape::Rectangle, w: 100.0, h: 40.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 10.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let quarter = Placed { x: 10.0, y: 10.0, ..crate::nest::oriented(&part, 0, 90.0, false) };
         let mut j = JobFile { program_version: None, format: FORMAT.into(), version: VERSION, name: "DEMO-001".into(), week: String::new(), parts: vec![part.clone()], spec, sheets: vec![vec![quarter]], formats: vec![], held: Default::default(), cut_lines: vec![], method: String::new(), manual_cuts: vec![], stale: false, booked: false, erp: None, saved: None, library: None, library_parts: Default::default(), repeats: Default::default(), material_name: String::new(), review: None, tube_parts: vec![], bar_plan: None, zoned: None };
@@ -343,6 +348,11 @@ mod jobfile_tests {
         let geo = crate::dxf::CustomGeo { program_joints: vec![crate::dxf::ProgramJoint { from: [100.0, 10.0], to: [100.0, 10.5], pierce: [105.0, 10.5] }], ..Default::default() };
         with_joints.parts[0].custom = Some(std::sync::Arc::new(geo));
         assert_eq!(version(&with_joints), Some(3));
+        // BEV15: a beveled part needs layout 4: older builds would cut its
+        // edges upright.
+        let mut beveled = with_joints.clone();
+        crate::engine::bevel::set(&mut beveled.parts[0], 0, None, 30.0, crate::engine::bevel::Wider::Top).unwrap();
+        assert_eq!(version(&beveled), Some(4));
         let d = crate::testdir::TestDir::new("layout");
         std::fs::create_dir_all(&d).unwrap();
         let path = d.join("DEMO-001.snjob");

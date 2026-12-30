@@ -144,6 +144,8 @@ pub fn turn_part(parts: &mut [Part], sheets: &mut [Vec<Placed>], i: usize, deg: 
     if let Some(tech) = p.tech.as_mut() {
         tech.map_points(f);
     }
+    // BEV1: a bevel stays on its edge.
+    p.bevels.iter_mut().for_each(|b| b.at = f(b.at));
     p.shape = Shape::Custom;
     p.custom = Some(std::sync::Arc::new(geo));
     (p.w, p.h) = (nw, nh);
@@ -199,7 +201,7 @@ mod tests {
     use crate::nest::{turn_allowed, Shape};
 
     fn part(shape: Shape, w: f64, h: f64) -> Part {
-        Part { name: "DEMO-001".into(), shape, w, h, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "DEMO-001".into(), shape, w, h, qty: 4, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     #[test]

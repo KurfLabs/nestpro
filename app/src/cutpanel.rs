@@ -945,7 +945,7 @@ pub(crate) mod tests {
     /// edge to edge, 8 a stray open line (No cut).
     pub fn bend_plate() -> Part {
         let (g, _) = crate::dxf::parse(include_str!("../../examples/drawings/DEMO-BEND-PLATE.dxf")).unwrap();
-        Part { name: "DEMO-BEND-PLATE".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 2, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }
+        Part { name: "DEMO-BEND-PLATE".into(), shape: Shape::Custom, w: g.w, h: g.h, qty: 2, rotate: true, color: 0, tech: None, texts: vec![], group: String::new(), erp: vec![], bevels: vec![], custom: Some(std::sync::Arc::new(g)), rots: Default::default() }
     }
 
     /// The window with only the bend plate in its job, not nested.

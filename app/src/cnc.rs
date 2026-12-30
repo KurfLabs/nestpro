@@ -101,6 +101,8 @@ pub struct Contour {
     pub smooth_join: bool,
     /// Its overlap and lead-out came from an opened program (AL19).
     pub kept_tail: bool,
+    /// Cut at an angle (BEV1): how the head tilts along it. None: upright.
+    pub tilt: Option<Box<crate::engine::bevel::Tilt>>,
 }
 
 /// A point of a part's drawing as a key to a tenth of a micron, so a point
@@ -717,6 +719,9 @@ pub struct SheetPlan {
     /// Contours system compensation can't cut (fully or in part), our check:
     /// (part number, hole?, what).
     pub kerf_issues: Vec<(usize, bool, String)>,
+    /// Beveled contours that can't be cut as they are (BEV9, BEV10): (part
+    /// number, its contour, why). The sheet's program is refused.
+    pub bevel_issues: Vec<(usize, usize, String)>,
     /// The open paths the parts make, in program order: their marking lines
     /// (from contours set to Mark) and the open lines they cut through (CS9).
     pub paths: Vec<OpenPath>,
@@ -1433,6 +1438,9 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     let cutter_r = crate::kerf::cutter_radius(&mt);
     let sys_opts = crate::kerf::SystemOpts { corners: mt.comp.corners(), lead_mode: mt.comp.lead_mode, joint_mode: mt.comp.joint_mode, tol: tol.clamp(1e-4, 0.01) };
     let mut kerf_issues: Vec<(usize, bool, String)> = vec![];
+    // The sheet's parts as their bevels leave them (BEV8); None without any.
+    let bevels = crate::engine::bevel::SheetBevels::new(parts, placed, spec, crate::engine::bevel::jet(&mt), mt.head_tilt);
+    let mut bevel_issues: Vec<(usize, usize, String)> = vec![];
     // HD1: each part type's shred lines, made once, in part mm, one kerf
     // clear of its edges (HD6).
     let shreds: Vec<std::cell::OnceCell<Vec<crate::engine::shred::CutoutLines>>> = parts.iter().map(|_| Default::default()).collect();
@@ -1549,6 +1557,35 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                 }
             }
         }
+        // BEV5, BEV7: a beveled contour has its own direction, start and
+        // leads. No micro-joints, corner loops or shred lines (BEV13).
+        if let Some(b) = bevels.as_ref().filter(|b| b.has(i, ci)) {
+            let edit = hand_leads[pl.part].get(ci).copied().flatten();
+            let pick = man.map(|m| m.0).or(edit.map(|e| pl.map(e.at))).or_else(|| tech.starts.iter().flatten().find(|s| s.0 as usize == ci).map(|s| pl.map(s.1)));
+            let (class, circle) = crate::leads::classify(&pts, inner);
+            let Some(cut) = b.plan(i, ci, pick, lead_recs(&tech, &lq)[class.rec()].overlap) else { continue };
+            if let Some(why) = cut.issue {
+                bevel_issues.push((i + 1, ci, why));
+            }
+            // The control puts the jet beside the path, on the scrap's side.
+            let mut comp = crate::kerf::resolve(&mt.comp, spec.kerf, inner, qn, cutter_r, crate::kerf::side_for(&cut.pts, inner, true));
+            comp.control |= comp.system;
+            comp.system = false;
+            let geo = crate::leads::LeadGeo { lead_in: if cut.lead_in.is_empty() { vec![cut.pts[0]] } else { cut.lead_in }, lead_out: cut.lead_out, overlap: cut.overlap };
+            // BEV14: the jet has further to go through the plate.
+            let feed = feed * cut.tilt.steepest().to_radians().cos();
+            let mut con = Contour { lead_in: geo.lead_in[0], lead_spots: crate::leads::spots(&cut.pts, inner, circle, &geo, tol, true), lead_path: geo.lead_in, lead_out: geo.lead_out.last().copied(), lead_out_path: geo.lead_out, loops: vec![], points: cut.pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: None, overlap: geo.overlap, closing: false, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: edit.is_some(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false, tilt: Some(Box::new(cut.tilt)) };
+            let runs = beam_runs(&con);
+            (con.time, con.pierces) = timing.cut_runs(&con, &runs);
+            times.rapid += timing.rapid(pos, con.lead_in);
+            times += con.time;
+            rapid_len += dist(pos, con.lead_in);
+            cut_len += contour_cut_len(&con);
+            pos = runs.last().and_then(|r| r.last().copied()).unwrap_or(con.lead_in);
+            made.push(vec![]);
+            contours.push(con);
+            continue;
+        }
         // HD1, HD9: a shredded cutout's lines are cut just before it, at its
         // quality and speed, while its scrap is still held all round. A
         // cutout that is punched has no scrap to shred.
@@ -1657,7 +1694,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
                     pos = h;
                 }
                 let first = p.hits.first().copied().unwrap_or(pts[0]);
-                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false };
+                let mut con = Contour { lead_in: first, lead_path: vec![], lead_out: None, lead_out_path: vec![], loops: vec![], points: pts, inner, part_no: i + 1, joints: vec![], joint_leads: vec![], feed, manual: man.is_some(), punch: Some(p), overlap: 0.0, closing: false, comp: Default::default(), quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec: class.rec(), lead_hand: false, lead_spots: Default::default(), end_micro: None, ends: vec![], corners: vec![], smooth_join: false, kept_tail: false, tilt: None };
                 (con.time, con.pierces) = timing.contour(&con);
                 times += con.time;
                 contours.push(con);
@@ -2037,7 +2074,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
             let ends: Vec<P> = if ends_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| ends_at.contains(&end_key(pl.unmap(q)))).collect() };
             let corners_at = &program_corners[pl.part];
             let corners: Vec<P> = if corners_at.is_empty() { vec![] } else { pts.iter().copied().filter(|&q| corners_at.contains(&end_key(pl.unmap(q)))).collect() };
-            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, smooth_join: radii.is_some() && !closing, kept_tail };
+            let mut con = Contour { lead_in, lead_path: path, lead_out, lead_out_path, loops, points: pts, inner, part_no: i + 1, joints, joint_leads, feed, manual: man.is_some(), punch: None, overlap, closing, comp, quality: qn, time: TimeSplit::default(), pierces: 0, contour: ci, lead_rec, lead_hand: edit.is_some(), lead_spots, end_micro, ends, corners, smooth_join: radii.is_some() && !closing, kept_tail, tilt: None };
             match crate::kerf::compensate(&mut con, &comp, &sys_opts) {
                 Err(t) => {
                     // Not cut at all: no pierce, no time (our check, KC18).
@@ -2081,7 +2118,7 @@ fn plan_with(parts: &[Part], placed: &[Placed], spec: &SheetSpec, manual: &[Manu
     }
     // Every beam-on is a pierce, joint re-pierces and open lines cut through
     // included (CTM10, CS9).
-    let mut plan = SheetPlan { contours, kerf_issues, paths, path_before, shred_held, mark_len, cut_len, rapid_len, pierces: 0, seconds: times.total(), times, timing };
+    let mut plan = SheetPlan { contours, kerf_issues, bevel_issues, paths, path_before, shred_held, mark_len, cut_len, rapid_len, pierces: 0, seconds: times.total(), times, timing };
     plan.pierces = plan.contours.iter().map(|c| c.pierces).sum::<usize>() + plan.open_pierces();
     (plan, made, cutter_r)
 }
@@ -2553,7 +2590,7 @@ mod joint_tests {
     use crate::nest::{JointType, Part, PartTech, Placed, Shape, SheetSpec};
 
     fn plan_for(tech: PartTech) -> SheetPlan {
-        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         plan(&parts, &[pl], &spec)
@@ -2617,7 +2654,7 @@ mod joint_tests {
         }
         let plain = plan_for(PartTech { micro_joints: 4, ..PartTech::default() });
         assert!(p.cut_len > plain.cut_len);
-        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(t), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(t), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let prog = program(1, &parts, &[pl], &spec, &p);
@@ -2632,7 +2669,7 @@ mod joint_tests {
         let ov = plan_for(PartTech { lead_out: 0.0, overlap: 0.5, ..PartTech::default() });
         assert!((ov.cut_len - base.cut_len - 0.5).abs() < 1e-6);
         assert_eq!(ov.contours[0].overlap, 0.5);
-        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(PartTech { overlap: 0.5, ..PartTech::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "S".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: Some(PartTech { overlap: 0.5, ..PartTech::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         assert!(program(1, &parts, &[pl], &spec, &plan(&parts, &[pl], &spec)).contains("( OVERLAP )"));
@@ -2703,7 +2740,7 @@ mod joint_tests {
     fn holes_get_automatic_joints_too() {
         // Plate 200 × 200 with a Ø80 hole (251 mm round): ceil 2.5 = 3 → 4 joints;
         // the outside (800 mm): 8. A fixed count stays on the outside only.
-        let parts = vec![Part { name: "H".into(), shape: Shape::PlateHole, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: Some(PartTech { joint_every: 100.0, ..PartTech::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "H".into(), shape: Shape::PlateHole, w: 200.0, h: 200.0, qty: 1, rotate: false, color: 0, tech: Some(PartTech { joint_every: 100.0, ..PartTech::default() }), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let pl = Placed { part: 0, x: 50.0, y: 50.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() };
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 5.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let p = plan(&parts, &[pl], &spec);
@@ -2721,7 +2758,7 @@ mod joint_tests {
         // Parts without technology get the machine's tables: a rectangle's lead is a
         // 7 mm corner lead extending its first side (laser template B209/B232).
         let r = |x: f64| Placed { part: 0, x, y: 20.0, w: 100.0, h: 50.0, turns: 0, mirror: false, spin: Default::default() };
-        let parts = vec![Part { name: "R".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }];
+        let parts = vec![Part { name: "R".into(), shape: Shape::Rectangle, w: 100.0, h: 50.0, qty: 2, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }];
         let spec = SheetSpec { w: 1000.0, h: 1000.0, margin: 5.0, gap: 3.0, material: 0, thickness: 3.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
         let alone = plan(&parts, &[r(200.0)], &spec);
         let c = &alone.contours[0];
@@ -2760,7 +2797,7 @@ mod manual_tests {
     use crate::nest::{Part, Placed, Shape, SheetSpec};
 
     fn setup() -> (Vec<Part>, Vec<Placed>, SheetSpec) {
-        let p = |shape, w, h| Part { name: "P".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let p = |shape, w, h| Part { name: "P".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let parts = vec![p(Shape::PlateHole, 200.0, 200.0), p(Shape::Rectangle, 100.0, 50.0)];
         let placed = vec![
             Placed { part: 0, x: 10.0, y: 10.0, w: 200.0, h: 200.0, turns: 0, mirror: false, spin: Default::default() },
@@ -2857,7 +2894,7 @@ mod kerf_plan_tests {
     use crate::nest::{Part, Placed, Shape, SheetSpec};
 
     fn part(shape: Shape, w: f64, h: f64, custom: Option<crate::dxf::CustomGeo>) -> Part {
-        Part { name: "P".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: custom.map(std::sync::Arc::new), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "P".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech: None, custom: custom.map(std::sync::Arc::new), rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     fn at(x: f64, y: f64, w: f64, h: f64, mirror: bool) -> Placed {
         Placed { part: 0, x, y, w, h, turns: 0, mirror, spin: Default::default() }
@@ -3008,7 +3045,7 @@ mod kerf_plan_tests {
     }
 
     fn plate_job(material: usize, thickness: f64) -> (Vec<Part>, Vec<Placed>, SheetSpec) {
-        let mut part = Part { name: "P".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] };
+        let mut part = Part { name: "P".into(), shape: Shape::Rectangle, w: 200.0, h: 100.0, qty: 1, rotate: false, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
         let hole: Vec<P> = (0..48).map(|k| {
             let a = k as f64 * std::f64::consts::TAU / 48.0;
             [100.0 + 3.0 * a.cos(), 50.0 + 3.0 * a.sin()]
@@ -3184,7 +3221,7 @@ mod edge_lead_tests {
 
     fn plate(corner_start: bool) -> Part {
         let t = PartTech { lead_type: LeadType::Machine, corner_start, ..Default::default() };
-        Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 1, rotate: true, color: 0, tech: Some(t), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "DEMO-001".into(), shape: Shape::Rectangle, w: 100.0, h: 100.0, qty: 1, rotate: true, color: 0, tech: Some(t), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     #[test]
@@ -3232,7 +3269,7 @@ mod hand_lead_tests {
     use crate::nest::{LeadEdit, Shape};
 
     fn part(shape: Shape, w: f64, h: f64, tech: Option<PartTech>) -> Part {
-        Part { name: "H".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "H".into(), shape, w, h, qty: 1, rotate: false, color: 0, tech, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     fn spec() -> SheetSpec {
@@ -3582,7 +3619,7 @@ mod same_answer_tests {
     #[test]
     fn a_planned_contour_carries_the_time_and_pierces_of_its_beam_runs() {
         let tech = crate::nest::PartTech { micro_joints: 3, joint_width: 1.0, ..crate::nest::PartTech::default() };
-        let parts: Vec<Part> = Shape::ALL.iter().enumerate().map(|(k, &shape)| Part { name: format!("DEMO-{k}"), shape, w: 120.0, h: 80.0, qty: 1, rotate: false, color: 0, tech: (k % 2 == 0).then_some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }).collect();
+        let parts: Vec<Part> = Shape::ALL.iter().enumerate().map(|(k, &shape)| Part { name: format!("DEMO-{k}"), shape, w: 120.0, h: 80.0, qty: 1, rotate: false, color: 0, tech: (k % 2 == 0).then_some(tech), custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }).collect();
         let placed: Vec<Placed> = (0..parts.len()).map(|k| Placed { part: k, x: 10.0 + 130.0 * k as f64, y: 10.0, w: 120.0, h: 80.0, turns: 0, mirror: false, spin: Default::default() }).collect();
         let plan = plan(&parts, &placed, &spec(1500.0, 500.0));
         assert!(plan.contours.len() > parts.len());
@@ -3601,7 +3638,7 @@ mod shred_tests {
     use crate::nest::{Shape, Shred};
 
     fn plate(tech: Option<PartTech>) -> Part {
-        Part { name: "DEMO-SHRED".into(), shape: Shape::PlateHole, w: 300.0, h: 300.0, qty: 1, rotate: false, color: 0, tech, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "DEMO-SHRED".into(), shape: Shape::PlateHole, w: 300.0, h: 300.0, qty: 1, rotate: false, color: 0, tech, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
 
     fn spec() -> SheetSpec {

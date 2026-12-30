@@ -33,10 +33,13 @@ const BANNER: &str = "This is an OMAX (.OMX) file.  Do not modify the first 2 li
 
 /// One record: the point a move starts at (sheet mm), the move's bow
 /// (tan of a quarter of its sweep, counter-clockwise positive; 0 straight),
-/// its OMAX quality and kerf side (0 on the line, 1 left, 2 right).
+/// its OMAX quality and kerf side (0 on the line, 1 left, 2 right), and the
+/// head's tilt where the move starts and ends (OX41, degrees, + = more
+/// material left at the bottom of the part).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Record {
     pub at: P,
+    pub tilt: [f64; 2],
     pub bow: f64,
     pub q: i32,
     pub side: u8,
@@ -77,6 +80,8 @@ fn dist(a: P, b: P) -> f64 {
 struct Path {
     recs: Vec<Record>,
     cur: P,
+    /// The tilt the next cuts are made at (OX41); traverses are upright.
+    tilt: [f64; 2],
 }
 
 impl Path {
@@ -85,7 +90,8 @@ impl Path {
         if dist(self.cur, to) < SAME {
             return;
         }
-        self.recs.push(Record { at: self.cur, bow: bow.clamp(-1.0, 1.0), q, side });
+        let tilt = if is_traverse(q) { [0.0; 2] } else { self.tilt };
+        self.recs.push(Record { at: self.cur, tilt, bow: bow.clamp(-1.0, 1.0), q, side });
         self.cur = to;
     }
 
@@ -178,6 +184,10 @@ fn contour(p: &mut Path, c: &Contour, q: i32) {
     let side = side(c);
     let n = c.points.len();
     if n == 0 {
+        return;
+    }
+    if let Some(t) = &c.tilt {
+        beveled(p, c, t, q, side);
         return;
     }
     p.traverse(c.lead_in);
@@ -275,6 +285,63 @@ fn contour(p: &mut Path, c: &Contour, q: i32) {
     }
 }
 
+/// OX41: a contour cut at an angle, in the same order as an upright one. Each
+/// run of moves at one tilt is written at it; the straights over which the
+/// head leans carry the tilt they start and end at.
+fn beveled(p: &mut Path, c: &Contour, t: &crate::engine::bevel::Tilt, q: i32, side: u8) {
+    // Runs where the head keeps its tilt, or leans at one rate. A leaning run
+    // written as several moves shares its lean out by their lengths.
+    let lead = |p: &mut Path, pts: &[P], tilts: &[f64]| {
+        let rate = |k: usize| (tilts[k + 1] - tilts[k]) / dist(pts[k], pts[k + 1]).max(SAME);
+        let mut k = 0;
+        while k + 1 < pts.len() {
+            let mut e = k + 1;
+            while e + 1 < pts.len() && (rate(e) - rate(k)).abs() < 1e-6 {
+                e += 1;
+            }
+            let from = p.recs.len();
+            p.tilt = [tilts[k]; 2];
+            p.cut(&pts[k + 1..=e], Q_LEAD, side);
+            let ends: Vec<P> = p.recs[from..].iter().skip(1).map(|r| r.at).chain([p.cur]).collect();
+            let lens: Vec<f64> = p.recs[from..].iter().zip(&ends).map(|(r, &b)| move_len(r.at, b, r.bow)).collect();
+            let all: f64 = lens.iter().sum::<f64>().max(SAME);
+            let mut done = 0.0;
+            for (r, l) in p.recs[from..].iter_mut().zip(lens) {
+                let at = |d: f64| if d >= all - SAME { tilts[e] } else { tilts[k] + (tilts[e] - tilts[k]) * d / all };
+                r.tilt = [at(done), at(done + l)];
+                done += l;
+            }
+            k = e;
+        }
+    };
+    let n = c.points.len();
+    p.traverse(c.lead_in);
+    lead(p, &c.lead_path, &t.lead_in);
+    let same = t.edges.iter().all(|&x| x == t.edges[0]);
+    if let Some(centre) = whole_circle(c).filter(|_| same) {
+        let r = dist(c.points[0], centre);
+        let dir = if crate::kerf::signed_area2(&c.points) >= 0.0 { 1.0 } else { -1.0 };
+        p.tilt = [t.edges[0]; 2];
+        p.around(centre, dir * (TAU * r + c.overlap) / r, q, side, None);
+    } else {
+        let mut k = 0;
+        while k < n {
+            let mut e = k;
+            while e + 1 < n && t.edges[e + 1] == t.edges[k] {
+                e += 1;
+            }
+            let run: Vec<P> = (k + 1..=e + 1).map(|i| c.points[i % n]).collect();
+            p.tilt = [t.edges[k]; 2];
+            p.cut(&run, q, side);
+            k = e + 1;
+        }
+        p.tilt = [t.edges[0]; 2];
+        p.cut(&crate::cnc::overlap_run(&c.points, c.overlap), q, side);
+    }
+    lead(p, &c.lead_out_path, &t.lead_out);
+    p.tilt = [0.0; 2];
+}
+
 /// OM1: what in a sheet's plan an OMAX file can't say: punched contours
 /// (a waterjet can't punch) and cut qualities with no OMAX quality (8–12).
 /// Export and the agents' `program` stop on them.
@@ -300,7 +367,7 @@ pub fn unsupported(plan: &SheetPlan) -> Vec<String> {
 /// line), each contour, the free cut lines and remnant marks (`lines`, as
 /// `engine::program_blocks` gives them), then the last point at quality 0.
 pub fn records(plan: &SheetPlan, lines: &[(String, Vec<P>)]) -> Vec<Record> {
-    let mut p = Path { recs: vec![], cur: [0.0, 0.0] };
+    let mut p = Path { recs: vec![], cur: [0.0, 0.0], tilt: [0.0; 2] };
     let mut written = vec![false; plan.paths.len()];
     for (k, c) in plan.contours.iter().enumerate() {
         for j in plan.paths_due(c.part_no, k, &mut written) {
@@ -328,7 +395,7 @@ pub fn records(plan: &SheetPlan, lines: &[(String, Vec<P>)]) -> Vec<Record> {
         p.cut(&pts[1..], if label.ends_with("MARK") { Q_ETCH } else { Q_FREE_LINE }, 0);
     }
     let end = p.cur;
-    p.recs.push(Record { at: end, bow: 0.0, q: Q_TRAVERSE, side: 0 });
+    p.recs.push(Record { at: end, tilt: [0.0; 2], bow: 0.0, q: Q_TRAVERSE, side: 0 });
     p.recs
 }
 
@@ -340,13 +407,15 @@ fn num(v: f64) -> String {
 }
 
 /// One record line (OX6, OX39): `[0], X, Y, Z, tilt start, tilt end, bow,
-/// quality, side, R, R, R, 0, 0, 0,[END]`, X and Y in inches, flat cutting
-/// (Z and the tilts 0, no extra data).
+/// quality, side, R, R, R, 0, 0, 0,[END]`, X and Y in inches, Z 0 and no
+/// extra data. The tilts are 0 but on bevels (OX41).
 pub fn record_line(r: &Record) -> String {
     format!(
-        "[0], {}, {}, 0.000000000, 0.000000000, 0.000000000, {}, {}, {}, R, R, R, 0, 0, 0,[END]",
+        "[0], {}, {}, 0.000000000, {}, {}, {}, {}, {}, R, R, R, 0, 0, 0,[END]",
         num(r.at[0] / MM_PER_INCH),
         num(r.at[1] / MM_PER_INCH),
+        num(r.tilt[0]),
+        num(r.tilt[1]),
         num(r.bow),
         r.q,
         r.side
@@ -406,7 +475,7 @@ pub fn read(text: &str) -> Vec<Record> {
             continue;
         }
         let v = |i: usize| f[i].parse::<f64>().unwrap_or(f64::NAN);
-        out.push(Record { at: [v(0) * MM_PER_INCH, v(1) * MM_PER_INCH], bow: v(5), q: v(6) as i32, side: v(7) as u8 });
+        out.push(Record { at: [v(0) * MM_PER_INCH, v(1) * MM_PER_INCH], tilt: [v(3), v(4)], bow: v(5), q: v(6) as i32, side: v(7) as u8 });
     }
     out
 }
@@ -455,10 +524,42 @@ fn poly_len(pts: &[P]) -> f64 {
     pts.windows(2).map(|w| dist(w[0], w[1])).sum()
 }
 
+/// The lengths a file cuts leaning out and leaning in (OM6): mm times
+/// degrees, tilts over 0 and under 0 apart, traverses not.
+fn leaning(recs: &[Record]) -> [f64; 2] {
+    let mut out = [0.0; 2];
+    for w in recs.windows(2).filter(|w| !is_traverse(w[0].q)) {
+        let t = (w[0].tilt[0] + w[0].tilt[1]) / 2.0;
+        out[usize::from(t < 0.0)] += move_len(w[0].at, w[1].at, w[0].bow) * t.abs();
+    }
+    out
+}
+
+/// What the plan's beveled contours should give for `leaning`.
+fn leaning_planned(plan: &SheetPlan) -> [f64; 2] {
+    let mut out = [0.0; 2];
+    let mut add = |a: P, b: P, t: f64| out[usize::from(t < 0.0)] += dist(a, b) * t.abs();
+    for c in plan.contours.iter().filter(|c| quality(c.quality).is_some()) {
+        let Some(t) = &c.tilt else { continue };
+        let n = c.points.len();
+        for k in 0..n {
+            add(c.points[k], c.points[(k + 1) % n], t.edges[k]);
+        }
+        add([0.0, 0.0], [c.overlap, 0.0], t.edges[0]);
+        for (pts, tilts) in [(&c.lead_path, &t.lead_in), (&c.lead_out_path, &t.lead_out)] {
+            for k in 0..pts.len().saturating_sub(1) {
+                add(pts[k], pts[k + 1], (tilts[k] + tilts[k + 1]) / 2.0);
+            }
+        }
+    }
+    out
+}
+
 /// OM3: before a sheet's file is written it is read back and compared with
 /// the plan — the same pierces, and a cut length within 2 % + 0.5 mm (arcs
-/// are written as true arcs where the plan holds chords). Empty when they
-/// agree.
+/// are written as true arcs where the plan holds chords), and the same tilts
+/// along the same lengths (OM6), none outside the plan's bevels. Empty when
+/// they agree.
 pub fn check(text: &str, plan: &SheetPlan, lines: &[(String, Vec<P>)]) -> Vec<String> {
     let recs = read(text);
     let mut issues = vec![];
@@ -482,6 +583,15 @@ pub fn check(text: &str, plan: &SheetPlan, lines: &[(String, Vec<P>)]) -> Vec<St
     }
     if (len - want_len).abs() > 0.02 * want_len + 0.5 {
         issues.push(format!("the file cuts {len:.0} mm where the plan cuts {want_len:.0} mm"));
+    }
+    // OM6: each way of leaning on its own, so a bevel written the wrong way
+    // round shows.
+    let steepest = |t: f64, m: f64| t.abs().max(m);
+    let most = recs.iter().fold(0.0, |m, r| steepest(r.tilt[1], steepest(r.tilt[0], m)));
+    let want_most = plan.contours.iter().filter_map(|c| c.tilt.as_ref()).fold(0.0, |m, t| steepest(t.steepest(), m));
+    let (lean, want_lean) = (leaning(&recs), leaning_planned(plan));
+    if (most - want_most).abs() > 1e-6 || (0..2).any(|k| (lean[k] - want_lean[k]).abs() > 0.02 * want_lean[k] + 0.5 * want_most) {
+        issues.push("the file doesn't tilt the head as the plan's bevels do".to_string());
     }
     issues
 }
@@ -532,7 +642,7 @@ mod tests {
             end_micro: None,
             ends: vec![],
             corners: vec![],
-            smooth_join: false, kept_tail: false,
+            smooth_join: false, kept_tail: false, tilt: None,
         }
     }
 
@@ -545,6 +655,7 @@ mod tests {
         SheetPlan {
             contours,
             kerf_issues: vec![],
+            bevel_issues: vec![],
             paths: vec![],
             path_before: vec![],
             shred_held: vec![],
@@ -700,5 +811,77 @@ mod tests {
         assert!(check(&text, &p, &lines).is_empty(), "{:?}", check(&text, &p, &lines));
         // A file that lost the line is caught.
         assert!(!check(&text, &p, &[lines[1].clone(), lines[1].clone()]).is_empty());
+    }
+
+    /// A plate with a hole, beveled as asked, planned on a tilting waterjet.
+    fn beveled_plan(outside: f64, hole: f64) -> SheetPlan {
+        use crate::engine::bevel::{set, Wider};
+        crate::ct1::set_thread_active(Some(crate::ct1::MachineTech { head_tilt: 59.0, cutter_radius: Some(0.5), ..Default::default() }));
+        let mut p = crate::nest::Part { name: "DEMO-001".into(), shape: crate::nest::Shape::PlateHole, w: 200.0, h: 200.0, qty: 1, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] };
+        set(&mut p, 1, None, outside, Wider::Top).unwrap();
+        set(&mut p, 0, None, hole, Wider::Top).unwrap();
+        let pl = crate::nest::Placed { x: 100.0, y: 100.0, ..crate::nest::oriented(&p, 0, 0.0, false) };
+        crate::cnc::plan(&[p], &[pl], &crate::nest::SheetSpec { w: 500.0, h: 500.0, thickness: 12.7, ..Default::default() })
+    }
+
+    #[test]
+    fn a_bevel_is_written_in_the_tilt_columns_with_the_part_on_the_right() {
+        let plan = beveled_plan(30.0, 30.0);
+        assert!(plan.bevel_issues.is_empty(), "{:?}", plan.bevel_issues);
+        let text = program(1, 1, 1, &crate::nest::SheetSpec { w: 500.0, h: 500.0, thickness: 12.7, ..Default::default() }, &plan, &[], 0.0);
+        assert_eq!(check(&text, &plan, &[]), Vec::<String>::new());
+        let recs = read(&text);
+        // OX41: the hole's records first, then the plate's: + on the hole
+        // (the hole wider on top), - on the outside.
+        let runs: Vec<Vec<Record>> = recs.split(|r| is_traverse(r.q)).filter(|r| !r.is_empty()).map(<[Record]>::to_vec).collect();
+        assert_eq!(runs.len(), 2);
+        for (run, tilt) in runs.iter().zip([30.0, -30.0]) {
+            // Upright pierce, one move that leans the head, full tilt to the
+            // contour and all round it, and one move back upright.
+            assert_eq!((run[0].q, run[0].tilt), (Q_LEAD, [0.0, 0.0]));
+            assert_eq!((run[1].q, run[1].tilt), (Q_LEAD, [0.0, tilt]));
+            let last = run.last().unwrap();
+            assert_eq!((last.q, last.tilt), (Q_LEAD, [tilt, 0.0]));
+            assert!(run[2..run.len() - 1].iter().all(|r| r.tilt == [tilt, tilt]), "{run:?}");
+            // The kerf goes on the left, away from the part.
+            assert!(run.iter().all(|r| r.side == 1));
+        }
+        // The hole anticlockwise (its arcs bow to the left), as half circles.
+        let round: Vec<&Record> = runs[0].iter().filter(|r| r.q != Q_LEAD).collect();
+        assert!(round.len() >= 2 && round.iter().all(|r| r.bow > 0.0), "{round:?}");
+        // Traverses are upright.
+        assert!(recs.iter().filter(|r| is_traverse(r.q)).all(|r| r.tilt == [0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_file_that_leans_the_wrong_way_or_not_at_all_is_refused() {
+        let plan = beveled_plan(30.0, 0.0);
+        let sp = crate::nest::SheetSpec { w: 500.0, h: 500.0, thickness: 12.7, ..Default::default() };
+        let text = program(1, 1, 1, &sp, &plan, &[], 0.0);
+        assert!(check(&text, &plan, &[]).is_empty());
+        for wrong in ["30.000000000", "0.000000000", "-29.000000000"] {
+            let issues = check(&text.replace("-30.000000000", wrong), &plan, &[]);
+            assert!(issues.iter().any(|i| i.contains("doesn't tilt the head")), "{wrong}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn a_countersink_in_a_small_hole_leans_along_one_arc() {
+        use crate::engine::bevel::{set, Wider};
+        crate::ct1::set_thread_active(Some(crate::ct1::MachineTech { head_tilt: 59.0, cutter_radius: Some(0.5), ..Default::default() }));
+        let ring = |pts: Vec<P>| crate::dxf::Contour { pts, closed: true, state: Default::default(), quality: None };
+        let (outline, hole) = (sq(0.0, 0.0, 150.0, 120.0), circle([75.0, 60.0], 20.0, 90, true));
+        let geo = crate::dxf::CustomGeo { w: 150.0, h: 120.0, contours: vec![ring(hole.clone()), ring(outline.clone())], outline, holes: vec![hole], ..Default::default() };
+        let mut p = crate::nest::Part::from_geo("DEMO-002".into(), geo, 1, 0);
+        set(&mut p, 0, None, 45.0, Wider::Top).unwrap();
+        let pl = crate::nest::Placed { x: 100.0, y: 100.0, ..crate::nest::oriented(&p, 0, 0.0, false) };
+        let sp = crate::nest::SheetSpec { w: 500.0, h: 500.0, thickness: 12.0, ..Default::default() };
+        let plan = crate::cnc::plan(&[p], &[pl], &sp);
+        let text = program(1, 1, 1, &sp, &plan, &[], 0.0);
+        assert_eq!((plan.bevel_issues.len(), check(&text, &plan, &[])), (0, vec![]));
+        let recs = read(&text);
+        let leaning: Vec<&Record> = recs.iter().filter(|r| r.tilt[0] != r.tilt[1]).collect();
+        assert_eq!(leaning.len(), 2, "one arc in, one arc out: {leaning:?}");
+        assert!(leaning.iter().all(|r| r.bow > 0.0) && leaning[0].tilt == [0.0, 45.0] && leaning[1].tilt == [45.0, 0.0], "{leaning:?}");
     }
 }

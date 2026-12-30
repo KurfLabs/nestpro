@@ -586,7 +586,7 @@ mod tests {
         SheetFormat::rect(1000.0, 500.0)
     }
     fn part(shape: Shape, w: f64, h: f64) -> Part {
-        Part { name: "P".into(), shape, w, h, qty: 9, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![] }
+        Part { name: "P".into(), shape, w, h, qty: 9, rotate: true, color: 0, tech: None, custom: None, rots: Default::default(), texts: vec![], group: String::new(), erp: vec![], bevels: vec![] }
     }
     /// Part 0 = 100 × 40 rectangle, part 1 = 200 × 200 gusset (triangle),
     /// part 2 = 400 × 400 plate with a hole (r 80), part 3 = 20 × 20 square.
