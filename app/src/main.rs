@@ -5808,6 +5808,13 @@ fn main() -> eframe::Result {
                 app.cfg.machines = vec![settings::Machine { name: "Demo BLM laser".into(), output: settings::Output::BlmSiemens, ..Default::default() }, b];
                 app.cfg.active_machine = 1;
                 app.setui.sel_machine = 1;
+                // With --program-panel, a part it can't cut yet (corner loops,
+                // BV60), for the panel's "No program".
+                if std::env::args().any(|a| a == "--program-panel") {
+                    if let Some(t) = app.parts.iter_mut().find_map(|p| p.tech.as_mut()) {
+                        t.loops = true;
+                    }
+                }
                 app.apply_settings(true);
             }
             // --post-off=<key> (screenshots): that post turned off (PO2).
