@@ -456,7 +456,7 @@ fn unsupported(parts: &[Part], sheet: &[Placed], plan: &SheetPlan) -> Vec<String
         let per: f64 = (0..c.points.len()).map(|k| dist(c.points[k], c.points[(k + 1) % c.points.len()])).sum();
         let end = crate::cnc::point_at(&c.points, if c.overlap < 0.0 { per + c.overlap } else { c.overlap });
         let missing_exit = c.lead_out_path.len() >= 2 && dist(c.lead_out_path[0], end) >= crate::blm::LEAD_OUT_JOIN;
-        let cut_joint = c.joints.iter().any(|j| j.0 < c.overlap);
+        let cut_joint = crate::cnc::overlap_cuts_joint(c);
         for (has, what) in [
             (missing_exit, "a lead-out that doesn't start where its cut ends"),
             (cut_joint, "an overlap that cuts through a micro-joint"),

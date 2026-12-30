@@ -715,6 +715,12 @@ pub fn beam_pieces(c: &Contour) -> Vec<BeamPiece> {
         .collect()
 }
 
+/// Whether a contour's overlap runs on into a micro-joint: it would cut the
+/// bridge the joint leaves.
+pub fn overlap_cuts_joint(c: &Contour) -> bool {
+    c.joints.iter().any(|j| j.0 < c.overlap)
+}
+
 /// Whether a contour's micro-joints have leads of their own: the beam goes
 /// off and pierces again in the scrap at each.
 pub fn joints_have_leads(c: &Contour) -> bool {
@@ -3280,6 +3286,28 @@ mod edge_lead_tests {
         // Flush with no room at all, it can't be: the check names it.
         let off = crate::drawing::pierces_off_sheet(&super::plan(&[plate(false)], &flush, &spec), spec.w, spec.h);
         assert_eq!(off.len(), 1, "{off:?}");
+    }
+
+    #[test]
+    fn a_lead_out_or_micro_joint_lead_off_the_sheet_stops_the_export() {
+        // VP2: the shortest lead-out still leaves the sheet, or a joint's
+        // lead does; the lead-in is on it.
+        let spec = SheetSpec { w: 1000.0, h: 500.0, margin: 0.0, gap: 5.0, material: 0, thickness: 5.0, level: 3, machine: Default::default(), kerf: Default::default(), gas: None, pick: Default::default(), sheet_list: vec![] };
+        let sheet = vec![Placed { part: 0, x: 10.0, y: 10.0, w: 100.0, h: 100.0, turns: 0, mirror: false, spin: Default::default() }];
+        let parts = [plate(false)];
+        let good = super::plan(&parts, &sheet, &spec);
+        let stops = |p: &super::SheetPlan| -> Vec<String> { crate::engine::stop_issues(&parts, &sheet, &spec, p, &[]).into_iter().map(|i| i.text).collect() };
+        assert!(stops(&good).is_empty(), "{:?}", stops(&good));
+        let mut p = super::plan(&parts, &sheet, &spec);
+        p.contours[0].lead_out_path = vec![[10.0, 10.0], [10.0, -2.0]];
+        let why = stops(&p);
+        assert!(why.len() == 1 && why[0].contains("lead-out of contour 1") && why[0].contains("10.00, -2.00"), "{why:?}");
+        for leads in [(vec![[60.0, 10.0], [60.0, -1.0]], vec![]), (vec![], vec![[60.6, -1.0], [60.6, 10.0]])] {
+            let mut p = super::plan(&parts, &sheet, &spec);
+            p.contours[0].joint_leads = vec![leads];
+            let why = stops(&p);
+            assert!(why.len() == 1 && why[0].contains("micro-joint") && why[0].contains("-1.00"), "{why:?}");
+        }
     }
 
     #[test]

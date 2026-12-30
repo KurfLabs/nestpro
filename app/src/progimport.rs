@@ -635,14 +635,20 @@ fn read_sub(text: &str) -> Result<Sub, String> {
                 }
             }
             // Or it stopped short of it, as system compensation can end a cut
-            // (KC13): it closes there, its overlap that much below 0.
+            // (KC13): it closes there, its overlap that much below 0. Only a
+            // cut with a lead-out ends short, so without one it is a slit
+            // whose ends come close.
             let mut short = None;
-            if let (false, None, Some(last)) = (mark, &over, cut_moves.last()) {
+            let mut next = lines[k + 1..].iter().filter(|l| **l != "CORNER");
+            let led_out = match next.next() {
+                Some(l) if is_move(l) => next.next().is_some_and(|l| l.starts_with("LASTLINE(")),
+                l => l.is_some_and(|l| l.starts_with("LASTLINE(")),
+            };
+            if let (false, true, None, Some(last)) = (mark, led_out, &over, cut_moves.last()) {
                 let starts: Vec<P> = [Some(pierce), path.first().copied(), first_arc.flatten().map(|a| a.2)].into_iter().flatten().collect();
                 let near = starts.iter().copied().min_by(|a, b| dist(last.1, *a).total_cmp(&dist(last.1, *b))).unwrap_or(pierce);
                 let gap = dist(last.1, near);
-                let long: f64 = path.windows(2).map(|w| dist(w[0], w[1])).sum();
-                if gap >= CLOSE_TOL && gap <= SHORT_MAX && long > 10.0 * gap {
+                if gap >= CLOSE_TOL && gap <= SHORT_MAX {
                     // On its way, or (its start on a corner) round the corner.
                     let (s, fill, _) = close_fill(last, &starts).filter(|f| dist(last.1, f.0) <= SHORT_MAX).unwrap_or((near, vec![near], None));
                     short = Some((s, dist(last.1, s)));
@@ -1457,6 +1463,22 @@ mod progimport_tests {
         assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 5000.0).abs() < 1e-6);
         assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
         assert_eq!(s.leads[0].out.map(|o| (o.from, o.to)), Some(([49.0, 0.0], [49.0, -2.0])));
+    }
+
+    #[test]
+    fn a_tiny_hole_that_stops_short_closes_and_a_slit_with_near_ends_stays_open() {
+        // AL19: a 2 x 2 hole stopped 1 mm short, its lead-out leaving there:
+        // 7 mm of cut is a closed hole all the same.
+        let t = "INITPART(1)\r\nNEXT_L(1.,1.,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nCORNER\r\nG01 X2. Y0.\r\nG01 X2. Y2.\r\nG01 X0. Y2.\r\nLASTLINE(0,0,0,1,0.,2.,0.,0.,0,0)\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        assert!((crate::kerf::signed_area2(&s.loops[0]).abs() / 2.0 - 4.0).abs() < 1e-6, "{s:?}");
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        // A slit round three sides and most of the fourth, its ends 1 mm
+        // apart, with no lead-out: it isn't a hole.
+        let t = "INITPART(1)\r\nNEXT_L(50.,0.,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nLASTLINE(0,0,0,1,0.,0.,49.,0.,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len()), (0, 1), "{s:?}");
     }
 
     #[test]

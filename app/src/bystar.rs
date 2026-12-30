@@ -1819,6 +1819,9 @@ pub fn unsupported(s: &SheetIn, post: &Post) -> Vec<String> {
         if c.punch.is_none() && (c.comp.system || c.comp.word().is_none()) {
             add(format!("part {n} is planned without the machine's own kerf compensation, but the ByStar Fiber laser compensates every cut itself (it is told a side for each); set the sheet's kerf compensation to the machine's (control) for this machine"));
         }
+        if crate::cnc::overlap_cuts_joint(c) {
+            add(format!("part {n} has an overlap that cuts through a micro-joint; make the overlap shorter or move the micro-joint"));
+        }
         if c.overlap < 0.0 {
             add(format!("part {n} has cuts that stop short of their start, which the ByStar Fiber laser's programs don't carry yet"));
         }
@@ -2547,6 +2550,20 @@ mod bystar_tests {
         let s = SheetIn { parts: &parts, sheet: &placed, spec: &sp, plan: &plan, cuts: &[], remnants: &[], runs: 1, marks: &marks };
         assert!(unsupported(&s, &post).iter().any(|i| i.contains("marks of its own")), "{:?}", unsupported(&s, &post));
         assert!(unsupported(&SheetIn { marks: &[], ..s }, &post).is_empty());
+    }
+
+    #[test]
+    fn an_overlap_that_reaches_into_a_micro_joint_is_refused() {
+        // BV60: 0.05 mm into the gap is enough; up to its edge is fine.
+        let with = |overlap: f64| {
+            demo(false, &[], &[], |p: &mut SheetPlan| {
+                let c = p.contours.last_mut().unwrap();
+                (c.joints, c.overlap) = (vec![(8.0, 8.6)], overlap);
+            })
+            .1
+        };
+        assert!(with(8.05).iter().any(|i| i.contains("overlap that cuts through a micro-joint")), "{:?}", with(8.05));
+        assert!(with(8.0).is_empty(), "{:?}", with(8.0));
     }
 
     #[test]
