@@ -645,13 +645,22 @@ fn read_sub(text: &str) -> Result<Sub, String> {
                 l => l.is_some_and(|l| l.starts_with("LASTLINE(")),
             };
             if let (false, true, None, Some(last)) = (mark, led_out, &over, cut_moves.last()) {
-                let starts: Vec<P> = [Some(pierce), path.first().copied(), first_arc.flatten().map(|a| a.2)].into_iter().flatten().collect();
+                // The pierce only when it is on the contour (BL24), in line
+                // with the cut's first or last move: else it is a lead-in's.
+                let on = |m: &Cut1| match m.2 {
+                    Some((c, _)) => (dist(c, pierce) - dist(c, m.1)).abs() <= JOINT_ARC_TOL,
+                    None => ((m.1[0] - m.0[0]) * (pierce[1] - m.0[1]) - (m.1[1] - m.0[1]) * (pierce[0] - m.0[0])).abs() <= JOINT_ARC_TOL * dist(m.0, m.1),
+                };
+                let bare = (on(&cut_moves[0]) || on(last)).then_some(pierce);
+                let starts: Vec<P> = [bare, path.first().copied(), first_arc.flatten().map(|a| a.2)].into_iter().flatten().collect();
                 let near = starts.iter().copied().min_by(|a, b| dist(last.1, *a).total_cmp(&dist(last.1, *b))).unwrap_or(pierce);
                 let gap = dist(last.1, near);
                 if gap >= CLOSE_TOL && gap <= SHORT_MAX {
                     // On its way, or (its start on a corner) round the corner.
                     let (s, fill, _) = close_fill(last, &starts).filter(|f| dist(last.1, f.0) <= SHORT_MAX).unwrap_or((near, vec![near], None));
-                    short = Some((s, dist(last.1, s)));
+                    let mut from = last.1;
+                    let left: f64 = fill.iter().map(|&q| dist(std::mem::replace(&mut from, q), q)).sum();
+                    short = Some((s, left));
                     path.extend(fill);
                 }
             }
@@ -1479,6 +1488,34 @@ mod progimport_tests {
         let t = "INITPART(1)\r\nNEXT_L(50.,0.,0,1,3)\r\nPROFILE\r\nG01 X100. Y0.\r\nG01 X100. Y50.\r\nG01 X0. Y50.\r\nG01 X0. Y0.\r\nLASTLINE(0,0,0,1,0.,0.,49.,0.,0,0)\r\nENDGEO\r\n";
         let s = read_sub(t).unwrap();
         assert_eq!((s.loops.len(), s.open.len()), (0, 1), "{s:?}");
+    }
+
+    #[test]
+    fn a_round_hole_that_stops_short_ends_again_where_its_lead_out_leaves() {
+        // AL19: a hole of radius 1 cut three quarters round: what is left is
+        // measured along the circle, or the lead-out no longer meets the cut.
+        let t = "INITPART(1)\r\nNEXT_L(0.,0.,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nG03 X-1. Y0. I-1. J0.\r\nLASTLINE(0,0,0,3,-1.,0.,0.,-1.,1.,0.)\r\nLASTLINE(0,0,0,1,0.,-1.,0.,-0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.open.len(), s.leads.len()), (1, 0, 1), "{s:?}");
+        let lp = &s.loops[0];
+        let per: f64 = (0..lp.len()).map(|k| dist(lp[k], lp[(k + 1) % lp.len()])).sum();
+        let end = crate::cnc::point_at(lp, per + s.leads[0].overlap);
+        assert!(dist(end, [0.0, -1.0]) < 0.01, "ends at {end:?}, {} short", -s.leads[0].overlap);
+    }
+
+    #[test]
+    fn a_cut_that_stops_short_closes_where_it_started_not_at_a_near_pierce() {
+        // AL19: a shallow lead-in pierced between the cut's end and its start
+        // isn't part of the hole.
+        let t = "INITPART(1)\r\nNEXT_L(0.55,0.075,0,1,3)\r\nG01 X1. Y0.\r\nPROFILE\r\nG01 X2. Y0.\r\nG01 X2. Y2.\r\nG01 X-1. Y2.\r\nG01 X-1. Y0.\r\nLASTLINE(0,0,0,1,-1.,0.,0.,0.,0,0)\r\nLASTLINE(0,0,0,1,0.,0.,0.5,0.5,0,0)\r\nENDGEO\r\n";
+        let s = read_sub(t).unwrap();
+        assert_eq!((s.loops.len(), s.leads.len()), (1, 1), "{s:?}");
+        assert_eq!((s.loops[0][0], s.leads[0].pierce), ([1.0, 0.0], [0.55, 0.075]));
+        assert!((s.leads[0].overlap + 1.0).abs() < 1e-9, "{:?}", s.leads[0]);
+        // Pierced on the contour (BL24), it does close at the pierce.
+        let t = t.replace("0.55,0.075", "0.55,0.");
+        let s = read_sub(&t).unwrap();
+        assert_eq!(s.loops[0][0], [0.55, 0.0], "{s:?}");
     }
 
     #[test]
