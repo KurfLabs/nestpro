@@ -768,7 +768,7 @@ impl App {
             });
         });
         if self.cut_tool.is_some() {
-            self.manual_mode = false;
+            self.manual_mode = None;
             self.ghost = None;
         }
     }
@@ -952,6 +952,7 @@ impl App {
             crate::controls::sheet_readout(painter, at, text, crate::design::Tone::Warning);
         }
         // --- picking and deleting lines ---
+        if self.manual_mode == Some(crate::manual::Pick::Parts) { return; }
         if resp.clicked() {
             if let Some(w) = resp.interact_pointer_pos().map(to_w) {
                 if let Some(i) = self.cut_list().iter().position(|l| polyline_dist(w, &l.pts) <= tol) {

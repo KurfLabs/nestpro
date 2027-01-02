@@ -87,11 +87,15 @@ pub struct Repeat {
 }
 
 impl App {
-    /// The selected parts on the current sheet (sorted, existing).
-    pub fn selection(&self) -> Vec<usize> {
+    /// Keep click order for Add selected (MM10). Arrangement still uses sorted indices.
+    pub(crate) fn selection_in_order(&self) -> Vec<usize> {
         let Some(p) = self.sel_placed else { return vec![] };
         let n = self.result.sheets.get(self.cur_sheet).map_or(0, |s| s.len());
-        let mut v: Vec<usize> = std::iter::once(p).chain(self.sel_more.iter().copied()).filter(|&i| i < n).collect();
+        std::iter::once(p).chain(self.sel_more.iter().copied()).filter(|&i| i < n).collect()
+    }
+
+    pub fn selection(&self) -> Vec<usize> {
+        let mut v = self.selection_in_order();
         v.sort_unstable();
         v.dedup();
         v
@@ -112,12 +116,12 @@ impl App {
     }
 
     fn toggle_selected(&mut self, i: usize) {
-        let mut v = self.selection();
+        let mut v = self.selection_in_order();
         match v.iter().position(|&k| k == i) {
             Some(k) => {
                 v.remove(k);
             }
-            None => v.insert(0, i),
+            None => v.push(i),
         }
         self.set_selection(v);
     }
@@ -277,7 +281,7 @@ impl App {
     /// The Nesting screen's keys for the selected parts (HM1, HM5, HM6).
     pub fn sheet_keys(&mut self, ctx: &egui::Context) {
         // Only a text box being typed in keeps the keys (a focused button doesn't).
-        if !design::workspace_keys(ctx) || self.ghost.is_some() || self.cut_tool.is_some() || self.manual_mode || self.drag.is_some() || self.turn_drag.is_some() || self.carry.is_some() || self.result.sheets.is_empty() {
+        if !design::workspace_keys(ctx) || self.ghost.is_some() || self.cut_tool.is_some() || self.manual_mode.is_some() || self.drag.is_some() || self.turn_drag.is_some() || self.carry.is_some() || self.result.sheets.is_empty() {
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -417,10 +421,10 @@ impl App {
             // Where the button went down, so a quick drag takes the part pressed on.
             if let Some(pp) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                 let w = to_w(pp);
-                // A straight cut line under the pointer moves ("Modify Edge").
-                if self.cut_drag_begin(w, (crate::cutoff::LINE_PICK_PX / s) as f64) {
+                // MM11: Pick parts owns the stroke even across a remnant line.
+                if self.manual_mode != Some(crate::manual::Pick::Parts) && self.cut_drag_begin(w, (crate::cutoff::LINE_PICK_PX / s) as f64) {
                     self.panning = false;
-                } else if self.manual_mode {
+                } else if self.manual_mode.is_some() {
                     // A drag sweeps or boxes whole parts (MM8, MM9; manual.rs).
                     self.panning = false;
                 } else if let Some(i) = hit(self, w) {
@@ -473,7 +477,7 @@ impl App {
             }
             self.panning = false;
         }
-        if resp.clicked() && !self.manual_mode {
+        if resp.clicked() && self.manual_mode.is_none() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 match hit(self, to_w(pp)) {
                     Some(i) if mods.shift || mods.command => self.toggle_selected(i),
@@ -587,7 +591,7 @@ impl App {
             && self.screen == crate::Screen::Nesting
             && self.ghost.is_none()
             && self.cut_tool.is_none()
-            && !self.manual_mode
+            && self.manual_mode.is_none()
             && c.copies.len() == r.names.len()
             && c.copies.iter().zip(&r.names).all(|(p, n)| {
                 self.parts.get(p.part).is_some_and(|q| {
@@ -608,7 +612,7 @@ impl App {
                 && self.screen == crate::Screen::Nesting
                 && self.ghost.is_none()
                 && self.cut_tool.is_none()
-                && !self.manual_mode
+                && self.manual_mode.is_none()
         })
     }
 
@@ -955,7 +959,7 @@ impl App {
 
     pub(crate) fn box_selection(&self, win: &Window, add: bool) -> Vec<usize> {
         let Some(sheet) = self.result.sheets.get(self.cur_sheet) else { return vec![] };
-        let keep = if add { self.selection() } else { vec![] };
+        let keep = if add { self.selection_in_order() } else { vec![] };
         arrange::box_selection(&self.parts, sheet, win, keep)
     }
 

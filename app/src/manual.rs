@@ -1,9 +1,6 @@
-//! Manual machining on the sheet, like the original's manual cutting
-//! (see MECHANICS.md "Manual machining"): pick contours one by one in
-//! the order they should be cut; where you click is where the cut starts, and the
-//! direction can be reversed. A sweep across parts, or a box round them, takes
-//! whole parts (MM8, MM9; `engine::sheetpick`, with the cut technology panel's
-//! gestures). Picked contours and parts are cut first, the rest automatically.
+//! Manual cutting on a nested sheet. Pick contours to set a start and
+//! direction (MM4), or add whole copies by click, selection, sweep or box
+//! (MM8–MM11). The remaining cuts follow automatically.
 
 use crate::cnc::{self, ManualCut};
 use crate::cutpanel::{self, Gesture};
@@ -18,7 +15,67 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, 
 /// Pick tolerance around a contour, in screen pixels (like element capture).
 pub const PICK_PX: f32 = 8.0;
 
+/// Half the drawn edge width in pixels (MM10).
+const PART_EDGE_PX: f32 = 1.5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    Parts,
+    Contours,
+}
+
+/// MM11: a click is a short sweep. Read all samples in sequence so a
+/// corner made between two frames cannot cut across a different part.
+fn part_gestures(ui: &egui::Ui, resp: &egui::Response, map: &crate::view::Map, sweeping: bool) -> Vec<Gesture> {
+    use egui::{Event, PointerButton::Primary};
+    let owns_press = resp.is_pointer_button_down_on() || resp.clicked_by(Primary);
+    ui.input(|input| {
+        let mut out = vec![];
+        let mut held = sweeping;
+        for event in &input.events {
+            match *event {
+                Event::PointerButton { pos, button: Primary, pressed: true, .. } if owns_press && resp.rect.contains(pos) => {
+                    out.push(Gesture::SweepStart(map.world(pos)));
+                    held = true;
+                }
+                Event::PointerMoved(pos) if held => out.push(Gesture::SweepTo(map.world(pos))),
+                Event::PointerButton { pos, button: Primary, pressed: false, .. } if held => {
+                    out.extend([Gesture::SweepTo(map.world(pos)), Gesture::SweepEnd]);
+                    held = false;
+                }
+                _ => {}
+            }
+        }
+        out
+    })
+}
+
 impl App {
+    fn toggle_pick(&mut self, target: Pick) {
+        self.manual_box = None;
+        self.manual_sweep = None;
+        if self.manual_mode == Some(target) {
+            self.manual_mode = None;
+            self.status.clear();
+            return;
+        }
+        self.cancel_carry();
+        self.stop_ghost();
+        self.cut_tool = None;
+        self.cut_draft.clear();
+        self.ssim = None;
+        self.manual_mode = Some(target);
+        self.status = "Picked cuts go first. The rest of the sheet follows automatically.".into();
+    }
+
+    /// MM10: a single placement or an existing selection in click order.
+    pub(crate) fn manual_parts(&mut self, ids: &[usize]) {
+        self.manual_apply(|parts, sheet, list| {
+            let done = sheetpick::picked(parts, sheet, list);
+            sheetpick::take(parts, sheet, list, &sheetpick::listed(&done, ids))
+        });
+    }
+
     fn manual_list(&mut self) -> &mut Vec<ManualCut> {
         let s = self.cur_sheet;
         if self.manual_cuts.len() <= s {
@@ -36,6 +93,9 @@ impl App {
         match f(&parts, &sheet, self.manual_list()) {
             Ok(msg) => {
                 self.push_undo(before);
+                self.mark_cam_changed();
+                self.ssim = None;
+                self.show_path = true;
                 self.refresh();
                 self.status = msg;
             }
@@ -58,7 +118,11 @@ impl App {
     /// The sweep in progress goes in (MM8): when the button is let go, or on Esc.
     fn manual_sweep_end(&mut self) {
         if let Some((sweep, _)) = self.manual_sweep.take() {
-            self.manual_take(&sweep.got);
+            if self.manual_mode == Some(Pick::Parts) && sweep.got == Gathered::default() {
+                self.status = sheetpick::MISS.into();
+            } else {
+                self.manual_take(&sweep.got);
+            }
         }
     }
 
@@ -77,6 +141,8 @@ impl App {
         if !self.manual_list().is_empty() {
             self.checkpoint();
             let msg = sheetpick::undo(self.manual_list());
+            self.mark_cam_changed();
+            self.ssim = None;
             self.refresh();
             self.status = msg.unwrap_or_default();
         }
@@ -85,31 +151,41 @@ impl App {
     pub fn manual_clear(&mut self) {
         if !self.manual_list().is_empty() {
             self.checkpoint();
+            self.mark_cam_changed();
+            self.ssim = None;
         }
         self.manual_list().clear();
         self.refresh();
         self.status = "Manual cuts cleared — the whole sheet is cut automatically.".into();
     }
 
-    /// Sheet tab group: pick contours, reverse, undo, clear.
+    /// Pick the next parts or contours on the current sheet.
     pub fn ribbon_manual(&mut self, ui: &mut egui::Ui) {
-        let has = !self.result.sheets.is_empty();
+        let has = self.result.sheets.get(self.cur_sheet).is_some_and(|sheet| !sheet.is_empty());
+        let selected = self.selection_in_order();
         let picks = self.manual_cuts.get(self.cur_sheet).map_or(0, |v| v.len());
         ribbon_group(ui, "Manual cutting", |ui| {
-            if ribbon_button(ui, Icon::PickOrder, "Pick\ncontours", self.manual_mode, has,
-                "Click contours on the sheet in the order they should be cut; the cut starts where you click. Drag across parts to take them whole in the order you pass them, or draw a box round parts from open space. Holes of a part are always cut before its outside, and parts sitting in a hole before that hole.")
-                .clicked()
-            {
-                self.manual_mode = !self.manual_mode;
-                self.status = if self.manual_mode { "Manual cutting: click contours in cutting order, or drag across parts (or box them) to take them whole (Esc to stop).".into() } else { String::new() };
+            // ui-check sheets-machining picking_whole_copies_changes_the_path_in_click_order
+            if ribbon_button(ui, Icon::PickOrder, "Pick\nparts", self.manual_mode == Some(Pick::Parts), has,
+                "Click parts or hold the left button and sweep across them in cutting order. Parts inside a hole go before the hole. The rest of the sheet follows automatically. Press Esc to finish.").clicked() {
+                self.toggle_pick(Pick::Parts);
             }
-            if ribbon_button(ui, Icon::Reverse, "Reverse\ndirection", self.manual_reverse, has,
+            // ui-check sheets-machining add_selected_keeps_click_order_as_one_pick
+            if ribbon_button(ui, Icon::Shapes, "Add\nselected", false, !selected.is_empty(),
+                "Add the selected parts to the cut order in the order you selected them. Undo pick takes back this group.").clicked() {
+                self.manual_parts(&selected);
+            }
+            if ribbon_button(ui, Icon::Contours, "Pick\ncontours", self.manual_mode == Some(Pick::Contours), has,
+                "Click a contour where its cut should start. Drag across parts or box them to take them whole. Holes go before the outside.").clicked() {
+                self.toggle_pick(Pick::Contours);
+            }
+            if ribbon_button(ui, Icon::Reverse, "Reverse\ndirection", self.manual_reverse, has && self.manual_mode != Some(Pick::Parts),
                 "Cut the next picked contours the other way round (Shift+click does it for one pick)")
                 .clicked()
             {
                 self.manual_reverse = !self.manual_reverse;
             }
-            if ribbon_button(ui, Icon::Undo, "Undo\npick", false, picks > 0, "Take back the last pick: one contour, or every part of the last sweep or box").clicked() {
+            if ribbon_button(ui, Icon::Undo, "Undo\npick", false, picks > 0, "Take back one click, selection, sweep or box").clicked() {
                 self.manual_undo();
             }
             if ribbon_button(ui, Icon::Remove, "Clear", false, picks > 0, "Back to fully automatic cutting").clicked() {
@@ -117,20 +193,21 @@ impl App {
             }
             ui.vertical(|ui| {
                 ui.add_space(10.0);
-                ui.label(RichText::new(format!("{picks} picked")).size(12.0).color(th().text_dim));
+                // MM11: count the same copies the live badges show.
+                let preview = self.manual_sweep.as_ref().map_or(0, |(sweep, _)| sweep.got.add.len());
+                ui.label(RichText::new(format!("{} picked", picks + preview)).size(12.0).color(th().text_dim));
                 ui.label(RichText::new("rest automatic").size(11.0).color(th().text_dim));
             });
         });
     }
 
-    /// On the sheet canvas while picking: highlight the contour under the pointer
-    /// with its start point and direction, and pick it on a click; sweep or
-    /// box whole parts with a drag (MM8, MM9).
+    /// Highlight and pick the whole copy or a single contour under the pointer.
+    /// Pick parts always sweeps. Pick contours also allows a box from open space.
     pub fn manual_canvas(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, map: &crate::view::Map, scale: f32) {
         let to_w = |q: Pos2| map.world(q);
         // A sweep or box left over from a drag this canvas didn't see end
         // (picking was switched off meanwhile) is dropped.
-        if !ui.input(|i| i.pointer.primary_down()) && !resp.drag_stopped() {
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) && !resp.drag_stopped() {
             self.manual_sweep = None;
             self.manual_box = None;
         }
@@ -138,36 +215,50 @@ impl App {
             // A sweep still held goes in first, as on the part screen (CO11).
             self.manual_sweep_end();
             self.manual_box = None;
-            self.manual_mode = false;
+            self.manual_mode = None;
             return;
         }
-        let tol = (PICK_PX / scale.max(1e-6)) as f64;
+        let pixels = if self.manual_mode == Some(Pick::Parts) { PART_EDGE_PX } else { PICK_PX };
+        let tol = (pixels / scale.max(1e-6)) as f64;
         let s = self.cur_sheet;
         let Some(sheet) = self.result.sheets.get(s) else { return };
         if let Some(hp) = resp.hover_pos() {
-            if let Some((i, ci, q)) = cnc::nearest_contour(&self.parts, sheet, to_w(hp), tol) {
-                let pts = cnc::sheet_contours(&self.parts[sheet[i].part], &sheet[i]).swap_remove(ci).0;
-                let done = self.manual_cuts.get(s).is_some_and(|v| v.iter().any(|m| m.placed == i && m.contour == ci));
-                let col = if done { th().text_dim } else { th().accent };
-                map.line(painter, &pts, true, Stroke::new(3.0, col));
-                painter.circle_filled(map.pt(q), 5.0, Color32::from_rgb(248, 80, 90));
-                ui.ctx().set_cursor_icon(if done { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::Crosshair });
-            }
-            if resp.clicked() {
-                let shift = ui.input(|i| i.modifiers.shift);
-                self.manual_reverse ^= shift;
-                self.manual_pick(to_w(hp), tol);
-                self.manual_reverse ^= shift;
+            if self.manual_mode == Some(Pick::Parts) {
+                // MM10: allow a click on the drawn stroke as well as the material.
+                let hit = sheetpick::part_at(&self.parts, sheet, to_w(hp), tol);
+                if let Some(i) = hit {
+                    let pl = &sheet[i];
+                    let part = &self.parts[pl.part];
+                    let contours = cnc::sheet_contours(part, pl);
+                    let done = self.manual_cuts.get(s).is_some_and(|v| v.iter().any(|m|
+                        m.placed == i && (m.whole.is_some() || m.contour == contours.len() - 1)));
+                    let col = if done { th().text_dim } else { th().accent };
+                    for (pts, _) in contours {
+                        map.line(painter, &pts, true, Stroke::new(3.0, col));
+                    }
+                    ui.ctx().set_cursor_icon(if done { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::PointingHand });
+                }
+            } else {
+                if let Some((i, ci, q)) = cnc::nearest_contour(&self.parts, sheet, to_w(hp), tol) {
+                    let pts = cnc::sheet_contours(&self.parts[sheet[i].part], &sheet[i]).swap_remove(ci).0;
+                    let done = self.manual_cuts.get(s).is_some_and(|v| v.iter().any(|m| m.whole.is_none() && m.placed == i && m.contour == ci));
+                    let col = if done { th().text_dim } else { th().accent };
+                    map.line(painter, &pts, true, Stroke::new(3.0, col));
+                    painter.circle_filled(map.pt(q), 5.0, Color32::from_rgb(248, 80, 90));
+                    ui.ctx().set_cursor_icon(if done { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::Crosshair });
+                }
+                if resp.clicked() {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    self.manual_reverse ^= shift;
+                    self.manual_pick(to_w(hp), tol);
+                    self.manual_reverse ^= shift;
+                }
             }
         }
         self.manual_gestures(ui, painter, resp, map, tol);
     }
 
-    /// Sweeps and boxes over the sheet's parts (MM8, MM9), with the cut
-    /// technology panel's gestures: a drag that starts on a contour sweeps
-    /// whole parts, one from open space draws a box. A click is left to
-    /// `manual_canvas` (one contour, MM4). Space + drag and the middle
-    /// button still pan, and a straight cut line under the pointer moves.
+    /// MM8–MM11: both tools share the numbered preview and one undo step.
     fn manual_gestures(&mut self, ui: &egui::Ui, painter: &egui::Painter, resp: &egui::Response, map: &crate::view::Map, half: f64) {
         let to_w = |q: Pos2| map.world(q);
         if ui.input(|i| i.key_down(egui::Key::Space)) || self.cut_drag.is_some() {
@@ -178,21 +269,26 @@ impl App {
         let s = self.cur_sheet;
         let Some(sheet) = self.result.sheets.get(s).cloned() else { return };
         let picked = |app: &App| sheetpick::picked(&app.parts, &sheet, app.manual_cuts.get(s).map_or(&[][..], |v| v.as_slice()));
-        // Only a drag that starts needs the contours, to tell a sweep from a box.
-        let list = if resp.drag_started_by(egui::PointerButton::Primary) { sheetpick::contours(&self.parts, &sheet) } else { vec![] };
-        let mut box_from = self.manual_box.take();
-        let gs = cutpanel::gestures(ui, resp, painter, &list, &to_w, half, self.manual_sweep.is_some(), &mut box_from);
-        self.manual_box = box_from;
+        let whole = self.manual_mode == Some(Pick::Parts);
+        let gs = if whole {
+            part_gestures(ui, resp, map, self.manual_sweep.is_some())
+        } else {
+            // Pick contours still draws a box from open space (MM9).
+            let list = if resp.drag_started_by(egui::PointerButton::Primary) { sheetpick::contours(&self.parts, &sheet) } else { vec![] };
+            cutpanel::gestures(ui, resp, painter, &list, &to_w, half, self.manual_sweep.is_some(), &mut self.manual_box)
+        };
         for g in gs {
             match g {
                 Gesture::Click(_) => {}
                 Gesture::SweepStart(at) => {
                     let done = picked(self);
-                    self.manual_sweep = Some((PartSweep::start(&self.parts, &sheet, &done, at, half), done));
+                    let start = if whole { PartSweep::press } else { PartSweep::start };
+                    self.manual_sweep = Some((start(&self.parts, &sheet, &done, at, half), done));
                 }
                 Gesture::SweepTo(at) => {
                     if let Some((sweep, done)) = self.manual_sweep.as_mut() {
-                        sweep.to(&self.parts, &sheet, done, at, half);
+                        // Follow the stroke itself. A wide aperture can catch the next row.
+                        sweep.to(&self.parts, &sheet, done, at, if whole { 0.0 } else { half });
                     }
                 }
                 Gesture::SweepEnd => self.manual_sweep_end(),
@@ -259,7 +355,7 @@ mod tests {
         a.result = NestResult { sheets: vec![vec![at(100.0), at(300.0), at(500.0)]], formats: vec![SheetFormat::rect(2000.0, 1000.0)], method: String::new(), tried: 0 };
         a.cur_sheet = 0;
         a.manual_cuts.clear();
-        a.manual_mode = true;
+        a.manual_mode = Some(Pick::Contours);
         a.refresh();
         a.undo.clear();
         a
@@ -306,6 +402,126 @@ mod tests {
 
     fn picks(a: &App) -> Vec<(usize, Option<u32>)> {
         a.manual_cuts.first().map_or(vec![], |v| v.iter().map(|m| (m.placed, m.whole)).collect())
+    }
+
+    /// Use the ribbon's accessible label so this also exercises the actual buttons.
+    fn ribbon_click(a: &mut App, name: &str) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut frame = |events| ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            ui.horizontal(|ui| a.ribbon_manual(ui));
+        });
+        frame(vec![]).textures_delta.clear();
+        let tree = frame(vec![]).platform_output.accesskit_update.unwrap();
+        let b = tree.nodes.iter().find(|(_, n)| n.label() == Some(name)).unwrap().1.bounds().unwrap();
+        let pos = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        frame(vec![Event::PointerMoved(pos)]).textures_delta.clear();
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn picking_whole_copies_changes_the_path_in_click_order() {
+        let mut a = app();
+        ribbon_click(&mut a, "Pick parts");
+        assert_eq!(a.manual_mode, Some(Pick::Parts));
+        for x in [550.0, 150.0, 550.0, 250.0] {
+            drag(&mut a, &[[x, 125.0]]);
+        }
+        assert_eq!(picks(&a), vec![(2, Some(1)), (0, Some(2))]);
+        assert_eq!(a.undo.len(), 2);
+        assert!(a.show_path);
+        assert_eq!(a.plans[0].contours.iter().map(|c| c.part_no).collect::<Vec<_>>(), [3, 1, 2]);
+        ribbon_click(&mut a, "Undo pick");
+        assert_eq!(picks(&a), vec![(2, Some(1))]);
+        let ctx = egui::Context::default();
+        let esc = Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        ctx.run_ui(RawInput { events: vec![esc], ..Default::default() }, |ui| {
+            let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+            a.manual_canvas(ui, &painter, &resp, &crate::view::Map::identity(), 1.0);
+        }).textures_delta.clear();
+        assert_eq!(a.manual_mode, None);
+        assert_eq!(picks(&a), vec![(2, Some(1))]);
+    }
+
+    #[test]
+    fn pick_parts_sweeps_up_from_empty_sheet_and_previews_the_order_before_release() {
+        let mut a = app();
+        ribbon_click(&mut a, "Pick parts");
+        // Three plates stacked vertically with the first placement at the top.
+        for (i, pl) in a.result.sheets[0].iter_mut().enumerate() {
+            pl.x = 100.0;
+            pl.y = 100.0 + 100.0 * i as f64;
+        }
+        a.refresh();
+        let ctx = egui::Context::default();
+        let frame = |a: &mut App, events| {
+            ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+                a.sheet_pointer(ui, &resp, &|p| [p.x as f64, p.y as f64], 1.0);
+                a.manual_canvas(ui, &painter, &resp, &crate::view::Map::identity(), 1.0);
+            }).textures_delta.clear();
+        };
+        let at = |y| Pos2::new(150.0, y);
+        let button = |y, pressed| Event::PointerButton { pos: at(y), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&mut a, vec![Event::PointerMoved(at(400.0))]);
+        frame(&mut a, vec![button(400.0, true)]);
+        // Pass right through #3 between frames and double back over #2.
+        frame(&mut a, vec![Event::PointerMoved(at(225.0)), Event::PointerMoved(at(325.0))]);
+        assert!(a.manual_box.is_none());
+        assert_eq!(a.manual_sweep.as_ref().unwrap().0.got.add, [2, 1]);
+        assert!(picks(&a).is_empty());
+        // The release alone crosses #1.
+        frame(&mut a, vec![button(125.0, false)]);
+        assert!(a.manual_sweep.is_none());
+        assert_eq!(picks(&a), [(2, Some(1)), (1, Some(1)), (0, Some(1))]);
+        assert_eq!(a.plans[0].contours.iter().map(|c| c.part_no).collect::<Vec<_>>(), [3, 2, 1]);
+        a.manual_undo();
+        assert!(picks(&a).is_empty());
+    }
+
+    #[test]
+    fn a_sweep_can_begin_and_end_inside_a_copy_and_skip_an_already_picked_copy() {
+        let mut a = app();
+        a.manual_mode = Some(Pick::Parts);
+        drag(&mut a, &[[330.0, 125.0], [370.0, 125.0]]);
+        assert_eq!(picks(&a), [(1, Some(1))]);
+        drag(&mut a, &[[550.0, 125.0], [150.0, 125.0], [550.0, 125.0]]);
+        assert_eq!(picks(&a), [(1, Some(1)), (2, Some(2)), (0, Some(2))]);
+        a.undo();
+        assert_eq!(picks(&a), [(1, Some(1))]);
+        drag(&mut a, &[[450.0, 155.0], [70.0, 155.0]]);
+        assert_eq!(picks(&a), [(1, Some(1))], "a nearby row stays clear");
+    }
+
+    #[test]
+    fn add_selected_keeps_click_order_as_one_pick() {
+        let mut a = app();
+        a.manual_mode = None;
+        a.set_selection(vec![]);
+        let ctx = egui::Context::default();
+        ctx.run_ui(RawInput::default(), |ui| {
+            let _ = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        }).textures_delta.clear();
+        for x in [550.0, 150.0, 350.0] {
+            let pos = Pos2::new(x, 125.0);
+            let modifiers = Modifiers::SHIFT;
+            for pressed in [true, false] {
+                let events = vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }];
+                ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    let (resp, _) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+                    a.sheet_pointer(ui, &resp, &|p| [p.x as f64, p.y as f64], 1.0);
+                }).textures_delta.clear();
+            }
+        }
+        assert_eq!(a.selection(), [0, 1, 2]);
+        ribbon_click(&mut a, "Add selected");
+        assert_eq!(picks(&a), vec![(2, Some(1)), (0, Some(1)), (1, Some(1))]);
+        assert!(a.show_path);
+        ribbon_click(&mut a, "Undo pick");
+        assert!(picks(&a).is_empty());
     }
 
     #[test]

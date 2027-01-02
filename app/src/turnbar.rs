@@ -160,7 +160,7 @@ impl App {
             && self.ghost.is_none()
             && self.cut_tool.is_none()
             && self.cut_drag.is_none()
-            && !self.manual_mode
+            && self.manual_mode.is_none()
             && self.carry.is_none()
             && self.drag.is_none()
             && self.turn_drag.is_none()

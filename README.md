@@ -105,6 +105,29 @@ select a row and choose **Remove tube part**. **Ctrl+Z** restores the parts.
 To take just one copy off a sheet, double-click the layout in **Sheet nests**
 to open it, select the copy on the sheet and press **Delete**.
 
+## Choose the cut order on a nested sheet
+
+Open the sheet and choose **Machining → Pick parts**. Click individual
+copies or hold the left mouse button and sweep across them in cutting
+order. Start on a part or in empty space. Numbers appear as you go.
+Crossing the same part again leaves it in its first position.
+
+Release to add the sweep and see the updated path. Press **Esc** to finish.
+The remaining parts follow automatically. A copy inside a hole always
+goes before the hole, and a part’s holes go before its outline.
+
+If you already selected parts on the sheet with **Shift+click** or
+**Ctrl+click**, choose **Add selected** to add them in click order.
+**Undo pick** takes back one click, one sweep or one group of selected parts.
+**Clear cut order** restores automatic sheet order.
+
+Use **Pick contours** to set where a cut starts. **Shift+click** reverses
+that cut. Check the route in **Simulation** before exporting.
+
+Agents can use `cut-order mode=parts sheet=1 items=3,1,2` or pick one copy
+at a time with `cut-order mode=parts sheet=1 x=150 y=80` in sheet mm.
+To sweep up a column, use `cut-order mode=parts sheet=1 points="150,20;150,900" tol=0`.
+
 ## Repeat sheet parts
 
 Open **Part Library** in the parts tray or **Jobs → Parts from library**.

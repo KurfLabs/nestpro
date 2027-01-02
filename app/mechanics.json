@@ -1270,6 +1270,28 @@
    "estimated": true
   },
   {
+   "name": "pick whole copies on a nested sheet",
+   "group": "manual machining",
+   "value": "Pick parts adds one copy per click. Add selected appends a group in selection order. Show the path and finish unpicked parts automatically, keeping parts in holes first.",
+   "source": "MM10",
+   "estimated": true
+  },
+  {
+   "name": "whole part pick edge tolerance after checking material",
+   "group": "manual machining",
+   "value": 1.5,
+   "unit": "px",
+   "source": "MM10",
+   "estimated": true
+  },
+  {
+   "name": "left button sweep in Pick parts",
+   "group": "manual machining",
+   "value": "Start anywhere on the sheet. Number the first copy under the pointer and each copy crossed once in encounter order. Release to add the group as one undo step.",
+   "source": "MM11",
+   "estimated": true
+  },
+  {
    "name": "text picked by its box sides or inside its box",
    "group": "texts",
    "value": true,

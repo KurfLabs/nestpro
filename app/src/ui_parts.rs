@@ -1480,6 +1480,8 @@ pub(crate) fn command_help(resp: egui::Response, icon: Icon, label: &str, help: 
             Icon::Hole | Icon::Slot | Icon::Rectangle => "Select a tube part first.",
             Icon::Arrow(Dir::Up) => "Select a feature with an earlier cut.",
             Icon::Arrow(Dir::Down) => "Select a feature with a later cut.",
+            Icon::Reverse if label == "Reverse\ndirection" => "Use Pick contours to choose a cutting direction.",
+            Icon::Shapes if label == "Add\nselected" => "Select one or more parts on the sheet first.",
             Icon::NestSheet => "Choose a sheet with parts on it.",
             Icon::Remove if label == "Remove feature" => "Select a tube feature first.",
             Icon::Rotate if label == "Rotate\nremnant" => "Use a shaped remnant with no parts or lines on it.",
@@ -4334,7 +4336,9 @@ impl App {
             let line = if g.dragging { "Release to place  ·  R turn  ·  M mirror  ·  Esc cancel" }
                 else { "Click to place  ·  R turn  ·  M mirror  ·  Enter auto  ·  Esc stop" };
             Some(("Place", line, "R or Space turns the part. Enter finds a free spot. Esc or right-click cancels."))
-        } else if self.manual_mode {
+        } else if self.manual_mode == Some(crate::manual::Pick::Parts) {
+            Some(("Pick parts", "Click or sweep across parts  ·  Esc finish", "Hold the left button and sweep in cut order. Release to add the group. The rest of the sheet follows automatically."))
+        } else if self.manual_mode.is_some() {
             Some(("Manual cuts", "Click contours  ·  Drag across parts  ·  Esc finish", "Pick contours in cutting order. Drag across parts or box them to take them whole."))
         } else if self.pattern_on() {
             Some(("Pattern", "Click to place each copy  ·  Esc stop", "Each copy uses pieces left to place. The app asks before adding extras."))

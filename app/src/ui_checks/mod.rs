@@ -147,7 +147,7 @@ fn selection(app: &App) -> BTreeSet<String> {
         ("path", app.show_path),
         ("ring", app.radial.is_some()),
         ("ghost", app.ghost.is_some()),
-        ("manual", app.manual_mode),
+        ("manual", app.manual_mode.is_some()),
         ("program", app.show_program),
         ("options", app.options_open),
         ("notice", !app.toasts.is_empty()),

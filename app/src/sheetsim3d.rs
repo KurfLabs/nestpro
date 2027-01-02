@@ -152,7 +152,7 @@ impl App {
     /// The shown sheet is played in 3D now. A tool that works on the flat
     /// sheet brings the drawing back.
     pub fn sim3d_shown(&self) -> bool {
-        self.sim3d.on && self.ssim.is_some() && !self.manual_mode && self.cut_tool.is_none() && self.ghost.is_none() && !self.sheet_ops_total().0.is_empty()
+        self.sim3d.on && self.ssim.is_some() && self.manual_mode.is_none() && self.cut_tool.is_none() && self.ghost.is_none() && !self.sheet_ops_total().0.is_empty()
     }
 
     /// The shown sheet's run, made again only when something in it changed.
