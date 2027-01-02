@@ -6,13 +6,22 @@
 //! picks, in its own cut order (`cnc::cut_jobs`). The window turns pointer
 //! moves into these calls (with the cut technology panel's gestures,
 //! `cutpanel::gestures`), and the agents' `cut-order parts` makes the same
-//! calls. A click still picks one contour (`manual_pick`, MM4).
+//! calls. Clicks pick whole parts (MM10) or contours (`manual_pick`, MM4).
 
 use super::selection::Window;
 use crate::cnc::{self, ManualCut};
 use crate::cutpanel;
 use crate::dxf::{Contour, ContourState};
 use crate::nest::{Part, Placed, SheetSpec, P};
+
+/// MM10: prefer the material beneath the pointer to any nearby edge.
+/// A copy nested in a hole is a separate target, even in a tight nest.
+pub fn part_at(parts: &[Part], placed: &[Placed], p: P, tol: f64) -> Option<usize> {
+    placed.iter().rposition(|pl| crate::nest::placed_contains(parts, pl, p))
+        .or_else(|| cnc::nearest_contour(parts, placed, p, tol).map(|(i, _, _)| i))
+}
+
+pub const MISS: &str = "No part there. Pick the material or edge of a part on this sheet.";
 
 /// The placed parts the sheet's picks so far finish (MM8): the picks cut
 /// their outline, so they are cut whole already. That is a part taken whole,
@@ -86,6 +95,16 @@ pub struct PartSweep {
 }
 
 impl PartSweep {
+    /// MM11: start with the copy under the button, even when the entire
+    /// stroke stays inside its material. Empty sheet can start a sweep too.
+    pub fn press(parts: &[Part], placed: &[Placed], done: &[bool], at: P, tol: f64) -> PartSweep {
+        let mut s = PartSweep { last: at, got: Gathered::default() };
+        if let Some(i) = part_at(parts, placed, at, tol) {
+            s.got.meet(i, done);
+        }
+        s
+    }
+
     /// A sweep from `at` (sheet mm): the part whose contour is under the
     /// pointer is taken at once. `done` is `picked`; `half` the pick
     /// aperture, mm.
@@ -115,11 +134,11 @@ impl PartSweep {
 }
 
 /// The parts a sweep along `path` (sheet mm, from its first point) takes
-/// (MM8): in the order the pointer passes over them, each once, those the
+/// (MM8, MM11): in the order the pointer passes over them, each once, those the
 /// picks already finish (`done`) skipped.
 pub fn sweep(parts: &[Part], placed: &[Placed], done: &[bool], path: &[P], half: f64) -> Gathered {
     let Some(&first) = path.first() else { return Gathered::default() };
-    let mut s = PartSweep::start(parts, placed, done, first, half);
+    let mut s = PartSweep::press(parts, placed, done, first, half);
     for &p in &path[1..] {
         s.to(parts, placed, done, p, half);
     }
@@ -178,8 +197,8 @@ pub fn take(parts: &[Part], placed: &[Placed], list: &mut Vec<ManualCut>, g: &Ga
     Ok(format!("Manual cut: {} taken whole, {what}{skipped}.", numbers(&g.add)))
 }
 
-/// Undo pick (MM9): take back the sheet's last command, one contour picked
-/// by a click or every part of the last sweep or box. Returns the status
+/// Undo pick (MM9, MM10): take back one click or the group added by
+/// a selection, sweep or box. Returns the status
 /// line, or `None` when nothing is picked.
 pub fn undo(list: &mut Vec<ManualCut>) -> Option<String> {
     let last = list.pop()?;
@@ -189,7 +208,7 @@ pub fn undo(list: &mut Vec<ManualCut>) -> Option<String> {
         back.push(list.pop().unwrap().placed);
     }
     back.reverse();
-    Some(format!("Last sweep or box taken back: {} back to the automatic order.", numbers(&back)))
+    Some(format!("Last pick removed: {} back to the automatic order.", numbers(&back)))
 }
 
 /// Where the sheet's order badges go, M1, M2… (MM8): the picks in the order
@@ -238,6 +257,17 @@ mod tests {
     }
 
     const NONE: [bool; 5] = [false; 5];
+
+    #[test]
+    fn pick_material_or_an_edge_but_leave_open_scrap_alone() {
+        let (parts, placed) = sheet();
+        let at = |p| part_at(&parts, &placed, p, 1.5);
+        assert_eq!(at([160.0, 350.0]), Some(4), "inside the nested copy");
+        assert_eq!(at([120.0, 350.0]), None, "in the hole beside the copy");
+        assert_eq!(at([50.0, 310.0]), Some(3), "on the frame");
+        assert_eq!(at([9.0, 35.0]), Some(1), "on the edge stroke");
+        assert_eq!(at([7.0, 35.0]), None);
+    }
 
     #[test]
     fn a_sweep_takes_parts_in_the_order_it_passes_them() {
@@ -344,8 +374,8 @@ mod tests {
         let wholes: Vec<Option<u32>> = list.iter().map(|m| m.whole).collect();
         assert_eq!(wholes, vec![None, Some(1), Some(1), Some(2), None]);
         assert_eq!(undo(&mut list).unwrap(), "Last manual pick removed.");
-        assert_eq!(undo(&mut list).unwrap(), "Last sweep or box taken back: #4 back to the automatic order.");
-        assert_eq!(undo(&mut list).unwrap(), "Last sweep or box taken back: #2 and #3 back to the automatic order.");
+        assert_eq!(undo(&mut list).unwrap(), "Last pick removed: #4 back to the automatic order.");
+        assert_eq!(undo(&mut list).unwrap(), "Last pick removed: #2 and #3 back to the automatic order.");
         assert_eq!(list.len(), 1);
         assert_eq!(undo(&mut list).unwrap(), "Last manual pick removed.");
         assert_eq!(undo(&mut list), None);

@@ -5960,6 +5960,26 @@ fn parts_taken_whole_are_cut_first_in_that_order_each_in_its_own_order() {
     verify_clean(&mut s);
 }
 
+#[test]
+fn click_copies_by_position_then_finish_the_sheet_automatically() {
+    let d = dir("sheet_pick_xy");
+    let mut s = ordered_plate_job(&d, false, "3, 1, 2", &TURNED);
+    for i in [4, 2] {
+        let pl = turned_copy(i);
+        let point = pl.map([10.0, 10.0]);
+        let args = json!({"mode":"parts", "x":point[0], "y":point[1]});
+        let r = call(&mut s, "cut-order", None, args.clone());
+        assert_eq!(r["data"]["added"], json!([i]), "{r}");
+        assert!(err(&mut s, "cut-order", args).contains("already picked"));
+    }
+    assert!(err(&mut s, "cut-order", json!({"mode":"parts", "x":300, "y":300})).contains("No part"));
+    assert!(err(&mut s, "cut-order", json!({"mode":"parts", "x":300, "items":"1"})).contains("one of"));
+    assert_eq!(iso_parts(&mut s, 1), vec![4, 2, 1, 3]);
+    call(&mut s, "cut-order", None, json!({"mode":"undo"}));
+    assert_eq!(iso_parts(&mut s, 1), vec![4, 1, 2, 3]);
+    verify_clean(&mut s);
+}
+
 /// Where `TURNED` puts each copy (#1–#4).
 fn turned_copy(k: usize) -> Placed {
     let (x, y, w, h, turns, mirror) = [(50.0, 50.0, 100.0, 300.0, 1, false), (400.0, 50.0, 300.0, 100.0, 2, false), (50.0, 500.0, 100.0, 300.0, 3, true), (400.0, 500.0, 300.0, 100.0, 0, true)][k - 1];
@@ -5996,6 +6016,11 @@ fn a_sweep_and_a_box_take_parts_and_undo_takes_back_one_command() {
     let d = dir("sheet_parts_sweep_box");
     let mut s = ordered_plate_job(&d, false, "3, 1, 2", &TURNED);
     let want = vec![3, 1, 2, 7, 4, 5, 6];
+    // MM11: a short sweep entirely inside #4's material includes that copy.
+    let r = call(&mut s, "cut-order", None, json!({"mode":"parts", "points":"420,520; 670,520", "tol":0}));
+    assert_eq!(r["data"]["added"], json!([4]));
+    assert_eq!(iso_parts(&mut s, 1), vec![4, 1, 2, 3]);
+    call(&mut s, "cut-order", None, json!({"mode":"undo"}));
     // A sweep from #2's far edge to the left, over #1, then up over #3.
     let r = call(&mut s, "cut-order", None, json!({"mode": "parts", "points": "700,100; 100,100; 100,650"}));
     assert_eq!(r["data"]["added"], json!([2, 1, 3]), "{r}");
@@ -6010,7 +6035,7 @@ fn a_sweep_and_a_box_take_parts_and_undo_takes_back_one_command() {
     assert_eq!(call(&mut s, "cut-order", None, json!({"mode": "undo"}))["message"], "Last manual pick removed.");
     assert_eq!(iso_parts(&mut s, 1), vec![2, 1, 3, 4]);
     let r = call(&mut s, "cut-order", None, json!({"mode": "undo"}));
-    assert_eq!(r["message"], "Last sweep or box taken back: #2, #1 and #3 back to the automatic order.");
+    assert_eq!(r["message"], "Last pick removed: #2, #1 and #3 back to the automatic order.");
     assert_eq!(iso_parts(&mut s, 1), vec![1, 2, 3, 4]);
     assert!(err(&mut s, "cut-order", json!({"mode": "undo"})).contains("No manual picks"));
     // A box round #1 and #2, and half of #4: #1 and #2, in the automatic order.

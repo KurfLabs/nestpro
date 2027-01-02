@@ -143,7 +143,7 @@ impl App {
     pub fn start_ghost(&mut self, part: usize, dragging: bool) {
         let (turns, mirror) = first_orientation(&self.parts[part]);
         self.ghost = Some(Ghost { part, turns, mirror, dragging, at: None });
-        self.manual_mode = false;
+        self.manual_mode = None;
         self.sel_part = Some(part);
         self.sel_placed = None;
         let left = self.parts[part].qty.saturating_sub(self.placed_of(part) as u32);

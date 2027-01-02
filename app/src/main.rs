@@ -754,7 +754,7 @@ pub struct App {
     pub text_curve: f64,
     /// Manual machining: contours picked by hand, per sheet, in cutting order.
     pub manual_cuts: Vec<Vec<cnc::ManualCut>>,
-    pub manual_mode: bool,
+    pub manual_mode: Option<manual::Pick>,
     pub manual_reverse: bool,
     /// A sweep across the sheet's parts in progress in Manual cutting (MM8),
     /// with which parts the picks before it finish.
@@ -3519,7 +3519,7 @@ impl App {
                 let base = part_color(part.color);
                 let selected = self.is_selected(i);
                 let hovered = hover_w.is_some_and(|w| nest::placed_contains(&self.parts, pl, w));
-                if hovered {
+                if hovered && self.manual_sweep.is_none() {
                     let u = self.cfg.nesting.units;
                     self.hover_name = Some(format!(
                         "{}  ·  #{}\n{}{}\nX {}   Y {}",
@@ -3676,7 +3676,7 @@ impl App {
 
         // Manual cutting: badges on picked contours, and picking while the mode is on.
         if has_sheet {
-            if self.manual_mode {
+            if self.manual_mode.is_some() {
                 self.manual_canvas(ui, &painter, &resp, &map, s);
             }
             self.manual_badges(&painter, &map);
@@ -5258,7 +5258,7 @@ fn main() -> eframe::Result {
             if flag("--manual") && !app.result.sheets.is_empty() {
                 // Pick contours is on the Machining tab, with Undo pick and Clear.
                 app.tab = Tab::Machining;
-                app.manual_mode = true;
+                app.manual_mode = Some(manual::Pick::Contours);
                 let picks: Vec<nest::P> = app.result.sheets[0].iter().take(3).map(|p| [p.x + p.w * 0.5, p.y]).collect();
                 for (k, p) in picks.into_iter().enumerate() {
                     app.manual_reverse = k == 1;
@@ -5266,10 +5266,20 @@ fn main() -> eframe::Result {
                 }
                 app.manual_reverse = false;
             }
+            // --pick-parts=3,1: click these copies on the demo sheet (MM10).
+            if let (Some(ids), Some(sheet)) = (arg("--pick-parts="), app.result.sheets.get(app.cur_sheet)) {
+                if let Ok(ids) = engine::arrange::parse_items_in_order(&ids, sheet.len()) {
+                    app.tab = Tab::Machining;
+                    app.manual_mode = Some(manual::Pick::Parts);
+                    for i in ids {
+                        app.manual_parts(&[i]);
+                    }
+                }
+            }
             // --manual-sweep="x,y;x,y;…": a sweep across sheet 1's parts along that path, sheet mm (screenshots).
             if let (Some(path), false) = (arg("--manual-sweep="), app.result.sheets.is_empty()) {
                 app.tab = Tab::Machining;
-                app.manual_mode = true;
+                app.manual_mode = Some(manual::Pick::Contours);
                 app.manual_sweep_along(&xy_list(&path));
             }
             if flag("--ghost") {
@@ -7845,7 +7855,7 @@ mod screenshot_settings_tests {
             ctx.run_pass(egui::RawInput::default(), draw).textures_delta.clear();
         }
         for active in [true, false] {
-            a.manual_mode = active;
+            a.manual_mode = active.then_some(manual::Pick::Contours);
             let input = egui::RawInput {
                 events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
                 ..Default::default()
