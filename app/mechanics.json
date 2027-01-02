@@ -18921,6 +18921,12 @@
   "group": "ERP / MES integrations",
   "value": "Once the system has the nest, the message over the sheets says both in its title and its main button opens the work orders, read again: those to nest first, those with a nest after them, finished ones last. The programs' folder and sending again stay beside it. What the message says doesn't pop up over the sheet as well; what went wrong does.",
   "source": "F49"
+ },
+ {
+  "name": "Find a Fulcrum job",
+  "group": "ERP / MES integrations",
+  "value": "Enter a job number, J-1001 or a full job name to see its status, waiting lines and the work-order steps that contain it. When only one list has matches, that list opens. Opening a step still brings in the whole step. If a job and work order share a number, the number alone selects the work order. Use J-1001 for the job or WO-1001 for the work order. An explicit job number never falls back to a partial match. If a linked step cannot be checked, waiting lines for that job stay hidden until the order can be checked.",
+  "source": "F50"
  }
 ]
 }

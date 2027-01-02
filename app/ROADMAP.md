@@ -318,6 +318,7 @@ Punching, bevel, duct and 3D unfolding are other products' work and can wait.
 | Fulcrum: export the programs and send the nest in one step | Have (MECHANICS F46) | |
 | Fulcrum: a work order opens on its sheets, at a sheet size Fulcrum has of the material | Have (MECHANICS F47) — FEATURES JOB-125 is what is left | |
 | Fulcrum: a work order, its job and its programs go by its number; Next work order after a send | Have (MECHANICS F48, F49) — FEATURES JOB-128 is what is left | |
+| Find a Fulcrum job by number or full name and see its waiting lines and work-order steps | Have (MECHANICS F50) | |
 | Fulcrum: jobs missing from the lists for want of a material on their cutting step are named | Have (MECHANICS F43) — FEATURES JOB-121 is left to prove | |
 | Fulcrum: sheet stock item matched automatically (material shape + sheet size) | Have (MECHANICS F40) | |
 | Fulcrum: report sheets cut / scrap back (completion tracking) | Missing | ★★ |

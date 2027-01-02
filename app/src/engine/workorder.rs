@@ -6,6 +6,106 @@
 
 use super::*;
 use crate::integrations::{self as erp, Connector, ErpJob, Group, ImportPart, Integration, Paper, PaperKind, Units, WorkOrderRef};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub struct JobSearch {
+    pub jobs: Vec<erp::JobInfo>,
+    pub warning: Option<String>,
+}
+
+impl JobSearch {
+    fn includes(&self, id: &str) -> bool {
+        self.jobs.iter().any(|j| j.id == id)
+    }
+
+    pub fn matches_missing(&self, row: &erp::Unlisted, text: &str) -> bool {
+        if self.jobs.is_empty() {
+            erp::explicit_job_number(text).is_none() && row.matches(text)
+        } else {
+            self.includes(&row.job.id)
+        }
+    }
+}
+
+/// F50: the text filter on a material group can't tell which jobs run on
+/// each step. Resolve a job first, then pick its lines and whole steps by ID.
+pub fn search(c: &dyn Connector, f: &erp::GroupFilter) -> Result<(Vec<Group>, JobSearch), String> {
+    let text = f.search.trim();
+    let mut result = JobSearch::default();
+    let number = erp::order_number(text);
+    if text.is_empty() || (number.is_some() && text.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("wo"))) {
+        return Ok((c.groups(f)?, result));
+    }
+    let explicit = erp::explicit_job_number(text);
+    match c.find_jobs(text) {
+        Ok(jobs) => result.jobs = jobs,
+        Err(e) if explicit.is_some() => return Err(format!("Couldn't check job {text}. {e}")),
+        Err(e) => result.warning = Some(format!("Couldn't look up individual jobs. Showing the queue search only. {e}")),
+    }
+    if result.jobs.is_empty() {
+        // A queue text search for J-1001 could return J-10010 and its entire group.
+        if let Some(n) = explicit {
+            result.warning = Some(format!("No job found with number {n}. Check the number or search by the full job name."));
+            return Ok((vec![], result));
+        }
+        return Ok((c.groups(f)?, result));
+    }
+
+    // An assigned job needn't appear in the work order's name. Read the
+    // queue without that text filter, keeping the material and nesting filters.
+    let mut groups = c.groups(&erp::GroupFilter { search: String::new(), ..f.clone() })?;
+    if let Some(n) = number && groups.iter().flat_map(|g| &g.nests).any(|w| w.number == Some(n)) {
+        // F48: a bare number shared with a work order still selects that order.
+        result.jobs.clear();
+        result.warning = Some(format!("Job {n} and WO-{n} share a number. Search J-{n} for the job."));
+        for g in &mut groups {
+            g.open.clear();
+            g.nests.retain(|w| w.number == Some(n));
+        }
+    } else {
+        let visible: BTreeSet<_> = groups.iter().flat_map(|g| g.nests.iter().map(|w| &w.work_order.id)).collect();
+        let waiting: BTreeSet<_> = groups.iter().flat_map(|g| g.open.iter().map(|o| &o.job.id)).collect();
+        let mut orders = BTreeMap::<_, Vec<_>>::new();
+        for job in &result.jobs {
+            for id in &job.work_order_ids {
+                // A filtered-out order can still own a line in the waiting list.
+                if visible.contains(id) || waiting.contains(&job.id) {
+                    orders.entry(id.as_str()).or_default().push(job.id.as_str());
+                }
+            }
+        }
+        let mut steps = BTreeMap::<_, BTreeSet<String>>::new();
+        let mut assigned = BTreeSet::new();
+        let mut unchecked = BTreeSet::new();
+        for (id, linked) in orders {
+            match c.work_order_steps(id) {
+                Ok(rows) => {
+                    for row in rows {
+                        for (job, _, op, _) in row.job_ops {
+                            if result.includes(&job) {
+                                steps.entry(id).or_default().insert(row.id.clone());
+                                assigned.insert((job, op));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    unchecked.extend(linked);
+                    result.warning = Some(format!("Couldn't check every work-order step. Waiting lines for affected jobs are hidden until you refresh. {e}"));
+                }
+            }
+        }
+        for g in &mut groups {
+            // A job waiting for a nest may already have a planner's step.
+            g.open.retain(|o| result.includes(&o.job.id) && !unchecked.contains(o.job.id.as_str())
+                && !assigned.contains(&(o.job.id.clone(), o.op_id.clone())));
+            g.nests.retain(|w| steps.get(w.work_order.id.as_str()).is_some_and(|ids| ids.contains(&w.op_id)));
+        }
+    }
+    groups.retain(|g| !g.open.is_empty() || !g.nests.is_empty());
+    Ok((groups, result))
+}
 
 /// A work package with its drawings, ready to become a job.
 pub struct Imported {

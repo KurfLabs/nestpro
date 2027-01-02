@@ -15509,6 +15509,71 @@ fn an_agent_lists_the_work_orders_waiting_for_a_nest() {
     assert_eq!(call(&mut s, "work-orders", None, json!({"machine": "fiber 1"}))["data"]["work_orders"].as_array().map(Vec::len), Some(1));
 }
 
+#[test]
+fn explicit_job_search_never_substitutes_a_similar_job_or_an_unchecked_line() {
+    let d = dir("wo_job_search_exact");
+    let (mut ctx, _) = work_order_shop(&d, false);
+    let group = json!({"data":[{
+        "operation":{"id":"op-laser","name":"Laser Cut"},
+        "jobOperations":[{"jobOperationId":"jo1","job":{"id":"j1","name":"J-10010"}}]
+    }]});
+    let (url, seen) = crate::integrations::mock::mock(vec![
+        ("/api/jobs/list", 200, r#"[{"id":"j1","number":10010,"name":"J-10010","workOrderIds":["6650dddddddddddddddddddd"]}]"#.into()),
+        ("/api/nesting/nestable-jobs/list", 200, group.to_string()),
+        ("/api/operations/list", 200, "[]".into()),
+        ("/operations/list", 403, String::new()),
+    ]);
+    ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).base_url = url;
+    let mut s = Session::new(ctx);
+    let miss = call(&mut s, "work-orders", None, json!({"search":"J-1001"}));
+    assert_eq!(miss["data"]["matching_jobs"], json!([]));
+    assert_eq!(miss["data"]["waiting_jobs"], json!([]));
+    assert!(miss["message"].as_str().unwrap().contains("No job found"), "{miss}");
+    assert!(!seen.lock().unwrap().iter().any(|r| r.0.contains("nestable-jobs")));
+
+    let hit = call(&mut s, "work-orders", None, json!({"search":"J-10010"}));
+    assert_eq!(hit["data"]["matching_jobs"][0]["id"], "j1");
+    assert_eq!(hit["data"]["waiting_jobs"], json!([]));
+    assert!(hit["message"].as_str().unwrap().contains("Waiting lines"), "{hit}");
+}
+
+#[test]
+fn job_search_finds_the_assigned_step_and_its_materials_by_job_id() {
+    let d = dir("wo_job_search");
+    let (mut ctx, _) = work_order_shop(&d, false);
+    let order = "6650dddddddddddddddddddd";
+    let group = |material: &str| json!({
+        "material": {"id": material, "name": material}, "operation": {"id":"op-laser","name":"Laser Cut"},
+        "jobOperations": [{"jobOperationId":"other","job":{"id":"other","name":"J-10010"}},
+                          {"jobOperationId":"jo1","job":{"id":"j1","name":"Demo frames"}}],
+        "workOrderOperations": [
+            {"workOrderOperationId":"s1", "workOrder":{"id":order,"name":"Brackets"}},
+            {"workOrderOperationId":"s2", "workOrder":{"id":order,"name":"Brackets"}},
+        ]
+    });
+    let (url, seen) = crate::integrations::mock::mock(vec![
+        ("/api/jobs/list", 200, json!([{"id":"j1","number":1001,"name":"Demo frames","status":"scheduled","workOrderIds":[order]}]).to_string()),
+        ("/api/nesting/nestable-jobs/list", 200, json!({"data":[group("Steel"),group("Aluminum")]}).to_string()),
+        ("/api/work-orders/list", 200, json!([{"id":order,"number":1001}]).to_string()),
+        ("/api/operations/list", 200, "[]".into()),
+        ("/operations/list", 200, r#"[{"id":"s1","jobOperations":[{"jobId":"other"}]},{"id":"s2","jobOperations":[{"jobId":"j1","jobOperationId":"jo1"},{"jobId":"j2"}]}]"#.into()),
+    ]);
+    ctx.cfg.integration_mut(crate::integrations::Provider::Fulcrum).base_url = url;
+    let mut s = Session::new(ctx);
+    let r = call(&mut s, "work-orders", None, json!({"search":"J-1001"}));
+    let data = &r["data"];
+    assert_eq!(data["matching_jobs"][0]["name"], "Demo frames", "{r}");
+    assert_eq!(data["work_orders"].as_array().unwrap().len(), 1);
+    assert_eq!(data["work_orders"][0]["step"], "s2");
+    assert_eq!(data["work_orders"][0]["materials"], json!(["Steel","Aluminum"]));
+    assert_eq!(data["not_on_a_work_order"], 0);
+    assert!(seen.lock().unwrap().iter().any(|s| s.2.contains(r#""numbers":[1001]"#)));
+    assert_eq!(seen.lock().unwrap().iter().filter(|s| s.0.contains("work-orders/") && s.0.contains("/operations/list")).count(), 1);
+    let r = call(&mut s, "work-orders", None, json!({"search":"1001"}));
+    assert_eq!(r["data"]["work_orders"].as_array().unwrap().len(), 2);
+    assert!(r["message"].as_str().unwrap().contains("J-1001"));
+}
+
 /// F48: an agent sees, searches and names a work order by its number too.
 #[test]
 fn an_agent_names_a_work_order_by_its_number() {

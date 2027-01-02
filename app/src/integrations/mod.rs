@@ -477,6 +477,12 @@ impl WorkOrderRef {
     }
 }
 
+/// F50: a J prefix asks for a specific job, even if its number is shared.
+pub fn explicit_job_number(text: &str) -> Option<i32> {
+    let digits = text.trim().strip_prefix(['j', 'J'])?.trim_start_matches(['-', ' ', '#']);
+    digits.parse().ok().filter(|n| *n >= 0)
+}
+
 /// The work order a search text means by its number (F48): "WO-4312",
 /// "wo 4312" or "4312".
 pub fn order_number(text: &str) -> Option<i64> {
@@ -582,6 +588,17 @@ pub struct GroupFilter {
     /// Only sheet and plate stock (what a laser cuts).
     pub flat_only: bool,
     pub search: String,
+}
+
+/// F50: a job in the order system, whether or not it has work to nest.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JobInfo {
+    pub id: String,
+    pub number: Option<i32>,
+    pub name: String,
+    pub status: String,
+    pub work_order_ids: Vec<String>,
 }
 
 /// Work for one material on one operation: what waits to be nested and the
@@ -855,6 +872,10 @@ pub trait Connector: Send {
     fn check(&self) -> Result<String, String>;
     /// Work waiting to be nested.
     fn groups(&self, f: &GroupFilter) -> Result<Vec<Group>, String>;
+    /// F50: look up individual jobs before searching the grouped queue.
+    fn find_jobs(&self, _text: &str) -> Result<Vec<JobInfo>, String> {
+        Ok(vec![])
+    }
     /// Cut list for job operations given as (job id, job operation id, item-to-make id).
     fn work_package(&self, ops: &[(String, String, String)]) -> Result<WorkPackage, String>;
     /// A drawing's file.
