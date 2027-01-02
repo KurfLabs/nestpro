@@ -4,7 +4,7 @@
 //! work as a job, and sending the nest back. The talking is in integrations/.
 
 use crate::design::ChoiceList;
-use crate::engine::workorder::{fetch, fetch_step, Imported};
+use crate::engine::workorder::{self, fetch, fetch_step, Imported, JobSearch};
 use crate::integrations::{self as erp, Connector, ErpJob, Group, GroupFilter, ImportPart, Integration, Provider, SendResult, StationInfo, Task, Units, Unlisted, WorkOrderRef, WorkOrders};
 use crate::settings_ui::{card, row};
 use crate::design::{self, Tone};
@@ -111,7 +111,9 @@ pub struct ErpUi {
     pub filter: GroupFilter,
     pub groups: Vec<Group>,
     pub loaded: bool,
-    pub load: Option<Task<Vec<Group>>>,
+    pub load: Option<Task<(Vec<Group>, JobSearch)>>,
+    search_result: JobSearch,
+    requested_search: String,
     /// F43: cutting work the system leaves out of the lists, as last read.
     pub unlisted: Result<Vec<Unlisted>, String>,
     pub unlisted_task: Option<Task<Vec<Unlisted>>>,
@@ -154,6 +156,8 @@ impl Default for ErpUi {
             groups: vec![],
             loaded: false,
             load: None,
+            search_result: JobSearch::default(),
+            requested_search: String::new(),
             unlisted: Ok(vec![]),
             unlisted_task: None,
             sel_group: 0,
@@ -200,8 +204,14 @@ impl App {
         let name = integ.provider.name();
         // F43: looked for beside the lists, which don't wait for it.
         let (i2, s2) = (integ.clone(), session.clone());
-        self.erp.unlisted_task = Some(Task::spawn("unlisted", move || Self::connector_for(&i2, &s2)?.unlisted()));
-        self.erp.load = Some(Task::spawn(format!("Asking {name} for work to nest…"), move || Self::connector_for(&integ, &session)?.groups(&f)));
+        if self.erp.unlisted_task.is_none() {
+            self.erp.unlisted_task = Some(Task::spawn("unlisted", move || Self::connector_for(&i2, &s2)?.unlisted()));
+        }
+        self.erp.requested_search = f.search.trim().to_string();
+        self.erp.load = Some(Task::spawn(format!("Asking {name} for work to nest…"), move || {
+            let c = Self::connector_for(&integ, &session)?;
+            workorder::search(&*c, &f)
+        }));
     }
 
     /// Settings → ERP / MES: load the system's operations to map.
@@ -841,14 +851,28 @@ impl App {
         }
         if let Some(r) = Task::done(&mut self.erp.load, &mut busy) {
             match r {
-                Ok(g) => {
+                Ok((g, result)) => {
                     self.erp.groups = g;
+                    self.erp.search_result = result;
                     self.erp.loaded = true;
+                    if !self.erp.requested_search.is_empty() {
+                        let integ = self.integ();
+                        let orders = !self.erp_wo_rows(&integ).is_empty();
+                        let waiting = !self.erp_waiting_groups(&integ).is_empty();
+                        if orders && erp::order_number(&self.erp.requested_search).is_some() {
+                            self.erp.tab = ErpTab::WorkOrders;
+                        } else if orders != waiting {
+                            self.erp.tab = if waiting { ErpTab::Waiting } else { ErpTab::WorkOrders };
+                        }
+                    }
                     self.erp.sel_group = self.erp.sel_group.min(self.erp.groups.len().saturating_sub(1));
                     let keep: BTreeSet<(String, String)> = self.erp.groups.iter().flat_map(|g| g.open.iter().map(|o| (o.job.id.clone(), o.op_id.clone()))).collect();
                     self.erp.picked.retain(|k| keep.contains(k));
                 }
                 Err(e) => {
+                    self.erp.groups.clear();
+                    self.erp.search_result = JobSearch::default();
+                    self.erp.picked.clear();
                     self.erp_say(e, false);
                     self.erp.notes.clear();
                     self.erp.loaded = true;
@@ -1013,6 +1037,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let w = (ui.available_width() * 0.36).clamp(218.0, 340.0);
                 refresh |= design::search(ui, &mut self.erp.filter.search, "Job, customer, item or work order", w);
+                refresh |= self.erp.filter.search.trim().is_empty() && !self.erp.requested_search.is_empty();
                 let mut machines: Vec<&str> = integ.stations.iter().chain(&integ.equipment).map(|s| s.machine.as_str()).collect();
                 machines.sort_unstable();
                 machines.dedup();
@@ -1038,8 +1063,25 @@ impl App {
                 }
             });
         }
-        if refresh && self.erp.load.is_none() {
+        if refresh {
             self.erp_refresh();
+        }
+        if self.erp.filter.search.trim() != self.erp.requested_search {
+            ui.label(design::secondary("Press Enter to search. Use J-1001 for a job or WO-1001 for a work order."));
+        }
+        if self.erp.load.is_some() {
+            return;
+        }
+        if let Some(warning) = &self.erp.search_result.warning {
+            design::message(ui, Tone::Warning, warning);
+        }
+        for job in &self.erp.search_result.jobs {
+            let number = job.number.map(|n| n.to_string()).unwrap_or_default();
+            let name = if number.is_empty() || number == job.name { job.name.clone() } else { format!("{number} · {}", job.name) };
+            ui.label(design::heading(ui, format!("Job {name}  ·  {}", status_label(&job.status)), 14.0));
+        }
+        if !self.erp.search_result.jobs.is_empty() && rows.is_empty() && waiting.is_empty() {
+            design::message(ui, Tone::Info, "No cutting steps for this job match the current filters. Check the machine, Sheet & plate and Finished too.");
         }
         if !integ.is_mapped() {
             ui.horizontal_wrapped(|ui| {
@@ -1070,10 +1112,11 @@ impl App {
         ui.add_space(6.0);
         self.erp_job_card(ui);
         ui.add_space(6.0);
-        if self.erp.groups.is_empty() && (self.erp.load.is_some() || !self.erp.loaded) {
-            if self.erp.load.is_none() {
-                design::message(ui, Tone::Info, "Check the connector in Settings, then refresh to load work.");
-            }
+        if self.erp.groups.is_empty() && !self.erp.loaded {
+            design::message(ui, Tone::Info, "Check the connector in Settings, then refresh to load work.");
+            return;
+        }
+        if !self.erp.search_result.jobs.is_empty() && rows.is_empty() && waiting.is_empty() {
             return;
         }
         match self.erp.tab {
@@ -1084,7 +1127,7 @@ impl App {
 
     /// F43: the unlisted work on this shop's operations that the search takes.
     fn erp_unlisted_rows(&self, integ: &Integration) -> Vec<&Unlisted> {
-        self.erp.unlisted.iter().flatten().filter(|u| self.erp_shows(integ, &u.operation.id) && u.matches(&self.erp.filter.search)).collect()
+        self.erp.unlisted.iter().flatten().filter(|u| self.erp_shows(integ, &u.operation.id) && self.erp.search_result.matches_missing(u, &self.erp.filter.search)).collect()
     }
 
     /// F43: jobs to cut that the system leaves out of both lists, and what
@@ -1662,9 +1705,18 @@ impl App {
                     self.erp.picked.insert((op.job.id.clone(), op.op_id.clone()));
                 }
             }
+            "job" => {
+                self.erp.filter.search = "J-1050".into();
+                self.erp.requested_search = self.erp.filter.search.clone();
+                self.erp.search_result.jobs.push(erp::JobInfo { id: "J-1050".into(), number: Some(1050), name: "Cover plates".into(), status: "scheduled".into(), ..Default::default() });
+                self.erp.groups.truncate(1);
+                self.erp.groups[0].nests.truncate(1);
+                self.erp.groups[0].open.clear();
+            }
             "none" => {
                 self.erp.groups.clear();
                 self.erp.filter.search = "DEMO-000".into();
+                self.erp.requested_search = self.erp.filter.search.clone();
             }
             _ => {}
         }
@@ -2013,6 +2065,81 @@ mod tests {
             ("/nesting-setup", 200, r#"{"validationIssues":[]}"#.into()),
             ("/api/work-orders", 500, String::new()),
         ])
+    }
+
+    #[test]
+    fn job_search_enter_during_initial_load_shows_the_assigned_step() {
+        use egui::{Event, Key, Modifiers};
+        let (url, _) = crate::integrations::mock::mock(vec![
+            ("/api/jobs/list", 200, format!(r#"[{{"id":"6650aaaaaaaaaaaaaaaaaaaa","name":"1001-2","number":1001,"status":"scheduled","workOrderIds":["{WO_ID}"]}}]"#)),
+            ("/api/nesting/nestable-jobs/list", 200, groups_with_wo(true)),
+            ("/api/work-orders/list", 200, format!(r#"[{{"id":"{WO_ID}","number":318}}]"#)),
+            ("/api/operations/list", 200, "[]".into()),
+            ("/operations/list", 200, steps()),
+        ]);
+        let mut a = planner_app(url);
+        a.open_erp(Provider::Fulcrum);
+        a.erp.tab = ErpTab::Waiting;
+        let ctx = egui::Context::default();
+        let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        // Keep the first request pending until Enter has submitted the search.
+        let frame = |a: &mut App, events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| a.erp_window_body(ui));
+            out.textures_delta.clear();
+            crate::ui_parts::shown_text(&out)
+        };
+        frame(&mut a, vec![Event::ModifiersChanged(Modifiers::COMMAND), press(Key::F, Modifiers::COMMAND)]);
+        frame(&mut a, vec![Event::ModifiersChanged(Modifiers::NONE), Event::Text("J-1001".into())]);
+        assert!(a.erp.load.is_some());
+        frame(&mut a, vec![press(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(a.erp.requested_search, "J-1001");
+        wait(&mut a, &ctx, |a| a.erp.load.is_none());
+        assert_eq!(a.erp.tab, ErpTab::WorkOrders);
+        assert!(a.erp_waiting_groups(&a.integ()).is_empty());
+        let text = frame(&mut a, vec![]);
+        assert!(text.contains("Job 1001 · 1001-2") && text.contains("WO-318"), "{text}");
+    }
+
+    #[test]
+    fn job_search_shows_just_the_waiting_job_and_returns_to_orders() {
+        let list = groups_with_wo(true).replace(r#""jobOperations":[{"#, r#""jobOperations":[{"jobOperationId":"other","job":{"id":"other","name":"J-10010"}},{"#);
+        let (url, seen) = crate::integrations::mock::mock(vec![
+            ("/api/jobs/list", 200, r#"[{"id":"6650aaaaaaaaaaaaaaaaaaaa","name":"1001-2","number":1001,"status":"scheduled","workOrderIds":[]}]"#.into()),
+            ("/api/nesting/nestable-jobs/list", 200, list),
+            ("/api/work-orders/list", 200, format!(r#"[{{"id":"{WO_ID}","number":318}}]"#)),
+            ("/api/operations/list", 200, "[]".into()),
+        ]);
+        let (mut a, ctx) = loaded(url);
+        let integ = a.integ();
+        a.erp.picked.insert(("other".into(), "other".into()));
+        for term in ["1001", " j1001 ", "1001-2"] {
+            a.erp.filter.search = term.into();
+            a.erp_refresh();
+            wait(&mut a, &ctx, |a| a.erp.load.is_none());
+            assert_eq!(a.erp.tab, ErpTab::Waiting);
+            assert!(a.erp_wo_rows(&integ).is_empty());
+            assert_eq!(a.erp_waiting_groups(&integ), vec![0]);
+            assert_eq!(a.erp.groups[0].open.len(), 1);
+            assert_eq!(a.erp.groups[0].open[0].op_id, "jo1");
+            assert!(a.erp.picked.is_empty());
+        }
+        assert!(seen.lock().unwrap().iter().any(|s| s.2.contains(r#""jobNames":["1001-2"]"#)));
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| a.erp_window_body(ui));
+        frame.textures_delta.clear();
+        let text = crate::ui_parts::shown_text(&frame);
+        assert!(text.contains("Job 1001 · 1001-2") && text.contains("scheduled") && !text.contains("J-10010"), "{text}");
+        a.erp.filter.search = "WO-318".into();
+        a.erp_refresh();
+        wait(&mut a, &ctx, |a| a.erp.load.is_none());
+        assert!(a.erp.search_result.jobs.is_empty());
+        assert_eq!(a.erp_wo_rows(&integ), vec![(0, 0)]);
+        assert_eq!(a.erp.tab, ErpTab::WorkOrders);
+        a.erp.filter.search.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| a.erp_window_body(ui)).textures_delta.clear();
+        assert!(a.erp.load.is_some());
+        wait(&mut a, &ctx, |a| a.erp.load.is_none());
+        assert_eq!(a.erp.groups[0].open.len(), 2);
+        assert!(a.erp.requested_search.is_empty());
     }
 
     /// F48, F49: a work order goes by its number in the list, the job, its

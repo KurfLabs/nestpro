@@ -73,6 +73,21 @@ saves progress in the current stage. **Save job**
 (Ctrl+S) writes a separate job file. Local work should be saved before you
 close the app. Moving a job never sends a nest to the order system.
 
+### Finding a Fulcrum job
+
+Open **Fulcrum** or **ERP**, type a job number or its full name and press
+**Enter**. Use `J-1001` for a job and `WO-1001` for a work order if their
+numbers overlap. The number alone selects the work order in that case.
+
+**Waiting for a work order** shows the job lines you can select and import.
+**Work orders** shows the steps that include the job. Opening one brings in
+the entire step, including other jobs on it. If only one list has matches,
+it opens automatically. Clear the search to see the queue again.
+
+Run `nestpro work-orders --search J-1001` to see the job in `matching_jobs`,
+its waiting lines in `waiting_jobs` and its assigned steps in `work_orders`.
+The MCP tool is `work_orders` with `{"search":"J-1001"}`.
+
 ### Removing jobs and parts
 
 Open **…** beside a job or right-click its row. **Delete** removes a local

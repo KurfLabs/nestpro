@@ -59,6 +59,20 @@ impl Fulcrum {
         Ok(same.into_iter().next().map(|i| i.id))
     }
 
+    fn jobs(&self, filter: &serde_json::Value) -> Result<Vec<JobInfo>, String> {
+        let mut jobs = vec![];
+        for page in 0..50 {
+            let q = [("Skip", (page * PAGE).to_string()), ("Take", PAGE.to_string())];
+            let v: Vec<JobInfo> = self.http.post_json("/api/jobs/list", &q, filter)?;
+            let n = v.len();
+            jobs.extend(v);
+            if n < PAGE {
+                break;
+            }
+        }
+        Ok(jobs)
+    }
+
     /// Every row a request lists for these jobs.
     fn rows_of_jobs<T: serde::de::DeserializeOwned + Default>(&self, path: &str, jobs: &[&str]) -> Result<Vec<T>, String> {
         let mut out = vec![];
@@ -337,11 +351,6 @@ dto! {
         pub is_nestable: bool,
         pub work_centers: Vec<RefDto>,
         pub equipment: Vec<RefDto>,
-    }
-
-    pub struct JobRowDto {
-        pub id: String,
-        pub name: String,
     }
 
     /// One step of a job, of several jobs' steps.
@@ -758,6 +767,22 @@ impl Connector for Fulcrum {
         Ok(format!("Signed in to {} with token \"{}\" ({until}).", v.domain, v.name))
     }
 
+    fn find_jobs(&self, text: &str) -> Result<Vec<JobInfo>, String> {
+        let text = text.trim();
+        let explicit = explicit_job_number(text);
+        if let Some(n) = explicit.or_else(|| text.parse().ok().filter(|n| *n >= 0)) {
+            let mut jobs = self.jobs(&serde_json::json!({ "numbers": [n] }))?;
+            jobs.retain(|j| j.number == Some(n));
+            if explicit.is_some() || !jobs.is_empty() {
+                return Ok(jobs);
+            }
+        }
+        // A custom name can itself be numeric or have a suffix like "1001-2".
+        let mut jobs = self.jobs(&serde_json::json!({ "jobNames": [text] }))?;
+        jobs.retain(|j| j.name.trim().eq_ignore_ascii_case(text));
+        Ok(jobs)
+    }
+
     fn groups(&self, f: &GroupFilter) -> Result<Vec<Group>, String> {
         let mut body = serde_json::json!({});
         if f.need_nesting {
@@ -921,16 +946,7 @@ impl Connector for Fulcrum {
             return Ok(vec![]);
         }
         let open = serde_json::json!({ "statuses": ["approved", "scheduled", "inProgress"], "hasIncompleteOperations": true });
-        let mut jobs: Vec<JobRowDto> = vec![];
-        for page in 0..50 {
-            let q = [("Skip", (page * PAGE).to_string()), ("Take", PAGE.to_string())];
-            let v: Vec<JobRowDto> = self.http.post_json("/api/jobs/list", &q, &open)?;
-            let n = v.len();
-            jobs.extend(v);
-            if n < PAGE {
-                break;
-            }
-        }
+        let jobs = self.jobs(&open)?;
         let mut out = vec![];
         for some in jobs.chunks(JOBS_MAX) {
             let ids: Vec<&str> = some.iter().map(|j| j.id.as_str()).collect();

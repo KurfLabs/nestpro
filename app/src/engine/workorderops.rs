@@ -56,27 +56,33 @@ pub fn list(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
     }
     let finished = a.bool("finished")?.unwrap_or(false);
     let (integ, c) = connect(ctx, a)?;
-    let groups = c.groups(&flat_work(&a.str("search").unwrap_or_default()))?;
+    let search = a.str("search").unwrap_or_default();
+    let (groups, found) = workorder::search(&*c, &flat_work(&search))?;
     let mut rows = workorder::rows(&groups, &integ, machine.trim(), finished);
     // F48: a work order's number typed is that one, not all beside it.
-    if let Some(n) = erp::order_number(&a.str("search").unwrap_or_default()).filter(|n| rows.iter().any(|r| r.work_order.number == Some(*n))) {
+    if let Some(n) = erp::order_number(&search).filter(|n| rows.iter().any(|r| r.work_order.number == Some(*n))) {
         rows.retain(|r| r.work_order.number == Some(n));
     }
     let waiting = rows.iter().filter(|r| !r.nested && !r.finished).count();
     // Work no planner has put on a work order yet (F18): the planner's to do.
-    let loose: usize = groups.iter().filter(|g| integ.ours(&g.operation.id)).map(|g| g.open.len()).sum();
+    let on_machine = |op: &str| machine.trim().is_empty() || integ.station_machine(op).is_some_and(|m| m.eq_ignore_ascii_case(machine.trim()));
+    let open = groups.iter().filter(|g| integ.ours(&g.operation.id) && on_machine(&g.operation.id));
+    let loose: usize = open.clone().map(|g| g.open.len()).sum();
     // F43: jobs the system leaves out; not being able to look is said, not refused.
     let (gone, unchecked) = match c.unlisted() {
         Ok(v) => (v, None),
         Err(e) => (vec![], Some(e)),
     };
-    let search = a.str("search").unwrap_or_default();
-    let on_machine = |op: &str| machine.trim().is_empty() || integ.station_machine(op).is_some_and(|m| m.eq_ignore_ascii_case(machine.trim()));
-    let gone: Vec<&erp::Unlisted> = gone.iter().filter(|u| integ.ours(&u.operation.id) && on_machine(&u.operation.id) && u.matches(&search)).collect();
+    let gone: Vec<&erp::Unlisted> = gone.iter().filter(|u| integ.ours(&u.operation.id) && on_machine(&u.operation.id) && found.matches_missing(u, &search)).collect();
     let practice = a.bool("practice")?.unwrap_or(false);
     let system = if practice { "the practice shop" } else { integ.provider.name() };
     let data = json!({
         "system": system,
+        "matching_jobs": found.jobs.iter().map(|j| json!({"id": j.id, "number": j.number, "name": j.name, "status": j.status})).collect::<Vec<_>>(),
+        "search_warning": found.warning,
+        "waiting_jobs": open.filter(|_| !search.trim().is_empty()).flat_map(|g| g.open.iter().map(move |o| json!({
+            "job": o.job.name, "id": o.job.id, "operation": g.operation.name, "material": g.material.name, "item": o.item.name, "qty": o.qty,
+        }))).collect::<Vec<_>>(),
         "work_orders": rows.iter().map(|r| json!({
             "work_order": r.work_order.label(), "name": r.work_order.name, "id": r.work_order.id, "step": r.step, "operation": r.operation.name,
             "machine": integ.station_machine(&r.operation.id),
@@ -88,6 +94,9 @@ pub fn list(ctx: &Ctx, a: &Args) -> Result<Outcome, String> {
         "missing_not_checked": unchecked,
     });
     let mut more = if loose > 0 { format!(" {loose} order line(s) wait for the planner to put them on a work order.") } else { String::new() };
+    if let Some(warning) = &found.warning {
+        more.push_str(&format!(" {warning}"));
+    }
     if !gone.is_empty() {
         more.push_str(&format!(" {} job step(s) are missing from this list (missing): no material is tied to their cutting step in {system}. Someone sets it there, on the item's routing and on the job; then list again.", gone.len()));
     }
